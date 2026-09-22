@@ -1,6 +1,8 @@
 //! Runs on a dedicated core, busy-polling VM metrics from shared memory
 //! and actuating core reallocation decisions via kFlux or sched_setaffinity.
 
+mod policy_timing;
+use policy_timing::PolicyTiming;
 mod runtime_transfers;
 use runtime_transfers::RuntimeTransfers;
 
@@ -822,6 +824,8 @@ pub struct Dataplane {
     /// Default-off diagnostic timing buckets for Fluxion fast-pass sections.
     /// Enabled by `FLUXION_FAST_PASS_TIMING=1`.
     pub fast_pass_timing: FastPassTimingStats,
+    /// Bounded policy-call samples, enabled by FLUXION_POLICY_TIMING=1.
+    pub policy_timing: PolicyTiming,
     /// Slow-pass policy ticks that skipped the elastic allocator because every
     /// schedulable VM was already at fixed full capacity.
     pub fixed_capacity_policy_skips: u64,
@@ -1201,6 +1205,7 @@ impl Dataplane {
             slow_pass_cycles,
             slow_pass_executions: 0,
             fast_pass_executions: 0,
+            policy_timing: PolicyTiming::new(env_bool("FLUXION_POLICY_TIMING", false), poll_interval_us),
             fast_pass_timing: FastPassTimingStats {
                 enabled: fast_pass_timing_enabled,
                 ..FastPassTimingStats::default()
@@ -1738,11 +1743,26 @@ impl Dataplane {
                             .iter()
                             .filter_map(|vm| vm.allowed_cores.as_ref().map(|cores| (vm.id, cores)))
                             .collect();
+                        let policy_timing_enabled = self.policy_timing.enabled;
+                        let policy_sampled = self.policy_timing.sampled();
+                        let policy_start = if policy_timing_enabled {
+                            host_tsc_now_fence()
+                        } else {
+                            0
+                        };
                         let decisions = self.orchestrator.plan_reallocations_with_constraints(
                             &metrics,
                             &reserved_by_vm,
                             &allowed_by_vm,
                         );
+                        if policy_timing_enabled {
+                            let end = if policy_sampled {
+                                Some(host_tsc_now_fence())
+                            } else {
+                                None
+                            };
+                            self.policy_timing.record(policy_start, end);
+                        }
                         self.policy_plan_executions = self.policy_plan_executions.wrapping_add(1);
                         self.policy_plan_decisions = self
                             .policy_plan_decisions
@@ -4696,6 +4716,7 @@ impl Dataplane {
                 "slow_pass_executions": self.slow_pass_executions,
                 "slow_pass_cycles": self.slow_pass_cycles,
                 "fast_pass_timing": fast_pass_timing,
+                "policy_timing": self.policy_timing,
                 "fixed_capacity_policy_skips": self.fixed_capacity_policy_skips,
                 "policy_plan_executions": self.policy_plan_executions,
                 "policy_plan_decisions": self.policy_plan_decisions,

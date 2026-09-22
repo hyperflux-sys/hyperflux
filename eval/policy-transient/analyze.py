@@ -13,6 +13,8 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
+from accounting import NUMERIC_FIELDS as ACCOUNTING_FIELDS, extract as driver_accounting
+
 
 BASE_DEFAULTS = {
     "min-hold": 100,
@@ -35,17 +37,23 @@ RUN_PREFIX_FIELDS = [
     "cycles",
     "exit_code",
     "result_dir",
+    "scenario", "admission_profile", "analysis_exclusion", "trial_id", "attempt", "status", "effective_verified", "cleanup_ok",
     "snapshot",
     "phase_summary_present",
 ]
 
-TRANSITION_FIELDS = RUN_PREFIX_FIELDS + [
+ALLOCATION_FIELDS = [f"{window}_{role}_active_{metric}" for window in ["first", "second"]
+                     for role in ["lc", "be"] for metric in ["samples", "stddev", "min", "max", "count_changes"]]
+
+TRANSITION_FIELDS = RUN_PREFIX_FIELDS + ALLOCATION_FIELDS + [
     "phase",
     "transition",
     "target_rps",
     "phase_start_s",
     "first_window_s",
     "second_window_s",
+    "first_successful_submission_cohorts_per_s", "second_successful_submission_cohorts_per_s",
+    "first_completed_per_s", "second_completed_per_s", "first_offered_requests", "second_offered_requests",
     "first_samples",
     "second_samples",
     "first_goodput_pct",
@@ -61,8 +69,10 @@ TRANSITION_FIELDS = RUN_PREFIX_FIELDS + [
     "first_be_active_avg",
     "second_be_active_avg",
     "first_harvest_us",
+    "first_observed_capacity_increase_us",
     "harvests",
     "cores_transferred",
+    "lp_queries_per_s", "actuation_p99_us",
     "policy_plan_calls",
     "policy_lc_congested_ticks",
     "policy_lc_harvest_grants",
@@ -72,7 +82,11 @@ TRANSITION_FIELDS = RUN_PREFIX_FIELDS + [
     "policy_lc_pair_cooldown_blocks",
 ]
 
-METRIC_NUMERIC_FIELDS = [
+POOLED_FIELDS = [f'{direction}_pooled_{window}_{metric}' for direction in ['up', 'down']
+                 for window in ['first', 'second'] for metric in ['samples', 'p99_us']]
+
+METRIC_NUMERIC_FIELDS = POOLED_FIELDS + [
+    "lp_queries_per_s", "actuation_p99_us", "hp_success_samples",
     "up_transitions",
     "down_transitions",
     "up_first_p99_us",
@@ -108,22 +122,27 @@ METRIC_NUMERIC_FIELDS = [
     "policy_lc_pair_cooldown_blocks",
 ]
 
+ALLOCATION_RUN_FIELDS = [f"{direction}_{window}_{role}_active_stddev" for direction in ["up", "down"]
+                         for window in ["first", "second"] for role in ["lc", "be"]]
+METRIC_NUMERIC_FIELDS += ACCOUNTING_FIELDS + ALLOCATION_RUN_FIELDS
 METRIC_FIELDS = RUN_PREFIX_FIELDS + METRIC_NUMERIC_FIELDS
 
-IQR_NUMERIC_FIELDS = [
+IQR_NUMERIC_FIELDS = POOLED_FIELDS + ALLOCATION_RUN_FIELDS + [
+    "lp_queries_per_s", "actuation_p99_us", "cores_transferred_per_s",
     "up_first_p99_us",
     "up_first_harvest_us",
     "harvests_per_s",
 ]
 
 MEDIAN_FIELDS = [
+    "admission_profile",
     "workload",
     "axis",
     "value",
     "unit",
     "is_default",
     "repetitions",
-    "ok_repetitions",
+    "ok_repetitions", "excluded_attempts", "failed_attempts", "failure_rate", "independent_trials",
     "poll_us",
     "min_hold_us",
     "cooldown_ms",
@@ -136,6 +155,9 @@ MEDIAN_FIELDS = [
     for field in IQR_NUMERIC_FIELDS
     for suffix in ("p25", "p75")
 ] + [
+    "up_pooled_first_p99_vs_default",
+    "up_pooled_first_p99_vs_default_p25",
+    "up_pooled_first_p99_vs_default_p75",
     "up_first_p99_vs_default",
     "up_first_p99_vs_default_p25",
     "up_first_p99_vs_default_p75",
@@ -254,14 +276,6 @@ def phase_summary_by_name(snapshot: Path) -> dict[str, dict[str, Any]]:
     }
 
 
-def percentile(values: list[float], q: float) -> float | str:
-    if not values:
-        return ""
-    ordered = sorted(values)
-    idx = min(len(ordered) - 1, max(0, math.ceil(len(ordered) * q) - 1))
-    return ordered[idx]
-
-
 def as_float(value: Any) -> float | None:
     if value in ("", None):
         return None
@@ -269,7 +283,7 @@ def as_float(value: Any) -> float | None:
         out = float(value)
     except (TypeError, ValueError):
         return None
-    return None if math.isnan(out) else out
+    return out if math.isfinite(out) else None
 
 
 def median(values: list[Any]) -> float | str:
@@ -323,7 +337,9 @@ def load_memcached_samples(snapshot: Path) -> list[dict[str, Any]]:
                 except (KeyError, TypeError, ValueError):
                     continue
                 status = str(row.get("status", ""))
-                rows.append({"t_s": submit_s, "latency_us": rtt_us, "ok": status == "success"})
+                complete_ns = as_float(row.get("complete_ns"))
+                rows.append({"t_s": submit_s, "complete_s": complete_ns / 1e9 if complete_ns is not None else None,
+                             "latency_us": rtt_us, "ok": status == "success"})
     except FileNotFoundError:
         pass
     return rows
@@ -364,7 +380,10 @@ def sample_window(
         latencies = [float(s["latency_us"]) for s in ok]
         errors = len(selected) - len(ok)
         count = len(ok)
+        completion_coverage = bool(samples) and all(as_float(s.get("complete_s")) is not None for s in samples)
+        completed = sum(s["ok"] and start_s <= float(s["complete_s"]) < end_s for s in samples) if completion_coverage else None
         return {
+            "completed_per_s": completed/duration_s if completed is not None and duration_s > 0 else "",
             "samples": count,
             "goodput_pct": goodput_pct(count, target_rps, duration_s),
             "p99_us": percentile(latencies, 0.99),
@@ -381,6 +400,7 @@ def sample_window(
     p99s = [float(s.get("latency_us", 0) or 0) for s in selected if s.get("latency_us")]
     p999s = [float(s.get("p999_us", 0) or 0) for s in selected if s.get("p999_us")]
     return {
+        "completed_per_s": requests/duration_s if selected and duration_s > 0 else "",
         "samples": requests,
         "goodput_pct": goodput_pct(requests, target_rps, duration_s),
         "p99_us": max(p99s) if p99s else "",
@@ -423,6 +443,15 @@ def allocation_samples(
     return rows
 
 
+def observed_capacity_increase(allocs, role, start_s, end_s):
+    before = [a for a in allocs if a['role'] == role and a['t_s'] < start_s]
+    if not before:
+        return ''
+    baseline = max(before, key=lambda a:a['t_s'])['active']
+    after = [a['t_s'] for a in allocs if a['role'] == role and start_s <= a['t_s'] < end_s and a['active'] > baseline]
+    return (min(after)-start_s)*1e6 if after else ''
+
+
 def avg_active(
     allocs: list[dict[str, Any]],
     role: str,
@@ -435,6 +464,20 @@ def avg_active(
         if row["role"] == role and start_s <= float(row["t_s"]) < end_s
     ]
     return sum(values) / len(values) if values else ""
+
+
+def allocation_stability(allocs, role, start_s, end_s):
+    """Describe sampled active-core counts; do not infer intervening transfers."""
+    selected = sorted((row for row in allocs if row['role'] == role and start_s <= row['t_s'] < end_s),
+                      key=lambda row: row['t_s'])
+    values = [float(row['active']) for row in selected]
+    return {
+        'samples': len(values),
+        'stddev': statistics.pstdev(values) if len(values) >= 2 else '',
+        'min': min(values) if values else '',
+        'max': max(values) if values else '',
+        'count_changes': sum(left != right for left, right in zip(values, values[1:])) if len(values) >= 2 else '',
+    }
 
 
 def harvest_events(
@@ -452,7 +495,9 @@ def harvest_events(
     for rec in read_jsonl(path):
         if rec.get("kind") != "harvest_event":
             continue
-        start_tsc = int(rec.get("harvest_start_tsc", rec.get("rdtsc_at_emit", 0)) or 0)
+        start_tsc = int(rec.get("harvest_start_tsc", 0) or 0)
+        if start_tsc <= 0:
+            continue
         donor = int(rec.get("donor_vm_id", -1))
         recipient = int(rec.get("recipient_vm_id", -1))
         events.append(
@@ -461,6 +506,8 @@ def harvest_events(
                 "donor_role": vm_map.get(donor, {}).get("role", ""),
                 "recipient_role": vm_map.get(recipient, {}).get("role", ""),
                 "cores": int(rec.get("cores_transferred", 0) or 0),
+                "actuation_us": (int(rec["harvest_end_tsc"])-start_tsc)/(freq_cycles_per_ns*1000)
+                    if rec.get("harvest_end_tsc", 0) >= start_tsc and start_tsc > 0 else "",
             }
         )
     return events
@@ -487,19 +534,24 @@ def first_harvest_us(
 
 def policy_for_phase(summary_by_name: dict[str, dict[str, Any]], phase_name: str) -> dict[str, Any]:
     policy = (summary_by_name.get(phase_name) or {}).get("policy") or {}
+    def count(key):
+        value = policy.get(key)
+        return int(value) if value is not None else ""
     return {
-        "policy_plan_calls": int(policy.get("plan_calls", 0) or 0),
-        "policy_lc_congested_ticks": int(policy.get("lc_congested_ticks", 0) or 0),
-        "policy_lc_harvest_grants": int(policy.get("lc_harvest_grants", 0) or 0),
-        "policy_multi_harvest_grants": int(policy.get("multi_harvest_grants", 0) or 0),
-        "policy_min_hold_blocks": int(policy.get("min_hold_blocks", 0) or 0),
-        "policy_pair_cooldown_blocks": int(policy.get("pair_cooldown_blocks", 0) or 0),
-        "policy_lc_pair_cooldown_blocks": int(policy.get("lc_pair_cooldown_blocks", 0) or 0),
+        "policy_plan_calls": count("plan_calls"),
+        "policy_lc_congested_ticks": count("lc_congested_ticks"),
+        "policy_lc_harvest_grants": count("lc_harvest_grants"),
+        "policy_multi_harvest_grants": count("multi_harvest_grants"),
+        "policy_min_hold_blocks": count("min_hold_blocks"),
+        "policy_pair_cooldown_blocks": count("pair_cooldown_blocks"),
+        "policy_lc_pair_cooldown_blocks": count("lc_pair_cooldown_blocks"),
     }
 
 
 def transition_rows_for_run(row: dict[str, Any]) -> list[dict[str, Any]]:
-    snapshot = Path(row.get("snapshot", ""))
+    if not row.get("snapshot"):
+        return []
+    snapshot = Path(row["snapshot"])
     if not snapshot.exists():
         return []
     workload = str(row["workload"])
@@ -510,6 +562,11 @@ def transition_rows_for_run(row: dict[str, Any]) -> list[dict[str, Any]]:
     vm_map = vm_map_from_manifest(manifest)
     summary_by_name = phase_summary_by_name(snapshot)
     samples = load_memcached_samples(snapshot) if workload == "memcached" else load_webserver_samples(snapshot)
+    if workload == "memcached":
+        measured_ranges = [(float(p['start_offset_ns'])/1e9, float(p['end_offset_ns'])/1e9)
+                           for p in phases if p.get('measured')]
+        # Delayed warmup responses must not enter measured completion counts.
+        samples = [s for s in samples if any(begin <= s['t_s'] < end for begin, end in measured_ranges)]
     allocs = allocation_samples(snapshot, vm_map, freq, zero)
     events = harvest_events(snapshot, vm_map, freq, zero)
 
@@ -527,7 +584,7 @@ def transition_rows_for_run(row: dict[str, Any]) -> list[dict[str, Any]]:
         start_s = float(phase.get("start_offset_ns", 0) or 0) / 1_000_000_000.0
         end_s = float(phase.get("end_offset_ns", 0) or 0) / 1_000_000_000.0
         mid_s = min(start_s + 1.0, end_s)
-        second_end_s = min(start_s + 2.0, end_s)
+        second_end_s = end_s
         target_rps = float(phase.get("lc_rate_qps", 0) or 0)
         first = sample_window(workload, samples, start_s, mid_s, target_rps)
         second = sample_window(workload, samples, mid_s, second_end_s, target_rps)
@@ -541,6 +598,12 @@ def transition_rows_for_run(row: dict[str, Any]) -> list[dict[str, Any]]:
             "phase_start_s": start_s,
             "first_window_s": max(0.0, mid_s - start_s),
             "second_window_s": max(0.0, second_end_s - mid_s),
+            "first_completed_per_s": first["completed_per_s"],
+            "second_completed_per_s": second["completed_per_s"],
+            "first_successful_submission_cohorts_per_s": first["samples"]/(mid_s-start_s) if workload == "memcached" and mid_s>start_s else "",
+            "second_successful_submission_cohorts_per_s": second["samples"]/(end_s-mid_s) if workload == "memcached" and end_s>mid_s else "",
+            "first_offered_requests": target_rps*(mid_s-start_s),
+            "second_offered_requests": target_rps*(end_s-mid_s),
             "first_samples": first["samples"],
             "second_samples": second["samples"],
             "first_goodput_pct": first["goodput_pct"],
@@ -556,16 +619,48 @@ def transition_rows_for_run(row: dict[str, Any]) -> list[dict[str, Any]]:
             "first_be_active_avg": avg_active(allocs, "best_effort", start_s, mid_s),
             "second_be_active_avg": avg_active(allocs, "best_effort", mid_s, second_end_s),
             "first_harvest_us": first_harvest_us(events, transition, start_s, end_s),
+            "first_observed_capacity_increase_us": observed_capacity_increase(allocs,
+                "latency_critical" if transition == "up" else "best_effort", start_s, end_s),
             "harvests": len(phase_events),
+            "lp_queries_per_s": (summary_by_name.get(name, {}).get("be") or {}).get("throughput_qps", ""),
+            "actuation_p99_us": percentile([e["actuation_us"] for e in phase_events], .99),
             "cores_transferred": sum(int(event.get("cores", 0)) for event in phase_events),
         }
+        for window, begin, end in [('first', start_s, mid_s), ('second', mid_s, second_end_s)]:
+            for role, label in [('latency_critical', 'lc'), ('best_effort', 'be')]:
+                for metric, value in allocation_stability(allocs, role, begin, end).items():
+                    trans_row[f'{window}_{label}_active_{metric}'] = value
         trans_row.update(policy_for_phase(summary_by_name, name))
         out.append(trans_row)
     return out
 
 
+def pooled_memcached_windows(snapshot, transitions):
+    """One request distribution per run/window/direction; not independent phases."""
+    samples = load_memcached_samples(snapshot)
+    out = {}
+    for direction in ['up', 'down']:
+        selected = [t for t in transitions if t['transition'] == direction]
+        for window in ['first', 'second']:
+            ranges = []
+            for phase in selected:
+                start = float(phase['phase_start_s'])
+                split = start + float(phase['first_window_s'])
+                end = split + float(phase['second_window_s'])
+                ranges.append((start, split) if window == 'first' else (split, end))
+            values = [s['latency_us'] for s in samples if s['ok'] and
+                      any(begin <= s['t_s'] < end for begin,end in ranges)]
+            out[f'{direction}_pooled_{window}_samples'] = len(values)
+            out[f'{direction}_pooled_{window}_p99_us'] = percentile(values, .99)
+    return out
+
+
 def summarize_run(row: dict[str, Any], transitions: list[dict[str, Any]]) -> dict[str, Any]:
     out = {field: row.get(field, "") for field in RUN_PREFIX_FIELDS}
+    if row.get("snapshot"):
+        out.update(driver_accounting(Path(row["snapshot"]), row["workload"]))
+        if row["workload"] == "memcached":
+            out.update(pooled_memcached_windows(Path(row["snapshot"]), transitions))
     ups = [item for item in transitions if item["transition"] == "up"]
     downs = [item for item in transitions if item["transition"] == "down"]
     measured_duration = sum_numbers(item.get("first_window_s") for item in transitions) + sum_numbers(
@@ -574,6 +669,9 @@ def summarize_run(row: dict[str, Any], transitions: list[dict[str, Any]]) -> dic
     out.update(
         {
             "up_transitions": len(ups),
+            "lp_queries_per_s": median([item.get("lp_queries_per_s") for item in transitions]),
+            "actuation_p99_us": median([item.get("actuation_p99_us") for item in transitions]),
+            "hp_success_samples": sum_numbers(item.get(k) for item in transitions for k in ["first_samples", "second_samples"]),
             "down_transitions": len(downs),
             "up_first_p99_us": median([item.get("first_p99_us") for item in ups]),
             "up_second_p99_us": median([item.get("second_p99_us") for item in ups]),
@@ -606,6 +704,11 @@ def summarize_run(row: dict[str, Any], transitions: list[dict[str, Any]]) -> dic
             else "",
         }
     )
+    for direction, items in [('up', ups), ('down', downs)]:
+        for window in ['first', 'second']:
+            for role in ['lc', 'be']:
+                field = f'{window}_{role}_active_stddev'
+                out[f'{direction}_{field}'] = median([item.get(field) for item in items])
     for field in [
         "policy_plan_calls",
         "policy_lc_congested_ticks",
@@ -615,7 +718,8 @@ def summarize_run(row: dict[str, Any], transitions: list[dict[str, Any]]) -> dic
         "policy_pair_cooldown_blocks",
         "policy_lc_pair_cooldown_blocks",
     ]:
-        out[field] = sum_numbers(item.get(field) for item in transitions)
+        values = [item.get(field) for item in transitions]
+        out[field] = sum_numbers(values) if any(as_float(v) is not None for v in values) else ""
     return out
 
 
@@ -699,8 +803,11 @@ def discover_manifest(root: Path) -> list[dict[str, str]]:
 def run_rows(root: Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     metrics: list[dict[str, Any]] = []
     transitions_all: list[dict[str, Any]] = []
+    exclusions = load_json(root / "exclusions.json")
     for manifest_row in read_manifest(root):
         row: dict[str, Any] = dict(manifest_row)
+        if exclusions.get("all") or exclusions.get(row.get("trial_id", "")):
+            row["analysis_exclusion"] = exclusions.get("all") or exclusions[row["trial_id"]]
         result_dir = Path(row["result_dir"])
         snapshot = find_snapshot(result_dir)
         row["snapshot"] = str(snapshot) if snapshot else ""
@@ -727,7 +834,15 @@ def median_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
             and row.get("snapshot")
             and str(row.get("phase_summary_present", "")) == "1"
             and as_float(row.get("up_first_p99_us")) is not None
+            and (not row.get("status") or row["status"] == "ok")
+            and not row.get("analysis_exclusion")
         ]
+        # A retry is not a new independent repetition. Keep the first success per trial.
+        distinct = {}
+        for row in ok_group:
+            key = row.get("trial_id") or row.get("result_dir")
+            distinct.setdefault(key, row)
+        ok_group = list(distinct.values())
         source = ok_group or group
         out: dict[str, Any] = {
             "workload": workload,
@@ -736,7 +851,12 @@ def median_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
             "unit": source[0].get("unit", ""),
             "is_default": "1" if int(value) == BASE_DEFAULTS.get(axis) else "0",
             "repetitions": len(group),
+            "admission_profile": source[0].get("admission_profile", "per-transition"),
             "ok_repetitions": len(ok_group),
+            "excluded_attempts": sum(bool(r.get("analysis_exclusion")) for r in group),
+            "failed_attempts": sum(str(r.get("exit_code")) != "0" or r.get("status", "ok") not in ("ok", "dry_run") for r in group),
+            "failure_rate": sum(str(r.get("exit_code")) != "0" or r.get("status", "ok") not in ("ok", "dry_run") for r in group)/len(group),
+            "independent_trials": len({r.get("trial_id") or r.get("result_dir") for r in group}),
             "poll_us": source[0].get("poll_us", ""),
             "min_hold_us": source[0].get("min_hold_us", ""),
             "cooldown_ms": source[0].get("cooldown_ms", ""),
@@ -759,6 +879,10 @@ def median_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
             defaults[(row["workload"], row["axis"])] = row
     for row in medians:
         default = defaults.get((row["workload"], row["axis"]))
+        for label, suffix in [('', 'median'), ('_p25', 'p25'), ('_p75', 'p75')]:
+            row['up_pooled_first_p99_vs_default'+label] = ratio(
+                row.get('up_pooled_first_p99_us_'+suffix),
+                default.get('up_pooled_first_p99_us_median') if default else None)
         row["up_first_p99_vs_default"] = ratio(
             row.get("up_first_p99_us_median"),
             default.get("up_first_p99_us_median") if default else None,
@@ -820,37 +944,15 @@ def write_csv(path: Path, rows: list[dict[str, Any]], fields: list[str]) -> None
 
 
 def write_summary(path: Path, medians: list[dict[str, Any]]) -> None:
-    lines = ["# Transient Policy Sensitivity Summary", ""]
+    lines = ["# Policy sensitivity results", "",
+             "| Workload | Axis/value | Attempts | Accepted independent runs | Failures | Excluded | Transition p99, us |",
+             "| --- | --- | ---: | ---: | ---: | ---: | ---: |"]
+    for row in medians:
+        p99 = fmt(row.get("up_first_p99_us_median")) or "unavailable"
+        lines.append(f"| {row['workload']} | {row['axis']}={row['value']}{row['unit']} | {row['repetitions']} | {row['ok_repetitions']} | {row['failed_attempts']} | {row['excluded_attempts']} | {p99} |")
     if not medians:
-        lines.append("No completed rows were available.")
-        path.write_text("\n".join(lines) + "\n")
-        return
-    for workload in sorted({str(row["workload"]) for row in medians}):
-        lines.extend([f"## {workload}", ""])
-        for axis in ("min-hold", "policy-interval", "cooldown"):
-            rows = [row for row in medians if row["workload"] == workload and row["axis"] == axis]
-            if not rows:
-                continue
-            default = next((row for row in rows if row["is_default"] == "1"), None)
-            worst_p99 = max(
-                (row for row in rows if as_float(row.get("up_first_p99_vs_default")) is not None),
-                key=lambda row: as_float(row["up_first_p99_vs_default"]) or 0.0,
-                default=None,
-            )
-            lines.append(f"- `{axis}`: {len(rows)} points")
-            if default:
-                lines.append(
-                    "  - default high-transition first-second p99="
-                    f"{fmt(default.get('up_first_p99_us_median'))} us; "
-                    f"first LC harvest={fmt(default.get('up_first_harvest_us_median'))} us"
-                )
-            if worst_p99 and worst_p99 is not default:
-                lines.append(
-                    f"  - worst first-second p99 drift: value={worst_p99['value']}{worst_p99['unit']} "
-                    f"ratio={fmt(worst_p99.get('up_first_p99_vs_default'))}x"
-                )
-        lines.append("")
-    path.write_text("\n".join(lines).rstrip() + "\n")
+        lines.append("\nNo attempt metrics available.")
+    path.write_text("\n".join(lines)+"\n")
 
 
 def main() -> int:
@@ -861,6 +963,22 @@ def main() -> int:
     write_csv(args.root / "metrics.csv", metrics, METRIC_FIELDS)
     write_csv(args.root / "metrics-median.csv", medians, MEDIAN_FIELDS)
     write_summary(args.root / "summary.md", medians)
+    from accounting import write as write_accounting
+    write_accounting(args.root, metrics)
+    from runtime import write as write_runtime
+    write_runtime(args.root, metrics)
+    from validate import validate
+    validate(args.root, metrics, transitions)
+    with (args.root / "summary.md").open("a") as f:
+        f.write("\nMetrics are conditional on successful attempts; failures remain in the manifest and aggregate failure columns.\n"
+                "Multiple transitions are correlated: the independent unit is one trial, summarized before across-run quartiles.\n"
+                "first_harvest_us is scheduled phase boundary to first successful harvest START, not demand-to-execution.\n"
+                "actuation_p99_us is the median of phase p99 harvest-start-to-end spans, not useful guest execution.\n"
+                "LP throughput is the median measured-phase Q1 completion rate per wall-clock second.\n"
+                "Webserver p99 is the maximum interval p99 within each window; histogram merging is unavailable.\n"
+                "Allocation averages are sampled, not exact core residency integrals.\n"
+                "Policy-pass duration, execution-interval distributions, and guest-demand-to-useful-execution are unavailable in this telemetry.\n"
+                "Cooldown may gate non-LC transfers; LC reclaim from BE surplus bypasses it. Flat LC p99 does not establish cooldown robustness.\n")
     return 0
 
 

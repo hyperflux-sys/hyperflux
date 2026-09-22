@@ -7,6 +7,7 @@
 //! shell reset path uses `MADV_DONTNEED`; in eager mode it falls back to an
 //! explicit zero-fill before rebuilding deterministic guest state.
 
+use std::os::unix::thread::JoinHandleExt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Barrier, Condvar, Mutex};
 use std::thread::JoinHandle;
@@ -264,6 +265,15 @@ impl Drop for PersistentVcpuThread {
     fn drop(&mut self) {
         self.request_shutdown();
         if let Some(handle) = self.handle.take() {
+            // A warmup vCPU can still be in KVM_RUN. Retry the nudge so a
+            // signal just before KVM entry cannot leave teardown waiting.
+            while !handle.is_finished() {
+                self.request_shutdown();
+                unsafe {
+                    libc::pthread_kill(handle.as_pthread_t(), libc::SIGUSR1);
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
             let _ = handle.join();
         }
     }
@@ -416,7 +426,7 @@ fn persistent_vcpu_loop(
                     continue;
                 }
 
-                loop {
+                while !thread_shutdown.load(Ordering::Acquire) {
                     match vcpu.run() {
                         Ok(VcpuRunResult::Halt) => break,
                         Ok(_) => continue,

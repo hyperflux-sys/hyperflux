@@ -574,3 +574,42 @@ fn test_watermark_increases_on_release() {
         "watermark should stay at 64MB (monotonic — never decreases)"
     );
 }
+
+#[test]
+#[cfg(feature = "testing")]
+fn warmup_shutdown_exits_kvm_without_waiting_for_guest_halt() {
+    let mut pool = pool_with_one_shell(TEST_MEMORY);
+    let mut shell = pool.acquire(TEST_MEMORY, 1).expect("acquire warm shell");
+    // A warmup guest that never HLTs must still obey host shutdown.
+    shell.vm.load_code(&[0xeb, 0xfe]).expect("load busy warmup");
+    let worker = shell.persistent_threads.remove(0);
+    *worker.shared_state.lock().unwrap() = None;
+    *worker.warmup_reset.lock().unwrap() = Some((
+        shell.reset_state.clone(),
+        hyperflux_common::GUEST_CODE_START,
+        hyperflux_common::STACK_TOP,
+    ));
+    worker
+        .wake(None, "busy warmup shutdown test")
+        .expect("wake warmup");
+    thread::sleep(Duration::from_millis(10));
+    let (done_tx, done_rx) = mpsc::channel();
+    let join = thread::spawn(move || {
+        drop(worker);
+        let _ = done_tx.send(());
+    });
+    let stopped = done_rx.recv_timeout(Duration::from_millis(100)).is_ok();
+    if !stopped {
+        // Rescue the old behavior before reporting failure, retaining VM memory
+        // until its persistent thread has actually exited.
+        shell
+            .vm
+            .load_code(&[0xf4, 0xeb, 0xfd])
+            .expect("rescue with HLT");
+        if done_rx.recv_timeout(Duration::from_secs(2)).is_err() {
+            std::process::abort();
+        }
+    }
+    join.join().expect("join warmup shutdown");
+    assert!(stopped, "warmup shutdown required a guest HLT rescue");
+}

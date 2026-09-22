@@ -783,7 +783,7 @@ cleanup() {
   fi
   if [[ "$exit_code" -ne 0 ]] && [[ -n "$SOCKET_DIR" ]] && [[ -d "$SOCKET_DIR" ]]; then
     local preserve_dir
-    preserve_dir="${REPO_ROOT}/results/fluxion-jsonl-$(date +%Y%m%dT%H%M%SZ)"
+    preserve_dir="${COLOCATION_FAILURE_ROOT:-${COLOCATION_SUMMARY_ROOT:-${COLOCATION_SNAPSHOT_ROOT:-results/policy-transient}}/failure-telemetry-$(date +%Y%m%dT%H%M%SZ)}"
     mkdir -p "$preserve_dir"
     cp "$SOCKET_DIR"/*.jsonl "$preserve_dir"/ 2>/dev/null || true
     cp "$SOCKET_DIR"/*.log "$preserve_dir"/ 2>/dev/null || true
@@ -1051,6 +1051,8 @@ run_one() {
     HF_TPCH_ALLOC_PROFILE \
     HF_TPCH_ALLOC_PROFILE_EVERY \
     HF_TPCH_WAKE_PROFILE \
+    FLUXION_FAST_PASS_TIMING \
+    FLUXION_POLICY_TIMING \
     FLUXION_POLL_US \
     FLUXION_GRANT_THRESHOLD_NS \
     FLUXION_WARMUP_GRACE_MS \

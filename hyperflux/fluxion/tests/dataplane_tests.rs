@@ -428,6 +428,7 @@ fn test_dataplane_with_optional_kflux(
         slow_pass_cycles: 0,
         slow_pass_executions: 0,
         fast_pass_executions: 0,
+        policy_timing: Default::default(),
         fast_pass_timing: FastPassTimingStats::default(),
         fixed_capacity_policy_skips: 0,
         policy_plan_executions: 0,
