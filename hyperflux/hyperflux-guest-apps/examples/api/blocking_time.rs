@@ -13,9 +13,24 @@ use hyperflux_fluxos::{current, park, park_timeout, serial_println, spawn_closur
 
 hyperflux_fluxos::entry!(main);
 
+static JOIN_WORKER_DONE: AtomicBool = AtomicBool::new(false);
+
 static WORKER_RESUMED: AtomicBool = AtomicBool::new(false);
 
 fn main() {
+    // Regression: an unrelated retained unpark permit must not satisfy join.
+    let join_worker = spawn_closure(Box::new(|| {
+        time::sleep(Duration::from_millis(2));
+        JOIN_WORKER_DONE.store(true, Ordering::Release);
+    }))
+    .expect("join regression worker");
+    current().unpark_handle().unpark();
+    join_worker.join();
+    assert!(
+        JOIN_WORKER_DONE.load(Ordering::Acquire),
+        "join returned before completion"
+    );
+
     let (tx, mut rx) = oneshot::channel();
     let worker = spawn_closure(Box::new(move || {
         let handle = current().unpark_handle();

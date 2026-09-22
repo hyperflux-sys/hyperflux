@@ -1,0 +1,20 @@
+[package]
+name = "resource-efficiency-guest"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+guarded-markers = []
+
+[dependencies]
+hyperflux-fluxos = { path = "../../../hyperflux/hyperflux-fluxos" }
+tpch_q1 = { path = "../../../hyperflux/hyperflux-guest-apps/tpch_q1" }
+tpch-q1-common = { path = "../../tpch/tpch-q1-common" }
+
+[profile.release]
+panic = "abort"
+opt-level = 3
+lto = true
+
+[profile.dev]
+panic = "abort"

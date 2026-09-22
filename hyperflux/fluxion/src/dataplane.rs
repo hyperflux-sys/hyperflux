@@ -2086,6 +2086,14 @@ impl Dataplane {
         let Some(spec) = allowed_cores else {
             return Ok(None);
         };
+        // Opt-in evaluation-only zero-service partition. Keep the normal strict
+        // CPU-list parser unchanged, and use the existing off-set park path.
+        if spec == "none"
+            && std::env::var_os("HF_EXPERIMENT_EMPTY_CORE_SET").as_deref()
+                == Some(std::ffi::OsStr::new("1"))
+        {
+            return Ok(Some(Self::bitset_from_cores(&[])));
+        }
         let cores = parse_cpu_list_for_pool(spec, &self.vm_cores)
             .map_err(|error| format!("invalid allowed_cores '{spec}': {error}"))?;
         Ok(Some(Self::bitset_from_cores(&cores)))
@@ -3450,6 +3458,7 @@ impl Dataplane {
                 vcpus_json.push(serde_json::json!({
                     "vcpu_id": cm.vcpu_id,
                     "tsc_offset": cm.tsc_offset,
+                    "host_tid": vm.vcpu_tids.get(vcpu_id),
                     "probes": probes,
                     "deltas": cm.deltas,
                     "boot_latency_ns": cm.boot_latency_ns,

@@ -613,7 +613,10 @@ impl JoinHandle {
             "concurrent join waiters are not supported"
         );
 
-        if !unsafe { JoinState::done(join_state) } {
+        // A retained unpark permit or an unrelated wake may return from park
+        // before this worker completes. Keep the waiter registered and check
+        // completion again before releasing its join state.
+        while !unsafe { JoinState::done(join_state) } {
             park();
         }
 

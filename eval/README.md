@@ -4,6 +4,10 @@ This directory is the canonical home for experiment drivers and shared evaluatio
 
 ## Layout
 
+- [resource-efficiency/](resource-efficiency/README.md)
+  - ServerlessBench-inspired within-invocation TCP-wait / eight-thread-compute experiment.
+  - Dynamic sharing versus fixed 2:6 and 8:0, with raw evidence under `results/resource-efficiency/`.
+
 - `eval/run.sh`
   - Canonical entry point for creating a results directory, capturing run metadata, and optionally executing a command.
 - `eval/experiments/`
