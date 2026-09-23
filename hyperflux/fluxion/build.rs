@@ -106,7 +106,14 @@ fn emit_static_dpdk_link_args(dpdk: &pkg_config::Library) {
 
     let mut libs = Vec::new();
     for lib in &dpdk.libs {
-        if lib.is_empty() || lib == "dpdk" || lib.starts_with("rte_") || lib.starts_with(":librte_")
+        // libdpdk.pc describes every DPDK feature, including its optional
+        // journald backend. None of the archives selected above reference
+        // systemd, so requiring its development linker symlink is spurious.
+        if lib.is_empty()
+            || lib == "dpdk"
+            || lib == "systemd"
+            || lib.starts_with("rte_")
+            || lib.starts_with(":librte_")
         {
             continue;
         }
