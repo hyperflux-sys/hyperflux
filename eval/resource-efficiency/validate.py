@@ -4,9 +4,16 @@ import argparse,json,pathlib,csv,gzip
 from trace import correlate
 p=argparse.ArgumentParser();p.add_argument('root',type=pathlib.Path);p.add_argument('--calibration',action='store_true');a=p.parse_args()
 manifest=json.loads((a.root/'manifest.json').read_text());metrics=json.loads((a.root/'metrics.json').read_text());errors=[];traces=[]
+metadata=json.loads((a.root/'metadata.json').read_text())
 if len(metrics)!=len(manifest['trials']):errors.append('trial outcome count differs from frozen manifest')
 for index,row in enumerate(metrics):
  path=pathlib.Path(row['path']);scenario=json.loads((path/'scenario.json').read_text())
+ if metadata.get('backend')=='kflux':
+  command=scenario.get('command',[])
+  if scenario.get('backend')!='kflux' or '--actuation-backend' not in command or command[command.index('--actuation-backend')+1:command.index('--actuation-backend')+2]!=['kflux']:
+   errors.append(f'{path.name}: kFlux backend was not explicitly selected')
+  if metadata.get('live_storage',{}).get('fstype','').startswith('nfs') or 'sync' in metadata.get('live_storage',{}).get('options','').split(','):
+   errors.append(f'{path.name}: live output was on network or synchronous storage')
  expected=manifest['trials'][index] if index<len(manifest['trials']) else {}
  for key in ['configuration','rounds','wait_us','seconds','trace','kernel_trace','telemetry','repetition']:
   if key in expected and scenario.get(key)!=expected[key]:errors.append(f'{path.name}: scenario differs from manifest at {key}')

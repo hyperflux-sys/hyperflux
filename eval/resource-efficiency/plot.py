@@ -6,6 +6,7 @@ import matplotlib.pyplot as plt
 from collections import defaultdict
 p=argparse.ArgumentParser();p.add_argument('root',type=pathlib.Path);p.add_argument('--trace',type=pathlib.Path);a=p.parse_args()
 rows=json.loads((a.root/'metrics.json').read_text());good=[r for r in rows if r['status']=='complete'];out=a.root/'figures';out.mkdir(exist_ok=True)
+backend=json.loads((a.root/'metadata.json').read_text())['backend']
 waits=sorted({r['wait_us'] for r in good});labels={'dynamic':'Dynamic','fixed2':'Fixed 2:6','fixed8':'Fixed 8:0'};colors={'dynamic':'#0072B2','fixed2':'#D55E00','fixed8':'#009E73'}
 fig,axes=plt.subplots(len(waits),2,figsize=(10,3.4*len(waits)),squeeze=False)
 for row,wait in enumerate(waits):
@@ -24,8 +25,9 @@ for row,wait in enumerate(waits):
   axes[row,col].set_xscale('log');axes[row,col].set_xlabel('Fixed recurrence iterations per worker, eight workers');axes[row,col].grid(alpha=.2)
   axes[row,col].set_title(f'Requested I/O delay {wait} us');axes[row,col].legend(fontsize=8)
  axes[row,0].set_ylabel('HP invocation latency, us');axes[row,1].set_ylabel('LP completed Q1 rows / second')
+fig.suptitle(f'ServerlessBench-inspired phase sweep ({backend})')
 fig.text(.5,.005,'Median across repetitions; bars show observed min–max. p99 requires at least 10,000 invocations per trial.',ha='center',fontsize=8)
-fig.tight_layout(rect=[0,.03,1,1])
+fig.tight_layout(rect=[0,.03,1,.95])
 for ext in ['png','pdf']:fig.savefig(out/f'duration-sweep.{ext}',dpi=180)
 plt.close(fig)
 if a.trace:
@@ -38,7 +40,7 @@ if a.trace:
   if e['io_start_ns']>right or e['compute_end_ns']<left:continue
   for start,end,color,label in [(e['io_start_ns'],e['io_end_ns'],'#56B4E9','TCP wait'),(e['compute_start_ns'],e['compute_end_ns'],'#E69F00','compute')]:
    ph.broken_barh([((start-left)/1e6,(end-start)/1e6)],(.1,.8),facecolors=color)
- ph.set_yticks([.5],['HP phase']);ph.set_title('Blue: TCP wait; orange: fan-out, computation and join')
+ ph.set_yticks([.5],['HP phase']);ph.set_title(f'{backend}: blue TCP wait; orange fan-out, computation and join')
  for span in trace['execution_spans']:
   if span['vm']=='peer' or span['start_ns']>right or span['end_ns']<left:continue
   lo=max(left,span['start_ns']);hi=min(right,span['end_ns']);color='#0072B2' if span['vm']=='hp' else '#999999'
