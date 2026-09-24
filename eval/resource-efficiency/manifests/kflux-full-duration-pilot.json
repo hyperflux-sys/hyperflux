@@ -1,0 +1,60 @@
+{
+  "schema_version": 1,
+  "mode": "kflux-full-duration-pilot",
+  "seed": 20260922,
+  "seconds": null,
+  "duration_rule": "same fixed duration across configurations and repetitions within each work/wait point",
+  "rounds_per_worker": [
+    1000,
+    10000,
+    100000
+  ],
+  "worker_count": 8,
+  "wait_us": [
+    100,
+    1000
+  ],
+  "repetitions": 1,
+  "p99_minimum_completions": 10000,
+  "tail_sample_target": 15000,
+  "traffic": "one persistent connection; one outstanding invocation; closed loop",
+  "inclusion": "all attempts; no success-driven replacement; partial crossing invocation retained separately",
+  "trials": [
+    {
+      "configuration": "dynamic",
+      "rounds": 100000,
+      "wait_us": 1000,
+      "seconds": 45,
+      "trace": true,
+      "kernel_trace": true,
+      "telemetry": false,
+      "repetition": 0
+    },
+    {
+      "configuration": "fixed2",
+      "rounds": 100000,
+      "wait_us": 1000,
+      "seconds": 45,
+      "trace": true,
+      "kernel_trace": true,
+      "telemetry": false,
+      "repetition": 0
+    },
+    {
+      "configuration": "fixed8",
+      "rounds": 100000,
+      "wait_us": 1000,
+      "seconds": 45,
+      "trace": true,
+      "kernel_trace": true,
+      "telemetry": false,
+      "repetition": 0
+    }
+  ],
+  "guest_memory_mb": {
+    "hp": 1024,
+    "lp": 256,
+    "peer": 1024
+  },
+  "instrumentation_decision": "No per-transfer file logging, worker markers, or kernel tracing in primary trials. Separate diagnostics."
+}
