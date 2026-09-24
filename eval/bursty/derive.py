@@ -60,6 +60,11 @@ TIMESERIES_FIELDS = [
 ]
 
 PHASE_FIELDS = [
+    "offered_requests", "completed_requests", "failed_requests", "unrecorded_offers",
+    "lp_phase_completions", "lp_phase_throughput", "lp_phase_timing", "raw_data_status",
+    "incomplete_requests", "incomplete_count_status", "achieved_offered_ratio",
+    "window_completions", "window_throughput_ops_s", "cross_boundary_completions",
+
     "config",
     "label",
     "runtime",
@@ -328,6 +333,8 @@ def read_latency(path: Path) -> list[dict[str, Any]]:
             rows.append(
                 {
                     "submit_s": int(row["submit_ns"]) / 1_000_000_000.0,
+                    "complete_s": int(row["complete_ns"]) / 1_000_000_000.0 if row.get("complete_ns") else None,
+                    "failed": status not in SUCCESS_STATUSES and not (row.get("op") == "get" and status == "not_found"),
                     "rtt_us": ns_to_us(row.get("rtt_ns")),
                     "wire_us": ns_to_us(row.get("wire_rtt_ns")),
                     "server_rx_us": ns_to_us(
@@ -362,6 +369,56 @@ def aggregate(
         "server_rx_ready_to_reply_start_p99_us": fmt(percentile(server_rx, 0.99)),
         "result_dir": str(result_dir),
     }
+
+
+def lp_phase_progress(case_root):
+    """Count x264 completions against the scenario's shared host-TSC windows."""
+    manifest_path = first_glob(case_root, '**/manifest.json')
+    raw_path = first_glob(case_root, '**/x264/raw/latencies.csv')
+    if manifest_path is None or raw_path is None:
+        return {}
+    manifest = load_json(manifest_path) or {}
+    windows = manifest.get('phase_windows', [])
+    completions = []
+    with raw_path.open() as f:
+        for row in csv.DictReader(f):
+            if row.get('complete_tsc'):
+                completions.append(int(row['complete_tsc']))
+    result = {}
+    for phase in windows:
+        duration = (phase['end_offset_ns'] - phase['start_offset_ns']) / 1e9
+        count = sum(phase['start_tsc'] <= t < phase['end_tsc'] for t in completions)
+        result[phase['name']] = dict(lp_phase_completions=count,
+            lp_phase_throughput=count/duration if duration else '',
+            lp_phase_timing='shared_host_tsc_completion_window')
+    return result
+
+
+def phase_counts(records, phase, sent=None, available=True):
+    """Submit cohorts use [start,end); window throughput uses completion time.
+
+    Historical raw CSV contains completed replies only. Missing offered requests
+    cannot be split into unsent and sent-but-incomplete without phase accounting.
+    Keep that unknown explicit instead of inventing a sent count.
+    """
+    start, end = float(phase['start_s']), float(phase['end_s'])
+    cohort = [r for r in records if start <= r['submit_s'] < end]
+    offered = round(float(phase['rate_rps']) * (end - start))
+    window = sum(r.get('complete_s') is not None and start <= r['complete_s'] < end for r in records)
+    result = dict(offered_requests=offered, completed_requests=len(cohort),
+                failed_requests=sum(r.get('failed', not r['ok']) for r in cohort),
+                unrecorded_offers=max(0, offered - len(cohort)),
+                incomplete_requests=max(0, sent-len(cohort)) if sent is not None else '',
+                incomplete_count_status='recorded' if sent is not None else 'unavailable_without_phase_sent_counts',
+                achieved_offered_ratio=fmt(len(cohort) / offered if offered else None),
+                window_completions=window, window_throughput_ops_s=fmt(window / (end-start)),
+                cross_boundary_completions=sum(r.get('complete_s') is not None and r['complete_s'] >= end for r in cohort))
+    result['raw_data_status'] = 'recorded' if available else 'missing'
+    if not available:
+        for key in result:
+            if key not in {'raw_data_status', 'offered_requests', 'incomplete_count_status'}:
+                result[key] = ''
+    return result
 
 
 def summary_row(
@@ -475,6 +532,12 @@ def main() -> int:
             label, runtime, mechanism = case_info(case, workload)
             latency_path = find_latency_path(case_root)
             records = read_latency(latency_path) if latency_path is not None else []
+            accounting_path = latency_path.parent.parent / "phase-accounting.csv" if latency_path else None
+            phase_sent = {}
+            lp_phases = lp_phase_progress(case_root)
+            if accounting_path and accounting_path.exists():
+                with accounting_path.open() as accounting_file:
+                    phase_sent = {int(r["phase_index"]): int(r["sent_ops"]) for r in csv.DictReader(accounting_file)}
             buckets: list[list[dict[str, Any]]] = [[] for _ in range(bucket_count)]
             for record in records:
                 idx = int(record["submit_s"] // bucket_s)
@@ -505,7 +568,7 @@ def main() -> int:
                 timeseries_rows.append(row)
                 case_bucket_rows.append(row)
 
-            for phase in phases:
+            for phase_index, phase in enumerate(phases):
                 if not is_measured_phase(phase):
                     continue
                 phase_records = [
@@ -519,6 +582,9 @@ def main() -> int:
                         "mechanism": mechanism,
                         "repetition": str(rep),
                         "phase": phase["name"],
+                        **phase_counts(records, phase, phase_sent.get(phase_index), latency_path is not None),
+                        **lp_phases.get(phase['name'], dict(lp_phase_completions='',
+                            lp_phase_throughput='', lp_phase_timing='unavailable_shared_phase_clock')),
                         "phase_start_s": fmt(float(phase["start_s"]) - analysis_start_s),
                         "phase_end_s": fmt(float(phase["end_s"]) - analysis_start_s),
                         "offered_rps": str(phase["rate_rps"]),

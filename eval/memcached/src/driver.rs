@@ -323,6 +323,10 @@ pub fn run_prepared(
     let records = Arc::new(Mutex::new(Vec::new()));
     let accounting = Arc::new(RunAccounting::default());
     let next_request_id = Arc::new(AtomicU64::new(1));
+    // Audit-only opt-out supports a paired check of instrumentation overhead.
+    let collect_phase_accounting = std::env::var("HF_REPETITION_PHASE_ACCOUNTING")
+        .map(|value| value != "0")
+        .unwrap_or(true);
     let mut handles = Vec::new();
 
     for (thread_idx, mut client) in prepared.clients.into_iter().enumerate() {
@@ -332,7 +336,7 @@ pub fn run_prepared(
         let sink_t = sink.clone();
         let stop_t = stop_flag.clone();
         let next_id_t = next_request_id.clone();
-        handles.push(thread::spawn(move || -> Result<(), String> {
+        handles.push(thread::spawn(move || -> Result<Vec<u64>, String> {
             let mut reader = client
                 .try_clone_stream()
                 .map_err(|e| format!("clone driver stream failed: {e}"))?;
@@ -363,6 +367,8 @@ pub fn run_prepared(
             let mut rng = XorShift64::new(cfg_t.seed ^ thread_idx as u64 ^ 0xa5a5_5a5a);
             let mut next_send = run_start;
             let mut current_phase = None;
+            // Per-connection counters avoid another shared atomic on each request.
+            let mut phase_sent = vec![0u64; cfg_t.rate_phases.len().max(1)];
 
             loop {
                 if Instant::now() >= run_deadline {
@@ -450,6 +456,9 @@ pub fn run_prepared(
                 cvar.notify_all();
                 if measured_schedule {
                     accounting_t.sent_ops.fetch_add(1, Ordering::Relaxed);
+                    if collect_phase_accounting {
+                        phase_sent[schedule.phase_index] += 1;
+                    }
                 }
                 if let Err(e) = client.send_operation(&op, cfg_t.value_bytes, cfg_t.seed) {
                     let (lock, cvar) = &*state;
@@ -462,13 +471,19 @@ pub fn run_prepared(
                     break;
                 }
             }
-            finish_connection(thread_idx, state, reader_handle)
+            finish_connection(thread_idx, state, reader_handle)?;
+            Ok(phase_sent)
         }));
     }
 
+    let mut phase_sent = vec![0u64; cfg.rate_phases.len().max(1)];
     for handle in handles {
         match handle.join() {
-            Ok(Ok(())) => {}
+            Ok(Ok(counts)) => {
+                for (total, count) in phase_sent.iter_mut().zip(counts) {
+                    *total += count;
+                }
+            }
             Ok(Err(e)) => return Err(e),
             Err(_) => return Err("memcached driver thread panicked".to_string()),
         }
@@ -480,7 +495,21 @@ pub fn run_prepared(
         .into_inner()
         .map_err(|_| "records mutex poisoned".to_string())?;
     records.sort_by_key(|r| (r.submit_ns, r.request_id));
-    write_run_outputs_with_accounting(&cfg, &records, elapsed, accounting.snapshot())
+    let summary =
+        write_run_outputs_with_accounting(&cfg, &records, elapsed, accounting.snapshot())?;
+    if !collect_phase_accounting {
+        return Ok(summary);
+    }
+    // Written after the measured workload and its response drain have ended.
+    let path = cfg.out_dir.join("phase-accounting.csv");
+    let file = File::create(&path).map_err(|e| format!("create {} failed: {e}", path.display()))?;
+    let mut out = BufWriter::new(file);
+    writeln!(out, "phase_index,sent_ops").map_err(|e| e.to_string())?;
+    for (index, sent) in phase_sent.iter().enumerate() {
+        writeln!(out, "{index},{sent}").map_err(|e| e.to_string())?;
+    }
+    out.flush().map_err(|e| e.to_string())?;
+    Ok(summary)
 }
 
 fn sleep_until_or_stop(
@@ -2045,6 +2074,18 @@ mod tests {
         assert!((summary.duration_s - 0.12).abs() < 1e-9);
         assert!(summary.total_ops > 0);
         assert_eq!(summary.errors, 0);
+        let phase_accounting = std::fs::read_to_string(out_dir.join("phase-accounting.csv"))
+            .expect("phase accounting exists after workload");
+        let sent: Vec<u64> = phase_accounting
+            .lines()
+            .skip(1)
+            .map(|line| line.split(',').nth(1).unwrap().parse().unwrap())
+            .collect();
+        assert_eq!(sent.len(), 4);
+        assert_eq!(sent[0], 0); // Unmeasured priming is excluded.
+        assert_eq!(sent[1], 0); // Zero-rate drain.
+        assert_eq!(sent[2], summary.sent_ops);
+        assert_eq!(sent[3], 0); // Zero-rate cooldown.
 
         let latency_csv =
             std::fs::read_to_string(out_dir.join("raw/latency.csv")).expect("read latency csv");

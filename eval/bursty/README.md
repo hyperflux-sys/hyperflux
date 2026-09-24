@@ -202,3 +202,9 @@ the current user cannot write directly.
 Cloud Hypervisor hotplug requires a CH build that supports `/vm.resize` CPU
 hotplug and a guest kernel with ACPI CPU hotplug support. The harness enables a
 small guest loop that onlines newly visible CPUs for this lane.
+
+## Independent repeated campaigns
+
+See [the repetition workflow](../common/REPETITIONS.md) for five-run campaigns,
+seeded ordering, immutable attempts, paired isolated references, resume and
+analysis-only commands. Existing workload launch and reset paths are retained.

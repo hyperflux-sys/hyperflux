@@ -97,3 +97,9 @@ The runner writes:
   plots split into alone and colocated panels.
 - `CH_VHOST_USER_NET_BLOCKER.md`, when present: local evidence for skipped
   Cloud Hypervisor best-network rows.
+
+## Independent repeated campaigns
+
+See [the repetition workflow](../common/REPETITIONS.md) for five-run campaigns,
+seeded ordering, immutable attempts, paired isolated references, resume and
+analysis-only commands. Existing workload launch and reset paths are retained.

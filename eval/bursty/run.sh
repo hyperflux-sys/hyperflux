@@ -3,6 +3,12 @@
 
 set -euo pipefail
 
+# Campaign scheduling delegates each immutable attempt back to this harness.
+if [[ "${1:-}" == "--campaign" ]]; then
+  shift
+  exec python3 "$(dirname "${BASH_SOURCE[0]}")/../common/repetitions.py" bursty "$@"
+fi
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 LOG_PREFIX="[bursty]"
@@ -34,6 +40,7 @@ Cases:
   ch-static8-vhost
 
 Options:
+  --campaign ...          Independent five-run campaign; use --campaign --help
   --case NAME              Case to run, or all [default: all]
   --be NAME                Best-effort workload: x264|tpch [default: x264]
   --out-root DIR           Result root [default: eval/bursty/results/<timestamp>]
@@ -1144,6 +1151,7 @@ run_paired_colocation_case() {
   local lc_script be_script
   local -a lc_env be_env
   lc_env=(
+    "TAP_NAME=${BURSTY_LC_TAP_NAME:-${vm_kind}lc$(id -u)}"
     "OUT_ROOT=${lc_root}"
     "RATE_PHASES=${RATE_PHASES}"
     "DURATION=${TOTAL_DURATION}"
@@ -1162,6 +1170,7 @@ run_paired_colocation_case() {
     "DRIVER_AFFINITY_CORES=${DEFAULT_LC_DRIVER_CORES}"
   )
   be_env=(
+    "TAP_NAME=${BURSTY_BE_TAP_NAME:-${vm_kind}be$(id -u)}"
     "OUT_ROOT=${be_root}"
     "DURATION=${TOTAL_DURATION}"
     "CONNECTIONS=${X264_CONNECTIONS:-4}"

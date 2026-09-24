@@ -21,12 +21,14 @@ SETTINGS = {
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", required=True, type=Path)
+    parser.add_argument("--out-dir", type=Path, help="Separate derived output directory")
     return parser.parse_args()
 
 
 def main() -> None:
     args = parse_args()
     root = args.root
+    output = args.out_dir or root
     summary_rows: list[dict[str, Any]] = []
     core_rows: list[dict[str, Any]] = []
 
@@ -66,8 +68,8 @@ def main() -> None:
                     record.update(flatten_core_summary(core_summary, vm_map))
                 summary_rows.append(record)
 
-    write_csv(root / "summary.csv", summary_rows, summary_fields())
-    write_csv(root / "core_usage.csv", core_rows, core_fields())
+    write_csv(output / "summary.csv", summary_rows, summary_fields())
+    write_csv(output / "core_usage.csv", core_rows, core_fields())
 
 
 def iter_setting_results(root: Path, app: str, setting: str) -> list[dict[str, Any]]:
@@ -240,6 +242,7 @@ def extract_lc_summary(snapshot: Path, app: str) -> dict[str, Any]:
             "lc_p999_ns": data.get("p999_ns", ""),
             "lc_errors": data.get("errors", ""),
             "lc_latency_source": "memcached/summary.json" if data else "",
+            "lc_latency_valid": data.get("latency_valid", ""),
         }
     if app == "webserver":
         data = load_json(snapshot / "webserver" / "summary.json")
@@ -312,6 +315,7 @@ def summary_fields() -> list[str]:
         "lc_p999_ns",
         "lc_errors",
         "lc_latency_source",
+        "lc_latency_valid",
         "lc_vm",
         "lc_workload",
         "lc_core_samples",

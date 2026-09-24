@@ -135,6 +135,7 @@ DRAIN_S="10"
 MEASURE_S="10"
 COOLDOWN_S="10"
 ACTUATION="kflux"
+MINI_EMIT_WORKLOAD_METRICS="${MINI_EMIT_WORKLOAD_METRICS:-true}"
 BE_PHASE="full"
 CH_NET_MODE="${CH_NET_MODE:-tap}"
 HF_LC_MAX_CORES="${HF_LC_MAX_CORES:-8}"
@@ -240,6 +241,10 @@ fi
 case "${ACTUATION}" in
   affinity|kflux) ;;
   *) die "--actuation must be affinity or kflux" ;;
+esac
+case "${MINI_EMIT_WORKLOAD_METRICS}" in
+  true|false) ;;
+  *) die "MINI_EMIT_WORKLOAD_METRICS must be true or false" ;;
 esac
 case "${BE_PHASE}" in
   full|burst) ;;
@@ -1153,6 +1158,7 @@ run_fc_static() {
 
   env \
     OUT_ROOT="${run_dir}/be-x264" \
+    TAP_NAME="${MINI_FC_STATIC_BE_TAP_NAME:-fcbe$(id -u)}" \
     FC_VCPUS="${shared_vcpus}" \
     FC_MEMORY_MB="${be_memory_mb}" \
     FC_CORES="${shared_cores}" \
@@ -1583,7 +1589,7 @@ ${lc_json}$(if [[ "${include_be}" == "1" ]]; then printf ',\n%s' "${be_json}"; f
   ],
   "telemetry": {
     "file_name": "telemetry.jsonl",
-    "emit_workload_metrics": true,
+    "emit_workload_metrics": ${MINI_EMIT_WORKLOAD_METRICS},
     "emit_harvest_events": true,
     "emit_runtime_transfers": ${RUNTIME_TRANSFER_TELEMETRY}
   }

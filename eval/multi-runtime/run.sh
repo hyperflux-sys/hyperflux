@@ -3,6 +3,12 @@
 
 set -euo pipefail
 
+# Campaign scheduling delegates each immutable attempt back to this harness.
+if [[ "${1:-}" == "--campaign" ]]; then
+  shift
+  exec python3 "$(dirname "${BASH_SOURCE[0]}")/../common/repetitions.py" multi-runtime "$@"
+fi
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 LOG_PREFIX="[multi-runtime]"
@@ -33,6 +39,7 @@ Runs the Memcached LC + x264 BE multi-runtime matrix:
   hyperflux-colocated
 
 Options:
+  --campaign ...          Independent five-run campaign; use --campaign --help
   --case NAME              Case to run, or all [default: all]
   --out-root DIR           Result root [default: eval/multi-runtime/results/<timestamp>]
   --rates LIST             Memcached offered load sweep [default: 5000..55000 step 10000]

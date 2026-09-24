@@ -70,3 +70,9 @@ Regenerate derived CSVs from an existing run:
 ```bash
 eval/alone-measure/run.sh --extract-only --out-root eval/alone-measure/results/<timestamp>
 ```
+
+## Independent repeated campaigns
+
+See [the repetition workflow](../common/REPETITIONS.md) for five-run campaigns,
+seeded ordering, immutable attempts, paired isolated references, resume and
+analysis-only commands. Existing workload launch and reset paths are retained.

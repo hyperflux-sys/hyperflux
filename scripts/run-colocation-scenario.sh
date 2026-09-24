@@ -15,7 +15,7 @@
 #   scripts/run-colocation-scenario.sh [short|short-query|large-phase-query|pattern-c|full|memcached-short|memcached-full|webserver-short|webserver-full]
 #
 #     short — runs eval/scenarios/colocation-canonical-short.json
-#             (4 × 30 s = ~3–4 min, used for smoke + acceptance)
+#             (2 × 30 s with kFlux, used for smoke + acceptance)
 #     short-query — runs eval/scenarios/colocation-canonical-short-query.json
 #             (same duration, but BE uses tpch_q1_continuous_query)
 #     large-phase-query — runs eval/scenarios/colocation-canonical-short-query_large_phase.json
@@ -23,7 +23,7 @@
 #     pattern-c — runs eval/scenarios/colocation-canonical-short-query_large_phase_pattern_c.json
 #             (single kflux:c run by default, used for Packet/Pattern-C validation)
 #     full  — runs eval/scenarios/colocation-canonical.json
-#             (4 × 120 s = ~10–12 min, used for the full gate)
+#             (2 × 120 s with kFlux, used for the full gate)
 #     memcached-short — runs eval/scenarios/memcached-canonical-short.json
 #             (4 × 30 s = ~3–4 min, HyperFlux-native memcached LC smoke)
 #     memcached-full — runs eval/scenarios/memcached-canonical.json
@@ -82,6 +82,7 @@
 # Default: short.
 #
 # Lifecycle:
+#   Defaults use kFlux only. Affinity comparisons require an explicit matrix.
 #   1. Resolve the selected run matrix and bounded core pool
 #   2. Ensure kflux is loaded when a kflux run is selected
 #   3. Build fluxion + hf-ctl + colocation-runner + colocation-evaluate (release)
@@ -159,7 +160,7 @@ PY
 
 # ── argument parsing ──────────────────────────────────────────────────
 VARIANT="${1:-${COLOCATION_VARIANT:-short}}"
-DEFAULT_RUN_MATRIX="affinity:a affinity:b kflux:a kflux:b"
+DEFAULT_RUN_MATRIX="kflux:a kflux:b"
 case "$VARIANT" in
   short)
     CONFIG="eval/scenarios/colocation-canonical-short.json"
@@ -216,12 +217,12 @@ esac
 if [[ -n "${COLOCATION_SCENARIO_CONFIG:-}" ]]; then
   CONFIG="${COLOCATION_SCENARIO_CONFIG}"
   if [[ -z "${COLOCATION_RUN_MATRIX:-}" && -z "${COLOCATION_RUN_FILTER:-}" ]]; then
-    DEFAULT_RUN_MATRIX="${COLOCATION_ACTUATION:-affinity}:${COLOCATION_LC_PATTERN:-a}"
+    DEFAULT_RUN_MATRIX="${COLOCATION_ACTUATION:-kflux}:${COLOCATION_LC_PATTERN:-a}"
   fi
 fi
 if [[ -z "${COLOCATION_RUN_MATRIX:-}" && -z "${COLOCATION_RUN_FILTER:-}" ]] &&
   [[ -n "${COLOCATION_ACTUATION:-}" || -n "${COLOCATION_LC_PATTERN:-}" ]]; then
-  DEFAULT_RUN_MATRIX="${COLOCATION_ACTUATION:-affinity}:${COLOCATION_LC_PATTERN:-a}"
+  DEFAULT_RUN_MATRIX="${COLOCATION_ACTUATION:-kflux}:${COLOCATION_LC_PATTERN:-a}"
 fi
 SCENARIO_NAME="${COLOCATION_SCENARIO_NAME:-$SCENARIO_NAME}"
 TPCH_Q1_CONTINUOUS_BIN="${COLOCATION_TPCH_Q1_BIN:-$TPCH_Q1_CONTINUOUS_BIN}"

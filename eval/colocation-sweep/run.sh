@@ -3,6 +3,12 @@
 
 set -euo pipefail
 
+# Campaign scheduling delegates each immutable attempt back to this harness.
+if [[ "${1:-}" == "--campaign" ]]; then
+  shift
+  exec python3 "$(dirname "${BASH_SOURCE[0]}")/../common/repetitions.py" colocation-sweep "$@"
+fi
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 
@@ -28,6 +34,7 @@ Runs these HyperFlux mini-colocation load sweeps:
   3. TPC-H Q1 LC + x264 BE
 
 Options:
+  --campaign ...          Independent five-run campaign; use --campaign --help
   --case NAME              all|memcached-tpch|webserver-tpch|tpch-x264 [default: all]
   --out-root DIR           Result root [default: eval/colocation-sweep/results/<timestamp>]
   --memcached-rates LIST   LC offered load sweep [default: 10000..100000 step 10000]

@@ -69,3 +69,9 @@ Important overrides:
 - `--strict` to stop at the first failed rate
 - `--extract-only --out-root <existing-run>` to regenerate `summary.csv` and
   `core_usage.csv`
+
+## Independent repeated campaigns
+
+See [the repetition workflow](../common/REPETITIONS.md) for five-run campaigns,
+seeded ordering, immutable attempts, paired isolated references, resume and
+analysis-only commands. Existing workload launch and reset paths are retained.
