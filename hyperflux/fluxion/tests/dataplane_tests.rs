@@ -4861,6 +4861,269 @@ fn test_kflux_pending_waiter_timeout_stays_activating_without_cancel() {
 }
 
 #[test]
+fn test_legacy_shutdown_retires_unconsumed_activation_before_teardown() {
+    let fixture = test_vm(0, 4242);
+    let control = fixture.vm.control.clone();
+    let mut dataplane = test_dataplane(vec![3], vec![fixture.vm]);
+    let consumed = Arc::new(AtomicBool::new(false));
+    let query_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let consumed_for_query = consumed.clone();
+    let queries = query_count.clone();
+    dataplane.test_hooks.kflux_grant_state = Some(Arc::new(move |command| {
+        assert_eq!(command.core_id, 3);
+        assert_eq!(command.generation, 1);
+        queries.fetch_add(1, Ordering::SeqCst);
+        if consumed_for_query.load(Ordering::SeqCst) {
+            KfluxGrantState::Complete
+        } else {
+            KfluxGrantState::Pending
+        }
+    }));
+    let consumed_for_snapshot = consumed.clone();
+    dataplane.test_hooks.kflux_snapshot = Some(Arc::new(move |core| {
+        assert_eq!(core, 3);
+        let completed = consumed_for_snapshot.load(Ordering::SeqCst);
+        Some(KfluxCoreSnapshot {
+            generation: 1,
+            last_gen: u32::from(completed),
+            complete_gen: u32::from(completed),
+            busy: 0,
+            status: if completed {
+                KFLUX_STATUS_OK
+            } else {
+                KFLUX_STATUS_BUSY
+            },
+            pending_tid: if completed { 0 } else { 4242 },
+            parked_tid: 0,
+            parked_epoch: 0,
+            sig: 0,
+        })
+    }));
+    let consumed_for_kick = consumed.clone();
+    let control_for_kick = control.clone();
+    dataplane.test_hooks.kflux_interrupt = Some(Arc::new(move |cores| {
+        assert_eq!(cores, &[3]);
+        assert_eq!(control_for_kick.vcpu_state(0), VcpuState::Activating(3));
+        assert_eq!(
+            control_for_kick
+                .read_runtime_capacity_snapshot()
+                .active_mask,
+            0
+        );
+        consumed_for_kick.store(true, Ordering::SeqCst);
+        true
+    }));
+    dataplane.test_hooks.kflux_cancel = Some(Arc::new(|_, _| {
+        panic!("an exact current unconsumed activation must be retired, not replaced")
+    }));
+    stage_test_kflux_activation(
+        &mut dataplane,
+        3,
+        KfluxCommand {
+            core_id: 3,
+            generation: 1,
+        },
+        true,
+    );
+
+    // Stop before the ordinary fast pass can retire the grant: only teardown
+    // can observe, kick, and reconcile this exact generation.
+    dataplane.shutdown_requested = true;
+    dataplane.run();
+
+    assert!(consumed.load(Ordering::SeqCst));
+    assert!(query_count.load(Ordering::SeqCst) >= 2);
+    assert!(dataplane.pending_kflux_grants.is_empty());
+    assert!(dataplane.vms.is_empty());
+    assert_eq!(dataplane.kflux_unaccepted_command_deferrals, 1);
+    assert_eq!(dataplane.kflux_backend_faults, 0);
+    assert!(dataplane.kflux_quarantined_cores.is_empty());
+    assert_eq!(control.vcpu_state(0), VcpuState::Active(3));
+}
+
+#[test]
+fn test_legacy_shutdown_failed_query_does_not_hide_nonterminal_slot() {
+    let fixture = test_vm(0, 4242);
+    let mut dataplane = test_dataplane(vec![3], vec![fixture.vm]);
+    let kicked = Arc::new(AtomicBool::new(false));
+    let kicked_for_snapshot = kicked.clone();
+    // No allocator/query hook: querying the lease fails, and the regular
+    // progress poll removes the record. The command slot still needs proof.
+    dataplane.test_hooks.kflux_snapshot = Some(Arc::new(move |_| {
+        // After the required kick, make observation unavailable to finish this
+        // fail-closed test promptly instead of waiting for the 2s deadline.
+        if kicked_for_snapshot.load(Ordering::SeqCst) {
+            return None;
+        }
+        Some(KfluxCoreSnapshot {
+            generation: 1,
+            last_gen: 0,
+            complete_gen: 0,
+            busy: 0,
+            status: KFLUX_STATUS_BUSY,
+            pending_tid: 4242,
+            parked_tid: 0,
+            parked_epoch: 0,
+            sig: 0,
+        })
+    }));
+    let kicked_for_interrupt = kicked.clone();
+    dataplane.test_hooks.kflux_interrupt = Some(Arc::new(move |cores| {
+        assert_eq!(cores, &[3]);
+        kicked_for_interrupt.store(true, Ordering::SeqCst);
+        true
+    }));
+    stage_test_kflux_activation(
+        &mut dataplane,
+        3,
+        KfluxCommand {
+            core_id: 3,
+            generation: 1,
+        },
+        false,
+    );
+
+    assert!(!dataplane.test_shutdown_all_vms_for_teardown());
+    assert!(dataplane.pending_kflux_grants.is_empty());
+    assert!(
+        kicked.load(Ordering::SeqCst),
+        "nonterminal exact slot must be serviced"
+    );
+    assert_eq!(dataplane.vms.len(), 1);
+    assert_eq!(dataplane.vms[0].status, VmStatus::Running);
+}
+
+#[test]
+fn test_legacy_shutdown_rejects_different_completed_generation() {
+    let fixture = test_vm(0, 4242);
+    let mut dataplane = test_dataplane(vec![3], vec![fixture.vm]);
+    // Query failure drops the regular pending record, but another generation's
+    // terminal slot cannot certify retirement of the command we submitted.
+    dataplane.test_hooks.kflux_snapshot = Some(Arc::new(|_| {
+        Some(KfluxCoreSnapshot {
+            generation: 2,
+            last_gen: 2,
+            complete_gen: 2,
+            busy: 0,
+            status: KFLUX_STATUS_OK,
+            pending_tid: 0,
+            parked_tid: 0,
+            parked_epoch: 0,
+            sig: 0,
+        })
+    }));
+    dataplane.test_hooks.kflux_interrupt = Some(Arc::new(|_| {
+        panic!("teardown must not kick a different generation")
+    }));
+    stage_test_kflux_activation(
+        &mut dataplane,
+        3,
+        KfluxCommand {
+            core_id: 3,
+            generation: 1,
+        },
+        false,
+    );
+
+    assert!(!dataplane.test_shutdown_all_vms_for_teardown());
+    assert!(dataplane.pending_kflux_grants.is_empty());
+    assert_eq!(dataplane.vms.len(), 1);
+    assert_eq!(dataplane.vms[0].status, VmStatus::Running);
+}
+
+#[test]
+fn test_shutdown_retires_latest_cancellation_generation() {
+    let fixture = test_vm(0, 4242);
+    let mut dataplane = test_dataplane(vec![3], vec![fixture.vm]);
+    // The cancellation publication supersedes the activation generation.
+    dataplane.test_hooks.kflux_snapshot = Some(Arc::new(|_| {
+        Some(KfluxCoreSnapshot {
+            generation: 2,
+            last_gen: 2,
+            complete_gen: 2,
+            busy: 0,
+            status: KFLUX_STATUS_OK,
+            pending_tid: 0,
+            parked_tid: 0,
+            parked_epoch: 0,
+            sig: 0,
+        })
+    }));
+    dataplane.test_hooks.kflux_interrupt = Some(Arc::new(|_| {
+        panic!("teardown must not kick a different generation")
+    }));
+    stage_test_kflux_activation(
+        &mut dataplane,
+        3,
+        KfluxCommand {
+            core_id: 3,
+            generation: 1,
+        },
+        false,
+    );
+
+    dataplane.test_hooks.kflux_grant_state = Some(Arc::new(|_| KfluxGrantState::Cancelled));
+    dataplane.pending_kflux_grants[0].stage = PendingKfluxGrantStage::Cancelling {
+        activate_command: KfluxCommand {
+            core_id: 3,
+            generation: 1,
+        },
+        cancel_command: KfluxCommand {
+            core_id: 3,
+            generation: 2,
+        },
+        activate_accepted_at_cancel: true,
+        submitted_at: Instant::now(),
+        deadline: Instant::now() + Duration::from_secs(1),
+        kicked: false,
+    };
+    assert!(dataplane.test_shutdown_all_vms_for_teardown());
+    assert!(dataplane.pending_kflux_grants.is_empty());
+    assert!(dataplane.vms.is_empty());
+}
+
+#[test]
+fn test_shutdown_reports_failure_without_joining_unretired_targets() {
+    let fixture = test_vm(0, 4242);
+    let mut dataplane = test_dataplane(vec![3], vec![fixture.vm]);
+    // Query failure drops the regular pending record, but another generation's
+    // terminal slot cannot certify retirement of the command we submitted.
+    dataplane.test_hooks.kflux_snapshot = Some(Arc::new(|_| {
+        Some(KfluxCoreSnapshot {
+            generation: 2,
+            last_gen: 2,
+            complete_gen: 2,
+            busy: 0,
+            status: KFLUX_STATUS_OK,
+            pending_tid: 0,
+            parked_tid: 0,
+            parked_epoch: 0,
+            sig: 0,
+        })
+    }));
+    dataplane.test_hooks.kflux_interrupt = Some(Arc::new(|_| {
+        panic!("teardown must not kick a different generation")
+    }));
+    stage_test_kflux_activation(
+        &mut dataplane,
+        3,
+        KfluxCommand {
+            core_id: 3,
+            generation: 1,
+        },
+        false,
+    );
+
+    let control = dataplane.vms[0].control.clone();
+    dataplane.shutdown_requested = true;
+    assert!(!dataplane.run());
+    assert!(dataplane.pending_kflux_grants.is_empty());
+    assert!(dataplane.vms.is_empty());
+    assert_eq!(control.vcpu_state(0), VcpuState::Dormant);
+    assert!(Arc::strong_count(&control) > 1, "VM resources must remain alive");
+}
+
+#[test]
 fn test_kflux_unaccepted_current_activation_extends_without_cancel() {
     let fixture = test_vm(0, 4242);
     let mut dataplane = test_dataplane(vec![3], vec![fixture.vm]);
