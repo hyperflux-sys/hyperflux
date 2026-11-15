@@ -219,6 +219,7 @@ pub struct RunSummary {
 pub struct PreparedRun {
     cfg: DriverConfig,
     clients: Vec<MemcachedClient>,
+    records: Vec<LatencyRecord>,
 }
 
 pub fn run_workload(
@@ -255,6 +256,12 @@ pub fn warmup(cfg: &DriverConfig) -> Result<(), String> {
 
 pub fn prepare_measured(cfg: &DriverConfig) -> Result<PreparedRun, String> {
     validate_config(cfg)?;
+    // Reserve before the caller establishes its measurement origin. Growing a
+    // shared recording vector under load can stall otherwise independent readers.
+    let mut records = Vec::new();
+    records
+        .try_reserve_exact(prepared_record_capacity(cfg)?)
+        .map_err(|error| format!("reserve latency recording storage failed: {error}"))?;
     fs::create_dir_all(cfg.out_dir.join("raw"))
         .map_err(|e| format!("create output dir {} failed: {e}", cfg.out_dir.display()))?;
 
@@ -300,6 +307,7 @@ pub fn prepare_measured(cfg: &DriverConfig) -> Result<PreparedRun, String> {
     Ok(PreparedRun {
         cfg: cfg.clone(),
         clients,
+        records,
     })
 }
 
@@ -320,7 +328,8 @@ pub fn run_prepared(
     let run_start = Instant::now();
     let measured_duration = effective_duration(&cfg);
     let run_deadline = run_start + measured_duration;
-    let records = Arc::new(Mutex::new(Vec::new()));
+    let prepared_capacity = prepared.records.capacity();
+    let records = Arc::new(Mutex::new(prepared.records));
     let accounting = Arc::new(RunAccounting::default());
     let next_request_id = Arc::new(AtomicU64::new(1));
     // Audit-only opt-out supports a paired check of instrumentation overhead.
@@ -495,8 +504,13 @@ pub fn run_prepared(
         .into_inner()
         .map_err(|_| "records mutex poisoned".to_string())?;
     records.sort_by_key(|r| (r.submit_ns, r.request_id));
-    let summary =
-        write_run_outputs_with_accounting(&cfg, &records, elapsed, accounting.snapshot())?;
+    let summary = write_run_outputs_with_accounting(
+        &cfg,
+        &records,
+        elapsed,
+        accounting.snapshot(),
+        Some((prepared_capacity, records.capacity())),
+    )?;
     if !collect_phase_accounting {
         return Ok(summary);
     }
@@ -847,6 +861,30 @@ fn local_port_for_connection(cfg: &DriverConfig, thread_idx: usize) -> Result<Op
     Ok(Some(port as u16))
 }
 
+/// Include every phase, even unmeasured warmup phases, because all responses
+/// are recorded. Poisson arrivals have no finite hard bound: reserve 10% extra
+/// plus in-flight requests and reject the completed measurement if growth occurs.
+fn prepared_record_capacity(cfg: &DriverConfig) -> Result<usize, String> {
+    let expected = if cfg.rate_phases.is_empty() {
+        cfg.rate_rps * cfg.duration.as_secs_f64()
+    } else {
+        cfg.rate_phases
+            .iter()
+            .map(|phase| phase.rate_rps * phase.duration.as_secs_f64())
+            .sum::<f64>()
+    };
+    let inflight = cfg
+        .connections
+        .checked_mul(cfg.pipeline_window)
+        .ok_or("latency recording in-flight capacity overflow")?;
+    let capacity = (expected * 1.1 + inflight as f64 + 1024.0).ceil();
+    let maximum = (isize::MAX as usize / std::mem::size_of::<LatencyRecord>()) as f64;
+    if !capacity.is_finite() || capacity >= maximum {
+        return Err("latency recording capacity exceeds addressable storage".to_owned());
+    }
+    Ok(capacity as usize)
+}
+
 fn effective_duration(cfg: &DriverConfig) -> Duration {
     if cfg.rate_phases.is_empty() {
         cfg.duration
@@ -936,7 +974,13 @@ pub fn write_run_outputs(
     records: &[LatencyRecord],
     elapsed: Duration,
 ) -> Result<RunSummary, String> {
-    write_run_outputs_with_accounting(cfg, records, elapsed, RunAccountingSnapshot::default())
+    write_run_outputs_with_accounting(
+        cfg,
+        records,
+        elapsed,
+        RunAccountingSnapshot::default(),
+        None,
+    )
 }
 
 fn write_run_outputs_with_accounting(
@@ -944,12 +988,31 @@ fn write_run_outputs_with_accounting(
     records: &[LatencyRecord],
     elapsed: Duration,
     accounting: RunAccountingSnapshot,
+    recording_capacity: Option<(usize, usize)>,
 ) -> Result<RunSummary, String> {
     fs::create_dir_all(cfg.out_dir.join("raw"))
         .map_err(|e| format!("create output dir {} failed: {e}", cfg.out_dir.display()))?;
     write_latency_csv(cfg, records)?;
-    let summary = summarize_with_accounting(cfg, records, elapsed, accounting);
+    let mut summary = summarize_with_accounting(cfg, records, elapsed, accounting);
+    let grew =
+        recording_capacity.is_some_and(|(prepared, final_capacity)| final_capacity > prepared);
+    if grew {
+        summary.latency_valid = false;
+    }
     write_summary_json(cfg, &summary)?;
+    if let Some((prepared, final_capacity)) = recording_capacity {
+        fs::write(
+            cfg.out_dir.join("recording.json"),
+            format!(
+                "{{\n  \"schema\": 1,\n  \"prepared_capacity\": {prepared},\n  \"final_capacity\": {final_capacity},\n  \"records\": {},\n  \"grew_during_measurement\": {grew}\n}}\n",
+                records.len()
+            ),
+        )
+        .map_err(|error| format!("write recording capacity evidence failed: {error}"))?;
+    }
+    if grew {
+        return Err("latency recording exceeded its prepared capacity; raw records retained, latency measurement invalid".to_owned());
+    }
     Ok(summary)
 }
 
@@ -1631,6 +1694,87 @@ mod tests {
     };
 
     #[test]
+    fn recording_reservation_counts_warmup_and_measured_phases() {
+        let cfg = DriverConfig {
+            duration: Duration::from_secs(999),
+            rate_phases: vec![
+                RatePhase {
+                    name: "warmup".into(),
+                    duration: Duration::from_secs(2),
+                    rate_rps: 1000.0,
+                    measured: false,
+                },
+                RatePhase {
+                    name: "high".into(),
+                    duration: Duration::from_secs(1),
+                    rate_rps: 10000.0,
+                    measured: true,
+                },
+            ],
+            connections: 2,
+            pipeline_window: 4,
+            ..DriverConfig::default()
+        };
+        let capacity = prepared_record_capacity(&cfg).unwrap();
+        assert!((13_200..15_000).contains(&capacity));
+        assert!(
+            prepared_record_capacity(&DriverConfig {
+                rate_rps: f64::MAX,
+                ..DriverConfig::default()
+            })
+            .is_err()
+        );
+        assert!(
+            prepared_record_capacity(&DriverConfig {
+                connections: usize::MAX,
+                pipeline_window: 2,
+                ..DriverConfig::default()
+            })
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn recording_growth_preserves_outputs_but_rejects_latency_measurement() {
+        let (addr, stop, server) = start_mock_memcached();
+        let out_dir = std::env::temp_dir().join(format!(
+            "eval-memcached-recording-growth-{}",
+            std::process::id()
+        ));
+        let cfg = DriverConfig {
+            addr: addr.clone(),
+            keyspace: 16,
+            value_bytes: 32,
+            connections: 2,
+            pipeline_window: 4,
+            rate_rps: 800.0,
+            duration: Duration::from_millis(150),
+            warmup_ops: 0,
+            out_dir: out_dir.clone(),
+            ..DriverConfig::default()
+        };
+        let mut prepared = prepare_measured(&cfg).unwrap();
+        prepared.records = Vec::new();
+        let result = run_prepared(prepared, None, None);
+        stop.store(true, Ordering::Relaxed);
+        let _ = TcpStream::connect(&addr);
+        server.join().unwrap().unwrap();
+        assert!(result.unwrap_err().contains("prepared capacity"));
+        assert!(out_dir.join("raw/latency.csv").exists());
+        assert!(
+            fs::read_to_string(out_dir.join("summary.json"))
+                .unwrap()
+                .contains("\"latency_valid\": false")
+        );
+        assert!(
+            fs::read_to_string(out_dir.join("recording.json"))
+                .unwrap()
+                .contains("\"grew_during_measurement\": true")
+        );
+        fs::remove_dir_all(out_dir).unwrap();
+    }
+
+    #[test]
     fn percentile_handles_empty_and_nearest_rank() {
         assert_eq!(percentile(&[], 0.99), 0);
         assert_eq!(percentile(&[1, 2, 3, 4], 0.50), 2);
@@ -2002,6 +2146,11 @@ mod tests {
         assert_eq!(summary.errors, 0);
         assert!(out_dir.join("raw/latency.csv").exists());
         assert!(out_dir.join("summary.json").exists());
+        assert!(
+            fs::read_to_string(out_dir.join("recording.json"))
+                .unwrap()
+                .contains("\"grew_during_measurement\": false")
+        );
         let latency_csv =
             std::fs::read_to_string(out_dir.join("raw/latency.csv")).expect("read latency csv");
         let header = latency_csv.lines().next().expect("latency csv header");
