@@ -144,6 +144,18 @@ impl PageAllocator {
 
         let mut start_page = 0;
         while start_page + count <= total_pages {
+            // Skip the occupied prefix of this bitmap word in one step. Large
+            // slab refills repeatedly search a mostly occupied heap; walking
+            // every page here can hold a caller's connection lock for ms.
+            // This is only a search hint: try_claim_page_range still validates
+            // and atomically claims every page, rolling back on contention.
+            let word = self.bitmap[start_page / 64].load(Ordering::Acquire);
+            let occupied = (word >> (start_page % 64)).trailing_ones() as usize;
+            if occupied != 0 {
+                start_page += occupied;
+                continue;
+            }
+
             let page_addr = base + start_page * PAGE_SIZE;
             if align_bytes > PAGE_SIZE && page_addr % align_bytes != 0 {
                 start_page += 1;
