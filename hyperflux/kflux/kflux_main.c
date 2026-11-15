@@ -453,6 +453,9 @@ static int kflux_do_activate(struct kflux_shm_core *shm, struct kflux_percpu *p,
     return -ESRCH;
   }
 
+  get_task_struct(t);
+  rcu_read_unlock();
+
   /*
    * Guard: only activate tasks that are actually kflux-parked.
    * Prevents double-dispatch and hijacking non-kflux tasks.
@@ -467,31 +470,28 @@ static int kflux_do_activate(struct kflux_shm_core *shm, struct kflux_percpu *p,
     raw_spin_unlock_irqrestore(&t->pi_lock, flags);
     if (unlikely(already_running)) {
       ret = kflux_queue_pending_activate(shm, t, tid, core, gen);
-      rcu_read_unlock();
+      put_task_struct(t);
       return ret;
     }
   }
 
   /*
-   * Pin to the target core using cpumask_of() — a pre-allocated static per-CPU
-   * mask. No dynamic allocation, safe with IRQs disabled.
+   * Affinity updates may sleep; the task reference outlives the RCU lookup.
    */
   ret = set_cpus_allowed_ptr(t, cpumask_of(core));
   if (unlikely(ret)) {
     mark_task_parked(t);
-    rcu_read_unlock();
+    put_task_struct(t);
     shm->status = KFLUX_STATUS_ERR_PERM;
     smp_store_release(&shm->complete_gen, gen);
     return ret;
   }
 
-  /* Take a reference while this per-CPU slot owns the task. */
-  get_task_struct(t);
+  /* Transfer the lookup reference to the per-CPU owner. */
   p->running_task = t;
 
   /* Wake the task if it's sleeping (e.g., parked on KFLUX_IOC_PARK) */
   wake_up_process(t);
-  rcu_read_unlock();
 
   shm->status = KFLUX_STATUS_OK;
   shm->pending_tid = 0;
@@ -525,6 +525,9 @@ static int kflux_do_deactivate(struct kflux_shm_core *shm,
     return -ESRCH;
   }
 
+  get_task_struct(t);
+  rcu_read_unlock();
+
   /* Reset affinity to all online CPUs */
   set_cpus_allowed_ptr(t, cpu_online_mask);
 
@@ -548,7 +551,7 @@ static int kflux_do_deactivate(struct kflux_shm_core *shm,
    */
   if (!kflux_task_parked_in_waiter(t))
     send_sig(SIGUSR1, t, 0);
-  rcu_read_unlock();
+  put_task_struct(t);
 
   /* Clean up the local task reference if it matches */
   if (p && p->running_task && task_pid_nr(p->running_task) == tid) {
