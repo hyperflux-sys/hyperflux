@@ -40,7 +40,8 @@ The cpuidle state uses `CPUIDLE_FLAG_RCU_IDLE` and brackets only its wait with
 tracking is restored. Shared-memory-only publication must still wake a worker.
 Every callback return leaves IRQs disabled.
 
-Pending grants retain separate list, delayed-work and waiter references. Cancel
+Pending grants retain separate list and delayed-work references. Waiters publish
+readiness without retaining a target-core grant pointer. Cancel
 and drain work before publishing cancellation completion or freeing backing
 state. Teardown stops idle notifications and drains workers before dropping
 per-CPU owner references.

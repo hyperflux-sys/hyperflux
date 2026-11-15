@@ -116,8 +116,6 @@ static bool kflux_task_parked_in_waiter(struct task_struct *tsk) {
 struct kflux_percpu {
   unsigned int last_gen;            /* Last generation we processed */
   struct task_struct *running_task; /* Task currently assigned (refcounted) */
-  struct kflux_pending_grant
-      *pending_grant; /* Local target-core pending completion */
 };
 
 DEFINE_PER_CPU(struct kflux_percpu, kp);
@@ -144,7 +142,6 @@ struct kflux_pending_grant {
   unsigned int gen;
   struct kflux_shm_core *shm;
   struct delayed_work dispatch_work;
-  bool armed;
   bool cancelled;
 };
 
@@ -218,7 +215,6 @@ static void kflux_release_pending_list(struct list_head *release_list) {
 
 static void kflux_cancel_conflicts_locked(struct task_struct *task,
                                           unsigned int target_core,
-                                          struct kflux_percpu *p,
                                           struct list_head *release_list) {
   struct kflux_pending_grant *grant, *tmp;
 
@@ -231,14 +227,11 @@ static void kflux_cancel_conflicts_locked(struct task_struct *task,
     WRITE_ONCE(grant->shm->pending_tid, 0);
     smp_store_release(&grant->shm->complete_gen, grant->gen);
 
-    if (p->pending_grant == grant)
-      p->pending_grant = NULL;
     kflux_queue_pending_retirement_locked(grant, release_list);
   }
 }
 
 static int kflux_queue_pending_activate(struct kflux_shm_core *shm,
-                                        struct kflux_percpu *p,
                                         struct task_struct *task,
                                         pid_t tid,
                                         unsigned int core, unsigned int gen) {
@@ -265,7 +258,7 @@ static int kflux_queue_pending_activate(struct kflux_shm_core *shm,
   INIT_DELAYED_WORK(&grant->dispatch_work, kflux_pending_grant_workfn);
 
   spin_lock_irqsave(&kflux_pending_lock, flags);
-  kflux_cancel_conflicts_locked(task, core, p, &release_list);
+  kflux_cancel_conflicts_locked(task, core, &release_list);
   list_add_tail(&grant->node, &kflux_pending_grants);
   spin_unlock_irqrestore(&kflux_pending_lock, flags);
 
@@ -285,27 +278,6 @@ static int kflux_queue_pending_activate(struct kflux_shm_core *shm,
     return -EIO;
   }
   return 0;
-}
-
-static struct kflux_pending_grant *
-kflux_take_pending_for_current(struct task_struct *task) {
-  struct kflux_pending_grant *grant;
-  unsigned long flags;
-
-  spin_lock_irqsave(&kflux_pending_lock, flags);
-  list_for_each_entry(grant, &kflux_pending_grants, node) {
-    if (grant->task != task)
-      continue;
-    if (grant->cancelled || grant->armed)
-      continue;
-    grant->armed = true;
-    /* The waiter may inspect the grant after target-core handoff removes it. */
-    refcount_inc(&grant->refs);
-    spin_unlock_irqrestore(&kflux_pending_lock, flags);
-    return grant;
-  }
-  spin_unlock_irqrestore(&kflux_pending_lock, flags);
-  return NULL;
 }
 
 static void kflux_remove_pending_grant(struct kflux_pending_grant *grant) {
@@ -346,8 +318,6 @@ static int kflux_cancel_pending_for_slot(struct kflux_shm_core *shm,
     WRITE_ONCE(grant->shm->pending_tid, 0);
     smp_store_release(&grant->shm->complete_gen, grant->gen);
 
-    if (p && p->pending_grant == grant)
-      p->pending_grant = NULL;
     kflux_queue_pending_retirement_locked(grant, &release_list);
   }
   spin_unlock_irqrestore(&kflux_pending_lock, flags);
@@ -496,7 +466,7 @@ static int kflux_do_activate(struct kflux_shm_core *shm, struct kflux_percpu *p,
                       task_is_running(t) || !try_mark_task_unparked(t);
     raw_spin_unlock_irqrestore(&t->pi_lock, flags);
     if (unlikely(already_running)) {
-      ret = kflux_queue_pending_activate(shm, p, t, tid, core, gen);
+      ret = kflux_queue_pending_activate(shm, t, tid, core, gen);
       rcu_read_unlock();
       return ret;
     }
@@ -725,9 +695,9 @@ static int kflux_complete_pending_grant_local(struct kflux_pending_grant *grant,
 }
 
 /*
- * Complete an armed waiter handoff from schedulable target-CPU context.
+ * Complete a pending grant from schedulable target-CPU context.
  *
- * The source waiter can still be on-CPU immediately after it arms the target.
+ * The waiter can still be on-CPU when the command is accepted.
  * In that case, retry after one scheduler tick so cancellation and unrelated
  * commands can run on the same bound workqueue between attempts.
  */
@@ -737,8 +707,6 @@ static void kflux_pending_grant_workfn(struct work_struct *work) {
                    dispatch_work);
   unsigned int cpu = grant->target_core;
   struct kflux_percpu *p;
-  unsigned long flags;
-  bool claimed = false;
   int ret;
 
   if (unlikely(!READ_ONCE(kflux_initialized)))
@@ -754,10 +722,13 @@ static void kflux_pending_grant_workfn(struct work_struct *work) {
     goto out;
   }
 
+  if (smp_load_acquire(&grant->shm->gen) != grant->gen) {
+    kflux_remove_pending_grant(grant);
+    goto out;
+  }
+
   p = this_cpu_ptr(&kp);
   if (unlikely(READ_ONCE(grant->cancelled))) {
-    if (p->pending_grant == grant)
-      p->pending_grant = NULL;
     if (smp_load_acquire(&grant->shm->complete_gen) != grant->gen) {
       WRITE_ONCE(grant->shm->status, KFLUX_STATUS_CANCELLED);
       WRITE_ONCE(grant->shm->pending_tid, 0);
@@ -767,26 +738,8 @@ static void kflux_pending_grant_workfn(struct work_struct *work) {
     goto out;
   }
 
-  if (p->pending_grant != grant) {
-    if (p->pending_grant)
-      goto retry;
-
-    spin_lock_irqsave(&kflux_pending_lock, flags);
-    if (!grant->cancelled && !list_empty(&grant->node) && !grant->armed) {
-      grant->armed = true;
-      claimed = true;
-    }
-    spin_unlock_irqrestore(&kflux_pending_lock, flags);
-
-    if (claimed)
-      p->pending_grant = grant;
-    else
-      goto retry;
-  }
-
   ret = kflux_complete_pending_grant_local(grant, p, cpu);
   if (ret == -EAGAIN) {
-retry:
     if (likely(queue_delayed_work_on(cpu, kflux_dispatch_wq,
                                      &grant->dispatch_work, 1)))
       return;
@@ -797,8 +750,6 @@ retry:
     smp_store_release(&grant->shm->complete_gen, grant->gen);
     kflux_remove_pending_grant(grant);
   }
-  if (p->pending_grant == grant)
-    p->pending_grant = NULL;
 
 out:
   kflux_pending_grant_put(grant);
@@ -854,19 +805,6 @@ static int kflux_queue_dispatch_work(unsigned int cpu) {
   dispatch = per_cpu_ptr(&kflux_dispatch, cpu);
   queue_work_on(cpu, kflux_dispatch_wq, &dispatch->work);
   return 0;
-}
-
-static void kflux_arm_pending_grant_on_target(void *info) {
-  struct kflux_pending_grant *grant = info;
-  struct kflux_percpu *p = this_cpu_ptr(&kp);
-
-  if (unlikely(READ_ONCE(grant->cancelled)))
-    return;
-  if (unlikely(p->pending_grant && p->pending_grant != grant)) {
-    WRITE_ONCE(grant->cancelled, true);
-    return;
-  }
-  p->pending_grant = grant;
 }
 
 /*
@@ -948,7 +886,7 @@ static int __cpuidle kflux_idle(struct cpuidle_device *dev,
   s = &kflux_shm[cpu];
 
   gen = smp_load_acquire(&s->gen);
-  if (gen != p->last_gen || p->pending_grant) {
+  if (gen != p->last_gen) {
     WRITE_ONCE(s->busy, 1);
     goto out;
   }
@@ -1303,58 +1241,7 @@ park:
   __set_current_state(TASK_INTERRUPTIBLE);
   mark_task_parked(current);
   kflux_publish_parked_waiter(task_pid_nr(current));
-  {
-    bool cpu_released = false;
-    struct kflux_pending_grant *grant = kflux_take_pending_for_current(current);
-
-    if (grant) {
-      if (grant->target_core == cpu) {
-        /*
-         * The waiter is still on-CPU, so completing the grant here would
-         * necessarily observe it as running. Arm local delayed work and
-         * sleep through the same handoff used for a remote target.
-         */
-        kflux_arm_pending_grant_on_target(grant);
-        put_cpu();
-        cpu_released = true;
-      } else if (grant->target_core >= nr_cpu_ids ||
-                 !cpu_online(grant->target_core)) {
-        WRITE_ONCE(grant->cancelled, true);
-        WRITE_ONCE(grant->shm->status, KFLUX_STATUS_ERR_CORE);
-        WRITE_ONCE(grant->shm->pending_tid, 0);
-        smp_store_release(&grant->shm->complete_gen, grant->gen);
-        kflux_remove_pending_grant(grant);
-        kflux_pending_grant_put(grant);
-        kflux_clear_parked_waiter(task_pid_nr(current));
-        __set_current_state(TASK_RUNNING);
-        put_cpu();
-        return -EINTR;
-      } else {
-        put_cpu();
-        cpu_released = true;
-        if (smp_call_function_single(grant->target_core,
-                                     kflux_arm_pending_grant_on_target, grant,
-                                     1))
-          WRITE_ONCE(grant->cancelled, true);
-      }
-
-      if (READ_ONCE(grant->cancelled)) {
-        WRITE_ONCE(grant->cancelled, true);
-        WRITE_ONCE(grant->shm->status, KFLUX_STATUS_CANCELLED);
-        WRITE_ONCE(grant->shm->pending_tid, 0);
-        smp_store_release(&grant->shm->complete_gen, grant->gen);
-        kflux_remove_pending_grant(grant);
-        kflux_pending_grant_put(grant);
-        kflux_clear_parked_waiter(task_pid_nr(current));
-        __set_current_state(TASK_RUNNING);
-        return -EINTR;
-      }
-      kflux_pending_grant_put(grant);
-    }
-
-    if (!cpu_released)
-      put_cpu();
-  }
+  put_cpu();
 
   for (;;) {
     unsigned long flags;
@@ -1631,7 +1518,6 @@ static void __exit kflux_exit(void) {
     if (p->running_task)
       put_task_struct(p->running_task);
     p->running_task = NULL;
-    p->pending_grant = NULL;
   }
 
   if (kflux_shm) {
