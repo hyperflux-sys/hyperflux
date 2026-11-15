@@ -61,8 +61,9 @@ fn read_raw_timing_seq(block: &VcpuControlBlock) -> u32 {
     read_timing_word(block, VcpuControlTiming::EVENT_SEQ_WORD_INDEX)
 }
 
-fn read_stable_timing_bytes(block: &VcpuControlBlock) -> [u8; VcpuControlTiming::BYTE_LEN] {
-    loop {
+fn read_stable_timing_bytes(block: &VcpuControlBlock) -> Option<[u8; VcpuControlTiming::BYTE_LEN]> {
+    // A stopped guest cannot finish its write until this dataplane runs again.
+    for _ in 0..64 {
         let seq_before = read_raw_timing_seq(block);
         if VcpuControlTiming::raw_event_seq_in_progress(seq_before) {
             std::hint::spin_loop();
@@ -85,11 +86,12 @@ fn read_stable_timing_bytes(block: &VcpuControlBlock) -> [u8; VcpuControlTiming:
         if seq_before == seq_after && !VcpuControlTiming::raw_event_seq_in_progress(seq_after) {
             bytes[VcpuControlTiming::EVENT_SEQ_OFFSET..VcpuControlTiming::EVENT_SEQ_END]
                 .copy_from_slice(&seq_after.to_le_bytes());
-            return bytes;
+            return Some(bytes);
         }
 
         std::hint::spin_loop();
     }
+    None
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
@@ -1023,11 +1025,13 @@ impl ControlPlane {
         None
     }
 
-    /// Read the version-gated timing extension for a vCPU.
-    pub fn read_timing_snapshot(&self, vcpu_id: usize) -> VcpuControlTiming {
+    /// Read a coherent timing extension without waiting for guest progress.
+    /// None means the writer did not commit within the bounded read attempts.
+    /// Callers must keep missing timing distinct from a measured zero.
+    pub fn read_timing_snapshot(&self, vcpu_id: usize) -> Option<VcpuControlTiming> {
         assert!(vcpu_id < self.num_vcpus);
         let block = self.get_block(vcpu_id);
-        VcpuControlTiming::from_bytes(read_stable_timing_bytes(block))
+        read_stable_timing_bytes(block).map(VcpuControlTiming::from_bytes)
     }
 
     /// Volatile-read the guest-published `oldest_ready_tsc` (raw guest TSC of
@@ -2147,11 +2151,32 @@ mod tests {
     }
 
     #[test]
+    fn timing_snapshot_reader_does_not_wait_for_a_paused_guest_writer() {
+        let mut memory = AlignedMemory::new(0x100000);
+        let cp = ControlPlane::new(1, memory.as_mut_ptr());
+        let block = cp.control_region.cast::<VcpuControlBlock>();
+        let sequence = unsafe {
+            ptr::addr_of_mut!((*block).extension_bytes)
+                .cast::<u8>()
+                .add(VcpuControlTiming::EVENT_SEQ_OFFSET)
+                .cast::<u32>()
+        };
+        // The guest can be stopped at any instruction between begin and commit.
+        // No writer thread runs here: the reader must return on its own.
+        unsafe { ptr::write_volatile(sequence, VcpuControlTiming::encode_event_seq(9, true)) };
+        assert_eq!(cp.read_timing_snapshot(0), None);
+        assert_eq!(
+            unsafe { ptr::read_volatile(sequence) },
+            VcpuControlTiming::encode_event_seq(9, true)
+        );
+    }
+
+    #[test]
     fn test_read_timing_snapshot_is_zeroed() {
         let mut memory = AlignedMemory::new(0x100000);
         let cp = ControlPlane::new(1, memory.as_mut_ptr());
 
-        let timing = cp.read_timing_snapshot(0);
+        let timing = cp.read_timing_snapshot(0).unwrap();
         assert_eq!(timing.inactive_queue_delay_ns, 0);
         assert_eq!(timing.last_park_latency_ns, 0);
         assert_eq!(timing.event_seq, 0);
@@ -2170,51 +2195,32 @@ mod tests {
 
         write_timing(&cp, 0, timing);
 
-        assert_eq!(cp.read_timing_snapshot(0), timing);
+        assert_eq!(cp.read_timing_snapshot(0), Some(timing));
     }
 
     #[test]
-    fn test_read_timing_snapshot_retries_until_committed_sequence() {
+    fn timing_snapshot_rejects_partial_write_and_accepts_later_commit() {
         let mut memory = AlignedMemory::new(0x100000);
         let cp = ControlPlane::new(1, memory.as_mut_ptr());
-        let final_timing = VcpuControlTiming {
+        let timing = VcpuControlTiming {
             inactive_queue_delay_ns: 17_000,
             last_park_latency_ns: 29_000,
             event_seq: 9,
             reserved: [0u8; 8],
         };
-        let control_region = cp.control_region as usize;
-
-        unsafe {
-            let block = &mut *(control_region as *mut VcpuControlBlock);
-            let base = std::ptr::addr_of_mut!(block.extension_bytes).cast::<u8>();
-            std::ptr::write_volatile(
-                base.add(16).cast::<u32>(),
-                VcpuControlTiming::encode_event_seq(final_timing.event_seq, true),
-            );
-        }
-
-        std::thread::scope(|scope| {
-            scope.spawn(|| {
-                std::thread::sleep(Duration::from_millis(1));
-                unsafe {
-                    let block_ptr = control_region as *mut u8;
-                    let block = &mut *(block_ptr as *mut VcpuControlBlock);
-                    let base = std::ptr::addr_of_mut!(block.extension_bytes).cast::<u8>();
-                    std::ptr::write_volatile(base.add(0).cast::<u32>(), 17_000u64 as u32);
-                    std::ptr::write_volatile(base.add(4).cast::<u32>(), 0);
-                    std::ptr::write_volatile(base.add(8).cast::<u32>(), 29_000u64 as u32);
-                    std::ptr::write_volatile(base.add(12).cast::<u32>(), 0);
-                    std::sync::atomic::compiler_fence(Ordering::Release);
-                    std::ptr::write_volatile(
-                        base.add(16).cast::<u32>(),
-                        VcpuControlTiming::encode_event_seq(final_timing.event_seq, false),
-                    );
-                }
-            });
-
-            assert_eq!(cp.read_timing_snapshot(0), final_timing);
-        });
+        write_timing(&cp, 0, timing);
+        let block = cp.control_region.cast::<VcpuControlBlock>();
+        let sequence = unsafe {
+            ptr::addr_of_mut!((*block).extension_bytes)
+                .cast::<u8>()
+                .add(VcpuControlTiming::EVENT_SEQ_OFFSET)
+                .cast::<u32>()
+        };
+        unsafe { ptr::write_volatile(sequence, VcpuControlTiming::encode_event_seq(9, true)) };
+        assert_eq!(cp.read_timing_snapshot(0), None);
+        // Resume the paused publisher without introducing a Rust thread data race.
+        unsafe { ptr::write_volatile(sequence, VcpuControlTiming::encode_event_seq(9, false)) };
+        assert_eq!(cp.read_timing_snapshot(0), Some(timing));
     }
 
     #[test]
