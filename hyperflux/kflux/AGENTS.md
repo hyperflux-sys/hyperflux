@@ -10,7 +10,8 @@ Rust bindings live in [`kflux.rs`](../hyperflux-vmm/src/kflux.rs).
   size, and alignment. Use the header for current API version, fields, and IOCTLs.
 - Publish/consume generations with release/acquire ordering. Plain generation
   loads or stores are insufficient even though the mmap mapping is cacheable.
-- Access local per-CPU state through `this_cpu_ptr()`. Pending grants complete
+- Access local per-CPU state through `this_cpu_ptr()` in ordinary context and
+  `raw_cpu_ptr()` in the preemption-disabled cpuidle callback. Pending grants complete
   on the target core; use its idle/dispatch path or an explicit target-core kick,
   never remote mutation of `struct kflux_percpu`.
 - Processing `ACTIVATE` before a managed thread enters START/PARK records a
@@ -33,6 +34,12 @@ expected TID and returns `ESTALE` rather than signalling a replacement.
 `ABORT_PARK` is a teardown wake without a core grant. Preserve cpuidle backup and
 restoration in hijack/unhijack, including error and unload paths. Fluxion must
 install its SIGUSR1 handler before spawning vCPU threads.
+
+The cpuidle callback and its wait helper must remain `__cpuidle`/`noinstr`.
+Avoid instrumented preemption and delay helpers in the idle wait path. Check
+physical IRQ state with `irqs_disabled()` because cpuidle deliberately changes
+lockdep's IRQ annotation before entering the callback. Every return path must
+restore disabled IRQs, including pending-grant completion.
 
 ## Build and live use
 

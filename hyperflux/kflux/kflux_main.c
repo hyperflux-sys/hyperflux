@@ -12,7 +12,7 @@
  * - Operates on vCPU threads that call KVM_RUN
  * - Uses action-based commands (ACTIVATE/DEACTIVATE/CANCEL)
  * - Hijacks cpuidle to run an idle handler on each core for sub-µs wake latency
- * - Per-CPU state is ONLY accessed via this_cpu_ptr() from the local CPU.
+ * - Per-CPU state is accessed only from the local CPU.
  * - Cross-CPU communication happens exclusively through shared memory
  * (kflux_shm).
  * - No cross-CPU per_cpu_ptr() writes (violated in prior version, now fixed).
@@ -106,7 +106,7 @@ static bool kflux_task_parked_in_waiter(struct task_struct *tsk) {
  * Per-CPU state tracking.
  *
  * Per-CPU ownership rules:
- * - Only accessed via this_cpu_ptr() from the local CPU
+ * - Only accessed from the local CPU
  * - running_task holds a get_task_struct() reference
  * - No cross-CPU writes to this structure
  */
@@ -734,21 +734,23 @@ static void kflux_arm_pending_grant_on_target(void *info) {
  * Must be called with interrupts disabled to prevent race conditions
  * between the monitor setup and the actual wait.
  *
- * Returns the value read from @addr once it no longer matches @val.
+ * Returns the current value after one bounded wait attempt.
  */
-static unsigned int kflux_mwait_on_addr(const unsigned int *addr,
+static unsigned int __cpuidle kflux_mwait_on_addr(const unsigned int *addr,
                                         unsigned int hint, unsigned int val) {
   unsigned int cur;
   size_t i;
 
-  lockdep_assert_irqs_disabled();
+  /* cpuidle annotates IRQs enabled while hardware IF remains clear. */
+  if (IS_ENABLED(CONFIG_PROVE_LOCKING))
+    WARN_ON_ONCE(!irqs_disabled());
 
   if (!has_mwait) {
     for (i = 0; i < 10; i++) {
       cur = READ_ONCE(*addr);
       if (cur != val)
         return cur;
-      udelay(1);
+      cpu_relax();
     }
     return cur;
   }
@@ -773,7 +775,7 @@ static unsigned int kflux_mwait_on_addr(const unsigned int *addr,
  * kflux_idle - cpuidle handler for managed cores
  *
  * Replaces the system's default idle handler (via cpuidle hijack).
- * Runs ON each idle core, using this_cpu_ptr() for per-CPU state access.
+ * Runs ON each idle core, using raw_cpu_ptr() for per-CPU state access.
  *
  * When a core goes idle, this handler:
  * 1. Marks the core as not-busy in shared memory
@@ -790,15 +792,17 @@ static int __cpuidle kflux_idle(struct cpuidle_device *dev,
   unsigned int gen, hint;
   int cpu;
 
-  lockdep_assert_irqs_disabled();
+  /* cpuidle annotates IRQs enabled while hardware IF remains clear. */
+  if (IS_ENABLED(CONFIG_PROVE_LOCKING))
+    WARN_ON_ONCE(!irqs_disabled());
 
-  cpu = get_cpu();
-  p = this_cpu_ptr(&kp);
+  /* cpuidle already disables preemption; keep the idle wait uninstrumented. */
+  cpu = raw_smp_processor_id();
+  p = raw_cpu_ptr(&kp);
 
   /* Guard: if cpu >= KFLUX_MAX_CORES, just do a normal idle */
   if (unlikely(cpu >= KFLUX_MAX_CORES)) {
-    put_cpu();
-    return index;
+    goto out;
   }
 
   s = &kflux_shm[cpu];
@@ -812,8 +816,7 @@ static int __cpuidle kflux_idle(struct cpuidle_device *dev,
    */
   if (kflux_run_pending_grant_local(p, cpu)) {
     WRITE_ONCE(s->busy, p->running_task != NULL);
-    put_cpu();
-    return index;
+    goto out;
   }
 
   /*
@@ -836,11 +839,8 @@ static int __cpuidle kflux_idle(struct cpuidle_device *dev,
         kflux_dispatch_cmd(s, p, cpu);
         WRITE_ONCE(s->busy, p->running_task != NULL);
         smp_store_release(&s->last_gen, gen);
-        if (!irqs_disabled())
-          raw_local_irq_disable();
       }
-      put_cpu();
-      return index;
+      goto out;
     }
   }
 
@@ -862,17 +862,14 @@ static int __cpuidle kflux_idle(struct cpuidle_device *dev,
     WRITE_ONCE(s->busy, p->running_task != NULL);
     smp_store_release(&s->last_gen, gen);
 
-    /*
-     * wake_up_process() inside kflux_do_activate may have re-enabled
-     * interrupts. Re-disable them as cpuidle expects irqs off on return.
-     */
-    if (!irqs_disabled())
-      raw_local_irq_disable();
   } else if (kflux_run_pending_grant_local(p, cpu)) {
     WRITE_ONCE(s->busy, p->running_task != NULL);
   }
 
-  put_cpu();
+out:
+  /* Grant completion may enable IRQs, including on the early return paths. */
+  if (unlikely(!irqs_disabled()))
+    raw_local_irq_disable();
   return index;
 }
 
