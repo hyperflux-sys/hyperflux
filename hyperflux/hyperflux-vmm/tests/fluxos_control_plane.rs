@@ -1221,7 +1221,10 @@ fn test_fluxos_publishes_live_queue_delay_under_runnable_pressure() {
     );
 
     let metrics = vm.control.read_metrics_snapshot(0);
-    let timing = vm.control.read_timing_snapshot(0);
+    let timing = vm
+        .control
+        .read_timing_snapshot(0)
+        .expect("stable guest timing checkpoint");
     assert!(metrics.queue_delay_ns > 0, "queue_delay_ns should be live");
     assert!(
         metrics.runqueue_depth > 0,
@@ -1264,7 +1267,10 @@ fn test_fluxos_queue_delay_resets_to_zero_after_scheduler_drain() {
     );
 
     for vcpu_id in 0..1 {
-        let timing = vm.control.read_timing_snapshot(vcpu_id);
+        let timing = vm
+            .control
+            .read_timing_snapshot(vcpu_id)
+            .expect("stable guest timing checkpoint");
         assert_eq!(
             vm.control.read_metrics_snapshot(vcpu_id).queue_delay_ns,
             0,
@@ -1317,7 +1323,10 @@ fn test_fluxos_publishes_guest_local_park_timing() {
         "guest should publish a wait-for-wake status after acknowledging park"
     );
 
-    let timing = vm.control.read_timing_snapshot(0);
+    let timing = vm
+        .control
+        .read_timing_snapshot(0)
+        .expect("stable guest timing checkpoint");
     assert!(
         timing.last_park_latency_ns > 0,
         "guest-local park timing should be published after ParkAck"
@@ -1438,7 +1447,10 @@ fn test_fluxos_loaded_single_vcpu_donor_requires_explicit_wake_to_resume_progres
     );
 
     let metrics = vm.control.read_metrics_snapshot(0);
-    let timing = vm.control.read_timing_snapshot(0);
+    let timing = vm
+        .control
+        .read_timing_snapshot(0)
+        .expect("stable guest timing checkpoint");
     assert!(
         metrics.runqueue_depth > 0,
         "parked single-vCPU donor should still publish runnable backlog until the host wakes it"
@@ -1628,7 +1640,10 @@ fn test_fluxos_forced_parked_work_drains_on_active_sibling_without_explicit_wake
         "parked donor should stay behind the explicit wake boundary even after its work drains"
     );
     let donor_metrics = vm.control.read_metrics_snapshot(1);
-    let donor_timing = vm.control.read_timing_snapshot(1);
+    let donor_timing = vm
+        .control
+        .read_timing_snapshot(1)
+        .expect("stable guest timing checkpoint");
     assert_eq!(
         donor_metrics.runqueue_depth, 0,
         "remote steals should drain the parked donor's backlog completely"
@@ -1825,7 +1840,10 @@ fn test_fluxos_dependency_gated_parked_work_drains_on_active_sibling_without_exp
         "hostile parked donor should stay behind the explicit wake boundary even after dependency drain"
     );
     let donor_metrics = vm.control.read_metrics_snapshot(1);
-    let donor_timing = vm.control.read_timing_snapshot(1);
+    let donor_timing = vm
+        .control
+        .read_timing_snapshot(1)
+        .expect("stable guest timing checkpoint");
     assert_eq!(
         donor_metrics.runqueue_depth, 0,
         "dependency-gated remote steals should drain the parked donor backlog completely"

@@ -1418,7 +1418,7 @@ impl Dataplane {
             for vcpu in &metric.vcpus {
                 let _ = write!(
                     &mut vcpu_summary,
-                    "{}:{}:c{}:rq{}:q{}:oq{}:iq{}:y{}:s{};",
+                    "{}:{}:c{}:rq{}:q{}:oq{}:iq{:?}:y{}:s{};",
                     vcpu.vcpu_id,
                     vcpu_state_profile_label(vcpu.state),
                     vcpu.core_id.unwrap_or(usize::MAX),
@@ -1450,7 +1450,7 @@ impl Dataplane {
                 rq = metric.total_runqueue_depth,
                 avgq = metric.avg_queue_delay_ns,
                 maxq = metric.max_queue_delay_ns,
-                inactiveq = metric.max_inactive_queue_delay_ns,
+                inactiveq = ?metric.max_inactive_queue_delay_ns,
                 threshold_ns = config.queue_delay_grant_threshold_ns,
                 queue_delay_signal = ?config.queue_delay_signal,
                 grant_pressure_ns,
@@ -3549,7 +3549,7 @@ impl Dataplane {
                             "core_id": vm.control.core_assignment(vcpu_id),
                             "runqueue_depth": runqueue_depth,
                             "queue_delay_ns": queue_delay_ns,
-                            "inactive_queue_delay_ns": timing.inactive_queue_delay_ns,
+                            "inactive_queue_delay_ns": timing.map(|sample| sample.inactive_queue_delay_ns),
                             "yield_count": yield_count,
                             "steal_count": steal_count,
                             "last_active_core": self
@@ -7060,8 +7060,8 @@ impl Dataplane {
                 .grant_rank()
                 .cmp(&a.priority.grant_rank())
                 .then_with(|| {
-                    b.max_inactive_queue_delay_ns
-                        .cmp(&a.max_inactive_queue_delay_ns)
+                    b.inactive_runnable_pressure_ns()
+                        .cmp(&a.inactive_runnable_pressure_ns())
                 })
         });
 
