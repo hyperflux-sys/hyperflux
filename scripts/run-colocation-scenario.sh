@@ -67,7 +67,9 @@
 #             workloads away from Fluxion's managed VM cores. By default, the
 #             harness uses online cores outside FLUXION_ALLOWED_CORES when a
 #             bounded pool is configured, falling back to Fluxion service cores
-#             only on small hosts with no spare helper cores.
+#             only on small hosts with no spare helper cores. The receive work
+#             of the Packet veth's host end is steered to the same cores, so
+#             they must be housekeeping (not isolated) CPUs.
 #
 #   COLOCATION_SKIP_EVALUATE=1 scripts/run-colocation-scenario.sh memcached-short
 #             runs the scenario and writes snapshots/summary without applying
@@ -392,6 +394,44 @@ print(",".join(str(cpu) for cpu in items))
 PY
 }
 
+# Kernel cpumask syntax: hex, comma-separated 32-bit groups.
+cpu_list_mask() {
+  python3 - "$1" <<'PY'
+import sys
+
+mask = 0
+for part in sys.argv[1].split(","):
+    part = part.strip()
+    if part:
+        start, _, end = part.partition("-")
+        for cpu in range(int(start), int(end or start) + 1):
+            mask |= 1 << cpu
+digits = f"{mask:x}"
+digits = digits.zfill(-(-len(digits) // 8) * 8)
+print(",".join(digits[i:i + 8] for i in range(0, len(digits), 8)))
+PY
+}
+
+# A veth delivers a frame in the sender's context, so without steering the
+# client's netfilter and TCP receive run inline on Fluxion's dataplane CPU,
+# which a remote client's never do. Run them on the client's CPUs instead.
+# The kernel silently drops isolated CPUs from the mask, so read it back.
+steer_client_receive() {
+  local iface="$1"
+  local cpus="$2"
+  local mask queue kept
+  mask="$(cpu_list_mask "$cpus")"
+  local -a queues=(/sys/class/net/"$iface"/queues/rx-*)
+  [[ -e "${queues[0]}" ]] || die "$iface has no receive queue to steer"
+  for queue in "${queues[@]}"; do
+    printf '%s\n' "$mask" | run_root tee "$queue/rps_cpus" >/dev/null \
+      || die "$queue/rps_cpus rejected CPUs $cpus; use housekeeping CPUs"
+    kept="$(<"$queue/rps_cpus")"
+    python3 -c 'import sys; a, b = (int(m.replace(",", ""), 16) for m in sys.argv[1:]); sys.exit(a != b)' \
+      "$kept" "$mask" || die "$queue/rps_cpus kept $kept, not CPUs $cpus; use housekeeping CPUs"
+  done
+}
+
 join_cpu_csv() {
   local -a cpus=("$@")
   local joined=""
@@ -564,6 +604,10 @@ setup_packet_links() {
   if command -v ethtool >/dev/null; then
     run_root ethtool -K "$COLOCATION_PACKET_HOST_IFACE" tx off rx off tso off gso off gro off >/dev/null 2>&1 || true
     run_root ethtool -K "$COLOCATION_PACKET_DPDK_IFACE" tx off rx off tso off gso off gro off >/dev/null 2>&1 || true
+  fi
+  if [[ -n "$COLOCATION_HOST_CORES_RESOLVED" ]]; then
+    steer_client_receive "$COLOCATION_PACKET_HOST_IFACE" "$COLOCATION_HOST_CORES_RESOLVED"
+    note "steered $COLOCATION_PACKET_HOST_IFACE receive work to CPUs $COLOCATION_HOST_CORES_RESOLVED"
   fi
 }
 
