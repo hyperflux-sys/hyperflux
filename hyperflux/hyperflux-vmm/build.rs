@@ -36,6 +36,7 @@ const GUEST_APPS_EXAMPLES: &[&str] = &[
     "stack_guard",
     "work_stealing",
     "work_stealing_batch_probe",
+    "barrier_waiter_takeover_probe",
     "runtime_capacity_change_probe",
     "pinned_task_probe",
     "percpu_test",

@@ -1047,8 +1047,10 @@ impl Barrier {
             return BarrierWaitResult { is_leader: true };
         }
 
+        // A waiter has nothing to run until the last participant arrives, so
+        // it polls behind ready work rather than competing with it.
         while self.generation.load(Ordering::Acquire) == generation {
-            crate::thread::yield_now();
+            crate::thread::yield_to_ready();
         }
         BarrierWaitResult { is_leader: false }
     }

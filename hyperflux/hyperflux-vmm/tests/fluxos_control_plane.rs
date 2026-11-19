@@ -1751,6 +1751,68 @@ fn test_fluxos_batch_steals_ring_resident_work_after_cold_vcpu_activation() {
 }
 
 #[test]
+fn test_fluxos_barrier_waiter_takes_over_work_queued_behind_a_running_thread() {
+    init_tracing();
+
+    let binary = match load_guest_app_binary("barrier_waiter_takeover_probe") {
+        Some(b) => b,
+        None => {
+            info!("barrier_waiter_takeover_probe binary not found, skipping test");
+            return;
+        }
+    };
+
+    let cores = available_vm_cores(2);
+    let vm = InteractiveVm::boot_with_active_vcpus(&binary, 2, &[(0, cores[0])]);
+
+    assert!(
+        vm.wait_until(Duration::from_secs(5), |fixture| {
+            fixture
+                .serial_text()
+                .contains("barrier_waiter_takeover_probe: waiter queued")
+        }),
+        "probe never queued its waiter. Serial: '{}'",
+        vm.serial_text()
+    );
+
+    // The waiter starts on vCPU1 and stays there in its barrier poll loop, so
+    // vCPU1 is never idle while both workers sit on vCPU0.
+    vm.set_vcpu_affinity_to_core(1, cores[1])
+        .expect("pin cold vCPU before activation");
+    vm.control.activate_on_core(1, cores[1]);
+    vm.interrupt_vcpu(1);
+
+    assert!(
+        vm.wait_until(Duration::from_secs(20), |fixture| {
+            fixture
+                .serial_text()
+                .contains("barrier_waiter_takeover_probe: complete")
+        }),
+        "probe did not complete. States: {:?}; serial: '{}'",
+        (0..2)
+            .map(|vcpu_id| vm.control.vcpu_state(vcpu_id))
+            .collect::<Vec<_>>(),
+        vm.serial_text()
+    );
+
+    let output = vm.finish();
+    let chunks_elsewhere: usize = output
+        .lines()
+        .find(|line| line.starts_with("barrier_waiter_takeover_probe: chunks "))
+        .and_then(|line| {
+            line.split_whitespace()
+                .find_map(|field| field.strip_prefix("elsewhere="))
+        })
+        .and_then(|value| value.parse().ok())
+        .unwrap_or_else(|| panic!("missing chunk counts. Output: '{}'", output));
+    assert!(
+        chunks_elsewhere > 0,
+        "the waiting vCPU should run one of the two workers queued on vCPU0. Output: '{}'",
+        output
+    );
+}
+
+#[test]
 fn test_fluxos_dependency_gated_parked_work_drains_on_active_sibling_without_explicit_wake() {
     init_tracing();
 

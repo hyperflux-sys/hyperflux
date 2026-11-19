@@ -845,6 +845,15 @@ impl RunQueue {
         wait_cycles.min(u64::MAX as u128) as u64
     }
 
+    /// The thread `dequeue` would return next, or null.
+    fn head(&self) -> *mut Thread {
+        if self.rq_len > 0 {
+            self.rq[self.rq_head]
+        } else {
+            self.rq_overflow_head
+        }
+    }
+
     /// Return the `runnable_tsc` of the thread at the dequeue-next position.
     ///
     /// O(1): peeks at `rq[rq_head]` first (the circular-buffer head); falls
@@ -2054,6 +2063,7 @@ impl Scheduler {
                     resume_kind: ThreadResumeKind::Cooperative,
                     state: core::sync::atomic::AtomicU8::new(ThreadState::Dead.as_u8()),
                     handoff_busy: AtomicBool::new(false),
+                    poll_waiting: AtomicBool::new(false),
                     queued: AtomicBool::new(false),
                     runnable_tsc: 0,
                     stack_base,
@@ -2096,6 +2106,12 @@ impl Scheduler {
     fn control_block_ptr(&self) -> *mut hyperflux_common::VcpuControlBlock {
         (CONTROL_PLANE_BASE + (self.vcpu_id as u64 * CONTROL_BLOCK_SIZE as u64))
             as *mut hyperflux_common::VcpuControlBlock
+    }
+
+    /// Run-queue depth as last published to the host; siblings read it
+    /// without this scheduler's queue lock.
+    fn published_runqueue_depth(&self) -> u32 {
+        unsafe { ptr::read_volatile(&(*self.control_block_ptr()).runqueue_depth) }
     }
 
     fn poll_control_plane(&mut self) -> Option<ControlCommand> {
@@ -2983,7 +2999,9 @@ impl Scheduler {
         }
     }
 
-    fn settle_post_switch_current(&mut self, resumed_from_async_interrupt: bool) {
+    /// Returns whether the thread is polling (it yielded behind ready work)
+    /// and nothing is ready here for it to wait behind.
+    fn settle_post_switch_current(&mut self, resumed_from_async_interrupt: bool) -> bool {
         // Keep the handoff owner visible until local state accounting is
         // complete. Remote unparks treat current/post-switch threads as
         // owner-managed and leave a park permit for this path; they must not
@@ -2997,9 +3015,10 @@ impl Scheduler {
         };
 
         if current.is_null() {
-            return;
+            return false;
         }
 
+        let mut polls_with_nothing_ready = false;
         let post_switch_defer_ready = self.post_switch_defer_ready;
         self.post_switch_defer_ready = false;
         // Snapshot the self-published post-switch state while the owner pointer
@@ -3054,6 +3073,7 @@ impl Scheduler {
                         Self::finish_thread_handoff(current);
                         self.enqueue_preempted(current);
                     } else {
+                        polls_with_nothing_ready = post_switch_defer_ready;
                         Self::finish_thread_handoff(current);
                         self.enqueue(current);
                     }
@@ -3079,6 +3099,7 @@ impl Scheduler {
                 }
             }
         }
+        polls_with_nothing_ready
     }
 
     fn consume_blocked_park_permit(&mut self, thread: *mut Thread) -> bool {
@@ -3238,6 +3259,53 @@ impl Scheduler {
             return self.try_steal_batch_from(victim_id, self.movable_queue_sample().0, true);
         }
 
+        ThreadBatch::new()
+    }
+
+    /// Take a thread that waits behind a running one on a sibling.
+    ///
+    /// The caller's thread is polling with nothing ready here, while the
+    /// queued thread cannot start until its own vCPU's thread stops. A queued
+    /// thread that is itself polling is left where it is: moving it would
+    /// only make this vCPU poll twice.
+    fn steal_from_running_sibling(&self) -> ThreadBatch {
+        let configured_vcpus = num_configured_vcpus();
+        if configured_vcpus <= 1 || !Self::this_vcpu_is_host_active() {
+            return ThreadBatch::new();
+        }
+        let Some(lanes) = Self::runtime_yield_block() else {
+            return ThreadBatch::new();
+        };
+
+        let self_vcpu = this_vcpu_id();
+        let start = Self::randomized_vcpu_start(configured_vcpus, self_vcpu);
+        for offset in 0..configured_vcpus {
+            let victim_id = (start + offset) % configured_vcpus;
+            if victim_id == self_vcpu {
+                continue;
+            }
+            let victim_ptr = SCHEDULERS[victim_id].load(Ordering::Acquire);
+            if victim_ptr.is_null() {
+                continue;
+            }
+            let victim = unsafe { &(*victim_ptr).scheduler };
+            let runs_a_thread = lanes
+                .lane_snapshot(victim_id)
+                .is_some_and(|lane| lane.is_running());
+            if !runs_a_thread || victim.published_runqueue_depth() == 0 {
+                continue;
+            }
+            let batch = {
+                let mut movable = victim.movable_run_queue.lock();
+                let head = movable.head();
+                if head.is_null() || unsafe { (*head).poll_waiting.load(Ordering::Acquire) } {
+                    continue;
+                }
+                movable.drain_front_to_batch(1)
+            };
+            victim.refresh_metrics();
+            return batch;
+        }
         ThreadBatch::new()
     }
 
@@ -3486,6 +3554,9 @@ impl Scheduler {
                 }
 
                 self.current = next;
+                unsafe {
+                    (*next).poll_waiting.store(false, Ordering::Release);
+                }
                 Self::mark_preempt_owner_switching_to_thread();
                 self.write_status_fast(ControlStatus::Running);
                 self.advance_runtime_yield_generation();
@@ -3535,16 +3606,20 @@ impl Scheduler {
                     self.record_stack_diag("switch_return", owner, Self::current_rsp());
                 }
 
-                self.settle_post_switch_current(resumed_from_async_interrupt);
+                let polls_with_nothing_ready =
+                    self.settle_post_switch_current(resumed_from_async_interrupt);
 
                 Self::mark_preempt_owner_scheduler();
                 crate::interrupts::local_irq_enable();
 
-                let parked_batch = self.steal_parked_batch();
-                if !parked_batch.is_empty() {
-                    let stolen_threads = parked_batch.len();
+                let mut stolen_batch = self.steal_parked_batch();
+                if stolen_batch.is_empty() && polls_with_nothing_ready {
+                    stolen_batch = self.steal_from_running_sibling();
+                }
+                if !stolen_batch.is_empty() {
+                    let stolen_threads = stolen_batch.len();
                     self.add_steal_count(stolen_threads);
-                    self.enqueue_stolen_batch(parked_batch);
+                    self.enqueue_stolen_batch(stolen_batch);
                 }
 
                 continue;
@@ -3650,6 +3725,9 @@ impl Scheduler {
 
             unsafe {
                 (*current).set_state(ThreadState::Ready);
+                (*current)
+                    .poll_waiting
+                    .store(defer_behind_ready, Ordering::Release);
             }
             Self::mark_preempt_owner_switching_to_scheduler();
             self.post_switch_current = current;
@@ -4362,6 +4440,7 @@ mod sched_oldest_ready_tests {
             resume_kind: ThreadResumeKind::Cooperative,
             state: AtomicU8::new(ThreadState::Ready.as_u8()),
             handoff_busy: AtomicBool::new(false),
+            poll_waiting: AtomicBool::new(false),
             queued: AtomicBool::new(false),
             runnable_tsc,
             stack_base: ptr::null_mut(),
@@ -4500,6 +4579,21 @@ mod sched_oldest_ready_tests {
         pinned.enqueue_preserving_timestamp(p);
         // Movable empty → pinned head wins.
         assert_eq!(combined_oldest(&movable, &pinned), 200);
+    }
+
+    #[test]
+    fn head_is_the_thread_dequeue_returns_next() {
+        let mut queue = RunQueue::new();
+        assert!(queue.head().is_null());
+        // One more than the ring holds, so the last thread sits in overflow.
+        for tsc in 0..=RUN_QUEUE_CAPACITY as u64 {
+            queue.enqueue_preserving_timestamp(mk_thread(tsc, ThreadPlacement::Movable));
+        }
+        while !queue.head().is_null() {
+            let head = queue.head();
+            assert_eq!(queue.dequeue(), Some(head));
+        }
+        assert_eq!(queue.dequeue(), None);
     }
 
     #[test]

@@ -54,6 +54,10 @@ name = "work_stealing_batch_probe"
 path = "examples/work_stealing_batch_probe.rs"
 
 [[example]]
+name = "barrier_waiter_takeover_probe"
+path = "examples/barrier_waiter_takeover_probe.rs"
+
+[[example]]
 name = "runtime_capacity_change_probe"
 path = "examples/runtime_capacity_change_probe.rs"
 
