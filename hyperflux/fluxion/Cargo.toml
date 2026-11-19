@@ -50,6 +50,9 @@ libc.workspace = true
 fixedbitset.workspace = true
 uuid.workspace = true
 tracing.workspace = true
+# Fast non-cryptographic hasher for maps the dataplane thread reads on every
+# pass; the keys are trusted process-local identities, never untrusted input.
+foldhash = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # Only activated via the `testing` feature; required by
 # `src/testing.rs::FluxionDaemonHandle` which allocates a per-daemon
