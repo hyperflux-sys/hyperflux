@@ -56,6 +56,11 @@ or owned retry storage. RX progress is per lane on empty-to-nonempty transitions
 A valid zero TX activity mask can skip the backend mutex; hints never authorize
 source-set pruning or skipping descriptor validation.
 
+A busy RX lane whose progress owner is running asks for no vCPU of its own: the
+owner drains it, and queued-frame age requests more cores like any other work.
+Only a VM with no running vCPU flags its busy lanes for a wake; waking one vCPU
+per busy lane spread LC over cores it did not need.
+
 Retained-source sweeps use the bounded refill and 64-frame host burst budget.
 Changes to the refill bound or target classification need the existing guarded
 2x2/4x4 performance/liveness matrix. Keep diagnostic fast-pass and PacketService

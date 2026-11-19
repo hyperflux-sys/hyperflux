@@ -6449,8 +6449,20 @@ fn test_packet_fast_rewake_requires_live_residency_lease() {
     );
 }
 
+// A running vCPU drains the lanes of its idle siblings, so a busy lane asks
+// for a vCPU of its own only when the VM has none running.
 #[test]
-fn test_packet_congestion_treats_rx_on_inactive_lane_as_executor_pressure() {
+fn test_packet_congestion_leaves_a_busy_lane_to_its_running_owner() {
+    let frame = [0u8; 64];
+    let queue_on_both_lanes = |packet: &TestVmFixture| {
+        let backend = packet.vm.net_backend();
+        let mut backend = backend.lock().expect("packet backend lock");
+        for lane in 0..2 {
+            let stats = backend.push_packet_rx_batch_to_lane(lane, [frame.as_slice()]);
+            assert_eq!(stats.delivered_frames, 1);
+        }
+    };
+
     let packet = test_packet_vm_with_vcpus(1, 202, 2);
     packet.vm.control.activate_on_core(0, 7);
     packet
@@ -6458,41 +6470,35 @@ fn test_packet_congestion_treats_rx_on_inactive_lane_as_executor_pressure() {
         .control
         .handle_guest_status(0, ControlStatus::Running)
         .expect("active lane should report running");
-    let frame = [0u8; 64];
-    {
-        let backend = packet.vm.net_backend();
-        let mut backend = backend.lock().expect("packet backend lock");
-        let active_lane_stats = backend.push_packet_rx_batch_to_lane(0, [frame.as_slice()]);
-        assert_eq!(active_lane_stats.delivered_frames, 1);
-        let inactive_lane_stats = backend.push_packet_rx_batch_to_lane(1, [frame.as_slice()]);
-        assert_eq!(inactive_lane_stats.delivered_frames, 1);
-    }
-
+    queue_on_both_lanes(&packet);
     let mut dataplane = test_dataplane(vec![7, 8], vec![packet.vm]);
     let signal = dataplane.test_packet_congestion_for_vm(0, 1_000, false);
 
     assert!(signal.has_executor_work);
     assert_ne!(signal.source_mask & RUNTIME_CONGESTION_SOURCE_PACKET_RX, 0);
+    assert!(!signal.packet_parked_executor_busy);
+    assert_eq!(signal.packet_parked_executor_busy_lane_mask, 0);
+    assert_eq!(
+        dataplane
+            .runtime_congestion_stats
+            .packet_inactive_lane_observations,
+        0
+    );
+
+    let parked = test_packet_vm_with_vcpus(1, 202, 2);
+    queue_on_both_lanes(&parked);
+    let mut dataplane = test_dataplane(vec![7, 8], vec![parked.vm]);
+    let signal = dataplane.test_packet_congestion_for_vm(0, 1_000, false);
+
+    assert!(signal.has_executor_work);
     assert!(signal.packet_parked_executor_busy);
-    assert_eq!(signal.packet_parked_executor_busy_lane_mask, 1 << 1);
+    assert_eq!(signal.packet_parked_executor_busy_lane_mask, 0b11);
     assert!(
         signal.max_grant_delay_ns
             > dataplane
                 .orchestrator
                 .config()
                 .queue_delay_grant_threshold_ns
-    );
-    assert_eq!(
-        dataplane
-            .runtime_congestion_stats
-            .packet_inactive_lane_observations,
-        1
-    );
-    assert_eq!(
-        dataplane
-            .runtime_congestion_stats
-            .packet_inactive_rx_observations,
-        1
     );
     assert_eq!(
         dataplane
