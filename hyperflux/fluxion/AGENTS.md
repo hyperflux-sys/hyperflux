@@ -61,6 +61,12 @@ owner drains it, and queued-frame age requests more cores like any other work.
 Only a VM with no running vCPU flags its busy lanes for a wake; waking one vCPU
 per busy lane spread LC over cores it did not need.
 
+Where another VM has a vCPU waiting for a core, re-wake a yielded vCPU only for
+demand that no running vCPU of its VM will take, and pick the VM's most recently
+yielded vCPU whatever lane the demand is on. Recent traffic on a lane is a reason
+to re-wake only where no other VM could use the core. A core lease holds its core
+only while its VM has no vCPU running or starting.
+
 Retained-source sweeps use the bounded refill and 64-frame host burst budget.
 Changes to the refill bound or target classification need the existing guarded
 2x2/4x4 performance/liveness matrix. Keep diagnostic fast-pass and PacketService

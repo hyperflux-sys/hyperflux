@@ -708,8 +708,10 @@ pub struct Dataplane {
     /// Packet lane leases extended by real queue progress, timer deadlines, or
     /// external wakes. Waiters alone do not extend these leases.
     pub packet_lane_leases: FastHashMap<PacketLaneKey, std::time::Instant>,
-    /// LC Packet lanes whose just-yielded core is temporarily retained for
-    /// same-core packet recall instead of being exposed to BE pool allocation.
+    /// LC Packet lanes whose just-yielded core is kept for the VM's next
+    /// arrival instead of being exposed to pool allocation. A lease holds its
+    /// core only while the VM has no vCPU running: a running vCPU takes the
+    /// arrivals, so the yielded core has nothing to wait for.
     pub packet_core_leases: FastHashMap<PacketLaneKey, PacketCoreLease>,
     /// First host observation of pending runtime work on an active vCPU.
     pub runtime_timeshare_work_since_tsc: HashMap<PacketLaneKey, u64>,
@@ -5946,21 +5948,42 @@ impl Dataplane {
             })
     }
 
+    /// Whether a vCPU of the VM is running or about to: it serves every lane
+    /// of the VM, idle lanes included.
+    fn vm_serves_its_packet_lanes(&self, vm_id: VmId) -> bool {
+        self.vms
+            .iter()
+            .find(|vm| vm.id == vm_id)
+            .is_some_and(|vm| Self::vm_has_packet_progress_executor_for_lane(vm, None))
+    }
+
+    fn packet_core_lease_holds(
+        &self,
+        key: PacketLaneKey,
+        lease: &PacketCoreLease,
+        core_id: usize,
+        now: std::time::Instant,
+    ) -> bool {
+        lease.core_id == core_id
+            && lease.expires_at > now
+            && !self.vm_serves_its_packet_lanes(key.0)
+    }
+
     fn packet_core_leased_to_other(
         &self,
         core_id: usize,
         owner: PacketLaneKey,
         now: std::time::Instant,
     ) -> bool {
-        self.packet_core_leases
-            .iter()
-            .any(|(key, lease)| *key != owner && lease.core_id == core_id && lease.expires_at > now)
+        self.packet_core_leases.iter().any(|(key, lease)| {
+            *key != owner && self.packet_core_lease_holds(*key, lease, core_id, now)
+        })
     }
 
     fn packet_core_reserved_by_lease(&self, core_id: usize, now: std::time::Instant) -> bool {
         self.packet_core_leases
-            .values()
-            .any(|lease| lease.core_id == core_id && lease.expires_at > now)
+            .iter()
+            .any(|(key, lease)| self.packet_core_lease_holds(*key, lease, core_id, now))
     }
 
     fn fast_rewake_core_available_for_lane(
@@ -6066,31 +6089,61 @@ impl Dataplane {
         }
     }
 
+    /// Whether a core this VM gives up could run another VM's vCPU. When no
+    /// other VM has a vCPU waiting for a core, keeping this VM's own vCPUs
+    /// running costs nobody anything.
+    fn another_vm_could_use_a_core(&self, vm_id: VmId) -> bool {
+        self.vms.iter().any(|vm| {
+            vm.id != vm_id
+                && vm.status == VmStatus::Running
+                && (0..vm.control.num_vcpus())
+                    .any(|vcpu_id| vm.control.core_assignment(vcpu_id).is_none())
+        })
+    }
+
+    /// Whether a vCPU that yielded on `lane` should run again now.
+    ///
+    /// Where another VM could use the core, only for work nothing running
+    /// will take: `demand` with no vCPU of the VM running. Recent traffic is
+    /// no reason there, because the vCPU yielded once that traffic was
+    /// handled, and whichever vCPU runs serves every lane. Where no other VM
+    /// could use the core, recent traffic on the lane is reason enough.
+    fn packet_rewake_is_wanted(
+        &self,
+        vm_id: VmId,
+        lane: usize,
+        demand: bool,
+        now: std::time::Instant,
+    ) -> bool {
+        if self.another_vm_could_use_a_core(vm_id) {
+            return demand && !self.vm_serves_its_packet_lanes(vm_id);
+        }
+        demand
+            || self
+                .packet_lane_leases
+                .get(&(vm_id, lane))
+                .is_some_and(|expires_at| *expires_at > now)
+    }
+
+    /// The vCPU to re-wake in the fast pass: the one that yielded last among
+    /// those wanted for a pending wake request or, uncontended, for recent
+    /// traffic.
     fn packet_fast_rewake_candidate(
         &self,
         now: std::time::Instant,
     ) -> Option<(VmId, usize, RecentYield)> {
         self.recent_yields
             .iter()
-            .find_map(|((vm_id, lane), recent)| {
-                let lease_active = self
-                    .packet_lane_leases
-                    .get(&(*vm_id, *lane))
-                    .is_some_and(|expires_at| *expires_at > now);
-                let pending_wake = self
-                    .pending_network_wakes
-                    .contains_key(&(*vm_id, Some(*lane)))
-                    || self.pending_network_wakes.contains_key(&(*vm_id, None));
-                (lease_active || pending_wake).then_some((*vm_id, *lane, *recent))
+            .filter(|((vm_id, lane), _)| {
+                self.packet_rewake_is_wanted(
+                    *vm_id,
+                    *lane,
+                    self.pending_network_wake_for_vm(*vm_id),
+                    now,
+                )
             })
-    }
-
-    fn has_packet_fast_rewake_work(&self, now: std::time::Instant) -> bool {
-        !self.pending_network_wakes.is_empty()
-            || self
-                .packet_lane_leases
-                .values()
-                .any(|expires_at| *expires_at > now)
+            .max_by_key(|(_, recent)| recent.observed_at)
+            .map(|((vm_id, lane), recent)| (*vm_id, *lane, *recent))
     }
 
     #[doc(hidden)]
@@ -6101,7 +6154,7 @@ impl Dataplane {
             .retain(|_, recent| now.duration_since(recent.observed_at) <= rewake_window);
         self.prune_packet_lane_leases();
 
-        if self.recent_yields.is_empty() || !self.has_packet_fast_rewake_work(now) {
+        if self.recent_yields.is_empty() {
             return;
         }
 
@@ -6283,23 +6336,9 @@ impl Dataplane {
                     if *vm_id != metric.vm_id {
                         return None;
                     }
-                    let lease_active = self
-                        .packet_lane_leases
-                        .get(&(*vm_id, *lane))
-                        .is_some_and(|expires_at| *expires_at > now);
-                    let pending_wake = self
-                        .pending_network_wakes
-                        .contains_key(&(*vm_id, Some(*lane)))
-                        || self.pending_network_wakes.contains_key(&(*vm_id, None));
-                    if !self.packet_residency_enabled
-                        || lease_active
-                        || pending_wake
-                        || metric.external_wake_pending
-                    {
-                        Some((*lane, *recent))
-                    } else {
-                        None
-                    }
+                    // This VM has packet work, which is the demand here.
+                    self.packet_rewake_is_wanted(*vm_id, *lane, true, now)
+                        .then_some((*lane, *recent))
                 })
                 .collect();
 
@@ -6386,7 +6425,8 @@ impl Dataplane {
                 continue;
             }
 
-            if Self::vm_has_packet_progress_executor_for_lane(&self.vms[vm_idx], lane) {
+            // A vCPU that runs, or is about to, serves every lane of its VM.
+            if Self::vm_has_packet_progress_executor_for_lane(&self.vms[vm_idx], None) {
                 self.remove_pending_network_wake_key(vm_id, lane);
                 continue;
             }
