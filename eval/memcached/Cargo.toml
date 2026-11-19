@@ -17,5 +17,6 @@ name = "memcached-loadgen-drain"
 path = "src/bin/memcached-loadgen-drain.rs"
 
 [dependencies]
+libc = "0.2"
 hyperflux-common = { path = "../../hyperflux/hyperflux-common" }
 memcached-common = { path = "../../hyperflux/apps/memcached_hyperflux/memcached-common" }

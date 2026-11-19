@@ -220,6 +220,7 @@ name = "eval-memcached"
 version = "0.1.0"
 dependencies = [
  "hyperflux-common",
+ "libc",
  "memcached-common",
 ]
 
