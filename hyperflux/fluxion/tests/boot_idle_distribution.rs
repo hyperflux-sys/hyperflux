@@ -99,33 +99,10 @@ fn cfg_no_cooldown() -> OrchestratorConfig {
     }
 }
 
-// ── Idle distribution test 1 ──────────────────────────────────────────────────
-
-/// when both VMs have queue-delay pressure and the
-/// same idle pool of 3 cores, the LC VM wins all three via priority plus the
-/// is_lc scoring term.
-///
-/// Setup (scenario 1):
-/// - managed cores = 8; free pool = {4, 5, 6}.
-/// - LC (vm_id=0): `vcpus_max=8, guaranteed=4`, Active on cores {0-3} with
-///   queue_delay=50_000 ns (above the 10 µs grant threshold),
-///   `total_runqueue_depth=5`.
-/// - BE (vm_id=1): `vcpus_max=8, guaranteed=1`, Active on core 20 with
-///   queue_delay=50_000 ns, `total_runqueue_depth=8`.
-///
-/// The synthetic VMs are post-warmup so Phase 2 evaluates `score_vm_for_core`
-/// for each pool core:
-///   LC score = `is_lc * n_cores * 2 + burst_score` = 32 + 16 = 48 (n_cores=16)
-///   BE score = `burst_score` = 16 − 1 = 15
-/// LC wins every round. Expected outcome: LC Active 4 → 7, BE stays at 1.
-#[test]
-fn test_e2e_lc_wins_idle_distribution() {
-    let orch = Orchestrator::new(cfg_no_cooldown());
-    orch.set_free_pool([4usize, 5, 6]);
-
-    // LC: 4 active vCPUs on reserved cores {0-3}, 4 dormant vCPUs {4-7}.
-    // queue_delay=50 µs > 10 µs threshold, so it has real admission pressure.
-    let lc_vm = VmMetrics::from_vcpus_with_priority_and_scheduling(
+/// LC: 4 active vCPUs on reserved cores {0-3}, 4 dormant vCPUs {4-7}, all
+/// active vCPUs reporting `queue_delay_ns`.
+fn lc_on_reserved_cores(queue_delay_ns: u64) -> VmMetrics {
+    VmMetrics::from_vcpus_with_priority_and_scheduling(
         0,
         VmPriorityClass::LatencyCritical,
         VmSchedulingConfig {
@@ -133,21 +110,24 @@ fn test_e2e_lc_wins_idle_distribution() {
         },
         8, // num_vcpus
         vec![
-            active(0, 0, 50_000, 2),
-            active(1, 1, 50_000, 1),
-            active(2, 2, 50_000, 1),
-            active(3, 3, 50_000, 1),
+            active(0, 0, queue_delay_ns, 2),
+            active(1, 1, queue_delay_ns, 1),
+            active(2, 2, queue_delay_ns, 1),
+            active(3, 3, queue_delay_ns, 1),
             dormant(4),
             dormant(5),
             dormant(6),
             dormant(7),
         ],
-    );
+    )
+}
 
-    // BE: 1 active vCPU on core 20 (away from pool-core IDs), 7 dormant.
-    // `guaranteed=1` keeps the fixture focused on free-pool distribution; the
-    // BE has no surplus donor core for the later preempt phase.
-    let be_vm = VmMetrics::from_vcpus_with_priority_and_scheduling(
+/// BE: 1 active vCPU on core 20 (away from pool-core IDs), 7 dormant, with
+/// queued work above the grant threshold. `guaranteed=1` keeps the fixture
+/// focused on free-pool distribution; the BE has no surplus donor core for
+/// the later preempt phase.
+fn be_with_queued_work() -> VmMetrics {
+    VmMetrics::from_vcpus_with_priority_and_scheduling(
         1,
         VmPriorityClass::BestEffort,
         VmSchedulingConfig {
@@ -164,7 +144,37 @@ fn test_e2e_lc_wins_idle_distribution() {
             dormant(6),
             dormant(7),
         ],
-    );
+    )
+}
+
+// ── Idle distribution test 1 ──────────────────────────────────────────────────
+
+/// when both VMs have queue-delay pressure and the
+/// same idle pool of 3 cores, the LC VM wins all three via priority plus the
+/// is_lc scoring term.
+///
+/// Setup (scenario 1):
+/// - managed cores = 8; free pool = {4, 5, 6}.
+/// - LC (vm_id=0): `vcpus_max=8, guaranteed=4`, Active on cores {0-3} with
+///   queue_delay=800_000 ns (at the fast-reclaim level, a burst),
+///   `total_runqueue_depth=5`.
+/// - BE (vm_id=1): `vcpus_max=8, guaranteed=1`, Active on core 20 with
+///   queue_delay=50_000 ns, `total_runqueue_depth=8`.
+///
+/// The synthetic VMs are post-warmup so Phase 2 evaluates `score_vm_for_core`
+/// for each pool core:
+///   LC score = `is_lc * n_cores * 2 + burst_score` = 32 + 16 = 48 (n_cores=16)
+///   BE score = `burst_score` = 16 − 1 = 15
+/// LC wins every round. Expected outcome: LC Active 4 → 7, BE stays at 1.
+#[test]
+fn test_e2e_lc_wins_idle_distribution() {
+    let orch = Orchestrator::new(cfg_no_cooldown());
+    orch.set_free_pool([4usize, 5, 6]);
+
+    // LC queue delay at the fast-reclaim level (500 µs): a burst, which keeps
+    // the multi-core response. Ordinary pressure is covered below.
+    let lc_vm = lc_on_reserved_cores(800_000);
+    let be_vm = be_with_queued_work();
 
     // ── Pre-conditions ────────────────────────────────────────────────────────
     assert!(
@@ -241,6 +251,31 @@ fn test_e2e_lc_wins_idle_distribution() {
         0,
         "free pool must be fully drained"
     );
+}
+
+/// Under ordinary pressure LC gets one core per pass. The other free cores
+/// stay in the pool for LC's next grant rather than going to BE: a core given
+/// to BE now would have to be taken back with a forced park once LC's grant
+/// lands and it is still congested.
+#[test]
+fn test_e2e_lc_under_ordinary_pressure_holds_the_pool_for_its_next_grant() {
+    let orch = Orchestrator::new(cfg_no_cooldown());
+    orch.set_free_pool([4usize, 5, 6]);
+    let lc_reserved = reserved(&[0, 1, 2, 3]);
+    let mut reserved_by_vm: HashMap<usize, &FixedBitSet> = HashMap::new();
+    reserved_by_vm.insert(0, &lc_reserved);
+
+    let decisions = orch.plan_reallocations_with_reserved(
+        &[lc_on_reserved_cores(50_000), be_with_queued_work()],
+        &reserved_by_vm,
+    );
+
+    assert_eq!(decisions.len(), 1, "one grant per pass: {decisions:?}");
+    assert_eq!(
+        (decisions[0].recipient_vm, decisions[0].from_pool),
+        (0, true)
+    );
+    assert_eq!(orch.free_core_pool_len(), 2, "the rest stay held for LC");
 }
 
 // ── Idle distribution test 2 ──────────────────────────────────────────────────
