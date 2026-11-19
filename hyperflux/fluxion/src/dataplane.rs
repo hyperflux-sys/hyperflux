@@ -23,8 +23,8 @@ use hyperflux_vmm::control::{
 };
 use hyperflux_vmm::host_tsc::{calibrated_host_tsc_khz, host_tsc_now, host_tsc_now_fence};
 use hyperflux_vmm::kflux::{
-    KFLUX_STATUS_BUSY, KFLUX_STATUS_PENDING_WAITER, KfluxCommand, KfluxCoreOwner,
-    KfluxCoreSnapshot, KfluxGrantState,
+    KFLUX_STATUS_BUSY, KFLUX_STATUS_CANCELLED, KFLUX_STATUS_OK, KFLUX_STATUS_PENDING_WAITER,
+    KfluxCommand, KfluxCoreOwner, KfluxCoreSnapshot, KfluxGrantState,
 };
 use hyperflux_vmm::metrics::{StartupMode, WarmPoolHitTier};
 #[cfg(feature = "dpdk-net")]
@@ -1474,15 +1474,15 @@ impl Dataplane {
     /// 3. Run orchestrator policy
     /// 4. Actuate decisions
     #[cfg(not(any(test, feature = "testing")))]
-    pub fn run(&mut self) {
-        self.run_loop();
+    pub fn run(&mut self) -> bool {
+        self.run_loop()
     }
 
-    /// Test version of `run()`: returns `()` so test threads can join cleanly.
+    /// Test version of `run()`, with the same teardown result.
     /// Exits when `stop_flag` is set.
     #[cfg(any(test, feature = "testing"))]
-    pub fn run(&mut self) {
-        self.run_loop();
+    pub fn run(&mut self) -> bool {
+        self.run_loop()
     }
 
     fn record_startup_admission_checkpoint(&mut self, checkpoint: StartupAdmissionCheckpoint) {
@@ -1540,7 +1540,7 @@ impl Dataplane {
         }
     }
 
-    fn run_loop(&mut self) {
+    fn run_loop(&mut self) -> bool {
         info!(
             dp_core = self.dp_core,
             ctrl_core = self.ctrl_core,
@@ -1804,8 +1804,15 @@ impl Dataplane {
             }
         }
 
-        self.shutdown_all_vms_for_teardown();
+        let shutdown_succeeded = self.shutdown_all_vms_for_teardown();
+        if !shutdown_succeeded {
+            // Dropping a VM joins its threads. Keep their memory and handles
+            // alive when kernel command retirement cannot be established.
+            error!("kFlux teardown failed; retaining VM resources until process exit");
+            std::mem::forget(std::mem::take(&mut self.vms));
+        }
         self.log_final_pass_summary();
+        shutdown_succeeded
     }
 
     /// Emit a rate-limited `debug!` line showing fast/slow pass execution
@@ -6441,7 +6448,116 @@ impl Dataplane {
         }
     }
 
-    fn shutdown_all_vms_for_teardown(&mut self) {
+    /// Retire published legacy commands while their target threads are alive.
+    /// Queue removal alone is not proof: normal polling can quarantine a failed
+    /// transaction or remove it after an observation error. Check the exact
+    /// latest publication as well, including a cancellation published by polling.
+    fn drain_legacy_grants_for_teardown(&mut self) -> bool {
+        use std::time::{Duration, Instant};
+
+        let mut commands = HashMap::new();
+        let initial_faults = self.kflux_backend_faults;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut last_kick = Instant::now();
+        loop {
+            for pending in &self.pending_kflux_grants {
+                commands.insert(
+                    pending.core_id,
+                    match pending.stage {
+                        PendingKfluxGrantStage::Activating { command, .. } => command.generation,
+                        PendingKfluxGrantStage::Cancelling { cancel_command, .. } => {
+                            cancel_command.generation
+                        }
+                    },
+                );
+            }
+            self.poll_pending_kflux_grants();
+            for pending in &self.pending_kflux_grants {
+                commands.insert(
+                    pending.core_id,
+                    match pending.stage {
+                        PendingKfluxGrantStage::Activating { command, .. } => command.generation,
+                        PendingKfluxGrantStage::Cancelling { cancel_command, .. } => {
+                            cancel_command.generation
+                        }
+                    },
+                );
+            }
+            if self.kflux_backend_faults != initial_faults {
+                error!("legacy backend fault while draining grants for teardown");
+                return false;
+            }
+            let mut incomplete = Vec::new();
+            for (&core_id, &generation) in &commands {
+                let Some(slot) = self.kflux_snapshot_for(core_id) else {
+                    error!(
+                        core_id,
+                        generation, "missing legacy command retirement evidence"
+                    );
+                    return false;
+                };
+                if slot.generation != generation {
+                    error!(
+                        core_id,
+                        generation,
+                        ?slot,
+                        "legacy teardown command identity changed"
+                    );
+                    return false;
+                }
+                if slot.last_gen == generation && slot.complete_gen == generation {
+                    if slot.pending_tid != 0
+                        || !matches!(slot.status, KFLUX_STATUS_OK | KFLUX_STATUS_CANCELLED)
+                    {
+                        error!(
+                            core_id,
+                            generation,
+                            ?slot,
+                            "legacy teardown command did not retire successfully"
+                        );
+                        return false;
+                    }
+                } else {
+                    incomplete.push(core_id);
+                }
+            }
+            if self.pending_kflux_grants.is_empty() && incomplete.is_empty() {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                error!(
+                    pending = self.pending_kflux_grants.len(),
+                    ?incomplete,
+                    "legacy grants did not retire before teardown deadline"
+                );
+                return false;
+            }
+            // Polling normally owns the kicks. If it removed an entry without
+            // terminal evidence, keep its exact publication live until retired.
+            if self.pending_kflux_grants.is_empty()
+                && last_kick.elapsed() >= Duration::from_millis(1)
+            {
+                if let Err(error) = self.interrupt_kflux_cores(&incomplete) {
+                    error!(%error, "failed to kick legacy teardown commands");
+                    return false;
+                }
+                last_kick = Instant::now();
+            }
+            std::thread::yield_now();
+        }
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn test_shutdown_all_vms_for_teardown(&mut self) -> bool {
+        self.shutdown_all_vms_for_teardown()
+    }
+
+    fn shutdown_all_vms_for_teardown(&mut self) -> bool {
+        // Published commands must retire before their target threads exit.
+        if !self.pending_kflux_grants.is_empty() && !self.drain_legacy_grants_for_teardown() {
+            return false;
+        }
         self.drain_runtime_transfers();
         let mut drained = Vec::new();
         std::mem::swap(&mut drained, &mut self.vms);
@@ -6453,6 +6569,7 @@ impl Dataplane {
                 self.warm_pool.release(shell, served_size);
             }
         }
+        true
     }
 
     /// Actuate a pool-activation decision.

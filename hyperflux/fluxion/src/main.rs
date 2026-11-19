@@ -448,5 +448,7 @@ fn main() {
     }
 
     info!("Entering dataplane loop");
-    dataplane.run();
+    if !dataplane.run() {
+        std::process::exit(1);
+    }
 }
