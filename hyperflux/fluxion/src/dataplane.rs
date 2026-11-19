@@ -6263,7 +6263,10 @@ impl Dataplane {
                 let core = if let Some((core, _)) = leased_or_recent_core {
                     Some(core)
                 } else if let Some(core) = last_core {
-                    if self.vms[vm_idx].allows_core(core)
+                    // The pool is rebuilt once per slow pass. A wake since
+                    // then may have taken this core without leaving the pool,
+                    // so check the core itself before trusting its entry.
+                    if self.fast_rewake_core_available(vm_idx, core, now)
                         && !self.packet_core_reserved_by_lease(core, now)
                         && self.orchestrator.try_take_specific_core_from_pool(core)
                     {

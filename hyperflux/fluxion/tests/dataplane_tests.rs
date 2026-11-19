@@ -6795,6 +6795,73 @@ fn test_packet_parked_executor_busy_wakes_exact_lane_without_residency_lease() {
     );
 }
 
+// The free-core pool is rebuilt once per slow pass, so a core taken since
+// then can still be listed. A lane's rewake must not take its last core from
+// such a stale entry while another vCPU runs there.
+#[test]
+fn test_packet_parked_executor_busy_wake_skips_a_stale_pool_entry_for_an_occupied_core() {
+    let packet = test_packet_vm_with_vcpus(1, 202, 2);
+    for vcpu_id in [0, 1] {
+        packet.vm.control.activate_on_core(vcpu_id, 8);
+        packet
+            .vm
+            .control
+            .handle_guest_status(vcpu_id, ControlStatus::Running)
+            .expect("guest running clears activate command");
+        if vcpu_id == 1 {
+            packet
+                .vm
+                .control
+                .handle_guest_status(1, ControlStatus::Yield)
+                .expect("guest yield is accepted");
+        }
+    }
+    assert_eq!(packet.vm.control.vcpu_state(0), VcpuState::Active(8));
+
+    let mut dataplane = test_dataplane(vec![7, 8], vec![packet.vm]);
+    dataplane.test_hooks.core_affinity = Some(Arc::new(|_, _| true));
+    dataplane.rebuild_free_core_pool();
+    dataplane.last_active_core_by_vcpu.insert((1, 1), 8);
+    // vCPU 0 took core 8 after the last rebuild.
+    dataplane.orchestrator.return_core_to_pool(8);
+
+    let mut congestion = RuntimeCongestionSignal {
+        packet_parked_executor_busy: true,
+        packet_parked_executor_busy_lane_mask: 1 << 1,
+        ..RuntimeCongestionSignal::default()
+    };
+    congestion.add_executor_source(RUNTIME_CONGESTION_SOURCE_PACKET_RX, 10_000);
+    let vcpu = |vcpu_id, state, core_id| VcpuMetrics {
+        vcpu_id,
+        state,
+        core_id,
+        runqueue_depth: 0,
+        queue_delay_ns: 0,
+        inactive_queue_delay_ns: Some(0),
+        yield_count: vcpu_id as u64,
+        steal_count: 0,
+        queue_delay_ns_oldest: 0,
+    };
+    let mut metric = VmMetrics::from_vcpus_with_priority_and_scheduling(
+        1,
+        VmPriorityClass::LatencyCritical,
+        VmSchedulingConfig {
+            guaranteed_cores: 0,
+        },
+        2,
+        vec![
+            vcpu(0, VcpuState::Active(8), Some(8)),
+            vcpu(1, VcpuState::Yielded, None),
+        ],
+    );
+    metric.set_runtime_congestion(congestion);
+
+    dataplane.try_fast_rewake_packet_io(&[metric]);
+
+    assert_eq!(dataplane.vms[0].control.vcpu_state(0), VcpuState::Active(8));
+    assert_eq!(dataplane.vms[0].control.vcpu_state(1), VcpuState::Active(7));
+}
+
 #[test]
 fn test_due_runtime_deadline_enqueues_zero_core_packet_vm_wake() {
     let mut packet = test_packet_vm(1, 202);
