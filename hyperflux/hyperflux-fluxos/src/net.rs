@@ -2007,9 +2007,11 @@ impl PacketShard {
         {
             let mut state = self.state.lock();
             if let Some(listener) = state.listeners.get_mut(&listener_id) {
-                if !listener.accept_ready {
-                    signals.listener_accept(Arc::clone(&listener.waiters));
-                }
+                // Signal every completion, not only the flag's rising edge.
+                // An acceptor can take this connection before this point; the
+                // flag would then stay set over an empty queue and the next
+                // completion on this shard would wake nobody.
+                signals.listener_accept(Arc::clone(&listener.waiters));
                 listener.accept_ready = true;
             }
         }
@@ -6274,6 +6276,57 @@ mod tests {
 
         let mut buf = [0u8; 1];
         assert_eq!(recv_from_packet_queue(&mut queue, &mut buf), None);
+    }
+
+    // The acceptor scans every shard and can take a connection after the
+    // stack queued it but before this shard signalled it. The ready flag is
+    // then set over an empty queue, and the shard's next completion must
+    // still wake the acceptor.
+    #[test]
+    fn listener_completion_signals_when_the_ready_flag_is_already_set() {
+        with_packet_test_region(1, || {
+            let shard = PacketShard::new(
+                PacketNetConfig {
+                    mac: [0x02, 0, 0, 0, 0, 2],
+                    ipv4: u32::from_be_bytes([10, 0, 0, 2]),
+                    netmask: 0xffff_ff00,
+                    gateway: 0,
+                    mtu: 1500,
+                    packet_buf_size: packet_buf_size_from_header(),
+                    shard_count: 1,
+                },
+                0,
+                1,
+                false,
+            );
+            let listener_id = shard
+                .listen(80, 4, Arc::new(PacketListenerWaiters::new()))
+                .expect("listen");
+            shard
+                .state
+                .lock()
+                .listeners
+                .get_mut(&listener_id)
+                .expect("listener")
+                .accept_ready = true;
+
+            let mut signals = PacketDeferredSignals::default();
+            shard.signal_tcp_progress(
+                TcpProgress {
+                    listener_id: Some(listener_id),
+                    accept_ready: true,
+                    ..TcpProgress::default()
+                },
+                &mut signals,
+            );
+
+            assert!(
+                signals
+                    .signals
+                    .iter()
+                    .any(|signal| matches!(signal, PacketDeferredSignal::ListenerAccept(_)))
+            );
+        });
     }
 
     #[test]
