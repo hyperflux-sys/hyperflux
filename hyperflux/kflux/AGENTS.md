@@ -10,9 +10,10 @@ Rust bindings live in [`kflux.rs`](../hyperflux-vmm/src/kflux.rs).
   size, and alignment. Use the header for current API version, fields, and IOCTLs.
 - Publish/consume generations with release/acquire ordering. Plain generation
   loads or stores are insufficient even though the mmap mapping is cacheable.
-- Access local per-CPU state through `this_cpu_ptr()`. Pending grants complete
-  on the target core; use its idle/dispatch path or an explicit target-core kick,
-  never remote mutation of `struct kflux_percpu`.
+- Access local per-CPU state through `this_cpu_ptr()` in ordinary context and
+  `raw_cpu_ptr()` in the preemption-disabled cpuidle callback. Affinity changes
+  and pending grants execute on bound target-CPU workers, never in cpuidle or
+  IPI context. Keep command and waiter completion local to the target CPU.
 - Processing `ACTIVATE` before a managed thread enters START/PARK records a
   task-keyed pending grant. `last_gen` acknowledges processing; `complete_gen`
   advances only when the activation grant completes at the waiter boundary.
@@ -33,6 +34,17 @@ expected TID and returns `ESTALE` rather than signalling a replacement.
 `ABORT_PARK` is a teardown wake without a core grant. Preserve cpuidle backup and
 restoration in hijack/unhijack, including error and unload paths. Fluxion must
 install its SIGUSR1 handler before spawning vCPU threads.
+
+The cpuidle state uses `CPUIDLE_FLAG_RCU_IDLE` and brackets only its wait with
+`ct_cpuidle_enter/exit`. Keep that wait uninstrumented; queue work only after RCU
+tracking is restored. Shared-memory-only publication must still wake a worker.
+Every callback return leaves IRQs disabled.
+
+Pending grants retain separate list and delayed-work references. Waiters publish
+readiness without retaining a target-core grant pointer. Cancel
+and drain work before publishing cancellation completion or freeing backing
+state. Teardown stops idle notifications and drains workers before dropping
+per-CPU owner references.
 
 ## Build and live use
 

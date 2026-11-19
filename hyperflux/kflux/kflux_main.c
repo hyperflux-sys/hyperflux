@@ -11,8 +11,8 @@
  * Design invariants:
  * - Operates on vCPU threads that call KVM_RUN
  * - Uses action-based commands (ACTIVATE/DEACTIVATE/CANCEL)
- * - Hijacks cpuidle to run an idle handler on each core for sub-µs wake latency
- * - Per-CPU state is ONLY accessed via this_cpu_ptr() from the local CPU.
+ * - Observes shared-memory commands from idle and dispatches them on bound workers
+ * - Per-CPU state is accessed only from the local CPU.
  * - Cross-CPU communication happens exclusively through shared memory
  * (kflux_shm).
  * - No cross-CPU per_cpu_ptr() writes (violated in prior version, now fixed).
@@ -42,6 +42,9 @@
 #include <linux/uaccess.h>
 #include <linux/version.h>
 #include <linux/vmalloc.h>
+#include <linux/workqueue.h>
+#include <linux/refcount.h>
+#include <linux/wait_bit.h>
 
 #include "kflux.h"
 
@@ -106,15 +109,13 @@ static bool kflux_task_parked_in_waiter(struct task_struct *tsk) {
  * Per-CPU state tracking.
  *
  * Per-CPU ownership rules:
- * - Only accessed via this_cpu_ptr() from the local CPU
+ * - Only accessed from the local CPU
  * - running_task holds a get_task_struct() reference
  * - No cross-CPU writes to this structure
  */
 struct kflux_percpu {
   unsigned int last_gen;            /* Last generation we processed */
   struct task_struct *running_task; /* Task currently assigned (refcounted) */
-  struct kflux_pending_grant
-      *pending_grant; /* Local target-core pending completion */
 };
 
 DEFINE_PER_CPU(struct kflux_percpu, kp);
@@ -124,24 +125,38 @@ static struct class *kflux_class;
 static dev_t kflux_devno;
 static bool kflux_initialized;
 static bool has_mwait;
+static bool cpuidle_hijacked;
+static struct workqueue_struct *kflux_dispatch_wq;
 
 /* cpuidle hijack state — backup so we can restore on module unload */
 static struct cpuidle_state backup_idle_state;
 static int backup_state_count;
 
 struct kflux_pending_grant {
+  struct list_head retire_node;
+  refcount_t refs;
   struct list_head node;
   struct task_struct *task;
   pid_t tid;
   unsigned int target_core;
   unsigned int gen;
   struct kflux_shm_core *shm;
-  bool armed;
+  struct delayed_work dispatch_work;
   bool cancelled;
 };
 
+struct kflux_dispatch_work {
+  struct work_struct work;
+  unsigned int core;
+};
+
+static DEFINE_PER_CPU(struct kflux_dispatch_work, kflux_dispatch);
+
 static LIST_HEAD(kflux_pending_grants);
 static DEFINE_SPINLOCK(kflux_pending_lock);
+
+static void kflux_pending_grant_workfn(struct work_struct *work);
+static void kflux_remove_pending_grant(struct kflux_pending_grant *grant);
 
 static bool kflux_has_admin_access(void) {
 #ifdef KFLUX_TEST_MODE
@@ -166,19 +181,35 @@ static struct task_struct *kflux_lookup_task(pid_t tid) {
   return pid_task(pid, PIDTYPE_PID);
 }
 
-static void kflux_release_pending_grant(struct kflux_pending_grant *grant) {
+static void kflux_pending_grant_put(struct kflux_pending_grant *grant) {
   if (!grant)
     return;
+  if (!refcount_dec_and_test(&grant->refs)) {
+    wake_up_var(&grant->refs);
+    return;
+  }
   put_task_struct(grant->task);
   kfree(grant);
+}
+
+static void kflux_queue_pending_retirement_locked(
+    struct kflux_pending_grant *grant, struct list_head *release_list) {
+  if (!list_empty(&grant->retire_node))
+    return;
+  refcount_inc(&grant->refs);
+  list_add_tail(&grant->retire_node, release_list);
 }
 
 static void kflux_release_pending_list(struct list_head *release_list) {
   struct kflux_pending_grant *grant, *tmp;
 
-  list_for_each_entry_safe(grant, tmp, release_list, node) {
-    list_del(&grant->node);
-    kflux_release_pending_grant(grant);
+  list_for_each_entry_safe(grant, tmp, release_list, retire_node) {
+    if (cancel_delayed_work_sync(&grant->dispatch_work))
+      kflux_pending_grant_put(grant);
+    kflux_remove_pending_grant(grant);
+    wait_var_event(&grant->refs, refcount_read(&grant->refs) == 1);
+    list_del_init(&grant->retire_node);
+    kflux_pending_grant_put(grant);
   }
 }
 
@@ -196,15 +227,13 @@ static void kflux_cancel_conflicts_locked(struct task_struct *task,
     WRITE_ONCE(grant->shm->pending_tid, 0);
     smp_store_release(&grant->shm->complete_gen, grant->gen);
 
-    if (!grant->armed) {
-      list_del(&grant->node);
-      list_add_tail(&grant->node, release_list);
-    }
+    kflux_queue_pending_retirement_locked(grant, release_list);
   }
 }
 
 static int kflux_queue_pending_activate(struct kflux_shm_core *shm,
-                                        struct task_struct *task, pid_t tid,
+                                        struct task_struct *task,
+                                        pid_t tid,
                                         unsigned int core, unsigned int gen) {
   struct kflux_pending_grant *grant;
   LIST_HEAD(release_list);
@@ -219,11 +248,14 @@ static int kflux_queue_pending_activate(struct kflux_shm_core *shm,
 
   get_task_struct(task);
   INIT_LIST_HEAD(&grant->node);
+  INIT_LIST_HEAD(&grant->retire_node);
+  refcount_set(&grant->refs, 1);
   grant->task = task;
   grant->tid = tid;
   grant->target_core = core;
   grant->gen = gen;
   grant->shm = shm;
+  INIT_DELAYED_WORK(&grant->dispatch_work, kflux_pending_grant_workfn);
 
   spin_lock_irqsave(&kflux_pending_lock, flags);
   kflux_cancel_conflicts_locked(task, core, &release_list);
@@ -234,45 +266,18 @@ static int kflux_queue_pending_activate(struct kflux_shm_core *shm,
 
   WRITE_ONCE(shm->pending_tid, tid);
   WRITE_ONCE(shm->status, KFLUX_STATUS_PENDING_WAITER);
+  refcount_inc(&grant->refs);
+  if (unlikely(!queue_delayed_work_on(core, kflux_dispatch_wq,
+                                      &grant->dispatch_work, 0))) {
+    kflux_pending_grant_put(grant);
+    WRITE_ONCE(grant->cancelled, true);
+    WRITE_ONCE(shm->pending_tid, 0);
+    WRITE_ONCE(shm->status, KFLUX_STATUS_BUSY);
+    smp_store_release(&shm->complete_gen, gen);
+    kflux_remove_pending_grant(grant);
+    return -EIO;
+  }
   return 0;
-}
-
-static struct kflux_pending_grant *
-kflux_take_pending_for_current(struct task_struct *task) {
-  struct kflux_pending_grant *grant;
-  unsigned long flags;
-
-  spin_lock_irqsave(&kflux_pending_lock, flags);
-  list_for_each_entry(grant, &kflux_pending_grants, node) {
-    if (grant->task != task)
-      continue;
-    if (grant->cancelled || grant->armed)
-      continue;
-    grant->armed = true;
-    spin_unlock_irqrestore(&kflux_pending_lock, flags);
-    return grant;
-  }
-  spin_unlock_irqrestore(&kflux_pending_lock, flags);
-  return NULL;
-}
-
-static struct kflux_pending_grant *
-kflux_take_pending_for_core(unsigned int core) {
-  struct kflux_pending_grant *grant;
-  unsigned long flags;
-
-  spin_lock_irqsave(&kflux_pending_lock, flags);
-  list_for_each_entry(grant, &kflux_pending_grants, node) {
-    if (grant->target_core != core)
-      continue;
-    if (grant->cancelled || grant->armed)
-      continue;
-    grant->armed = true;
-    spin_unlock_irqrestore(&kflux_pending_lock, flags);
-    return grant;
-  }
-  spin_unlock_irqrestore(&kflux_pending_lock, flags);
-  return NULL;
 }
 
 static void kflux_remove_pending_grant(struct kflux_pending_grant *grant) {
@@ -287,7 +292,7 @@ static void kflux_remove_pending_grant(struct kflux_pending_grant *grant) {
   spin_unlock_irqrestore(&kflux_pending_lock, flags);
 
   if (linked)
-    kflux_release_pending_grant(grant);
+    kflux_pending_grant_put(grant);
 }
 
 static int kflux_cancel_pending_for_slot(struct kflux_shm_core *shm,
@@ -313,10 +318,7 @@ static int kflux_cancel_pending_for_slot(struct kflux_shm_core *shm,
     WRITE_ONCE(grant->shm->pending_tid, 0);
     smp_store_release(&grant->shm->complete_gen, grant->gen);
 
-    if (!grant->armed) {
-      list_del(&grant->node);
-      list_add_tail(&grant->node, &release_list);
-    }
+    kflux_queue_pending_retirement_locked(grant, &release_list);
   }
   spin_unlock_irqrestore(&kflux_pending_lock, flags);
 
@@ -415,9 +417,9 @@ static void kflux_clear_parked_waiter(pid_t tid) {
  * Latency: <1μs vs ~5μs for sched_setaffinity syscall
  *
  * NOTE: Unlike the prior version, this does NOT write to remote per-CPU
- * state. The cpuidle handler calls this on the local core only.
+ * state. A bound worker calls this on the local core.
  * The ioctl path also calls this but per-CPU state is only updated
- * from the local cpuidle handler.
+ * from the target CPU worker.
  */
 static int kflux_do_activate(struct kflux_shm_core *shm, struct kflux_percpu *p,
                              unsigned int core) {
@@ -451,6 +453,9 @@ static int kflux_do_activate(struct kflux_shm_core *shm, struct kflux_percpu *p,
     return -ESRCH;
   }
 
+  get_task_struct(t);
+  rcu_read_unlock();
+
   /*
    * Guard: only activate tasks that are actually kflux-parked.
    * Prevents double-dispatch and hijacking non-kflux tasks.
@@ -465,31 +470,28 @@ static int kflux_do_activate(struct kflux_shm_core *shm, struct kflux_percpu *p,
     raw_spin_unlock_irqrestore(&t->pi_lock, flags);
     if (unlikely(already_running)) {
       ret = kflux_queue_pending_activate(shm, t, tid, core, gen);
-      rcu_read_unlock();
+      put_task_struct(t);
       return ret;
     }
   }
 
   /*
-   * Pin to the target core using cpumask_of() — a pre-allocated static per-CPU
-   * mask. No dynamic allocation, safe with IRQs disabled.
+   * Affinity updates may sleep; the task reference outlives the RCU lookup.
    */
   ret = set_cpus_allowed_ptr(t, cpumask_of(core));
   if (unlikely(ret)) {
     mark_task_parked(t);
-    rcu_read_unlock();
+    put_task_struct(t);
     shm->status = KFLUX_STATUS_ERR_PERM;
     smp_store_release(&shm->complete_gen, gen);
     return ret;
   }
 
-  /* Take a reference while this per-CPU slot owns the task. */
-  get_task_struct(t);
+  /* Transfer the lookup reference to the per-CPU owner. */
   p->running_task = t;
 
   /* Wake the task if it's sleeping (e.g., parked on KFLUX_IOC_PARK) */
   wake_up_process(t);
-  rcu_read_unlock();
 
   shm->status = KFLUX_STATUS_OK;
   shm->pending_tid = 0;
@@ -506,7 +508,7 @@ static int kflux_do_activate(struct kflux_shm_core *shm, struct kflux_percpu *p,
  * NOTE: Unlike the prior version, this does NOT iterate over all CPUs'
  * per-CPU data. It only sends the signal and resets affinity.
  * Local per-CPU cleanup happens in kflux_cleanup_core() when the
- * cpuidle handler processes the next command.
+ * target CPU worker processes the next command.
  */
 static int kflux_do_deactivate(struct kflux_shm_core *shm,
                                struct kflux_percpu *p) {
@@ -522,6 +524,9 @@ static int kflux_do_deactivate(struct kflux_shm_core *shm,
     smp_store_release(&shm->complete_gen, gen);
     return -ESRCH;
   }
+
+  get_task_struct(t);
+  rcu_read_unlock();
 
   /* Reset affinity to all online CPUs */
   set_cpus_allowed_ptr(t, cpu_online_mask);
@@ -546,7 +551,7 @@ static int kflux_do_deactivate(struct kflux_shm_core *shm,
    */
   if (!kflux_task_parked_in_waiter(t))
     send_sig(SIGUSR1, t, 0);
-  rcu_read_unlock();
+  put_task_struct(t);
 
   /* Clean up the local task reference if it matches */
   if (p && p->running_task && task_pid_nr(p->running_task) == tid) {
@@ -692,36 +697,117 @@ static int kflux_complete_pending_grant_local(struct kflux_pending_grant *grant,
   return 0;
 }
 
-static bool kflux_run_pending_grant_local(struct kflux_percpu *p,
-                                          unsigned int core) {
-  struct kflux_pending_grant *grant = p->pending_grant;
+/*
+ * Complete a pending grant from schedulable target-CPU context.
+ *
+ * The waiter can still be on-CPU when the command is accepted.
+ * In that case, retry after one scheduler tick so cancellation and unrelated
+ * commands can run on the same bound workqueue between attempts.
+ */
+static void kflux_pending_grant_workfn(struct work_struct *work) {
+  struct kflux_pending_grant *grant =
+      container_of(to_delayed_work(work), struct kflux_pending_grant,
+                   dispatch_work);
+  unsigned int cpu = grant->target_core;
+  struct kflux_percpu *p;
   int ret;
 
-  if (!grant) {
-    grant = kflux_take_pending_for_core(core);
-    p->pending_grant = grant;
+  if (unlikely(!READ_ONCE(kflux_initialized)))
+    goto out;
+
+  if (unlikely(cpu >= KFLUX_MAX_CORES || cpu >= nr_cpu_ids ||
+               !cpu_online(cpu) || raw_smp_processor_id() != cpu)) {
+    WRITE_ONCE(grant->cancelled, true);
+    WRITE_ONCE(grant->shm->status, KFLUX_STATUS_ERR_CORE);
+    WRITE_ONCE(grant->shm->pending_tid, 0);
+    smp_store_release(&grant->shm->complete_gen, grant->gen);
+    kflux_remove_pending_grant(grant);
+    goto out;
   }
 
-  if (!grant)
-    return false;
+  if (smp_load_acquire(&grant->shm->gen) != grant->gen) {
+    kflux_remove_pending_grant(grant);
+    goto out;
+  }
 
-  ret = kflux_complete_pending_grant_local(grant, p, core);
-  if (ret == -EAGAIN)
-    return true;
+  p = this_cpu_ptr(&kp);
+  if (unlikely(READ_ONCE(grant->cancelled))) {
+    if (smp_load_acquire(&grant->shm->complete_gen) != grant->gen) {
+      WRITE_ONCE(grant->shm->status, KFLUX_STATUS_CANCELLED);
+      WRITE_ONCE(grant->shm->pending_tid, 0);
+      smp_store_release(&grant->shm->complete_gen, grant->gen);
+    }
+    kflux_remove_pending_grant(grant);
+    goto out;
+  }
 
-  p->pending_grant = NULL;
-  return true;
+  ret = kflux_complete_pending_grant_local(grant, p, cpu);
+  if (ret == -EAGAIN) {
+    if (likely(queue_delayed_work_on(cpu, kflux_dispatch_wq,
+                                     &grant->dispatch_work, 1)))
+      return;
+
+    WRITE_ONCE(grant->cancelled, true);
+    WRITE_ONCE(grant->shm->status, KFLUX_STATUS_CANCELLED);
+    WRITE_ONCE(grant->shm->pending_tid, 0);
+    smp_store_release(&grant->shm->complete_gen, grant->gen);
+    kflux_remove_pending_grant(grant);
+  }
+
+out:
+  kflux_pending_grant_put(grant);
 }
 
-static void kflux_arm_pending_grant_on_target(void *info) {
-  struct kflux_pending_grant *grant = info;
-  struct kflux_percpu *p = this_cpu_ptr(&kp);
+/*
+ * Run a scheduling command on a bound worker for the target CPU. Affinity
+ * changes can sleep and therefore must never execute in cpuidle or IPI
+ * context.
+ */
+static void kflux_dispatch_workfn(struct work_struct *work) {
+  struct kflux_dispatch_work *dispatch =
+      container_of(work, struct kflux_dispatch_work, work);
+  unsigned int cpu = dispatch->core;
+  struct kflux_percpu *p;
+  struct kflux_shm_core *s;
+  unsigned int gen;
 
-  if (unlikely(p->pending_grant && p->pending_grant != grant)) {
-    WRITE_ONCE(grant->cancelled, true);
-    return;
+  if (unlikely(!READ_ONCE(kflux_initialized)))
+    goto out;
+
+  if (unlikely(cpu >= KFLUX_MAX_CORES || cpu >= nr_cpu_ids ||
+               !cpu_online(cpu) || raw_smp_processor_id() != cpu)) {
+    if (cpu < KFLUX_MAX_CORES) {
+      s = &kflux_shm[cpu];
+      gen = smp_load_acquire(&s->gen);
+      WRITE_ONCE(s->status, KFLUX_STATUS_ERR_CORE);
+      smp_store_release(&s->complete_gen, gen);
+    }
+    goto out;
   }
-  p->pending_grant = grant;
+
+  p = this_cpu_ptr(&kp);
+  s = &kflux_shm[cpu];
+
+  gen = smp_load_acquire(&s->gen);
+  if (gen != p->last_gen) {
+    p->last_gen = gen;
+    kflux_dispatch_cmd(s, p, cpu);
+    WRITE_ONCE(s->busy, p->running_task != NULL);
+    smp_store_release(&s->last_gen, gen);
+  }
+
+out:
+  return;
+}
+
+static int kflux_queue_dispatch_work(unsigned int cpu) {
+  struct kflux_dispatch_work *dispatch;
+
+  if (cpu >= KFLUX_MAX_CORES || !cpu_online(cpu))
+    return -EINVAL;
+  dispatch = per_cpu_ptr(&kflux_dispatch, cpu);
+  queue_work_on(cpu, kflux_dispatch_wq, &dispatch->work);
+  return 0;
 }
 
 /*
@@ -734,21 +820,23 @@ static void kflux_arm_pending_grant_on_target(void *info) {
  * Must be called with interrupts disabled to prevent race conditions
  * between the monitor setup and the actual wait.
  *
- * Returns the value read from @addr once it no longer matches @val.
+ * Returns the current value after one bounded wait attempt.
  */
-static unsigned int kflux_mwait_on_addr(const unsigned int *addr,
+static unsigned int __cpuidle kflux_mwait_on_addr(const unsigned int *addr,
                                         unsigned int hint, unsigned int val) {
   unsigned int cur;
   size_t i;
 
-  lockdep_assert_irqs_disabled();
+  /* cpuidle annotates IRQs enabled while hardware IF remains clear. */
+  if (IS_ENABLED(CONFIG_PROVE_LOCKING))
+    WARN_ON_ONCE(!irqs_disabled());
 
   if (!has_mwait) {
     for (i = 0; i < 10; i++) {
       cur = READ_ONCE(*addr);
       if (cur != val)
         return cur;
-      udelay(1);
+      cpu_relax();
     }
     return cur;
   }
@@ -773,15 +861,11 @@ static unsigned int kflux_mwait_on_addr(const unsigned int *addr,
  * kflux_idle - cpuidle handler for managed cores
  *
  * Replaces the system's default idle handler (via cpuidle hijack).
- * Runs ON each idle core, using this_cpu_ptr() for per-CPU state access.
+ * Runs ON each idle core, using raw_cpu_ptr() for per-CPU state access.
  *
- * When a core goes idle, this handler:
- * 1. Marks the core as not-busy in shared memory
- * 2. Uses MWAIT to efficiently wait for the gen counter to change
- * 3. When the gen changes, dispatches the command locally on this core
- *
- * This gives sub-µs command latency vs the ioctl path which requires a
- * cross-core roundtrip.
+ * Only the wait runs with RCU idle. After restoring RCU tracking, queue the
+ * preallocated target-CPU work item. The worker may sleep while changing task
+ * affinity; the idle callback must not execute that operation itself.
  */
 static int __cpuidle kflux_idle(struct cpuidle_device *dev,
                                 struct cpuidle_driver *drv, int index) {
@@ -790,89 +874,38 @@ static int __cpuidle kflux_idle(struct cpuidle_device *dev,
   unsigned int gen, hint;
   int cpu;
 
-  lockdep_assert_irqs_disabled();
+  /* This state manages RCU transitions around the wait itself. */
+  if (IS_ENABLED(CONFIG_PROVE_LOCKING))
+    WARN_ON_ONCE(!irqs_disabled());
 
-  cpu = get_cpu();
-  p = this_cpu_ptr(&kp);
+  /* cpuidle disables preemption, so the callback cannot migrate. */
+  cpu = raw_smp_processor_id();
+  p = raw_cpu_ptr(&kp);
 
   /* Guard: if cpu >= KFLUX_MAX_CORES, just do a normal idle */
-  if (unlikely(cpu >= KFLUX_MAX_CORES)) {
-    put_cpu();
+  if (unlikely(cpu >= KFLUX_MAX_CORES))
     return index;
-  }
 
   s = &kflux_shm[cpu];
 
-  /*
-   * A remote vCPU can enter KFLUX_IOC_PARK on its old core and arm a pending
-   * grant on this target core via smp_call_function_single(). If this CPU is
-   * now idle, drain that grant before consulting p->running_task: the tracked
-   * task may be a stale owner from the previous activation, and letting it win
-   * this branch strands the pending grant until userspace times it out.
-   */
-  if (kflux_run_pending_grant_local(p, cpu)) {
-    WRITE_ONCE(s->busy, p->running_task != NULL);
-    put_cpu();
-    return index;
-  }
-
-  /*
-   * Check if we entered idle with a task still tracked. Fluxion exposes
-   * explicit Schedule commands for benchmark drain/recovery paths, so a
-   * stale tracked task must not strand a newer generation. If a command is
-   * already pending, process it locally before returning to the idle loop.
-   */
-  if (unlikely(p->running_task)) {
-    if (p->running_task->flags & PF_EXITING) {
-      kflux_cleanup_core(p);
-    } else {
-      gen = smp_load_acquire(&s->gen);
-      if (gen == p->last_gen) {
-        WRITE_ONCE(s->busy, 1);
-        gen = kflux_mwait_on_addr(&s->gen, 0, p->last_gen);
-      }
-      if (gen != p->last_gen) {
-        p->last_gen = gen;
-        kflux_dispatch_cmd(s, p, cpu);
-        WRITE_ONCE(s->busy, p->running_task != NULL);
-        smp_store_release(&s->last_gen, gen);
-        if (!irqs_disabled())
-          raw_local_irq_disable();
-      }
-      put_cpu();
-      return index;
-    }
-  }
-
-  /* Mark the core as idle if a new request isn't already waiting */
-  if (smp_load_acquire(&s->gen) == p->last_gen)
-    WRITE_ONCE(s->busy, 0);
-
-  /* Use MWAIT to efficiently wait for the next scheduling command */
-  hint = READ_ONCE(s->mwait_hint);
-  gen = kflux_mwait_on_addr(&s->gen, hint, p->last_gen);
-
+  gen = smp_load_acquire(&s->gen);
   if (gen != p->last_gen) {
-    /*
-     * Single consumer per core: cpuidle and kflux_park are mutually
-     * exclusive, so no CAS is needed. Dispatch directly.
-     */
-    p->last_gen = gen;
-    kflux_dispatch_cmd(s, p, cpu);
-    WRITE_ONCE(s->busy, p->running_task != NULL);
-    smp_store_release(&s->last_gen, gen);
-
-    /*
-     * wake_up_process() inside kflux_do_activate may have re-enabled
-     * interrupts. Re-disable them as cpuidle expects irqs off on return.
-     */
-    if (!irqs_disabled())
-      raw_local_irq_disable();
-  } else if (kflux_run_pending_grant_local(p, cpu)) {
-    WRITE_ONCE(s->busy, p->running_task != NULL);
+    WRITE_ONCE(s->busy, 1);
+    goto out;
   }
 
-  put_cpu();
+  WRITE_ONCE(s->busy, p->running_task != NULL);
+  hint = p->running_task ? 0 : READ_ONCE(s->mwait_hint);
+  ct_cpuidle_enter();
+  kflux_mwait_on_addr(&s->gen, hint, p->last_gen);
+  ct_cpuidle_exit();
+
+out:
+  if (smp_load_acquire(&s->gen) != READ_ONCE(p->last_gen))
+    kflux_queue_dispatch_work(cpu);
+  /* MWAIT interrupt-break wakeups must not leak IRQ state to cpuidle. */
+  if (unlikely(!irqs_disabled()))
+    raw_local_irq_disable();
   return index;
 }
 
@@ -900,10 +933,11 @@ static int __init kflux_cpuidle_hijack(void) {
   backup_idle_state = drv->states[0];
   backup_state_count = drv->state_count;
   drv->states[0].enter = kflux_idle;
-  drv->states[0].flags = CPUIDLE_FLAG_NONE;
+  drv->states[0].flags = CPUIDLE_FLAG_RCU_IDLE;
   drv->state_count = 1;
   try_module_get(drv->owner);
   cpuidle_resume_and_unlock();
+  WRITE_ONCE(cpuidle_hijacked, true);
 
   pr_info("kflux: cpuidle hijack installed (driver: %s)\n", drv->name);
   return 0;
@@ -911,6 +945,9 @@ static int __init kflux_cpuidle_hijack(void) {
 
 static void __exit kflux_cpuidle_unhijack(void) {
   struct cpuidle_driver *drv;
+
+  if (!READ_ONCE(cpuidle_hijacked))
+    return;
 
   drv = cpuidle_get_driver();
   if (!drv)
@@ -921,6 +958,7 @@ static void __exit kflux_cpuidle_unhijack(void) {
   drv->state_count = backup_state_count;
   module_put(drv->owner);
   cpuidle_resume_and_unlock();
+  WRITE_ONCE(cpuidle_hijacked, false);
 
   pr_info("kflux: cpuidle unhijacked\n");
 }
@@ -1079,6 +1117,7 @@ kflux_signal_core(struct kflux_core_signal_req __user *user_request) {
 static int kflux_send_ipi_batch(struct kflux_intr_req __user *ureq) {
   struct kflux_intr_req req;
   struct cpumask *mask;
+  unsigned int cpu;
   int ret = 0;
 
   if (copy_from_user(&req, ureq, sizeof(req)))
@@ -1099,8 +1138,16 @@ static int kflux_send_ipi_batch(struct kflux_intr_req __user *ureq) {
   /* Only target online CPUs */
   cpumask_and(mask, mask, cpu_online_mask);
 
+  for_each_cpu(cpu, mask) {
+    ret = kflux_queue_dispatch_work(cpu);
+    if (ret)
+      goto out;
+  }
+
   /* Send IPI to each target core without waiting for handler completion. */
+  preempt_disable();
   smp_call_function_many(mask, kflux_ipi_handler, NULL, 0);
+  preempt_enable();
 
 out:
   kfree(mask);
@@ -1128,11 +1175,10 @@ static int kflux_mmap(struct file *file, struct vm_area_struct *vma) {
 }
 
 /*
- * kflux_park - Self-dispatch next task before sleeping
+ * kflux_park - Release the local owner before sleeping
  *
- * When a vCPU thread calls KFLUX_IOC_PARK, it first checks its own core's shm
- * slot for a pending command and dispatches it locally — ensuring p->running_task
- * is always updated by the local CPU.
+ * An exact same-task activation may complete locally. Other commands execute
+ * on the bound worker after this task releases ownership and enters its waiter.
  *
  * Returns CPU id (>= 0) on successful wakeup, negative errno on error.
  */
@@ -1162,7 +1208,7 @@ static long kflux_park(void) {
     return -EINTR;
   }
 
-  /* If we weren't the tracked task, skip dispatch and go to sleep */
+  /* If we were not the tracked task, enter the waiter directly. */
   if (unlikely(current != p->running_task))
     goto park;
 
@@ -1191,70 +1237,14 @@ static long kflux_park(void) {
     return cpu;
   }
 
-  /* Different command or different tid — dispatch locally */
-  p->last_gen = gen;
-  kflux_dispatch_cmd(s, p, cpu);
-  WRITE_ONCE(s->busy, p->running_task != NULL);
-  smp_store_release(&s->last_gen, gen);
+  kflux_cleanup_core(p);
 
 park:
   /* Sleep until woken by kflux_do_activate */
   __set_current_state(TASK_INTERRUPTIBLE);
   mark_task_parked(current);
   kflux_publish_parked_waiter(task_pid_nr(current));
-  {
-    bool cpu_released = false;
-    struct kflux_pending_grant *grant = kflux_take_pending_for_current(current);
-
-    if (grant) {
-      if (grant->target_core == cpu) {
-        int ret = kflux_complete_pending_grant_local(grant, p, cpu);
-
-        if (ret == 0) {
-          kflux_clear_parked_waiter(task_pid_nr(current));
-          __set_current_state(TASK_RUNNING);
-          put_cpu();
-          return cpu;
-        }
-
-        kflux_clear_parked_waiter(task_pid_nr(current));
-        __set_current_state(TASK_RUNNING);
-        put_cpu();
-        return -EINTR;
-      }
-
-      if (grant->target_core >= nr_cpu_ids || !cpu_online(grant->target_core)) {
-        WRITE_ONCE(grant->cancelled, true);
-        WRITE_ONCE(grant->shm->status, KFLUX_STATUS_ERR_CORE);
-        WRITE_ONCE(grant->shm->pending_tid, 0);
-        smp_store_release(&grant->shm->complete_gen, grant->gen);
-        kflux_remove_pending_grant(grant);
-        kflux_clear_parked_waiter(task_pid_nr(current));
-        __set_current_state(TASK_RUNNING);
-        put_cpu();
-        return -EINTR;
-      }
-
-      put_cpu();
-      cpu_released = true;
-      if (smp_call_function_single(grant->target_core,
-                                   kflux_arm_pending_grant_on_target, grant,
-                                   1) ||
-          READ_ONCE(grant->cancelled)) {
-        WRITE_ONCE(grant->cancelled, true);
-        WRITE_ONCE(grant->shm->status, KFLUX_STATUS_CANCELLED);
-        WRITE_ONCE(grant->shm->pending_tid, 0);
-        smp_store_release(&grant->shm->complete_gen, grant->gen);
-        kflux_remove_pending_grant(grant);
-        kflux_clear_parked_waiter(task_pid_nr(current));
-        __set_current_state(TASK_RUNNING);
-        return -EINTR;
-      }
-    }
-
-    if (!cpu_released)
-      put_cpu();
-  }
+  put_cpu();
 
   for (;;) {
     unsigned long flags;
@@ -1414,7 +1404,7 @@ static int kflux_init_shm(void) {
 }
 
 static int __init kflux_init(void) {
-  int ret;
+  int ret, cpu;
 
 #ifdef KFLUX_TEST_MODE
   pr_warn("kflux: built with KFLUX_TEST_MODE, CAP_SYS_ADMIN checks bypassed\n");
@@ -1422,7 +1412,7 @@ static int __init kflux_init(void) {
 
   has_mwait = cpu_has(&boot_cpu_data, X86_FEATURE_MWAIT);
   if (!has_mwait)
-    pr_warn("kflux: MWAIT not available, using udelay fallback\n");
+    pr_warn("kflux: MWAIT not available, using bounded cpu_relax fallback\n");
 
   /* Register character device */
   kflux_devno = MKDEV(KFLUX_MAJOR, KFLUX_MINOR);
@@ -1459,6 +1449,18 @@ static int __init kflux_init(void) {
   if (ret < 0)
     goto err_shm;
 
+  kflux_dispatch_wq = alloc_workqueue("kflux_dispatch", 0, 1);
+  if (!kflux_dispatch_wq) {
+    ret = -ENOMEM;
+    goto err_workqueue;
+  }
+
+  for_each_possible_cpu(cpu) {
+    struct kflux_dispatch_work *dispatch = per_cpu_ptr(&kflux_dispatch, cpu);
+    dispatch->core = cpu;
+    INIT_WORK(&dispatch->work, kflux_dispatch_workfn);
+  }
+
   /* Per-CPU state is zero-initialized by DEFINE_PER_CPU */
 
   /* Hijack cpuidle — best-effort, ioctl fallback still works without it */
@@ -1475,6 +1477,9 @@ static int __init kflux_init(void) {
       has_mwait ? "yes" : "no");
   return 0;
 
+err_workqueue:
+  vfree(kflux_shm);
+  kflux_shm = NULL;
 err_shm:
   device_destroy(kflux_class, kflux_devno);
 err_device:
@@ -1498,22 +1503,25 @@ static void __exit kflux_exit(void) {
   /* Restore the original cpuidle handler before freeing shm */
   kflux_cpuidle_unhijack();
 
+  flush_workqueue(kflux_dispatch_wq);
+
+  spin_lock_irqsave(&kflux_pending_lock, flags);
+  list_for_each_entry_safe(grant, tmp, &kflux_pending_grants, node) {
+    WRITE_ONCE(grant->cancelled, true);
+    kflux_queue_pending_retirement_locked(grant, &release_list);
+  }
+  spin_unlock_irqrestore(&kflux_pending_lock, flags);
+  kflux_release_pending_list(&release_list);
+  destroy_workqueue(kflux_dispatch_wq);
+  kflux_dispatch_wq = NULL;
+
   /* Clean up per-CPU task references. */
   for_each_online_cpu(cpu) {
     p = per_cpu_ptr(&kp, cpu);
     if (p->running_task)
       put_task_struct(p->running_task);
     p->running_task = NULL;
-    p->pending_grant = NULL;
   }
-
-  spin_lock_irqsave(&kflux_pending_lock, flags);
-  list_for_each_entry_safe(grant, tmp, &kflux_pending_grants, node) {
-    list_del(&grant->node);
-    list_add_tail(&grant->node, &release_list);
-  }
-  spin_unlock_irqrestore(&kflux_pending_lock, flags);
-  kflux_release_pending_list(&release_list);
 
   if (kflux_shm) {
     vfree(kflux_shm);
