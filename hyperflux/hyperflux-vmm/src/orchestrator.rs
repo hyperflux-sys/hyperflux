@@ -350,6 +350,8 @@ pub struct VmMetrics {
     /// Total vCPU count — the elastic ceiling for this VM.
     pub num_vcpus: usize,
     pub vcpus: Vec<VcpuMetrics>,
+    /// Reserved admission slots: Active plus Activating. Pending grants consume
+    /// headroom but cannot satisfy a committed donor floor.
     pub active_core_count: usize,
     pub avg_queue_delay_ns: u64,
     /// MAX across active vCPUs of per-vCPU `queue_delay_ns_oldest`; the
@@ -667,7 +669,7 @@ impl VmMetrics {
     /// donation branch remains buildable for preemption vs donation comparisons.
     #[cfg(feature = "harvest-mechanism-donation")]
     pub fn can_donate(&self, threshold_ns: u64, signal: QueueDelaySignal) -> bool {
-        self.active_core_count > self.guaranteed_cores
+        self.committed_core_count() > self.guaranteed_cores
             && self.runtime_donor_pressure_ns(signal) < threshold_ns
     }
 
@@ -692,8 +694,17 @@ impl VmMetrics {
         self.priority.can_preempt(donor.priority)
     }
 
+    /// Backend-confirmed capacity. Pending grants reserve headroom separately.
+    pub fn committed_core_count(&self) -> usize {
+        self.vcpus
+            .iter()
+            .filter(|v| matches!(v.state, VcpuState::Active(_)))
+            .count()
+    }
+
     pub fn surplus_cores(&self) -> usize {
-        self.active_core_count.saturating_sub(self.guaranteed_cores)
+        self.committed_core_count()
+            .saturating_sub(self.guaranteed_cores)
     }
 
     /// Number of cores this VM can donate WITHOUT dropping below its
@@ -703,7 +714,8 @@ impl VmMetrics {
     /// signal.
     #[inline]
     pub fn donatable_cores(&self) -> usize {
-        self.active_core_count.saturating_sub(self.guaranteed_cores)
+        self.committed_core_count()
+            .saturating_sub(self.guaranteed_cores)
     }
 
     /// Structural donor eligibility: has surplus cores above
@@ -2068,7 +2080,8 @@ impl Orchestrator {
                         }
                         let empty_taken = HashSet::new();
                         let taken = donor_taken.get(&donor.vm_id).unwrap_or(&empty_taken);
-                        let simulated_active = effective_active_count(donor, 0, taken.len());
+                        let simulated_active =
+                            donor.committed_core_count().saturating_sub(taken.len());
                         let simulated_donatable =
                             simulated_active.saturating_sub(donor.guaranteed_cores);
                         if simulated_donatable == 0 {
@@ -4409,6 +4422,102 @@ mod tests {
         assert!(
             lc_score_other > be_score_other,
             "unreserved-LC (={lc_score_other}) must outscore unreserved-BE (={be_score_other})"
+        );
+    }
+    #[test]
+    fn pending_activation_cannot_replace_guaranteed_donor_capacity() {
+        let orch = Orchestrator::new(OrchestratorConfig {
+            cooldown_ms: 0,
+            ..Default::default()
+        });
+        let mut pending = make_active_vcpu(1, 5, 0, 0);
+        pending.state = VcpuState::Activating(5);
+        let mut donor = VmMetrics::from_vcpus_with_priority_and_scheduling(
+            0,
+            VmPriorityClass::BestEffort,
+            VmSchedulingConfig {
+                guaranteed_cores: 1,
+            },
+            2,
+            vec![make_active_vcpu(0, 4, 0, 0), pending],
+        );
+        let needer = c2_vm(1, VmPriorityClass::LatencyCritical, 1, 6, 3);
+        let before = orch
+            .plan_reallocations_with_reserved(&[donor.clone(), needer.clone()], &HashMap::new());
+        assert!(
+            before.is_empty(),
+            "pending replacement allowed last guaranteed core to be donated: {before:?}"
+        );
+        donor.vcpus[1].state = VcpuState::Active(5);
+        let after = orch.plan_reallocations_with_reserved(&[donor, needer], &HashMap::new());
+        assert_eq!(after.len(), 1, "committed surplus must remain reclaimable");
+        assert_eq!(after[0].donor_vm, 0);
+    }
+
+    #[test]
+    fn pending_activation_reserves_headroom_without_donor_capacity() {
+        let mut pending = make_active_vcpu(1, 5, 0, 0);
+        pending.state = VcpuState::Activating(5);
+        let vm = VmMetrics::from_vcpus_with_priority_and_scheduling(
+            0,
+            VmPriorityClass::BestEffort,
+            VmSchedulingConfig {
+                guaranteed_cores: 1,
+            },
+            3,
+            vec![make_active_vcpu(0, 4, 0, 0), pending, make_dormant_vcpu(2)],
+        );
+        assert_eq!(vm.active_core_count, 2);
+        assert_eq!(vm.committed_core_count(), 1);
+        assert_eq!(vm.donatable_cores(), 0);
+        assert_eq!(vm.surplus_cores(), 0);
+        assert!(!can_receive_with_grants(&vm, 0, 2));
+        assert!(can_receive_with_grants(&vm, 0, 3));
+        #[cfg(feature = "harvest-mechanism-donation")]
+        assert!(!vm.can_donate(u64::MAX, QueueDelaySignal::OldestReadyMax));
+    }
+
+    #[test]
+    fn pending_activation_cannot_expand_multi_harvest_budget() {
+        let orch = Orchestrator::new(OrchestratorConfig {
+            cooldown_ms: 0,
+            ..Default::default()
+        });
+        let mut pending = make_active_vcpu(3, 7, 0, 0);
+        pending.state = VcpuState::Activating(7);
+        let donor = VmMetrics::from_vcpus_with_priority_and_scheduling(
+            0,
+            VmPriorityClass::BestEffort,
+            VmSchedulingConfig {
+                guaranteed_cores: 2,
+            },
+            4,
+            vec![
+                make_active_vcpu(0, 4, 0, 0),
+                make_active_vcpu(1, 5, 0, 0),
+                make_active_vcpu(2, 6, 0, 0),
+                pending,
+            ],
+        );
+        let needer = VmMetrics::from_vcpus_with_priority_and_scheduling(
+            1,
+            VmPriorityClass::LatencyCritical,
+            VmSchedulingConfig {
+                guaranteed_cores: 1,
+            },
+            4,
+            vec![
+                make_active_vcpu(0, 8, 1_000_000, 64),
+                make_dormant_vcpu(1),
+                make_dormant_vcpu(2),
+                make_dormant_vcpu(3),
+            ],
+        );
+        let decisions = orch.plan_reallocations_with_reserved(&[donor, needer], &HashMap::new());
+        assert_eq!(
+            decisions.len(),
+            1,
+            "only one committed surplus core may be reclaimed: {decisions:?}"
         );
     }
 }
