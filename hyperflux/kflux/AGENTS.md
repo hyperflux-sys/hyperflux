@@ -18,7 +18,9 @@ Rust bindings live in [`kflux.rs`](../hyperflux-vmm/src/kflux.rs).
   task-keyed pending grant. `last_gen` acknowledges processing; `complete_gen`
   advances only when the activation grant completes at the waiter boundary.
 - Once START/PARK publishes readiness, a signal-only wake must resleep. Only an
-  exact activation or teardown `ABORT_PARK` ends the wait. Arbitrary running
+  exact activation, teardown `ABORT_PARK`, or a fatal signal ends the wait; a
+  dying waiter clears its own parked marker as an abort would, so a killed
+  owner process cannot strand its threads or pin the module. Arbitrary running
   userspace threads must not be admitted as managed waiters.
 - Deactivation resets affinity but skips the SIGUSR1 nudge for an already-parked
   waiter. Clearing `running_task` before sleeping prevents interrupts from

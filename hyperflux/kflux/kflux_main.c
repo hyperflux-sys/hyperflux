@@ -1268,15 +1268,23 @@ park:
      * while it still owns the parked marker. An activation that observed the
      * runnable task has queued a pending grant; once this task sleeps again,
      * the target-core dispatch can claim it safely. KFLUX_IOC_ABORT_PARK
-     * clears the marker before waking the task and therefore remains the only
-     * no-grant exit from this wait.
+     * clears the marker before waking the task and is the no-grant exit from
+     * this wait for a live task.
+     *
+     * A task with a fatal signal never runs its vCPU again, and nothing may be
+     * left to abort it: its process can die before any owner issues
+     * KFLUX_IOC_ABORT_PARK. It clears its own marker exactly as an abort
+     * would, so a racing activation sees an unparked task. The sleep is
+     * killable so that signal also reaches a waiter already back asleep here.
      *
      * Set the state before inspecting the marker so an abort racing this
      * check cannot lose its wakeup.
      */
-    __set_current_state(TASK_UNINTERRUPTIBLE);
+    __set_current_state(TASK_KILLABLE);
     raw_spin_lock_irqsave(&current->pi_lock, flags);
     still_parked = (current->flags & PF_KFLUX_PARKED) != 0;
+    if (still_parked && fatal_signal_pending(current))
+      still_parked = !try_mark_task_unparked(current);
     raw_spin_unlock_irqrestore(&current->pi_lock, flags);
     if (still_parked)
       continue;
