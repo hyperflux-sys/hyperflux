@@ -20,6 +20,10 @@ also enter scheduler-owned wake handling.
   waits for every vCPU thread to exit before joining. Warm teardown waits for all
   persistent threads to park before reuse; repeatedly abort kFlux waiters and
   signal threads until the shutdown boundary is reached.
+- SIGTERM and SIGINT request the same orderly teardown as the `shutdown`
+  command; a second signal ends the process at once. Teardown resets every VM's
+  memory and can take seconds, so stop tooling should wait for the daemon to
+  exit after a delivered shutdown before signalling it.
 - `WarmPool::release()` runs full `Vm::reset()` before pool reuse; drop a shell if
   reset fails. A warm shell cannot carry tenant state into another VM.
 - Install the SIGUSR1 handler before spawning vCPU threads. For kFlux forced
