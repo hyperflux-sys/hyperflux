@@ -43,6 +43,7 @@ use crate::config::{
     ActuationMode, EffectivePhasePlan, LcPattern, Scenario, VmConfig, VmRole, WorkloadKind,
 };
 use crate::snapshot::{self, SnapshotError, SnapshotPaths};
+use crate::workloads::deferred_metrics::run_with_deferred_metrics;
 use crate::workloads::{
     DefaultFactory, PhaseStart, StubFactory, Workload, WorkloadContext, WorkloadError,
     WorkloadFactory, WorkloadReadyNotifier,
@@ -651,7 +652,7 @@ fn run_noop_drivers(
         );
         let handle = thread::Builder::new()
             .name(format!("driver-{}", slot_id))
-            .spawn(move || adapter.run(&ctx))
+            .spawn(move || run_with_deferred_metrics(adapter.as_mut(), ctx))
             .expect("spawn driver thread");
         handles.push((slot_id, handle));
     }
@@ -868,7 +869,7 @@ fn run_full_drivers(
         let slot_label = slot_id.clone();
         let handle = thread::Builder::new()
             .name(format!("driver-{}", slot_label))
-            .spawn(move || adapter.run(&ctx))
+            .spawn(move || run_with_deferred_metrics(adapter.as_mut(), ctx))
             .expect("spawn driver thread");
         handles.push((slot_id, vm_id, handle));
     }

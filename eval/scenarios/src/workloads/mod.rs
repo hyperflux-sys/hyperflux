@@ -135,6 +135,7 @@ impl WorkloadReadyNotifier {
 }
 
 pub mod adversarial;
+pub(crate) mod deferred_metrics;
 pub mod lc;
 pub mod memcached;
 pub mod noop;
