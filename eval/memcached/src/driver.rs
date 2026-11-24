@@ -337,8 +337,10 @@ pub fn run_prepared(
         .map(|value| value != "0")
         .unwrap_or(true);
     let mut handles = Vec::new();
+    let cpus = allowed_cpus()?;
 
     for (thread_idx, mut client) in prepared.clients.into_iter().enumerate() {
+        let cpu = cpus[thread_idx % cpus.len()];
         let cfg_t = cfg.clone();
         let records_t = records.clone();
         let accounting_t = accounting.clone();
@@ -346,6 +348,10 @@ pub fn run_prepared(
         let stop_t = stop_flag.clone();
         let next_id_t = next_request_id.clone();
         handles.push(thread::spawn(move || -> Result<Vec<u64>, String> {
+            // The kernel does not balance threads across isolated CPUs, so
+            // unplaced connections would all share the CPU the process
+            // started on. The reader thread spawned below inherits this.
+            pin_current_thread(cpu)?;
             let mut reader = client
                 .try_clone_stream()
                 .map_err(|e| format!("clone driver stream failed: {e}"))?;
@@ -1667,6 +1673,48 @@ fn escape_json(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
+/// The CPUs this process may run on, in ascending order.
+fn allowed_cpus() -> Result<Vec<usize>, String> {
+    // SAFETY: an all-zero `cpu_set_t` is a valid empty set, and the kernel
+    // writes at most the size passed.
+    let set = unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        if libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set) != 0 {
+            return Err(format!(
+                "read driver CPU affinity failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        set
+    };
+    // SAFETY: `cpu` is below `CPU_SETSIZE`.
+    let cpus: Vec<usize> = (0..libc::CPU_SETSIZE as usize)
+        .filter(|cpu| unsafe { libc::CPU_ISSET(*cpu, &set) })
+        .collect();
+    if cpus.is_empty() {
+        return Err("driver has no allowed CPU".to_string());
+    }
+    Ok(cpus)
+}
+
+/// Run the calling thread, and the threads it spawns later, on `cpu` only.
+fn pin_current_thread(cpu: usize) -> Result<(), String> {
+    // SAFETY: the set is initialized before use and `cpu` came from
+    // `allowed_cpus`, so it is below `CPU_SETSIZE`.
+    let result = unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        libc::CPU_SET(cpu, &mut set);
+        libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set)
+    };
+    if result != 0 {
+        return Err(format!(
+            "pin driver thread to CPU {cpu} failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}
+
 #[inline]
 fn read_host_tsc() -> u64 {
     #[cfg(target_arch = "x86_64")]
@@ -1692,6 +1740,18 @@ mod tests {
         HEADER_LEN, Opcode, Request, RequestHeader, Status, build_get_response, build_response,
         parse_request,
     };
+
+    #[test]
+    fn pinned_thread_and_the_threads_it_spawns_run_on_one_cpu() {
+        let cpu = *allowed_cpus().unwrap().last().unwrap();
+        let spawned = thread::spawn(move || {
+            pin_current_thread(cpu).unwrap();
+            thread::spawn(allowed_cpus).join().unwrap()
+        })
+        .join()
+        .unwrap();
+        assert_eq!(spawned, Ok(vec![cpu]));
+    }
 
     #[test]
     fn recording_reservation_counts_warmup_and_measured_phases() {
