@@ -755,6 +755,9 @@ pub(crate) struct Thread {
     pub resume_kind: ThreadResumeKind,
     pub(crate) state: AtomicU8,
     pub(crate) handoff_busy: AtomicBool,
+    /// Set from a poll-style yield until the thread next runs. A sibling
+    /// does not take such a queued thread over: it has nothing to run.
+    pub(crate) poll_waiting: AtomicBool,
     pub(crate) queued: AtomicBool,
     pub runnable_tsc: u64,
     pub stack_base: *mut u8,
@@ -878,6 +881,7 @@ mod tests {
             resume_kind: ThreadResumeKind::Cooperative,
             state: AtomicU8::new(ThreadState::Running.as_u8()),
             handoff_busy: AtomicBool::new(false),
+            poll_waiting: AtomicBool::new(false),
             queued: AtomicBool::new(false),
             runnable_tsc: 0,
             stack_base: ptr::null_mut(),

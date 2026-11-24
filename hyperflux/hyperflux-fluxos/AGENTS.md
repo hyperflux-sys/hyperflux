@@ -14,6 +14,12 @@ early boot derives vCPU identity from the initial stack.
 - Movable work on parked or yielded vCPUs must remain stealable. Hard-pinned work
   is not stolen and can strand until its vCPU resumes. Local movable/pinned queue
   selection uses oldest `runnable_tsc` across the two heads.
+- A thread that polls with `yield_to_ready()` and finds nothing ready on its
+  vCPU takes one thread queued behind a running sibling's thread, unless that
+  thread is itself polling. `Barrier::wait` polls this way, so finished
+  participants run the ones still queued. Plain `yield_now()` does not take
+  work over: a worker's periodic yields would move threads between vCPUs on
+  every slice.
 - Raise per-vCPU `preempt_count` through the GS-relative path before touching
   per-vCPU/tcache or Packet critical state. Spinlock acquisition masks local IRQs
   across the lock/preempt-disable transition; interrupts defer through
