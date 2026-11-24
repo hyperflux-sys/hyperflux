@@ -35,3 +35,16 @@ rmmod idle_test
 ```
 
 A reference per registered CPU device is expected; it is not a kFlux leak.
+
+## Killed owner
+
+`killed_waiter` checks that SIGKILL releases parked waiters, both straight from
+the park and after a signal-only wake has put them back to sleep. It runs on a
+physical host too and leaves the host usable if it fails:
+
+```sh
+cc -O2 -Wall -Wextra -pthread -I.. killed_waiter.c -o killed_waiter
+./killed_waiter 1 2 3
+```
+
+Both cases must print `PROBE PASS`, and kFlux must unload afterwards.
