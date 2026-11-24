@@ -6388,64 +6388,151 @@ fn test_packet_fast_rewake_accepts_tx_waiter_with_active_lease() {
     assert_eq!(dataplane.runtime_congestion_stats.fast_rewake_taken, 1);
 }
 
-#[test]
-fn test_packet_fast_rewake_requires_live_residency_lease() {
-    let packet = test_packet_vm(1, 202);
-    packet.vm.control.activate_on_core(0, 7);
-    packet
-        .vm
-        .control
-        .handle_guest_status(0, ControlStatus::Running)
+fn yield_test_vcpu(vm: &ManagedVm, vcpu_id: usize, core_id: usize) {
+    vm.control.activate_on_core(vcpu_id, core_id);
+    vm.control
+        .handle_guest_status(vcpu_id, ControlStatus::Running)
         .expect("guest running clears activate command");
-    packet
-        .vm
-        .control
-        .handle_guest_status(0, ControlStatus::Yield)
+    vm.control
+        .handle_guest_status(vcpu_id, ControlStatus::Yield)
         .expect("guest yield is accepted");
+}
 
-    let mut dataplane = test_dataplane(vec![7], vec![packet.vm]);
-    dataplane.test_hooks.core_affinity = Some(Arc::new(|_, _| true));
-    dataplane.rebuild_free_core_pool();
+fn lease_yielded_lane(dataplane: &mut Dataplane, vm_id: VmId, lane: usize, core_id: usize) {
+    let expires_at = Instant::now() + Duration::from_secs(1);
     dataplane.recent_yields.insert(
-        (1, 0),
+        (vm_id, lane),
         RecentYield {
-            vcpu_id: 0,
-            core_id: 7,
+            vcpu_id: lane,
+            core_id,
             observed_at: Instant::now(),
         },
     );
+    dataplane.packet_lane_leases.insert((vm_id, lane), expires_at);
+    dataplane.packet_core_leases.insert(
+        (vm_id, lane),
+        PacketCoreLease {
+            vcpu_id: lane,
+            core_id,
+            expires_at,
+        },
+    );
+}
+
+// Traffic a lane saw before its vCPU yielded was handled. Where another VM
+// could use the core it is no reason to run the vCPU again; a wake request
+// that nothing running will serve is.
+#[test]
+fn test_packet_lane_lease_alone_does_not_rewake_a_contended_core() {
+    let packet = test_packet_vm(1, 202);
+    yield_test_vcpu(&packet.vm, 0, 7);
+    let waiting = test_vm(2, 203);
+    let mut dataplane = test_dataplane(vec![7], vec![packet.vm, waiting.vm]);
+    dataplane.test_hooks.core_affinity = Some(Arc::new(|_, _| true));
+    lease_yielded_lane(&mut dataplane, 1, 0, 7);
+
+    dataplane.try_fast_rewake_pending_packet_io();
+    assert_eq!(dataplane.vms[0].control.vcpu_state(0), VcpuState::Yielded);
+    assert_eq!(dataplane.runtime_congestion_stats.fast_rewake_eligible, 0);
+
+    dataplane
+        .pending_network_wakes
+        .insert((1, Some(0)), Some(0));
+    dataplane.try_fast_rewake_pending_packet_io();
+    assert_eq!(dataplane.vms[0].control.vcpu_state(0), VcpuState::Active(7));
+    assert_eq!(dataplane.runtime_congestion_stats.fast_rewake_taken, 1);
+}
+
+// With no other VM waiting for a core, re-waking a vCPU for recent traffic
+// costs nobody anything and saves the next arrival a wake.
+#[test]
+fn test_packet_lane_lease_rewakes_an_uncontended_core() {
+    let packet = test_packet_vm(1, 202);
+    yield_test_vcpu(&packet.vm, 0, 7);
+    let mut dataplane = test_dataplane(vec![7], vec![packet.vm]);
+    dataplane.test_hooks.core_affinity = Some(Arc::new(|_, _| true));
+    lease_yielded_lane(&mut dataplane, 1, 0, 7);
+
+    dataplane.try_fast_rewake_pending_packet_io();
+    assert_eq!(dataplane.vms[0].control.vcpu_state(0), VcpuState::Active(7));
+    assert_eq!(dataplane.runtime_congestion_stats.fast_rewake_taken, 1);
+}
+
+// A running vCPU serves every lane of its VM, so where another VM could use
+// the core a yielded sibling is not re-woken for a wake request or for queued
+// packet work.
+#[test]
+fn test_packet_rewake_waits_while_a_sibling_vcpu_runs() {
+    let packet = test_packet_vm_with_vcpus(1, 202, 2);
+    packet.vm.control.activate_on_core(0, 7);
+    publish_test_running(&packet.vm, 0);
+    yield_test_vcpu(&packet.vm, 1, 8);
+    let waiting = test_vm(2, 203);
+    let mut dataplane = test_dataplane(vec![7, 8], vec![packet.vm, waiting.vm]);
+    dataplane.test_hooks.core_affinity = Some(Arc::new(|_, _| true));
+    lease_yielded_lane(&mut dataplane, 1, 1, 8);
+    dataplane
+        .pending_network_wakes
+        .insert((1, Some(1)), Some(1));
+
+    dataplane.try_fast_rewake_pending_packet_io();
 
     let mut congestion = RuntimeCongestionSignal::default();
     congestion.add_executor_source(RUNTIME_CONGESTION_SOURCE_PACKET_RX, 10_000);
+    let vcpu = |vcpu_id, state, core_id| VcpuMetrics {
+        vcpu_id,
+        state,
+        core_id,
+        runqueue_depth: 0,
+        queue_delay_ns: 0,
+        inactive_queue_delay_ns: Some(0),
+        yield_count: 1,
+        steal_count: 0,
+        queue_delay_ns_oldest: 0,
+    };
     let mut metric = VmMetrics::from_vcpus_with_priority_and_scheduling(
         1,
         VmPriorityClass::LatencyCritical,
         VmSchedulingConfig {
             guaranteed_cores: 0,
         },
-        1,
-        vec![VcpuMetrics {
-            vcpu_id: 0,
-            state: VcpuState::Yielded,
-            core_id: None,
-            runqueue_depth: 0,
-            queue_delay_ns: 0,
-            inactive_queue_delay_ns: Some(0),
-            yield_count: 1,
-            steal_count: 0,
-            queue_delay_ns_oldest: 0,
-        }],
+        2,
+        vec![
+            vcpu(0, VcpuState::Active(7), Some(7)),
+            vcpu(1, VcpuState::Yielded, None),
+        ],
     );
     metric.set_runtime_congestion(congestion);
-
     dataplane.try_fast_rewake_packet_io(&[metric]);
 
-    assert_eq!(dataplane.vms[0].control.vcpu_state(0), VcpuState::Yielded);
-    assert_eq!(
-        dataplane
-            .runtime_congestion_stats
-            .fast_rewake_missed_no_recent_yield,
-        1
+    assert_eq!(dataplane.vms[0].control.vcpu_state(1), VcpuState::Yielded);
+    assert_eq!(dataplane.runtime_congestion_stats.fast_rewake_taken, 0);
+}
+
+// A leased core waits for its VM's next arrival. While a vCPU of the VM runs
+// there is nothing to wait for, so the core is free for others.
+#[test]
+fn test_packet_core_lease_holds_nothing_while_a_sibling_vcpu_runs() {
+    let idle = test_packet_vm_with_vcpus(1, 202, 2);
+    yield_test_vcpu(&idle.vm, 1, 8);
+    let mut dataplane = test_dataplane(vec![7, 8], vec![idle.vm]);
+    lease_yielded_lane(&mut dataplane, 1, 1, 8);
+    dataplane.rebuild_free_core_pool();
+    assert!(
+        !dataplane.orchestrator.try_take_specific_core_from_pool(8),
+        "an idle VM keeps its leased core"
+    );
+
+    let busy = test_packet_vm_with_vcpus(1, 202, 2);
+    busy.vm.control.activate_on_core(0, 7);
+    publish_test_running(&busy.vm, 0);
+    yield_test_vcpu(&busy.vm, 1, 8);
+    let mut dataplane = test_dataplane(vec![7, 8], vec![busy.vm]);
+    lease_yielded_lane(&mut dataplane, 1, 1, 8);
+    dataplane.rebuild_free_core_pool();
+    assert!(
+        dataplane.orchestrator.try_take_specific_core_from_pool(8),
+        "a leased core is free while a sibling vCPU runs"
     );
 }
 
