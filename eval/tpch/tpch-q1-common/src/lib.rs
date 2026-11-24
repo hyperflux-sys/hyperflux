@@ -29,6 +29,10 @@ pub const GROUP_KEYS: [(u8, u8); N_GROUPS] =
     [(b'A', b'F'), (b'N', b'F'), (b'N', b'O'), (b'R', b'F')];
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+// One cache line each: where the scan's accumulators land on the worker's
+// stack otherwise moves with unrelated code and changes scan speed by up to
+// 23% between builds.
+#[repr(align(64))]
 pub struct AggAccum {
     pub sum_qty: u64,
     pub sum_base_price: u64,
