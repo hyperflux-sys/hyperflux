@@ -1,4 +1,5 @@
-use std::collections::{HashMap, VecDeque};
+use crate::FastHashMap as HashMap;
+use std::collections::VecDeque;
 use std::mem::MaybeUninit;
 use std::ptr;
 use std::sync::Arc;
@@ -1670,15 +1671,15 @@ pub struct PacketService {
 impl Default for PacketService {
     fn default() -> Self {
         Self {
-            vms: HashMap::new(),
-            ip_to_vm: HashMap::new(),
-            mac_to_vm: HashMap::new(),
+            vms: HashMap::default(),
+            ip_to_vm: HashMap::default(),
+            mac_to_vm: HashMap::default(),
             external_tx: VecDeque::new(),
             external_tx_frame_pool: Vec::new(),
             local_rx_retry: VecDeque::new(),
             local_rx_retry_frame_pool: Vec::new(),
-            pending_wakes: HashMap::new(),
-            pending_progress: HashMap::new(),
+            pending_wakes: HashMap::default(),
+            pending_progress: HashMap::default(),
             packet_frame_mix_counters: DEFAULT_PACKET_FRAME_MIX_COUNTERS,
             retained_route_batch_active: false,
             packet_service_timing: false,
@@ -1744,7 +1745,7 @@ impl PacketService {
                 next_tx_active_lane: 0,
                 flow_table: [0; PACKET_FLOW_BUCKETS],
                 rx_flow_hint_cache: [PacketFlowHintCacheEntry::default(); PACKET_FLOW_BUCKETS],
-                rx_flow_lanes: HashMap::new(),
+                rx_flow_lanes: HashMap::default(),
                 rx_flow_order: VecDeque::new(),
                 next_rx_flow_lane: 0,
             },

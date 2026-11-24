@@ -1461,7 +1461,13 @@ impl NetBackend {
             return None;
         }
         let meta = unsafe { ptr::read_volatile(self.packet_lane_ptr(lane)) };
-        let header = unsafe { ptr::read_volatile(self.region_header()) };
+        // Every lane lookup on the forwarding and policy paths lands here, so
+        // read the two bounds it checks, not the 128-byte header.
+        let header = self.region_header();
+        let header_tx_packet_slots =
+            unsafe { ptr::read_volatile(ptr::addr_of!((*header).tx_packet_slots)) };
+        let header_packet_slot_count =
+            unsafe { ptr::read_volatile(ptr::addr_of!((*header).packet_slot_count)) };
         let tx_end = meta.tx_packet_base_idx.saturating_add(meta.tx_packet_slots);
         let rx_end = meta.rx_packet_base_idx.saturating_add(meta.rx_packet_slots);
         let expected_tx_release_ring_len = if meta.tx_packet_slots > meta.ring_len {
@@ -1485,9 +1491,9 @@ impl NetBackend {
             || meta.tx_release_ring_len != expected_tx_release_ring_len
             || (meta.tx_release_ring_len == 0 && meta.tx_release_bitmap_offset != 0)
             || (meta.tx_release_ring_len != 0 && meta.tx_release_bitmap_offset == 0)
-            || tx_end > header.tx_packet_slots
-            || meta.rx_packet_base_idx < header.tx_packet_slots
-            || rx_end > header.packet_slot_count
+            || tx_end > header_tx_packet_slots
+            || meta.rx_packet_base_idx < header_tx_packet_slots
+            || rx_end > header_packet_slot_count
         {
             return None;
         }

@@ -192,6 +192,7 @@ dependencies = [
  "cc",
  "clap",
  "fixedbitset",
+ "foldhash",
  "hyperflux-common",
  "hyperflux-vmm",
  "libc",

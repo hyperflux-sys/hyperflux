@@ -46,6 +46,7 @@ use std::sync::mpsc;
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
+use crate::FastHashMap;
 use crate::control::{ApiCommand, ApiResponse, InternalCommand, VmSelector};
 #[cfg(feature = "dpdk-net")]
 use crate::dpdk::{DPDK_BURST, DpdkBackend};
@@ -648,7 +649,7 @@ pub struct Dataplane {
     /// The free-core pool is rebuilt from VM state every tick. Without a short
     /// host-side backoff, a non-consuming low-numbered core can be selected
     /// again immediately after rollback and can dominate pool admissions.
-    pub kflux_core_backoff_until: HashMap<usize, std::time::Instant>,
+    pub kflux_core_backoff_until: FastHashMap<usize, std::time::Instant>,
     /// Async kFlux grants that timed out before the target waiter consumed them.
     pub kflux_async_grant_timeouts: u64,
     /// kFlux cancel generations that did not terminalize within the recovery window.
@@ -690,15 +691,15 @@ pub struct Dataplane {
     /// Receiver drained by the dataplane before allocator policy runs.
     pub packet_same_core_resume_rx: mpsc::Receiver<PacketSameCoreResumeEvent>,
     /// VMs with pending network-driven wake requests, keyed by optional Packet lane.
-    pub pending_network_wakes: HashMap<PacketWakeKey, Option<usize>>,
+    pub pending_network_wakes: FastHashMap<PacketWakeKey, Option<usize>>,
     /// Runtime congestion observations derived from app, Packet, and timer queues.
     pub runtime_congestion_stats: RuntimeCongestionStats,
     /// Last active core seen for each vCPU, used to make Packet fast-rewake same-core.
-    pub last_active_core_by_vcpu: HashMap<(VmId, usize), usize>,
+    pub last_active_core_by_vcpu: FastHashMap<(VmId, usize), usize>,
     /// Last yield counter observed for each vCPU.
-    pub last_yield_count_by_vcpu: HashMap<(VmId, usize), u64>,
+    pub last_yield_count_by_vcpu: FastHashMap<(VmId, usize), u64>,
     /// Recently yielded vCPU/core candidates for Packet fast rewake.
-    pub recent_yields: HashMap<PacketLaneKey, RecentYield>,
+    pub recent_yields: FastHashMap<PacketLaneKey, RecentYield>,
     /// Packet executor residency toggle. Default-on; disabled by
     /// `FLUXION_PACKET_RESIDENCY=0` for A/B evaluation.
     pub packet_residency_enabled: bool,
@@ -706,10 +707,10 @@ pub struct Dataplane {
     pub packet_residency_hold: std::time::Duration,
     /// Packet lane leases extended by real queue progress, timer deadlines, or
     /// external wakes. Waiters alone do not extend these leases.
-    pub packet_lane_leases: HashMap<PacketLaneKey, std::time::Instant>,
+    pub packet_lane_leases: FastHashMap<PacketLaneKey, std::time::Instant>,
     /// LC Packet lanes whose just-yielded core is temporarily retained for
     /// same-core packet recall instead of being exposed to BE pool allocation.
-    pub packet_core_leases: HashMap<PacketLaneKey, PacketCoreLease>,
+    pub packet_core_leases: FastHashMap<PacketLaneKey, PacketCoreLease>,
     /// First host observation of pending runtime work on an active vCPU.
     pub runtime_timeshare_work_since_tsc: HashMap<PacketLaneKey, u64>,
     /// Last timeshare yield request sent to an active vCPU.
@@ -1127,7 +1128,7 @@ impl Dataplane {
             host_tsc_khz,
             pending_donor_restores: Vec::new(),
             pending_kflux_grants: Vec::new(),
-            kflux_core_backoff_until: HashMap::new(),
+            kflux_core_backoff_until: FastHashMap::default(),
             kflux_async_grant_timeouts: 0,
             kflux_cancel_timeouts: 0,
             kflux_late_activate_after_cancel: 0,
@@ -1146,20 +1147,20 @@ impl Dataplane {
             net_wake_rx: config.net_wake_rx,
             packet_same_core_resume_tx,
             packet_same_core_resume_rx,
-            pending_network_wakes: HashMap::new(),
+            pending_network_wakes: FastHashMap::default(),
             runtime_congestion_stats: RuntimeCongestionStats {
                 runtime_timeshare_preempt_enabled,
                 runtime_timeshare_preempt_quantum_us,
                 runtime_timeshare_yield_generation_enabled,
                 ..RuntimeCongestionStats::default()
             },
-            last_active_core_by_vcpu: HashMap::new(),
-            last_yield_count_by_vcpu: HashMap::new(),
-            recent_yields: HashMap::new(),
+            last_active_core_by_vcpu: FastHashMap::default(),
+            last_yield_count_by_vcpu: FastHashMap::default(),
+            recent_yields: FastHashMap::default(),
             packet_residency_enabled,
             packet_residency_hold,
-            packet_lane_leases: HashMap::new(),
-            packet_core_leases: HashMap::new(),
+            packet_lane_leases: FastHashMap::default(),
+            packet_core_leases: FastHashMap::default(),
             runtime_timeshare_work_since_tsc: HashMap::new(),
             runtime_timeshare_preempt_last_tsc: HashMap::new(),
             runtime_timeshare_preempt_pending: HashMap::new(),
