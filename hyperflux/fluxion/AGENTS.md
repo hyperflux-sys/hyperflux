@@ -43,6 +43,12 @@ gated by `poll_interval_us`. The first slow pass fires immediately;
 scratch bitmap-based and allocation-light. Backend grant completion, zero-core
 wakes, and control handling must not wait for policy sampling.
 
+The policy pass forwards packets between its stages: after metrics collection
+and before each actuated decision. Frames otherwise wait for the whole pass,
+and LC latency follows the time this thread does not forward. The forwarding
+helper runs no wake rule and no policy, so the metrics snapshot a plan reads
+stays valid across it.
+
 Resolve the calibrated host TSC through `hyperflux-vmm::host_tsc`, pass it to the
 warm pool and VMs, and fail startup on calibration failure. Keep startup markers
 raw and host-owned, with warm-path provenance; derive durations during reporting.
