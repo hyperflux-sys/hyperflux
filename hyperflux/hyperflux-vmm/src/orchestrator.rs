@@ -1347,6 +1347,24 @@ impl Orchestrator {
             || vm.has_inactive_runnable_pressure(threshold)
     }
 
+    /// Whether an LC VM under ordinary pressure has to wait for its previous
+    /// grant. A grant lowers the delay only once its vCPU runs; a second one
+    /// before then answers the same congestion twice and wakes a vCPU that
+    /// finds nothing to do. Caladan skips a process's next congestion check
+    /// after adding a core for the same reason. A delay at the fast-reclaim
+    /// level is a burst the VM is losing and keeps its multi-core response.
+    fn lc_grant_must_wait(&self, vm: &VmMetrics, granted_this_pass: usize) -> bool {
+        vm.priority.is_lc()
+            && !vm.is_warming_up
+            && !vm.startup_pending
+            && (granted_this_pass > 0
+                || vm
+                    .vcpus
+                    .iter()
+                    .any(|vcpu| matches!(vcpu.state, VcpuState::Activating(_))))
+            && !self.has_current_lc_fast_reclaim_pressure(vm, granted_this_pass)
+    }
+
     fn has_current_lc_reclaim_pressure(&self, vm: &VmMetrics, extra_granted: usize) -> bool {
         if !vm.priority.is_lc() || vm.is_warming_up || vm.startup_pending {
             return false;
@@ -1849,6 +1867,13 @@ impl Orchestrator {
                             .get(&vm.vm_id)
                             .map(|s| s.len())
                             .unwrap_or(0);
+                        !self.lc_grant_must_wait(vm, granted)
+                    })
+                    .filter(|vm| {
+                        let granted = consumed_dormant
+                            .get(&vm.vm_id)
+                            .map(|s| s.len())
+                            .unwrap_or(0);
                         can_receive_with_allowed(
                             vm,
                             granted,
@@ -2046,6 +2071,9 @@ impl Orchestrator {
                 let lc_reclaim_pressure = self.has_current_lc_reclaim_pressure(needer, granted);
                 let lc_fast_reclaim = self.has_current_lc_fast_reclaim_pressure(needer, granted);
                 if pool_granted_by_vm.contains_key(&needer.vm_id) && !congested_lc {
+                    break;
+                }
+                if self.lc_grant_must_wait(needer, granted) {
                     break;
                 }
                 if !can_receive_with_allowed(
@@ -3531,8 +3559,8 @@ mod tests {
         assert_eq!(orch.free_core_pool_len(), 4);
 
         // LC VM: 1 active vCPU, 4 dormant vCPUs (num_vcpus=5), runqueue>0,
-        // and queue-delay pressure above the grant threshold. All 4 pool
-        // cores must go to this VM — different dormant vCPU IDs each time.
+        // and queue-delay pressure at the fast-reclaim level: a burst. All 4
+        // pool cores must go to this VM — different dormant vCPU IDs each time.
         let lc = VmMetrics::from_vcpus_with_priority_and_scheduling(
             0,
             VmPriorityClass::LatencyCritical,
@@ -3541,7 +3569,7 @@ mod tests {
             },
             5,
             vec![
-                make_active_vcpu(0, 10, 50_000, 8),
+                make_active_vcpu(0, 10, 800_000, 8),
                 make_dormant_vcpu(1),
                 make_dormant_vcpu(2),
                 make_dormant_vcpu(3),
@@ -3728,6 +3756,97 @@ mod tests {
             policy.non_lc_pool_suppressed_while_lc_congested > 0,
             "suppression counter should prove BE was intentionally held back"
         );
+    }
+
+    fn pressed_lc(second_vcpu: VcpuMetrics) -> VmMetrics {
+        VmMetrics::from_vcpus_with_priority_and_scheduling(
+            0,
+            VmPriorityClass::LatencyCritical,
+            VmSchedulingConfig {
+                guaranteed_cores: 0,
+            },
+            4,
+            vec![
+                make_active_vcpu(0, 10, 50_000, 8),
+                second_vcpu,
+                make_dormant_vcpu(2),
+                make_dormant_vcpu(3),
+            ],
+        )
+    }
+
+    fn activating_vcpu(id: usize, core: usize) -> VcpuMetrics {
+        VcpuMetrics {
+            state: VcpuState::Activating(core),
+            core_id: Some(core),
+            ..make_dormant_vcpu(id)
+        }
+    }
+
+    #[test]
+    fn test_lc_under_ordinary_pressure_gets_one_core_at_a_time() {
+        let orch = Orchestrator::new(OrchestratorConfig {
+            cooldown_ms: 0,
+            ..Default::default()
+        });
+        for core in [20, 21, 22] {
+            orch.return_core_to_pool(core);
+        }
+
+        let decisions = orch
+            .plan_reallocations_with_reserved(&[pressed_lc(make_dormant_vcpu(1))], &HashMap::new());
+        assert_eq!(decisions.len(), 1, "one grant per pass: {decisions:?}");
+
+        // The granted vCPU has not run yet, so the delay still shows the
+        // congestion it was granted for.
+        let decisions = orch.plan_reallocations_with_reserved(
+            &[pressed_lc(activating_vcpu(1, 20))],
+            &HashMap::new(),
+        );
+        assert!(decisions.is_empty(), "grant still landing: {decisions:?}");
+
+        let decisions = orch.plan_reallocations_with_reserved(
+            &[pressed_lc(make_active_vcpu(1, 20, 50_000, 8))],
+            &HashMap::new(),
+        );
+        assert_eq!(
+            decisions.len(),
+            1,
+            "landed and still congested: {decisions:?}"
+        );
+    }
+
+    #[test]
+    fn test_lc_does_not_take_from_be_while_a_grant_is_landing() {
+        let orch = Orchestrator::new(OrchestratorConfig {
+            cooldown_ms: 0,
+            min_hold_time: Duration::ZERO,
+            ..Default::default()
+        });
+        let donor = || {
+            VmMetrics::from_vcpus_with_priority_and_scheduling(
+                1,
+                VmPriorityClass::BestEffort,
+                VmSchedulingConfig {
+                    guaranteed_cores: 0,
+                },
+                2,
+                vec![make_active_vcpu(0, 30, 0, 0), make_active_vcpu(1, 31, 0, 0)],
+            )
+        };
+
+        let decisions = orch.plan_reallocations_with_reserved(
+            &[donor(), pressed_lc(activating_vcpu(1, 20))],
+            &HashMap::new(),
+        );
+        assert!(decisions.is_empty(), "grant still landing: {decisions:?}");
+
+        let decisions = orch.plan_reallocations_with_reserved(
+            &[donor(), pressed_lc(make_dormant_vcpu(1))],
+            &HashMap::new(),
+        );
+        assert_eq!(decisions.len(), 1);
+        assert_eq!((decisions[0].donor_vm, decisions[0].recipient_vm), (1, 0));
     }
 
     #[test]
