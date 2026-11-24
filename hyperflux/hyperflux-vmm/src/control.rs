@@ -1025,6 +1025,30 @@ impl ControlPlane {
         None
     }
 
+    /// The inactive queue delay of [`Self::read_timing_snapshot`], read alone
+    /// under the same sequence check. `None` while the guest is mid-update.
+    pub fn read_inactive_queue_delay_ns(&self, vcpu_id: usize) -> Option<u64> {
+        assert!(vcpu_id < self.num_vcpus);
+        let block = self.get_block(vcpu_id);
+        let first = VcpuControlTiming::word_index(VcpuControlTiming::INACTIVE_QUEUE_DELAY_OFFSET);
+        for _ in 0..64 {
+            let seq_before = read_raw_timing_seq(block);
+            if VcpuControlTiming::raw_event_seq_in_progress(seq_before) {
+                std::hint::spin_loop();
+                continue;
+            }
+            compiler_fence(Ordering::Acquire);
+            let low = read_timing_word(block, first);
+            let high = read_timing_word(block, first + 1);
+            compiler_fence(Ordering::Acquire);
+            if read_raw_timing_seq(block) == seq_before {
+                return Some(u64::from(low) | (u64::from(high) << 32));
+            }
+            std::hint::spin_loop();
+        }
+        None
+    }
+
     /// Read a coherent timing extension without waiting for guest progress.
     /// None means the writer did not commit within the bounded read attempts.
     /// Callers must keep missing timing distinct from a measured zero.
@@ -2196,6 +2220,7 @@ mod tests {
         write_timing(&cp, 0, timing);
 
         assert_eq!(cp.read_timing_snapshot(0), Some(timing));
+        assert_eq!(cp.read_inactive_queue_delay_ns(0), Some(11_000));
     }
 
     #[test]
@@ -2218,9 +2243,11 @@ mod tests {
         };
         unsafe { ptr::write_volatile(sequence, VcpuControlTiming::encode_event_seq(9, true)) };
         assert_eq!(cp.read_timing_snapshot(0), None);
+        assert_eq!(cp.read_inactive_queue_delay_ns(0), None);
         // Resume the paused publisher without introducing a Rust thread data race.
         unsafe { ptr::write_volatile(sequence, VcpuControlTiming::encode_event_seq(9, false)) };
         assert_eq!(cp.read_timing_snapshot(0), Some(timing));
+        assert_eq!(cp.read_inactive_queue_delay_ns(0), Some(17_000));
     }
 
     #[test]
