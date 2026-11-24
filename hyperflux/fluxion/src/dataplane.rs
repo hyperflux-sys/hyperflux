@@ -5558,20 +5558,6 @@ impl Dataplane {
         owner_mask
     }
 
-    fn packet_parallel_lane_demand_mask(
-        lane_count: usize,
-        executor_lane_mask: u64,
-        logical_lane_mask: u64,
-    ) -> u64 {
-        let visible_mask = Self::visible_packet_lane_mask(lane_count);
-        let executor_lane_mask = executor_lane_mask & visible_mask;
-        let logical_lane_mask = logical_lane_mask & visible_mask;
-        if logical_lane_mask.count_ones() <= executor_lane_mask.count_ones() {
-            return 0;
-        }
-        logical_lane_mask & !executor_lane_mask
-    }
-
     fn active_preempt_ready(vm: &ManagedVm, vcpu_id: usize) -> bool {
         matches!(vm.control.vcpu_state(vcpu_id), VcpuState::Active(_))
             && vm.control.check_status(vcpu_id) == ControlStatus::Running
@@ -5696,31 +5682,9 @@ impl Dataplane {
                 .saturating_add(1);
         }
 
-        let parallel_rx_mask = Self::packet_parallel_lane_demand_mask(
-            pressure.lane_count,
-            executor_lane_mask,
-            pressure.rx_busy_lane_mask,
-        ) & !parked_executor_busy_lane_mask;
-        if parallel_rx_mask != 0 {
-            // Liveness can remap an inactive logical RX lane onto an already
-            // active executor, but that remap must not hide parallelism demand.
-            // Track pending runtime work separately from core ownership by
-            // asking the policy to wake/harvest toward busy Packet lanes when
-            // the active executor set is smaller than the busy RX lane set.
-            parked_executor_busy_lane_mask |= parallel_rx_mask;
-            let delay = self.parked_packet_lane_delay_ns(signal.packet_rx_delay_ns);
-            signal.add_executor_source(RUNTIME_CONGESTION_SOURCE_PACKET_RX, delay);
-            self.runtime_congestion_stats
-                .packet_inactive_lane_observations = self
-                .runtime_congestion_stats
-                .packet_inactive_lane_observations
-                .saturating_add(1);
-            self.runtime_congestion_stats
-                .packet_inactive_rx_observations = self
-                .runtime_congestion_stats
-                .packet_inactive_rx_observations
-                .saturating_add(1);
-        }
+        // A busy lane whose owner is running needs no vCPU of its own: the
+        // owner drains it. If the owners fall behind, the queued frames age
+        // and `packet_rx_delay_ns` above asks for a core like any other work.
 
         if let Some(lane) = timer_lane.filter(|lane| *lane < 64) {
             let lane_bit = 1u64 << lane;
@@ -9747,23 +9711,5 @@ mod tests {
             0b0101
         );
         assert_eq!(Dataplane::packet_progress_owner_mask(4, 0, 0b1000), 0b1000);
-    }
-
-    #[test]
-    fn packet_parallel_lane_demand_preserves_busy_inactive_lanes() {
-        assert_eq!(
-            Dataplane::packet_parallel_lane_demand_mask(8, 0b0001_1111, 0b1111_1111),
-            0b1110_0000
-        );
-        assert_eq!(
-            Dataplane::packet_parallel_lane_demand_mask(8, 0b0000_1111, 0b1100_0000),
-            0,
-            "active executors already outnumber busy logical lanes"
-        );
-        assert_eq!(
-            Dataplane::packet_parallel_lane_demand_mask(4, 0b0001, 0b1_1110),
-            0b1110,
-            "lane_count must cap the visible Packet lane space"
-        );
     }
 }
