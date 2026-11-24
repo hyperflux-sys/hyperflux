@@ -301,9 +301,9 @@ extern crate alloc;
 
 /// Trait object interface for harvest-event emission.
 ///
-/// Implementations MUST be `Send + Sync`. Emission happens off the
-/// latency-critical path (harvest volume is low), so the trait uses a shared
-/// reference and takes an owned `&HarvestEvent`.
+/// Implementations MUST be `Send + Sync`. Fluxion emits harvest events on its
+/// dataplane thread, once per core it moves, so an implementation should not
+/// block on I/O for each event.
 #[cfg(feature = "std")]
 pub trait HarvestSink: Send + Sync {
     fn runtime_transfer_enabled(&self) -> bool {
@@ -343,17 +343,26 @@ pub trait HarvestSink: Send + Sync {
         let _ = (rdtsc_at_emit, snapshot);
         Ok(())
     }
+
+    /// Write out any records the sink still buffers. The default is a no-op
+    /// for sinks that do not buffer.
+    fn flush(&self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 /// Append-only JSON-Lines file sink.
 ///
-/// Creates parent directories on construction. Flushes per record because
-/// harvest volume is low (≤ a few per ms peak) and recovery from a mid-run
-/// crash should keep every published record on disk.
+/// Creates parent directories on construction. [`FileSink::new`] flushes
+/// every record, so a mid-run crash keeps each published record on disk.
+/// [`FileSink::batched`] is for a caller that emits harvest events on a
+/// latency-critical thread: those stay in the buffer until it fills or the
+/// next periodic record flushes it.
 #[cfg(feature = "std")]
 pub struct FileSink {
     runtime_transfer_enabled: std::sync::atomic::AtomicBool,
     inner: std::sync::Mutex<std::io::BufWriter<std::fs::File>>,
+    flush_harvest_events: bool,
 }
 
 #[cfg(feature = "std")]
@@ -366,6 +375,22 @@ impl FileSink {
     /// Open (or create) the telemetry log at `path` in append mode. Creates
     /// any missing parent directories.
     pub fn new<P: AsRef<std::path::Path>>(path: P) -> std::io::Result<Self> {
+        Self::open(path, true)
+    }
+
+    /// As [`FileSink::new`], but a harvest event is written out with the next
+    /// allocation or policy snapshot, when the buffer fills, on
+    /// [`FileSink::flush`] or on drop. Fluxion moves thousands of cores a
+    /// second on its dataplane thread, where a write per event stalls packet
+    /// forwarding for the length of a system call.
+    pub fn batched<P: AsRef<std::path::Path>>(path: P) -> std::io::Result<Self> {
+        Self::open(path, false)
+    }
+
+    fn open<P: AsRef<std::path::Path>>(
+        path: P,
+        flush_harvest_events: bool,
+    ) -> std::io::Result<Self> {
         let p = path.as_ref();
         if let Some(parent) = p.parent()
             && !parent.as_os_str().is_empty()
@@ -379,11 +404,11 @@ impl FileSink {
         Ok(Self {
             runtime_transfer_enabled: std::sync::atomic::AtomicBool::new(false),
             inner: std::sync::Mutex::new(std::io::BufWriter::new(file)),
+            flush_harvest_events,
         })
     }
 
-    /// Force-flush the buffered writer. Callers normally do not need this —
-    /// `emit()` flushes per-record — but it is useful for teardown.
+    /// Write out everything buffered.
     pub fn flush(&self) -> std::io::Result<()> {
         use std::io::Write as _;
         let mut guard = self
@@ -418,7 +443,10 @@ impl HarvestSink for FileSink {
             .lock()
             .expect("telemetry FileSink mutex poisoned");
         guard.write_all(line.as_bytes())?;
-        guard.flush()
+        if self.flush_harvest_events {
+            guard.flush()?;
+        }
+        Ok(())
     }
 
     fn emit_allocation_snapshot(
@@ -453,6 +481,10 @@ impl HarvestSink for FileSink {
             .expect("telemetry FileSink mutex poisoned");
         guard.write_all(line.as_bytes())?;
         guard.flush()
+    }
+
+    fn flush(&self) -> std::io::Result<()> {
+        FileSink::flush(self)
     }
 }
 
@@ -784,6 +816,43 @@ pub struct TimingPoint {
 mod emitter_tests {
     use super::*;
     use std::io::{BufRead, BufReader};
+
+    /// A batched sink keeps a harvest event off the disk until something
+    /// flushes it; the per-record sink writes it at once.
+    #[test]
+    fn batched_file_sink_holds_harvest_events_until_flushed() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "hyperflux-telemetry-batched-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let event = HarvestEvent::new();
+        for (name, batched) in [("each.jsonl", false), ("batched.jsonl", true)] {
+            let log_path = tmp_dir.join(name);
+            let _ = std::fs::remove_file(&log_path);
+            let sink = if batched {
+                FileSink::batched(&log_path)
+            } else {
+                FileSink::new(&log_path)
+            }
+            .unwrap();
+            sink.emit(1, &event).unwrap();
+            let written = std::fs::read_to_string(&log_path).unwrap();
+            assert_eq!(written.is_empty(), batched, "{name} after emit");
+            HarvestSink::flush(&sink).unwrap();
+            assert_eq!(
+                std::fs::read_to_string(&log_path).unwrap().lines().count(),
+                1
+            );
+            sink.emit(2, &event).unwrap();
+            drop(sink);
+            assert_eq!(
+                std::fs::read_to_string(&log_path).unwrap().lines().count(),
+                2
+            );
+        }
+        std::fs::remove_dir_all(&tmp_dir).unwrap();
+    }
 
     /// Round-trip sanity: emit one fake [`HarvestEvent`] → read file back →
     /// parse as JSON (by inspection — this crate has no serde_json dep) →

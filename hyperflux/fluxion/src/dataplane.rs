@@ -1815,6 +1815,13 @@ impl Dataplane {
             std::mem::forget(std::mem::take(&mut self.vms));
         }
         self.log_final_pass_summary();
+        // The sink may batch harvest events, and a failed teardown exits the
+        // process without dropping this dataplane.
+        if let Some(sink) = self.harvest_sink.as_ref()
+            && let Err(error) = sink.flush()
+        {
+            warn!(%error, "harvest-event sink flush failed");
+        }
         shutdown_succeeded
     }
 
