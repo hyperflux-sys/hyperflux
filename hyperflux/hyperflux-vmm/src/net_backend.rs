@@ -844,6 +844,7 @@ pub struct NetBackend {
     guest_mem_base: *mut u8,
     guest_mem_size: u64,
     net_layout: NetRegionLayout,
+    packet_lanes: Box<[NetPacketLane]>,
     enabled: bool,
     reactor_kick: Option<Arc<dyn Fn() + Send + Sync>>,
     packet_rx_busy_since_tsc: [u64; NET_PACKET_MAX_LANES as usize],
@@ -891,6 +892,10 @@ impl NetBackend {
             && net_layout.base.saturating_add(net_layout.size) <= guest_mem_size;
         let (packet_rx_free_slots, packet_rx_in_use_words) =
             Self::packet_rx_slot_state_for_lane_count(device_config.mode, packet_lane_count);
+        let lane_count = net_layout.packet_lane_count.max(1);
+        let packet_lanes = (0..lane_count)
+            .map(|lane| NetPacketLane::new_with_lane_count(lane, lane_count))
+            .collect();
         let backend = Self {
             mode: device_config.mode,
             device_config,
@@ -902,6 +907,7 @@ impl NetBackend {
             guest_mem_base,
             guest_mem_size,
             net_layout,
+            packet_lanes,
             enabled,
             reactor_kick: None,
             packet_rx_busy_since_tsc: [0; NET_PACKET_MAX_LANES as usize],
@@ -1314,9 +1320,7 @@ impl NetBackend {
             );
             ptr::write_volatile(self.tx_ring(), NetQueueHeader::new(NET_DESC_RING_LEN));
             ptr::write_volatile(self.rx_ring(), NetQueueHeader::new(NET_DESC_RING_LEN));
-            for lane in 0..packet_lane_count {
-                let meta =
-                    NetPacketLane::new_with_lane_count(lane as u16, packet_lane_count as u16);
+            for (lane, &meta) in self.packet_lanes.iter().enumerate() {
                 ptr::write_volatile(self.packet_lane_ptr(lane), meta);
                 ptr::write_volatile(
                     self.packet_lane_tx_ring_unchecked(lane),
@@ -1456,48 +1460,13 @@ impl NetBackend {
         )
     }
 
+    /// Lane geometry is a function of the lane count this backend fixed at
+    /// construction. The copy in the shared region exists for the guest; the
+    /// host never reads it back, so nothing the guest writes there can move a
+    /// ring or a slot range the host uses.
+    #[inline]
     fn packet_lane_meta(&self, lane: usize) -> Option<NetPacketLane> {
-        if lane >= self.packet_lane_count() {
-            return None;
-        }
-        let meta = unsafe { ptr::read_volatile(self.packet_lane_ptr(lane)) };
-        // Every lane lookup on the forwarding and policy paths lands here, so
-        // read the two bounds it checks, not the 128-byte header.
-        let header = self.region_header();
-        let header_tx_packet_slots =
-            unsafe { ptr::read_volatile(ptr::addr_of!((*header).tx_packet_slots)) };
-        let header_packet_slot_count =
-            unsafe { ptr::read_volatile(ptr::addr_of!((*header).packet_slot_count)) };
-        let tx_end = meta.tx_packet_base_idx.saturating_add(meta.tx_packet_slots);
-        let rx_end = meta.rx_packet_base_idx.saturating_add(meta.rx_packet_slots);
-        let expected_tx_release_ring_len = if meta.tx_packet_slots > meta.ring_len {
-            meta.tx_packet_slots
-        } else {
-            0
-        };
-        if meta.abi_version != NET_ABI_VERSION
-            || meta.lane_id as usize != lane
-            || meta.ring_len == 0
-            || meta.ring_len > hyperflux_common::NET_PACKET_LANE_DESC_RING_LEN
-            || !meta.ring_len.is_power_of_two()
-            || meta.tx_packet_slots < meta.ring_len
-            || meta.rx_packet_slots != meta.ring_len
-            || meta.rx_release_ring_len
-                != if NET_PACKET_RX_DECOUPLED_BUFFER_RELEASE {
-                    meta.ring_len
-                } else {
-                    0
-                }
-            || meta.tx_release_ring_len != expected_tx_release_ring_len
-            || (meta.tx_release_ring_len == 0 && meta.tx_release_bitmap_offset != 0)
-            || (meta.tx_release_ring_len != 0 && meta.tx_release_bitmap_offset == 0)
-            || tx_end > header_tx_packet_slots
-            || meta.rx_packet_base_idx < header_tx_packet_slots
-            || rx_end > header_packet_slot_count
-        {
-            return None;
-        }
-        Some(meta)
+        self.packet_lanes.get(lane).copied()
     }
 
     #[inline]
@@ -4675,6 +4644,27 @@ mod tests {
         let backend = NetBackend::new(mem.as_mut_ptr(), mem.len() as u64);
         assert_eq!(backend.active_connections(), 0);
         assert_eq!(backend.net_mode(), VmNetMode::Disabled);
+    }
+
+    #[test]
+    fn guest_writes_to_the_lane_table_do_not_move_host_rings() {
+        let mut mem = AlignedMem::new();
+        let backend =
+            NetBackend::new_with_config(mem.as_mut_ptr(), mem.len() as u64, packet_net_config());
+        let lane = packet_lane(&backend, 0);
+        assert_eq!(
+            unsafe { ptr::read_volatile(backend.packet_lane_ptr(0)) },
+            lane,
+            "the guest sees the host's geometry"
+        );
+
+        let mut moved = lane;
+        moved.tx_queue_offset = moved.rx_queue_offset;
+        moved.rx_packet_base_idx = 0;
+        unsafe { ptr::write_volatile(backend.packet_lane_ptr(0), moved) };
+
+        assert_eq!(packet_lane(&backend, 0), lane);
+        assert!(backend.packet_lane_meta(1).is_none());
     }
 
     #[test]
