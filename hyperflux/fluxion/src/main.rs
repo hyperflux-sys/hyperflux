@@ -163,7 +163,51 @@ fn env_u64_override(name: &str) -> Option<u64> {
     }
 }
 
+/// Block SIGTERM and SIGINT before any thread exists, so every thread inherits
+/// the mask and only the stop-signal thread receives them.
+fn block_stop_signals() -> libc::sigset_t {
+    // SAFETY: the set is initialized by sigemptyset before use.
+    unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        libc::sigaddset(&mut set, libc::SIGTERM);
+        libc::sigaddset(&mut set, libc::SIGINT);
+        let rc = libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+        assert_eq!(rc, 0, "block SIGTERM and SIGINT");
+        set
+    }
+}
+
+/// Turn the first SIGTERM or SIGINT into a `shutdown` command, so a stopped
+/// daemon tears its VMs and kFlux waiters down in order instead of dying
+/// mid-teardown. A second signal ends the process at once.
+fn spawn_stop_signal_thread(set: libc::sigset_t, cmd_tx: mpsc::Sender<control::InternalCommand>) {
+    thread::Builder::new()
+        .name("fluxion-signal".to_string())
+        .spawn(move || {
+            let mut signal = 0;
+            // SAFETY: `set` was initialized by block_stop_signals.
+            if unsafe { libc::sigwait(&set, &mut signal) } != 0 {
+                return;
+            }
+            info!(signal, "Stop signal received; shutting down");
+            let (response_tx, _response_rx) = mpsc::channel();
+            let _ = cmd_tx.send(control::InternalCommand {
+                api_cmd: control::ApiCommand::Shutdown,
+                response_tx,
+            });
+            // SAFETY: unblocks only this thread's mask; the default action
+            // of the next signal then ends the process.
+            unsafe { libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut()) };
+            loop {
+                thread::park();
+            }
+        })
+        .expect("Failed to spawn stop-signal thread");
+}
+
 fn main() {
+    let stop_signals = block_stop_signals();
     let log_filter = if std::env::var_os("RUST_LOG").is_some() {
         tracing_subscriber::EnvFilter::from_default_env()
     } else {
@@ -314,6 +358,7 @@ fn main() {
 
     // 6. Create the command channel (control → dataplane)
     let (cmd_tx, cmd_rx) = mpsc::channel();
+    spawn_stop_signal_thread(stop_signals, cmd_tx.clone());
 
     // 7. Spawn the control thread
     let socket_path = cli.socket.clone();

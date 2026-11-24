@@ -709,23 +709,33 @@ stop_fluxion_socket_processes() {
 stop_fluxion() {
   local pid="$FLUXION_PID"
   # Drain pending telemetry and its writer before falling back to signals.
-  if [[ -S "$FLUXION_SOCKET_PATH" ]]; then
-    python3 - "$FLUXION_SOCKET_PATH" <<'PYSHUTDOWN' || true
+  if [[ -S "$FLUXION_SOCKET_PATH" ]] && python3 - "$FLUXION_SOCKET_PATH" <<'PYSHUTDOWN'
 import socket
 import sys
 try:
-    with socket.socket(socket.AF_UNIX) as connection:
-        connection.settimeout(2)
-        connection.connect(sys.argv[1])
-        connection.sendall(b'{"cmd":"shutdown"}\n')
-        connection.recv(4096)
+    connection = socket.socket(socket.AF_UNIX)
+    connection.settimeout(2)
+    connection.connect(sys.argv[1])
+    connection.sendall(b'{"cmd":"shutdown"}\n')
+except OSError:
+    sys.exit(1)
+try:
+    # The reply waits behind any teardown already running; delivery is enough.
+    connection.recv(4096)
 except OSError:
     pass
 PYSHUTDOWN
-    for _ in 1 2 3 4 5 6; do
+  then
+    # Teardown resets each VM's memory before Fluxion exits, which takes
+    # seconds for a large guest. A signal in the middle of it leaves the
+    # daemon half torn down, so give a delivered shutdown time to finish.
+    for _ in $(seq 1 120); do
       [[ -z "$(fluxion_pids_for_socket "$FLUXION_SOCKET_PATH")" ]] && break
       sleep 0.5
     done
+    if [[ -n "$(fluxion_pids_for_socket "$FLUXION_SOCKET_PATH")" ]]; then
+      echo "[colocation-scenario] WARN: fluxion still running 60 s after shutdown; signalling it" >&2
+    fi
   fi
   if [[ "$pid" -gt 0 ]] && pid_exists "$pid"; then
     terminate_pid "$pid"
