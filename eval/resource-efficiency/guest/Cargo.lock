@@ -14,10 +14,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "resource-efficiency-exchange"
+version = "0.1.0"
+
+[[package]]
 name = "resource-efficiency-guest"
 version = "0.1.0"
 dependencies = [
  "hyperflux-fluxos",
+ "resource-efficiency-exchange",
  "tpch-q1-common",
  "tpch_q1",
 ]

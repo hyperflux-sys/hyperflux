@@ -182,6 +182,19 @@ testbed_root() {
   fi
 }
 
+# Resolved profile values as KEY=VALUE lines, for callers in other languages.
+testbed_query() {
+  printf 'topology=%s\n' "${TESTBED_TOPOLOGY}"
+  testbed_is_two_host || return 0
+  local var
+  for var in TESTBED_NAME TESTBED_PROFILE_PATH TESTBED_SERVER_HOST TESTBED_SERVER_DPDK_PCI \
+      TESTBED_SERVER_DPDK_MTU TESTBED_SERVER_BRIDGE TESTBED_SERVER_CPUS TESTBED_CLIENT_SSH \
+      TESTBED_CLIENT_IFACE TESTBED_CLIENT_CORES TESTBED_CLOCK_BIND TESTBED_CLOCK_CORE \
+      TESTBED_CLOCK_MAX_ERROR_US; do
+    printf '%s=%s\n' "${var}" "${!var}"
+  done
+}
+
 testbed_metadata() {
   printf 'testbed=%s\n' "${HF_TESTBED}"
   printf 'testbed_topology=%s\n' "${TESTBED_TOPOLOGY}"
@@ -360,6 +373,15 @@ testbed_preflight_kernel_net() {
 # PCI PMD. Builds the repo-local DPDK if it is missing.
 testbed_dpdk_pkg_config_path() {
   hf_packet_resolve_dpdk_pkg_config_path
+}
+
+# The repo-local DPDK library directory for running a two-host Fluxion,
+# without building anything (for harnesses that never install software).
+testbed_dpdk_lib_dir() {
+  hf_packet_check_dpdk_build_no_mutation >&2
+  local pc
+  pc="$(find "$(hf_packet_dpdk_build_dir)" -path '*/pkgconfig/libdpdk.pc' -type f -print -quit)"
+  PKG_CONFIG_PATH="$(dirname "${pc}")" pkg-config --variable=libdir libdpdk
 }
 
 # Fluxion's Packet backend arguments. Argument: the same-host AF_PACKET iface.

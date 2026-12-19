@@ -8,8 +8,8 @@ hyperflux_fluxos::entry!(main);
 fn main() {
     let rounds=env("ROUNDS",10000); let wait=env("WAIT_US",1000);
     let seconds=env("SECONDS",2); let warmup=env("WARMUP_SECONDS",3);
-    let trace=env("TRACE",1); let nonce=42;
-    let expected: [u64;8]=core::array::from_fn(|i|work(seed(i)^nonce,rounds));
+    let trace=env("TRACE",1);
+    let expected=expected(rounds);
     let s=TcpStream::connect_raw(0x0a4d0002,9400).unwrap();
     let mut records=Vec::with_capacity(100000);
     let warm=Instant::now(); let mut begin=0; let end; let mut id=0;
@@ -23,7 +23,7 @@ fn main() {
         let delay_start=tsc();
         // Dedicated responder core. Busy wait avoids timer quantization; HP blocks in recv.
         let d=Instant::now(); while d.elapsed()<Duration::from_micros(wait) { core::hint::spin_loop(); }
-        let delay_end=tsc(); send(&s,&[id,nonce]);
+        let delay_end=tsc(); send(&s,&[id,NONCE]);
         let r=recv::<WORDS>(&s); let b=tsc();
         assert_eq!(r[0],id);
         for i in 0..8 { if r[8+i*5+4]!=expected[i] { serial_println!("BAD,{},{},{:?}",id,i,r); panic!("wrong output"); } }
@@ -32,13 +32,11 @@ fn main() {
     }
     send(&s,&[u64::MAX,0,0]);
     export(format_args!("WINDOW,{},{},{},{}\n",begin,end,records.len(),id));
-    let columns=if trace!=0 {4+WORDS} else {20};
+    let columns=columns(trace!=0);
     export(format_args!("PACKED_HP,{},{}\n",columns,records.len()));
     let mut previous=alloc::vec![0u64;columns]; let mut packed=Vec::new();
     for (a,b,c,d,r) in records {
-        let mut row=alloc::vec![a,b,c,d];
-        if trace!=0 { row.extend_from_slice(&r); }
-        else { row.extend_from_slice(&r[..8]);for i in 0..8 {row.push(r[12+i*5]);} }
+        let row=row([a,b,c,d],&r,trace!=0);
         pack_row(&row,&mut previous,&mut packed);
         if packed.len()>65536 { export_packed(&packed);packed.clear(); }
     }
