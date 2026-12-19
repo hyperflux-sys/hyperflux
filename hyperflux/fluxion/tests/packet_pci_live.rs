@@ -118,6 +118,10 @@ fn remote_ssh_command() -> Command {
     if let Some(key) = env_nonempty("HF_PACKET_REMOTE_SSH_KEY") {
         cmd.arg("-i").arg(key).arg("-o").arg("IdentitiesOnly=yes");
     }
+    if let Some(known_hosts) = env_nonempty("HF_PACKET_REMOTE_KNOWN_HOSTS") {
+        cmd.arg("-o")
+            .arg(format!("UserKnownHostsFile={known_hosts}"));
+    }
     cmd.arg(peer);
     cmd
 }
@@ -573,6 +577,16 @@ fn json_u64<'a>(parent: &'a serde_json::Value, key: &str, label: &str) -> u64 {
         .unwrap_or_else(|| panic!("{label}.{key} missing from Fluxion info: {parent:#}"))
 }
 
+// External TX bytes from both paths: queued owned frames and the borrowed
+// direct burst, which bypasses the queue.
+fn external_tx_bytes(packet_stats: &serde_json::Value) -> u64 {
+    json_u64(packet_stats, "external_tx_bytes", "packet_service").saturating_add(json_u64(
+        packet_stats,
+        "external_tx_borrowed_direct_bytes",
+        "packet_service",
+    ))
+}
+
 fn expected_dpdk_mtu() -> u64 {
     env_nonempty("HF_PACKET_DPDK_MTU")
         .and_then(|value| value.parse::<u64>().ok())
@@ -838,8 +852,8 @@ fn packet_pci_guest_host_live() {
         "external RX byte counter too small: {packet_stats:#}"
     );
     assert!(
-        json_u64(packet_stats, "external_tx_bytes", "packet_service") >= BULK_LEN as u64,
-        "external TX byte counter too small: {packet_stats:#}"
+        external_tx_bytes(packet_stats) >= BULK_LEN as u64,
+        "external TX byte counters too small: {packet_stats:#}"
     );
 
     let _ = send_command_with_timeout(
@@ -980,8 +994,8 @@ fn packet_pci_multi_vm_live() {
         "guest RX byte counter too small: {packet_stats:#}"
     );
     assert!(
-        json_u64(packet_stats, "external_tx_bytes", "packet_service") >= BULK_LEN as u64,
-        "external TX byte counter too small: {packet_stats:#}"
+        external_tx_bytes(packet_stats) >= BULK_LEN as u64,
+        "external TX byte counters too small: {packet_stats:#}"
     );
     assert!(
         json_u64(packet_stats, "external_rx_bytes", "packet_service") >= BULK_LEN as u64,

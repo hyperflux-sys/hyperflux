@@ -147,7 +147,8 @@ they have runnable app/runtime uThreads.
 Use `just dpdk-build` to build the pinned DPDK submodule for the AF_PACKET live
 path. Use `just dpdk-build-mlx5` or `just build-fluxion-dpdk-mlx5` to build a
 repo-local DPDK with AF_PACKET plus mlx5 PMDs; mlx5 requires rdma-core
-development files (`libibverbs`, `libmlx5`) and the normal mlx5 kernel modules.
+development files (`libibverbs`, `libmlx5`), `libbsd-dev`, and the normal mlx5
+kernel modules.
 `just dpdk-check` verifies the local AF_PACKET `libdpdk.pc`, and
 `hyperflux/scripts/build-dpdk.sh --check --drivers all` verifies that the local
 build contains both AF_PACKET and mlx5 PMDs.
@@ -178,8 +179,8 @@ For two-machine direct-link labs, set `HF_PACKET_REMOTE_PEER` instead of
 `HF_PACKET_HOST_IFACE`; the wrapper adds `10.77.0.1/24` to
 `HF_PACKET_REMOTE_IFACE` (default `ens1np0`) over SSH and the live test runs the
 Linux TCP peer on that remote host. If the test binary runs under `sudo`, pass or
-let the wrapper infer `HF_PACKET_REMOTE_SSH_KEY` so root can use the caller's SSH
-identity.
+let the wrapper infer `HF_PACKET_REMOTE_SSH_KEY` and `HF_PACKET_REMOTE_KNOWN_HOSTS`
+so root can use the caller's SSH identity and known hosts.
 It rejects default-route or preconfigured IPv4 interfaces by default; use the
 documented `HF_PACKET_ALLOW_*` overrides only when that is intended.
 When both the host peer and PCI netdev already have IPv4 addresses, the wrapper

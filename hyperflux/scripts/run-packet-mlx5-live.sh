@@ -23,8 +23,18 @@ if [[ -n "${REMOTE_PEER}" && "${REMOTE_PEER}" != *@* ]]; then
   REMOTE_PEER="$(id -un)@${REMOTE_PEER}"
 fi
 REMOTE_SSH_KEY="${HF_PACKET_REMOTE_SSH_KEY:-}"
-if [[ -n "${REMOTE_PEER}" && -z "${REMOTE_SSH_KEY}" && -r "${HOME}/.ssh/id_rsa" ]]; then
-  REMOTE_SSH_KEY="${HOME}/.ssh/id_rsa"
+if [[ -n "${REMOTE_PEER}" && -z "${REMOTE_SSH_KEY}" ]]; then
+  for key in "${HOME}/.ssh/id_rsa" "${HOME}/.ssh/id_ed25519"; do
+    if [[ -r "${key}" ]]; then
+      REMOTE_SSH_KEY="${key}"
+      break
+    fi
+  done
+fi
+# The sudo-run binary checks the peer against the caller's known hosts, not root's.
+REMOTE_KNOWN_HOSTS="${HF_PACKET_REMOTE_KNOWN_HOSTS:-}"
+if [[ -n "${REMOTE_PEER}" && -z "${REMOTE_KNOWN_HOSTS}" && -r "${HOME}/.ssh/known_hosts" ]]; then
+  REMOTE_KNOWN_HOSTS="${HOME}/.ssh/known_hosts"
 fi
 PCI_ADDR_RAW="${HF_PACKET_DPDK_PCI_ADDR:-}"
 HOST_CIDR="${HF_PACKET_HOST_CIDR:-10.77.0.1/24}"
@@ -56,6 +66,7 @@ Remote peer alternative:
   HF_PACKET_REMOTE_PEER      SSH target for a remote Linux peer on the same physical L2
   HF_PACKET_REMOTE_IFACE     Remote peer interface (default: ens1np0)
   HF_PACKET_REMOTE_SSH_KEY   SSH identity file passed through to the sudo-run test
+  HF_PACKET_REMOTE_KNOWN_HOSTS  known_hosts file for that SSH (default: the caller's)
 
 Optional environment:
   HF_PACKET_HOST_CIDR        Temporary Linux peer CIDR (default: 10.77.0.1/24)
@@ -508,6 +519,7 @@ TEST_ENV=(
   "HF_PACKET_NET_CORE=${HF_PACKET_NET_CORE:-}"
   "HF_PACKET_REMOTE_PEER=${REMOTE_PEER}"
   "HF_PACKET_REMOTE_SSH_KEY=${REMOTE_SSH_KEY}"
+  "HF_PACKET_REMOTE_KNOWN_HOSTS=${REMOTE_KNOWN_HOSTS}"
 )
 
 run_packet_pci_test() {
