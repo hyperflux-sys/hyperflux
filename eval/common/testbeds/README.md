@@ -178,6 +178,40 @@ and load-generator knobs (`COLOCATION_HOST_CORES`, `HOST_AFFINITY_CORES`,
 `DRIVER_AFFINITY_CORES`) are not renumbered. On two hosts,
 `COLOCATION_HOST_CORES` defaults to the server's housekeeping CPUs.
 
+## Clock mapping
+
+Guests and Fluxion stamp the server's TSC; load generators stamp the client's.
+Where an experiment compares the two, the client tool maps its stamps into the
+server's domain before writing them, using
+[`eval/common/tsc-sync`](../tsc-sync/src/lib.rs). It probes the server before and
+after the measured work and fits a line through both probes. Half the smallest
+round trip bounds the offset error. That bound applies only to comparisons
+across the two clocks; intervals within one clock are exact.
+
+- **`colocation-runner`** maps metric emit times, client-stamped `submit_tsc`,
+  phase windows and the manifest `start_tsc`. `raw/client-clock.json` records
+  the map, its bound, and the driver-private files left in the client's domain
+  (`memcached/`, `tpch-lc/`, `x264/`). Map those with
+  [`client_clock.py`](../client_clock.py), as `eval/bursty/derive.py` does.
+- **`peer-host`** maps every stamp it prints, and records the map in the trial's
+  `peer-clock.json`.
+- **`memcached-hyperflux` and FC/CH** drivers need no map: they use intervals
+  within one clock.
+
+Put `TESTBED_CLOCK_BIND` on the fastest network other than the experiment link.
+To check it before a campaign:
+
+```bash
+cargo build --release --manifest-path eval/common/tsc-sync/Cargo.toml
+# server
+taskset -c <clock core> eval/common/tsc-sync/target/release/tsc-sync serve --bind <ip:port>
+# client, with the server's frequency from `hf-ctl tsc-freq`
+eval/common/tsc-sync/target/release/tsc-sync probe --server <ip:port> --tsc-freq-hz <hz>
+```
+
+`rate_ratio` should be within a few ppm of 1; `max_error_ns` is the bound runs
+will carry.
+
 ## Troubleshooting
 
 - `has no network interface`: the NIC failed or its driver did not bind; see

@@ -371,6 +371,42 @@ testbed_fluxion_net_args() {
   fi
 }
 
+# ── client clock ───────────────────────────────────────────────────────
+
+TESTBED_CLOCK_BIN="${TESTBED_REPO_ROOT}/eval/common/tsc-sync/target/release/tsc-sync"
+
+testbed_build_clock() {
+  testbed_is_two_host || return 0
+  cargo build --release --manifest-path "${TESTBED_REPO_ROOT}/eval/common/tsc-sync/Cargo.toml" >&2 \
+    || die "failed to build tsc-sync"
+}
+
+# Answer client clock probes on TESTBED_CLOCK_BIND until testbed_stop_clock,
+# pinned to a housekeeping CPU. Argument: directory for the responder log.
+testbed_start_clock() {
+  testbed_is_two_host || return 0
+  local log="$1/tsc-sync.log"
+  local -a cmd=("${TESTBED_CLOCK_BIN}" serve --bind "${TESTBED_CLOCK_BIND}")
+  [[ -x "${TESTBED_CLOCK_BIN}" ]] || testbed_build_clock
+  if [[ -n "${TESTBED_CLOCK_CORE}" ]]; then
+    cmd=(taskset -c "${TESTBED_CLOCK_CORE}" "${cmd[@]}")
+  fi
+  "${cmd[@]}" >"${log}" 2>&1 &
+  TESTBED_CLOCK_PID=$!
+  sleep 0.2
+  kill -0 "${TESTBED_CLOCK_PID}" 2>/dev/null \
+    || die "tsc-sync serve failed on ${TESTBED_CLOCK_BIND}: $(cat "${log}")"
+  note "tsc-sync serving on ${TESTBED_CLOCK_BIND} (PID ${TESTBED_CLOCK_PID})"
+}
+
+testbed_stop_clock() {
+  if [[ "${TESTBED_CLOCK_PID}" -gt 0 ]]; then
+    kill "${TESTBED_CLOCK_PID}" 2>/dev/null || true
+    wait "${TESTBED_CLOCK_PID}" 2>/dev/null || true
+    TESTBED_CLOCK_PID=0
+  fi
+}
+
 # ── Firecracker / Cloud Hypervisor ─────────────────────────────────────
 
 # Replaces the host address a runner put on its TAP. Same-host: the address
@@ -457,4 +493,59 @@ testbed_spawn_driver() {
   # The rest is the driver's own stderr, under the caller's redirection.
   cat <&"${fd}" >&2 &
   exec {fd}<&-
+}
+
+# ── colocation runner ──────────────────────────────────────────────────
+
+# Environment the runner reads (scenario knobs, guest ELF overrides, TSC
+# frequency for LC calibration, dataset location), forwarded to the client.
+testbed_runner_env() {
+  local name
+  while read -r name; do
+    printf '%s=%s\n' "${name}" "${!name}"
+  done < <(compgen -e | grep -E '^(COLOCATION_|HF_|HYPERFLUX_|TPCH_|X264_|ADVERSARIAL_|RUST_LOG$|RUST_BACKTRACE$)')
+}
+
+# Run the colocation runner on the client. The server's Fluxion socket is
+# forwarded to a client-local socket for the runner's control commands;
+# Packet traffic stays on the experiment NIC. Arguments: the server socket
+# path, a run tag, the server TSC frequency, then the runner command.
+testbed_run_client_runner() {
+  local server_socket="$1" run_tag="$2" server_tsc_hz="$3"
+  shift 3
+  local client_socket
+  client_socket="/tmp/hf-colocation-$(hostname -s)-$$-${run_tag}.sock"
+  local -a runner_args=("$@")
+  local i
+  for i in "${!runner_args[@]}"; do
+    if [[ "${runner_args[$i]}" == "--fluxion-socket" ]]; then
+      runner_args[i + 1]="${client_socket}"
+    fi
+  done
+  runner_args+=(
+    --server-clock "${TESTBED_CLOCK_BIND}"
+    --server-tsc-freq-hz "${server_tsc_hz}"
+    --server-clock-max-error-us "${TESTBED_CLOCK_MAX_ERROR_US}"
+  )
+
+  local -a remote=(env)
+  local entry
+  while IFS= read -r entry; do
+    remote+=("${entry}")
+  done < <(testbed_runner_env)
+  remote+=("TPCH_DATASET_DIR=${TPCH_DATASET_DIR:-eval/tpch/dataset/sf-0.01}")
+  if [[ -n "${COLOCATION_TIMEOUT_SECONDS:-}" ]]; then
+    remote+=(timeout "${COLOCATION_TIMEOUT_SECONDS}")
+  fi
+  remote+=(taskset -c "${TESTBED_CLIENT_CORES}" "${runner_args[@]}")
+
+  local quoted
+  quoted="$(printf '%q ' "${remote[@]}")"
+  note "running colocation-runner on ${TESTBED_CLIENT_SSH} (cores ${TESTBED_CLIENT_CORES}); control socket forwarded to ${client_socket}"
+  local rc=0
+  ssh "${TESTBED_SSH_OPTS[@]}" -o ExitOnForwardFailure=yes -o StreamLocalBindUnlink=yes \
+    -R "${client_socket}:${server_socket}" "${TESTBED_CLIENT_SSH}" \
+    "cd $(printf '%q' "${PWD}") && exec ${quoted}" || rc=$?
+  testbed_client rm -f "${client_socket}" >/dev/null 2>&1 || true
+  return "${rc}"
 }

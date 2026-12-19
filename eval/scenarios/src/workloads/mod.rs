@@ -260,6 +260,10 @@ pub struct WorkloadContext {
     /// this VM. Packet workload gates set this to the VM's static Packet
     /// IPv4 address.
     pub network_target_host: String,
+    /// TSC frequency of the host that runs the guests, when it is not the
+    /// host running this driver (two-host testbeds). Drivers that convert
+    /// guest TSC deltas to time use it instead of their local calibration.
+    pub server_tsc_khz: Option<u64>,
 }
 
 impl WorkloadContext {
@@ -295,6 +299,7 @@ impl std::fmt::Debug for WorkloadContext {
             .field("lc_pattern", &self.lc_pattern)
             .field("actuation_mode", &self.actuation_mode)
             .field("network_target_host", &self.network_target_host)
+            .field("server_tsc_khz", &self.server_tsc_khz)
             .finish()
     }
 }

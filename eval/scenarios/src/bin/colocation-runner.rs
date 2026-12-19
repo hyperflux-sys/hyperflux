@@ -118,6 +118,18 @@ struct Cli {
     /// CPU affinity used for host-side scenario work and workload clients.
     #[arg(long, value_name = "LIST")]
     host_affinity_cores: Option<String>,
+    /// Two-host testbeds: `host:port` of `tsc-sync serve` on the server
+    /// running Fluxion. Client-stamped TSCs are mapped into the server's
+    /// domain before they are written. Omit when the runner shares a host
+    /// with Fluxion.
+    #[arg(long, value_name = "HOST:PORT", requires = "server_tsc_freq_hz")]
+    server_clock: Option<String>,
+    /// The server's calibrated TSC frequency (`hf-ctl tsc-freq` there).
+    #[arg(long, value_name = "HZ", requires = "server_clock")]
+    server_tsc_freq_hz: Option<u64>,
+    /// Reject the run when the clock map's offset error bound exceeds this.
+    #[arg(long, value_name = "US", default_value_t = eval_scenarios::client_clock::DEFAULT_MAX_ERROR_NS / 1000)]
+    server_clock_max_error_us: u64,
 }
 
 #[derive(Debug, Clone, Copy, clap::ValueEnum)]
@@ -244,6 +256,16 @@ fn main() -> ExitCode {
         cli.packet_net_base_octet
     );
     orch = orch.with_packet_net_profile(cli.packet_net_base_octet);
+    if let (Some(endpoint), Some(server_tsc_hz)) = (cli.server_clock, cli.server_tsc_freq_hz) {
+        eprintln!(
+            "[colocation-runner] two-host client: server clock={endpoint} server_tsc_hz={server_tsc_hz}"
+        );
+        orch = orch.with_server_clock(eval_scenarios::client_clock::ServerClockConfig {
+            endpoint,
+            server_tsc_hz,
+            max_error_ns: cli.server_clock_max_error_us.saturating_mul(1000),
+        });
+    }
 
     match orch.run() {
         Ok(report) => {

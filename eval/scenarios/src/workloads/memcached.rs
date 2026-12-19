@@ -76,9 +76,11 @@ impl MemcachedWorkload {
             seed: self.seed,
             backend_label: "hyperflux".to_string(),
             out_dir: ctx.snapshot_dir.join("memcached"),
-            server_tsc_khz: hyperflux_vmm::calibrated_host_tsc_khz()
-                .ok()
-                .map(|khz| khz.get()),
+            server_tsc_khz: ctx.server_tsc_khz.or_else(|| {
+                hyperflux_vmm::calibrated_host_tsc_khz()
+                    .ok()
+                    .map(|khz| khz.get())
+            }),
         }
     }
 }
@@ -317,6 +319,7 @@ mod tests {
             ready_notifier: None,
             role: crate::config::VmRole::LatencyCritical,
             scenario_vm_id: "lc".to_string(),
+            server_tsc_khz: None,
             snapshot_dir: PathBuf::new(),
             stop_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             telemetry_sink: None,

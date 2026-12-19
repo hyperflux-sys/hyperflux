@@ -98,6 +98,11 @@ pub struct Manifest {
     /// managed for the run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fluxion_core_config: Option<FluxionCoreConfig>,
+    /// Testbed description for runs whose load generators and server do not
+    /// share a host. Absent for same-host runs, whose host fields above
+    /// describe the only machine involved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub testbed: Option<serde_json::Value>,
 }
 
 /// Post-boot mapping from the scenario-level VM id to the daemon-assigned
@@ -171,6 +176,10 @@ pub struct FinalizeFields {
     pub tsc_frequency_hz_if_known: Option<u64>,
     pub phase_windows: Option<Vec<PhaseWindow>>,
     pub fluxion_core_config: Option<FluxionCoreConfig>,
+    /// Replacement for the creation-time `start_tsc`, used when the runner's
+    /// clock is not the clock the snapshot's other TSC fields use.
+    pub start_tsc: Option<u64>,
+    pub testbed: Option<serde_json::Value>,
 }
 
 /// Rewrite `<snapshot_dir>/manifest.json` with the runner-effective
@@ -203,6 +212,12 @@ pub fn finalize_manifest(snapshot_dir: &Path, fields: FinalizeFields) -> io::Res
     }
     if fields.fluxion_core_config.is_some() {
         manifest.fluxion_core_config = fields.fluxion_core_config;
+    }
+    if let Some(start_tsc) = fields.start_tsc {
+        manifest.start_tsc = start_tsc;
+    }
+    if fields.testbed.is_some() {
+        manifest.testbed = fields.testbed;
     }
     if fields.tsc_frequency_hz_if_known.is_some() {
         manifest.host_topology.tsc_frequency_hz_if_known = fields.tsc_frequency_hz_if_known;
@@ -272,6 +287,7 @@ pub fn build_manifest(exp_config: serde_json::Value) -> io::Result<Manifest> {
         telemetry_summary: None,
         phase_windows: None,
         fluxion_core_config: None,
+        testbed: None,
     })
 }
 

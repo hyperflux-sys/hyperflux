@@ -1,0 +1,24 @@
+[package]
+name = "hf-tsc-sync"
+version = "0.1.0"
+edition = "2024"
+description = "Client-to-server TSC mapping for two-host testbeds (eval/common/testbeds)."
+
+# Standalone crate shared by host-side load generators on the client of a
+# two-host testbed (eval/scenarios' colocation runner, the resource-efficiency
+# peer). Kept free of VMM and guest dependencies so any client tool can link it.
+#
+# Build: cargo build --release --manifest-path eval/common/tsc-sync/Cargo.toml
+
+[lib]
+name = "hf_tsc_sync"
+path = "src/lib.rs"
+
+[[bin]]
+name = "tsc-sync"
+path = "src/bin/tsc-sync.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

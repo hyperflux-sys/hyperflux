@@ -7,6 +7,9 @@ use hyperflux_common::telemetry::{WorkloadMetric, WorkloadMetricSink};
 
 use super::{Workload, WorkloadContext, WorkloadError};
 
+/// Records a driver emitted, as `(rdtsc_at_emit, metric)` pairs in emit order.
+pub(crate) type MetricRecords = Vec<(u64, WorkloadMetric)>;
+
 /// Run a workload with its telemetry held in memory until it returns.
 ///
 /// LC drivers emit one metric per completed request from their request
@@ -14,12 +17,36 @@ use super::{Workload, WorkloadContext, WorkloadError};
 /// and the sink's lock into the path whose latency is the measurement.
 pub(crate) fn run_with_deferred_metrics(
     adapter: &mut dyn Workload,
-    mut ctx: WorkloadContext,
+    ctx: WorkloadContext,
 ) -> Result<(), WorkloadError> {
-    let deferred = ctx
-        .telemetry_sink
-        .take()
-        .map(|sink| Arc::new(DeferredMetrics::new(sink)));
+    run_buffered(adapter, ctx, None)
+}
+
+/// Like [`run_with_deferred_metrics`], but when the driver returns its
+/// records go to `retained` instead of the context's sink. The caller
+/// writes them later, after adjusting client-stamped TSCs (two-host
+/// testbeds). Nothing is retained when the scenario disables workload
+/// metrics.
+pub(crate) fn run_with_retained_metrics(
+    adapter: &mut dyn Workload,
+    ctx: WorkloadContext,
+    retained: Arc<Mutex<MetricRecords>>,
+) -> Result<(), WorkloadError> {
+    run_buffered(adapter, ctx, Some(retained))
+}
+
+fn run_buffered(
+    adapter: &mut dyn Workload,
+    mut ctx: WorkloadContext,
+    retained: Option<Arc<Mutex<MetricRecords>>>,
+) -> Result<(), WorkloadError> {
+    let deferred = ctx.telemetry_sink.take().map(|sink| {
+        let destination = match retained {
+            Some(retained) => Destination::Retain(retained),
+            None => Destination::Sink(sink),
+        };
+        Arc::new(DeferredMetrics::new(destination))
+    });
     ctx.telemetry_sink = deferred
         .clone()
         .map(|sink| sink as Arc<dyn WorkloadMetricSink>);
@@ -29,13 +56,18 @@ pub(crate) fn run_with_deferred_metrics(
     stored.map_err(WorkloadError::Io)
 }
 
+enum Destination {
+    Sink(Arc<dyn WorkloadMetricSink>),
+    Retain(Arc<Mutex<MetricRecords>>),
+}
+
 struct DeferredMetrics {
-    destination: Arc<dyn WorkloadMetricSink>,
-    records: Mutex<Vec<(u64, WorkloadMetric)>>,
+    destination: Destination,
+    records: Mutex<MetricRecords>,
 }
 
 impl DeferredMetrics {
-    fn new(destination: Arc<dyn WorkloadMetricSink>) -> Self {
+    fn new(destination: Destination) -> Self {
         Self {
             destination,
             records: Mutex::new(Vec::new()),
@@ -53,8 +85,16 @@ impl DeferredMetrics {
                 .lock()
                 .map_err(|_| io::Error::other("metric buffer poisoned"))?,
         );
-        for (timestamp, metric) in records {
-            self.destination.emit_metric(timestamp, &metric)?;
+        match &self.destination {
+            Destination::Sink(sink) => {
+                for (timestamp, metric) in records {
+                    sink.emit_metric(timestamp, &metric)?;
+                }
+            }
+            Destination::Retain(retained) => retained
+                .lock()
+                .map_err(|_| io::Error::other("retained metric buffer poisoned"))?
+                .extend(records),
         }
         Ok(())
     }
@@ -108,7 +148,7 @@ mod tests {
     #[test]
     fn storage_waits_for_finish_and_preserves_complete_metrics() {
         let destination = Arc::new(RecordingSink::default());
-        let deferred = Arc::new(DeferredMetrics::new(destination.clone()));
+        let deferred = Arc::new(DeferredMetrics::new(Destination::Sink(destination.clone())));
         for id in 1..=4 {
             let writer = deferred.clone();
             std::thread::spawn(move || {
@@ -162,6 +202,7 @@ mod tests {
             ready_notifier: None,
             role: crate::config::VmRole::LatencyCritical,
             scenario_vm_id: "lc".to_string(),
+            server_tsc_khz: None,
             snapshot_dir: std::path::PathBuf::new(),
             stop_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             telemetry_sink: Some(destination.clone() as Arc<dyn WorkloadMetricSink>),
@@ -172,6 +213,20 @@ mod tests {
     }
 
     #[test]
+    fn retained_metrics_keep_raw_timestamps_for_later_rebasing() {
+        let retained = Arc::new(Mutex::new(MetricRecords::new()));
+        let deferred = DeferredMetrics::new(Destination::Retain(retained.clone()));
+        deferred.emit_metric(100, &metric(1)).unwrap();
+        deferred.emit_metric(200, &metric(2)).unwrap();
+        assert!(retained.lock().unwrap().is_empty());
+        deferred.finish().unwrap();
+        let records = retained.lock().unwrap();
+        assert_eq!(records.len(), 2);
+        assert_eq!((records[0].0, records[0].1.query_id), (100, 1));
+        assert_eq!((records[1].0, records[1].1.submit_tsc), (200, 10));
+    }
+
+    #[test]
     fn destination_failure_is_reported_after_collection() {
         struct FailingSink;
         impl WorkloadMetricSink for FailingSink {
@@ -179,7 +234,7 @@ mod tests {
                 Err(io::Error::other("storage failed"))
             }
         }
-        let deferred = DeferredMetrics::new(Arc::new(FailingSink));
+        let deferred = DeferredMetrics::new(Destination::Sink(Arc::new(FailingSink)));
         deferred.emit_metric(100, &metric(1)).unwrap();
         assert_eq!(deferred.finish().unwrap_err().to_string(), "storage failed");
     }

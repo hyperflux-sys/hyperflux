@@ -26,7 +26,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -39,11 +39,14 @@ use hyperflux_vmm::vcpu::VCpu;
 use hyperflux_vmm::{AttachedDirSpec, VmNetConfig as HostVmNetConfig};
 use serde::Deserialize;
 
+use crate::client_clock::{self, ClockMap, ServerClockConfig};
 use crate::config::{
     ActuationMode, EffectivePhasePlan, LcPattern, Scenario, VmConfig, VmRole, WorkloadKind,
 };
-use crate::snapshot::{self, SnapshotError, SnapshotPaths};
-use crate::workloads::deferred_metrics::run_with_deferred_metrics;
+use crate::snapshot::{self, ServerClockFinalize, SnapshotError, SnapshotPaths};
+use crate::workloads::deferred_metrics::{
+    MetricRecords, run_with_deferred_metrics, run_with_retained_metrics,
+};
 use crate::workloads::{
     DefaultFactory, PhaseStart, StubFactory, Workload, WorkloadContext, WorkloadError,
     WorkloadFactory, WorkloadReadyNotifier,
@@ -156,6 +159,10 @@ pub struct Orchestrator {
     /// The orchestrator enriches this with the daemon's observed core
     /// assignment from `Info` before finalizing the manifest.
     fluxion_core_config: Option<eval_snapshots::FluxionCoreConfig>,
+    /// Two-host testbeds only: where to measure the server's TSC so that
+    /// client-stamped TSCs can be mapped into the server's domain. `None`
+    /// means the runner shares a host (and TSC) with Fluxion.
+    server_clock: Option<ServerClockConfig>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -213,6 +220,7 @@ impl Orchestrator {
                 profile: true,
             }),
             fluxion_core_config: None,
+            server_clock: None,
         }
     }
 
@@ -291,6 +299,14 @@ impl Orchestrator {
         self
     }
 
+    /// Run as the client half of a two-host testbed: the workload drivers
+    /// run here, Fluxion and the guests on the server whose TSC `config`
+    /// describes. See [`crate::client_clock`].
+    pub fn with_server_clock(mut self, config: ServerClockConfig) -> Self {
+        self.server_clock = Some(config);
+        self
+    }
+
     /// Enable Packet networking for workload-gate scenarios.
     ///
     /// This is the default for full workload runs. LC/TPC-H drivers are
@@ -334,41 +350,56 @@ impl Orchestrator {
 
         // Noop mode: skip daemon + VMs entirely, still run drivers.
         // Full mode: daemon + per-VM create/boot/drive/destroy.
-        let (driver_results, vm_id_mappings, phase_windows, fluxion_core_config) = match self.mode {
-            RunMode::Noop => {
-                let (results, phase_windows) = run_noop_drivers(
+        let (driver_results, vm_id_mappings, phase_windows, fluxion_core_config, clock_map) =
+            match self.mode {
+                RunMode::Noop => {
+                    let (results, phase_windows) = run_noop_drivers(
+                        &scenario,
+                        &paths,
+                        self.lc_pattern,
+                        self.actuation_mode,
+                        adapters,
+                    )?;
+                    // In noop mode no VMs are booted — mappings reflect
+                    // that so downstream evaluation can distinguish run modes.
+                    let mappings = scenario
+                        .vms
+                        .iter()
+                        .map(|v| {
+                            snapshot::vm_id_mapping(
+                                v.id.clone(),
+                                None,
+                                workload_kind_str(&v.workload),
+                            )
+                        })
+                        .collect();
+                    (
+                        results,
+                        mappings,
+                        phase_windows,
+                        self.fluxion_core_config.clone(),
+                        None,
+                    )
+                }
+                RunMode::Full => run_full_drivers(
                     &scenario,
                     &paths,
                     self.lc_pattern,
                     self.actuation_mode,
                     adapters,
-                )?;
-                // In noop mode no VMs are booted — mappings reflect
-                // that so downstream evaluation can distinguish run modes.
-                let mappings = scenario
-                    .vms
-                    .iter()
-                    .map(|v| {
-                        snapshot::vm_id_mapping(v.id.clone(), None, workload_kind_str(&v.workload))
-                    })
-                    .collect();
-                (
-                    results,
-                    mappings,
-                    phase_windows,
+                    self.external_daemon_socket.as_deref(),
+                    self.packet_net,
                     self.fluxion_core_config.clone(),
-                )
-            }
-            RunMode::Full => run_full_drivers(
-                &scenario,
-                &paths,
-                self.lc_pattern,
-                self.actuation_mode,
-                adapters,
-                self.external_daemon_socket.as_deref(),
-                self.packet_net,
-                self.fluxion_core_config.clone(),
-            )?,
+                    self.server_clock.as_ref(),
+                )?,
+            };
+        let server_clock = match (&self.server_clock, clock_map) {
+            (Some(config), Some(map)) => Some(ServerClockFinalize {
+                start_tsc: map.to_server(snapshot::read_start_tsc(&paths)?),
+                tsc_hz: config.server_tsc_hz,
+                testbed: client_clock::testbed_manifest_entry(config, &map),
+            }),
+            _ => None,
         };
 
         // ── Step 8: finalize (flush, summary, manifest rewrite) ────
@@ -379,6 +410,7 @@ impl Orchestrator {
             vm_id_mappings,
             Some(phase_windows),
             fluxion_core_config,
+            server_clock,
         )?;
         guard.disarm();
 
@@ -414,6 +446,7 @@ fn build_context(
     lc_pattern: LcPattern,
     actuation_mode: ActuationMode,
     network_target_host: String,
+    server_tsc_khz: Option<u64>,
 ) -> WorkloadContext {
     WorkloadContext {
         vm_id,
@@ -431,6 +464,7 @@ fn build_context(
         lc_pattern,
         actuation_mode,
         network_target_host,
+        server_tsc_khz,
     }
 }
 
@@ -487,11 +521,11 @@ fn probe_phase_plan(duration: Duration) -> EffectivePhasePlan {
     }
 }
 
-fn write_phase_windows(
+pub(crate) fn write_phase_windows(
     paths: &SnapshotPaths,
     phase_zero_tsc: u64,
     windows: &[eval_snapshots::PhaseWindow],
-) -> Result<(), OrchestratorError> {
+) -> std::io::Result<()> {
     let raw_dir = paths.root.join("raw");
     fs::create_dir_all(&raw_dir)?;
     let value = serde_json::json!({
@@ -499,10 +533,8 @@ fn write_phase_windows(
         "phase_zero_tsc": phase_zero_tsc,
         "phases": windows,
     });
-    let bytes = serde_json::to_vec_pretty(&value)
-        .map_err(|e| OrchestratorError::Io(std::io::Error::new(std::io::ErrorKind::Other, e)))?;
-    fs::write(raw_dir.join("phase_windows.json"), bytes)?;
-    Ok(())
+    let bytes = serde_json::to_vec_pretty(&value).map_err(std::io::Error::other)?;
+    fs::write(raw_dir.join("phase_windows.json"), bytes)
 }
 
 fn wait_for_workload_readiness(
@@ -649,6 +681,7 @@ fn run_noop_drivers(
             lc_pattern,
             actuation_mode,
             "127.0.0.1".to_string(),
+            None,
         );
         let handle = thread::Builder::new()
             .name(format!("driver-{}", slot_id))
@@ -713,12 +746,14 @@ fn run_full_drivers(
     external_daemon_socket: Option<&Path>,
     packet_net: Option<PacketNetRunConfig>,
     requested_core_config: Option<eval_snapshots::FluxionCoreConfig>,
+    server_clock: Option<&ServerClockConfig>,
 ) -> Result<
     (
         Vec<(String, Result<(), String>)>,
         Vec<eval_snapshots::VmIdMapping>,
         Vec<eval_snapshots::PhaseWindow>,
         Option<eval_snapshots::FluxionCoreConfig>,
+        Option<ClockMap>,
     ),
     OrchestratorError,
 > {
@@ -842,6 +877,20 @@ fn run_full_drivers(
         booted_adapters.push((slot_id, vm, adapter, vm_id, packet_assignment));
     }
 
+    // Two-host: first anchor of the client-to-server TSC map, taken once the
+    // VMs are up and before any driver runs. Drivers then hand their
+    // metrics back instead of writing them, so they can be rebased.
+    let clock_before = server_clock
+        .map(|config| {
+            client_clock::probe(&config.endpoint).map_err(|e| {
+                OrchestratorError::Io(std::io::Error::other(format!(
+                    "server clock probe before drivers failed: {e}"
+                )))
+            })
+        })
+        .transpose()?;
+    let mut retained_metrics: Vec<client_clock::Retained> = Vec::new();
+
     for (slot_id, vm, mut adapter, vm_id, packet_assignment) in booted_adapters {
         let vm_phase_plan = scenario.effective_phase_plan_for_vm(&vm);
         let ctx = build_context(
@@ -865,11 +914,23 @@ fn run_full_drivers(
                 .as_ref()
                 .map(|assignment| assignment.ip_string.clone())
                 .unwrap_or_else(|| "127.0.0.1".to_string()),
+            server_clock.map(|config| config.server_tsc_hz / 1000),
         );
         let slot_label = slot_id.clone();
+        let retained = server_clock.map(|_| {
+            let records = Arc::new(Mutex::new(MetricRecords::new()));
+            retained_metrics.push((
+                client_clock::submit_tsc_is_client_stamped(&vm.workload, lc_pattern),
+                records.clone(),
+            ));
+            records
+        });
         let handle = thread::Builder::new()
             .name(format!("driver-{}", slot_label))
-            .spawn(move || run_with_deferred_metrics(adapter.as_mut(), ctx))
+            .spawn(move || match retained {
+                Some(records) => run_with_retained_metrics(adapter.as_mut(), ctx, records),
+                None => run_with_deferred_metrics(adapter.as_mut(), ctx),
+            })
             .expect("spawn driver thread");
         handles.push((slot_id, vm_id, handle));
     }
@@ -928,6 +989,20 @@ fn run_full_drivers(
         driver_results.push((slot_id, res));
     }
 
+    let mut phase_windows = phase_clock.windows;
+    let clock_map = match (server_clock, clock_before) {
+        (Some(config), Some(before)) => Some(client_clock::rebase(
+            config,
+            before,
+            paths,
+            adapter_sink(scenario, paths),
+            &retained_metrics,
+            phase_clock.zero_tsc,
+            &mut phase_windows,
+        )?),
+        _ => None,
+    };
+
     let info_after = daemon.send_cmd(&ApiCommand::Info);
     write_daemon_info(paths, "packet-info-after.json", &info_after);
     if packet_net.is_some() {
@@ -959,8 +1034,9 @@ fn run_full_drivers(
     Ok((
         driver_results,
         vm_id_mappings,
-        phase_clock.windows,
+        phase_windows,
         fluxion_core_config,
+        clock_map,
     ))
 }
 
@@ -1818,6 +1894,8 @@ fn maybe_create_and_boot(
         network_target_host: packet_assignment
             .map(|assignment| assignment.ip_string.clone())
             .unwrap_or_else(|| "127.0.0.1".to_string()),
+        // Boot-time probe only; no driver runs against this context.
+        server_tsc_khz: None,
     };
     let Some(boot_config) = resolve_vm_boot_config(vm, adapter, &probe_ctx)? else {
         return Ok(None);

@@ -18,10 +18,13 @@
 //! * [`orchestrator`] — daemon + 3-VM lifecycle glue.
 //! * [`snapshot`] — snapshot directory creation + manifest finalization
 //!   (thin wrapper around `eval-snapshots`).
+//! * [`client_clock`] — the runner's use of the shared two-host TSC map
+//!   (`eval/common/tsc-sync`).
 //!
 //! The `colocation-runner` binary lives under `src/bin/` and is the
 //! CLI entry point for all scenario executions.
 
+pub mod client_clock;
 pub mod config;
 pub mod evaluator;
 pub mod orchestrator;
