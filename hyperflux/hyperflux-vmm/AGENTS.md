@@ -67,6 +67,11 @@ collection. Host startup markers and warm provenance own startup timing;
   grant per pass and none while a granted vCPU is still `Activating`: the delay
   it was granted for stays visible until that vCPU runs. Delay at the
   fast-reclaim level keeps the multi-core burst response.
+- Planning and metrics collection run on Fluxion's dataplane thread, which
+  forwards no packet meanwhile. Keep per-pass work proportional to what
+  changed: no allocation on a pass that plans nothing, and no guest read
+  beyond the fields policy uses. The planner returns before its pool and
+  donor phases when no VM asks for a core.
 
 ## Build and tests
 

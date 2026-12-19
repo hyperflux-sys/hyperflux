@@ -427,17 +427,13 @@ impl VmMetrics {
             vcpu.inactive_queue_delay_ns.map(|delay| maximum.max(delay))
         });
 
-        let active_delays: Vec<u64> = vcpus
+        let (active_delay_sum, active_vcpus) = vcpus
             .iter()
             .filter(|v| matches!(v.state, VcpuState::Active(_)))
-            .map(|v| v.queue_delay_ns)
-            .collect();
-
-        let avg_queue_delay_ns = if active_delays.is_empty() {
-            0
-        } else {
-            active_delays.iter().sum::<u64>() / active_delays.len() as u64
-        };
+            .fold((0u64, 0u64), |(sum, count), v| {
+                (sum + v.queue_delay_ns, count + 1)
+            });
+        let avg_queue_delay_ns = active_delay_sum.checked_div(active_vcpus).unwrap_or(0);
 
         // MAX across active vCPUs of the oldest-ready-TSC-derived
         // delay. Captures the worst-case head-of-queue wait so a single stuck
@@ -1209,7 +1205,7 @@ impl Orchestrator {
             let core_id = control.core_assignment(i);
             let (runqueue_depth, queue_delay_ns, yield_count, steal_count) =
                 control.read_metrics(i);
-            let timing = control.read_timing_snapshot(i);
+            let inactive_queue_delay_ns = control.read_inactive_queue_delay_ns(i);
             let oldest_ready_tsc = control.read_oldest_ready_tsc(i);
             let tsc_offset = tsc_offsets.get(i).copied().unwrap_or(0);
             let queue_delay_ns_oldest = crate::metrics::vcpu_queue_delay_ns(
@@ -1225,7 +1221,7 @@ impl Orchestrator {
                 core_id,
                 runqueue_depth,
                 queue_delay_ns,
-                inactive_queue_delay_ns: timing.map(|sample| sample.inactive_queue_delay_ns),
+                inactive_queue_delay_ns,
                 yield_count,
                 steal_count,
                 queue_delay_ns_oldest,
@@ -1291,9 +1287,8 @@ impl Orchestrator {
         let signal = self.config.queue_delay_signal;
         let threshold = self.config.queue_delay_grant_threshold_ns;
         let active_limit = self.config.active_core_limit;
-        let live_ids: HashSet<usize> = vm_metrics.iter().map(|vm| vm.vm_id).collect();
         let mut congested = self.congested_lc_vms.borrow_mut();
-        congested.retain(|vm_id| live_ids.contains(vm_id));
+        congested.retain(|vm_id| vm_metrics.iter().any(|vm| vm.vm_id == *vm_id));
         for vm in vm_metrics {
             if !vm.priority.is_lc() || vm.is_warming_up || vm.startup_pending {
                 congested.remove(&vm.vm_id);
@@ -1739,12 +1734,13 @@ impl Orchestrator {
             .borrow_mut()
             .retain(|_, ts| now.duration_since(*ts) < pair_cooldown);
         self.refresh_lc_congestion_state(vm_metrics);
-        let congested_lc_ids: HashSet<usize> =
-            self.congested_lc_vms.borrow().iter().copied().collect();
-        let lc_congested_observations = vm_metrics
-            .iter()
-            .filter(|vm| congested_lc_ids.contains(&vm.vm_id))
-            .count() as u64;
+        let lc_congested_observations = {
+            let congested = self.congested_lc_vms.borrow();
+            vm_metrics
+                .iter()
+                .filter(|vm| congested.contains(&vm.vm_id))
+                .count() as u64
+        };
         if lc_congested_observations > 0 {
             policy_delta.lc_congested_ticks = 1;
             policy_delta.lc_congested_vm_observations = lc_congested_observations;
@@ -1759,6 +1755,20 @@ impl Orchestrator {
                     && m.needs_cores(self.config.queue_delay_grant_threshold_ns, signal)
             })
             .collect();
+
+        // Most passes find no VM asking for a core. Free cores go only to a
+        // VM that wants more or is a congested LC, and donors are sought only
+        // for needers, so such a pass has nothing to plan.
+        let threshold = self.config.queue_delay_grant_threshold_ns;
+        if needers.is_empty()
+            && !vm_metrics.iter().any(|vm| {
+                wants_more_effective(vm, 0, threshold, signal)
+                    || self.is_lc_congested_effective(vm, 0)
+            })
+        {
+            self.add_policy_counters(policy_delta);
+            return decisions;
+        }
 
         // The `donors` Vec is ONLY consumed by the legacy donation
         // branch (`harvest_mechanism == HarvestMechanism::Donation`, gated
@@ -2512,6 +2522,20 @@ mod tests {
 
         let decisions = orch.plan_reallocations(&[vm0, vm1]);
         assert_eq!(decisions.len(), 0, "No reallocation when VMs are balanced");
+    }
+
+    #[test]
+    fn pass_with_no_vm_asking_for_a_core_leaves_free_cores_and_counts_the_call() {
+        let orch = Orchestrator::with_defaults();
+        orch.return_core_to_pool(2);
+        let idle = VmMetrics::from_vcpus(0, vec![make_active_vcpu(0, 0, 0, 0)]);
+
+        assert!(
+            orch.plan_reallocations(std::slice::from_ref(&idle))
+                .is_empty()
+        );
+        assert_eq!(orch.free_core_pool_len(), 1);
+        assert_eq!(orch.policy_counters().plan_calls, 1);
     }
 
     #[test]
