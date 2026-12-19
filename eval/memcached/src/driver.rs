@@ -964,10 +964,11 @@ fn align_send_schedule(
     next_send: &mut Instant,
 ) {
     if *current_phase != Some(schedule.phase_index) {
+        // Arrivals start at the phase boundary, not when this sender noticed
+        // it: a sender that wakes late sends the phase's overdue arrivals at
+        // once instead of dropping them. The prior phase's debt is dropped.
         *current_phase = Some(schedule.phase_index);
-        let phase_start = run_start + schedule.phase_start;
-        *next_send = if now > phase_start { now } else { phase_start };
-        return;
+        *next_send = run_start + schedule.phase_start;
     }
 
     if now > *next_send && now.duration_since(*next_send) > MAX_SCHEDULE_LAG {
@@ -2117,6 +2118,30 @@ mod tests {
 
         assert_eq!(current_phase, Some(1));
         assert_eq!(next_send, now);
+    }
+
+    #[test]
+    fn late_phase_wake_keeps_arrivals_from_phase_start() {
+        let run_start = Instant::now();
+        let now = run_start + Duration::from_micros(1_000_080);
+        let mut current_phase = Some(0);
+        let mut next_send = run_start + Duration::from_millis(990);
+
+        align_send_schedule(
+            RateSchedule {
+                phase_index: 1,
+                phase_start: Duration::from_secs(1),
+                phase_end: Duration::from_millis(1_005),
+                rate_rps: 100_000.0,
+            },
+            run_start,
+            now,
+            &mut current_phase,
+            &mut next_send,
+        );
+
+        assert_eq!(current_phase, Some(1));
+        assert_eq!(next_send, run_start + Duration::from_secs(1));
     }
 
     #[test]
