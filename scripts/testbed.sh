@@ -168,6 +168,12 @@ testbed_is_two_host() {
   [[ "${TESTBED_TOPOLOGY}" == "two-host" ]]
 }
 
+# Arguments are a command for the client's shell, which expands them there.
+testbed_client() {
+  # shellcheck disable=SC2029
+  ssh "${TESTBED_SSH_OPTS[@]}" "${TESTBED_CLIENT_SSH}" "$@"
+}
+
 testbed_root() {
   if [[ "${EUID}" -eq 0 ]]; then
     "$@"
@@ -176,7 +182,53 @@ testbed_root() {
   fi
 }
 
+testbed_metadata() {
+  printf 'testbed=%s\n' "${HF_TESTBED}"
+  printf 'testbed_topology=%s\n' "${TESTBED_TOPOLOGY}"
+  testbed_is_two_host || return 0
+  printf 'testbed_profile=%s\n' "${TESTBED_PROFILE_PATH}"
+  printf 'testbed_server_host=%s\n' "$(hostname -s)"
+  printf 'testbed_server_kernel=%s\n' "$(uname -r)"
+  printf 'testbed_server_dpdk_pci=%s\n' "${TESTBED_SERVER_DPDK_PCI}"
+  printf 'testbed_server_dpdk_mtu=%s\n' "${TESTBED_SERVER_DPDK_MTU}"
+  printf 'testbed_server_bridge=%s\n' "${TESTBED_SERVER_BRIDGE}"
+  printf 'testbed_server_cpus=%s\n' "${TESTBED_SERVER_CPUS}"
+  printf 'testbed_client_ssh=%s\n' "${TESTBED_CLIENT_SSH}"
+  printf 'testbed_client_host=%s\n' "$(testbed_client hostname -s 2>/dev/null || true)"
+  printf 'testbed_client_kernel=%s\n' "$(testbed_client uname -r 2>/dev/null || true)"
+  printf 'testbed_client_iface=%s\n' "${TESTBED_CLIENT_IFACE}"
+  printf 'testbed_client_cores=%s\n' "${TESTBED_CLIENT_CORES}"
+  # shellcheck disable=SC2153  # set by the profile
+  printf 'testbed_clock_bind=%s\n' "${TESTBED_CLOCK_BIND}"
+  printf 'testbed_clock_max_error_us=%s\n' "${TESTBED_CLOCK_MAX_ERROR_US}"
+}
+
 # ── read-only checks of the manual setup ───────────────────────────────
+
+testbed_check_server_host() {
+  [[ "$(hostname -s)" == "${TESTBED_SERVER_HOST}" ]] \
+    || die "testbed ${TESTBED_NAME} runs its harness on the server ${TESTBED_SERVER_HOST}, not $(hostname -s)"
+  testbed_client true \
+    || die "cannot reach client ${TESTBED_CLIENT_SSH} with non-interactive SSH"
+}
+
+# The client writes into server-side directories (snapshots, driver output)
+# and runs binaries the server built, so each must be one shared mount.
+testbed_require_shared_path() {
+  local dir marker shared=0
+  # Absolute, because the client resolves the marker from its own home.
+  dir="$(cd "$1" && pwd)" || die "no directory $1 to share with the client"
+  marker="$(mktemp -p "${dir}" .testbed-shared.XXXXXX)" \
+    || die "cannot create a marker in ${dir}"
+  testbed_client test -e "$(printf '%q' "${marker}")" && shared=1
+  rm -f "${marker}"
+  [[ "${shared}" -eq 1 ]] \
+    || die "client ${TESTBED_CLIENT_SSH} does not see ${dir} at the same path; see eval/common/testbeds/README.md (requirements)"
+}
+
+testbed_client_has_cidr() {
+  testbed_client ip -4 -o addr show dev "${TESTBED_CLIENT_IFACE}" | awk '{print $4}' | grep -Fxq "$1"
+}
 
 testbed_ipv4_to_int() {
   local a b c d
@@ -213,6 +265,13 @@ testbed_coalescing_changes() {
     /^(rx|tx)-frames:/ && $2 ~ /^[0-9]+$/ && $2 + 0 > 1 { print substr($1, 1, length($1) - 1), 1, $2 }'
 }
 
+testbed_require_client_iface() {
+  testbed_client test -e "/sys/class/net/${TESTBED_CLIENT_IFACE}" \
+    || die "client ${TESTBED_CLIENT_SSH} has no interface ${TESTBED_CLIENT_IFACE}; check the NIC there (scripts/testbed-host.sh inspect)"
+  [[ -z "$(testbed_client ethtool -c "${TESTBED_CLIENT_IFACE}" 2>/dev/null | testbed_coalescing_changes)" ]] \
+    || die "client ${TESTBED_CLIENT_IFACE} coalesces interrupts; run scripts/testbed-host.sh check on ${TESTBED_CLIENT_HOST}"
+}
+
 # The server's experiment port: an Ethernet mlx5 function.
 testbed_require_server_port() {
   [[ -n "${TESTBED_SERVER_DPDK_PCI:-}" ]] \
@@ -228,4 +287,174 @@ testbed_require_server_port() {
     || die "server PCI function ${TESTBED_SERVER_DPDK_PCI} is an InfiniBand port; the experiment link must be Ethernet"
   [[ -n "$(hf_packet_pci_netdevs "${TESTBED_SERVER_DPDK_PCI}")" ]] \
     || die "server PCI function ${TESTBED_SERVER_DPDK_PCI} has no network interface; check dmesg for a failed device"
+}
+
+# HyperFlux: Fluxion owns the port through DPDK, hugepages are free, only the
+# guests answer for the Packet subnet, and the client owns the Packet peer
+# address on its NIC. Arguments: the client's CIDR, a guest IP, and directories
+# the client must share.
+testbed_preflight_fluxion() {
+  testbed_is_two_host || return 0
+  local host_cidr="$1" probe_ip="$2" route_dev mtu dir
+  shift 2
+  testbed_check_server_host
+  testbed_require_server_port
+  testbed_require_no_server_address_in "${host_cidr}"
+  HF_PACKET_HUGEPAGES="${TESTBED_SERVER_HUGEPAGES}" \
+    hf_packet_check_hugepages_no_mutation
+  testbed_require_shared_path "${TESTBED_REPO_ROOT}"
+  for dir in "$@"; do
+    testbed_require_shared_path "${dir}"
+  done
+
+  testbed_require_client_iface
+  testbed_client_has_cidr "${host_cidr}" \
+    || die "client ${TESTBED_CLIENT_IFACE} lacks ${host_cidr}; run scripts/testbed-host.sh check on ${TESTBED_CLIENT_HOST}"
+  route_dev="$(testbed_client ip route get "${probe_ip}" | awk '{for (i = 1; i <= NF; i++) if ($i == "dev") {print $(i + 1); exit}}')"
+  [[ "${route_dev}" == "${TESTBED_CLIENT_IFACE}" ]] \
+    || die "client routes ${probe_ip} via ${route_dev:-nothing}, not ${TESTBED_CLIENT_IFACE}"
+  mtu="$(testbed_client cat "/sys/class/net/${TESTBED_CLIENT_IFACE}/mtu")"
+  [[ "${mtu}" == "${TESTBED_SERVER_DPDK_MTU}" ]] \
+    || die "client ${TESTBED_CLIENT_IFACE} MTU is ${mtu}; the server DPDK MTU is ${TESTBED_SERVER_DPDK_MTU}"
+  note "testbed preflight passed: client ${TESTBED_CLIENT_SSH}:${TESTBED_CLIENT_IFACE} has ${host_cidr}, server port ${TESTBED_SERVER_DPDK_PCI}"
+}
+
+# Firecracker / Cloud Hypervisor: each run's TAP joins the server bridge that
+# holds the same physical port, and the client owns the TAP subnet's host
+# address. Arguments: host IP, prefix length, and directories the client
+# must share (driver output).
+testbed_preflight_kernel_net() {
+  testbed_is_two_host || return 0
+  local host_ip="$1" prefix="$2"
+  shift 2
+  testbed_check_server_host
+  testbed_require_server_port
+  local bridge="${TESTBED_SERVER_BRIDGE}" netdev master
+  [[ -n "${bridge}" ]] \
+    || die "${TESTBED_PROFILE_PATH}: TESTBED_SERVER_BRIDGE is empty; the Firecracker/Cloud Hypervisor runners need it"
+  [[ -d "/sys/class/net/${bridge}/bridge" ]] || die "server bridge ${bridge} does not exist; run scripts/testbed-host.sh check here"
+  testbed_require_no_server_address_in "${host_ip}/${prefix}"
+  while read -r netdev; do
+    [[ -n "${netdev}" ]] || continue
+    master="$(basename "$(readlink "/sys/class/net/${netdev}/master" 2>/dev/null)" 2>/dev/null || true)"
+    [[ "${master}" == "${bridge}" ]] \
+      || die "server netdev ${netdev} (${TESTBED_SERVER_DPDK_PCI}) is not a port of ${bridge}"
+    [[ -z "$(ethtool -c "${netdev}" 2>/dev/null | testbed_coalescing_changes)" ]] \
+      || die "server ${netdev} coalesces interrupts; run scripts/testbed-host.sh check here"
+  done < <(hf_packet_pci_netdevs "${TESTBED_SERVER_DPDK_PCI}")
+  testbed_require_shared_path "${TESTBED_REPO_ROOT}"
+  testbed_require_shared_path "${PWD}"
+  local dir
+  for dir in "$@"; do
+    testbed_require_shared_path "${dir}"
+  done
+  testbed_require_client_iface
+  testbed_client_has_cidr "${host_ip}/${prefix}" \
+    || die "client ${TESTBED_CLIENT_IFACE} lacks ${host_ip}/${prefix}; run scripts/testbed-host.sh check on ${TESTBED_CLIENT_HOST}"
+  note "testbed preflight passed: TAP joins ${bridge}; client ${TESTBED_CLIENT_SSH}:${TESTBED_CLIENT_IFACE} has ${host_ip}/${prefix}"
+}
+
+# ── HyperFlux (Fluxion) ────────────────────────────────────────────────
+
+# DPDK pkg-config path for a two-host Fluxion build: AF_PACKET plus the mlx5
+# PCI PMD. Builds the repo-local DPDK if it is missing.
+testbed_dpdk_pkg_config_path() {
+  hf_packet_resolve_dpdk_pkg_config_path
+}
+
+# Fluxion's Packet backend arguments. Argument: the same-host AF_PACKET iface.
+testbed_fluxion_net_args() {
+  if testbed_is_two_host; then
+    printf '%s\n' --dpdk-pci-addr "${TESTBED_SERVER_DPDK_PCI}" --dpdk-mtu "${TESTBED_SERVER_DPDK_MTU}"
+  else
+    printf '%s\n' --dpdk-af-packet-iface "$1"
+  fi
+}
+
+# ── Firecracker / Cloud Hypervisor ─────────────────────────────────────
+
+# Replaces the host address a runner put on its TAP. Same-host: the address
+# goes on the TAP, as before. Two-host: the TAP joins the bridge; the address
+# lives on the client (checked by testbed_preflight_kernel_net).
+testbed_attach_tap() {
+  local tap="$1" host_ip="$2" prefix="$3"
+  if testbed_is_two_host; then
+    testbed_root ip link set dev "${tap}" master "${TESTBED_SERVER_BRIDGE}"
+    note "TAP ${tap} joined ${TESTBED_SERVER_BRIDGE}; ${host_ip}/${prefix} is on ${TESTBED_CLIENT_SSH}"
+  else
+    testbed_root ip addr add "${host_ip}/${prefix}" dev "${tap}"
+  fi
+}
+
+# Two-host only. Cloud Hypervisor's vhost_user_net backend always assigns an
+# address to the TAP it opens; remove it so the server does not answer for
+# the client's address. Call after the backend has started.
+testbed_release_tap_address() {
+  testbed_is_two_host || return 0
+  local tap="$1" i
+  for ((i = 0; i < 50; i++)); do
+    hf_packet_iface_has_ipv4 "${tap}" && break
+    sleep 0.1
+  done
+  testbed_root ip -4 addr flush dev "${tap}"
+}
+
+# TCP reachability of a guest from where its load generator runs.
+testbed_tcp_open() {
+  local host="$1" port="$2"
+  # shellcheck disable=SC2016
+  local probe='exec 3<>"/dev/tcp/${1}/${2}"'
+  if testbed_is_two_host; then
+    # ssh hands the client's shell one string; quote each word for it.
+    testbed_client "timeout 0.5 bash -c $(printf '%q' "${probe}") _ $(printf '%q' "${host}") $(printf '%q' "${port}")" >/dev/null 2>&1
+  else
+    timeout 0.2 bash -c "${probe}" _ "${host}" "${port}" >/dev/null 2>&1
+  fi
+}
+
+# Load-generator CPUs: the runner's choice on one host, the client set on two.
+testbed_driver_cores() {
+  if testbed_is_two_host; then
+    printf '%s\n' "${TESTBED_CLIENT_CORES}"
+  else
+    printf '%s\n' "$1"
+  fi
+}
+
+# Start a load driver in the background, pinned to DRIVER_AFFINITY_CORES when
+# set, and leave its PID in TESTBED_DRIVER_PID. The caller's redirections
+# apply to the driver's output, which carries nothing else. Two-host: the driver
+# runs on the client, and this returns only once the client is about to exec it,
+# so a "driver started" signal written next has the same meaning as on one host.
+testbed_spawn_driver() {
+  if ! testbed_is_two_host; then
+    if [[ -n "${DRIVER_AFFINITY_CORES:-}" ]]; then
+      taskset -c "${DRIVER_AFFINITY_CORES}" "$@" &
+    else
+      "$@" &
+    fi
+    TESTBED_DRIVER_PID=$!
+    return 0
+  fi
+
+  local remote fifo fd marker=""
+  remote="cd $(printf '%q' "${PWD}") && printf '%s\n' ${TESTBED_DRIVER_MARKER} >&2 && exec taskset -c $(printf '%q' "${DRIVER_AFFINITY_CORES}")$(printf ' %q' "$@")"
+  fifo="$(mktemp -u "${TMPDIR:-/tmp}/hf-testbed-driver.XXXXXX")"
+  mkfifo -m 600 "${fifo}"
+  # shellcheck disable=SC2029  # ${remote} is quoted above for the client
+  ssh "${TESTBED_SSH_OPTS[@]}" "${TESTBED_CLIENT_SSH}" "${remote}" 2>"${fifo}" &
+  # shellcheck disable=SC2034  # read by the caller
+  TESTBED_DRIVER_PID=$!
+  exec {fd}<"${fifo}"
+  rm -f "${fifo}"
+  IFS= read -r -t 60 -u "${fd}" marker || true
+  if [[ "${marker}" != "${TESTBED_DRIVER_MARKER}" ]]; then
+    [[ -z "${marker}" ]] || printf '%s\n' "${marker}" >&2
+    cat <&"${fd}" >&2
+    exec {fd}<&-
+    die "driver did not start on ${TESTBED_CLIENT_SSH}: $1"
+  fi
+  # The rest is the driver's own stderr, under the caller's redirection.
+  cat <&"${fd}" >&2 &
+  exec {fd}<&-
 }

@@ -86,7 +86,14 @@ eval/multi-runtime/run.sh --case ch-static-vhost-user-net
 
 # Run three repetitions.
 eval/multi-runtime/run.sh --repetitions 3
+
+# Load generators on a separate client host (all rows, HyperFlux and baselines).
+HF_TESTBED=chameleon eval/multi-runtime/run.sh
 ```
+
+`HF_TESTBED` selects the testbed for every row; the default `same-host` is the
+historical setup. Prepare both hosts first, as described in
+[eval/common/testbeds](../common/testbeds/README.md).
 
 The runner writes:
 

@@ -154,6 +154,24 @@ esac
 
 mkdir -p "${OUT_ROOT}"
 
+# Where the driver runs (scripts/testbed.sh, eval/common/testbeds/). Two-host:
+# Fluxion drives the profile's mlx5 port and the driver runs on the client.
+# shellcheck source=../../scripts/testbed.sh
+# shellcheck disable=SC1091
+source "${REPO_ROOT}/scripts/testbed.sh"
+testbed_load
+# Core knobs count harness CPUs (scripts/testbed.sh). With a profile that
+# renumbers them, Fluxion's default pool is every CPU the profile lists rather
+# than the whole host.
+testbed_map_server_cpus FLUXION_ALLOWED_CORES FLUXION_SERVICE_CORES FLUXION_CONTROL_CORE \
+  FLUXION_DATAPLANE_CORE FLUXION_NET_CORE VM_ALLOWED_CORES
+if [[ -z "${FLUXION_ALLOWED_CORES}" ]] && testbed_has_server_cpus; then
+  FLUXION_ALLOWED_CORES="$(IFS=,; printf '%s' "${TESTBED_SERVER_CPU_MAP[*]}")"
+fi
+# shellcheck disable=SC2034  # read by testbed_spawn_driver
+DRIVER_AFFINITY_CORES="$(testbed_driver_cores "${HOST_AFFINITY_CORES}")"
+testbed_preflight_fluxion "${PACKET_HOST_CIDR}" "${DRIVER_ADDR%%:*}" "${OUT_ROOT}"
+
 run_root() {
   if [[ "${EUID}" -eq 0 ]]; then
     "$@"
@@ -171,6 +189,9 @@ resolve_dpdk_pkg_config_path() {
 }
 
 setup_packet_links() {
+  if testbed_is_two_host; then
+    return 0
+  fi
   [[ "${PACKET_HOST_CIDR}" == 10.77.0.1/* ]] \
     || die "PACKET_HOST_CIDR=${PACKET_HOST_CIDR} is unsupported; memcached config expects host 10.77.0.1"
   command -v ip >/dev/null || die "ip command is required for Packet AF_PACKET setup"
@@ -202,7 +223,11 @@ note "building guest, driver, fluxion, and hf-ctl"
 cargo build --manifest-path "${REPO_ROOT}/hyperflux/apps/memcached_hyperflux/Cargo.toml" \
   -p memcached-hyperflux --release --target x86_64-unknown-none >/dev/null
 cargo build --manifest-path "${REPO_ROOT}/eval/memcached/Cargo.toml" --release >/dev/null
-PKG_CONFIG_PATH="$(resolve_dpdk_pkg_config_path)"
+if testbed_is_two_host; then
+  PKG_CONFIG_PATH="$(testbed_dpdk_pkg_config_path)"
+else
+  PKG_CONFIG_PATH="$(resolve_dpdk_pkg_config_path)"
+fi
 export PKG_CONFIG_PATH
 DPDK_LIB_DIR="$(PKG_CONFIG_PATH="${PKG_CONFIG_PATH}" pkg-config --variable=libdir libdpdk || true)"
 if [[ -n "${DPDK_LIB_DIR}" ]]; then
@@ -243,11 +268,12 @@ do
     fluxion_env+=("${fluxion_var}=${!fluxion_var}")
   fi
 done
+mapfile -t fluxion_net_args < <(testbed_fluxion_net_args "${PACKET_DPDK_IFACE}")
 fluxion_cmd=(
   "${REPO_ROOT}/hyperflux/target/release/fluxion" \
   --socket "${FLUXION_SOCKET}" \
   --actuation-backend "${ACTUATION_BACKEND}" \
-  --dpdk-af-packet-iface "${PACKET_DPDK_IFACE}" \
+  "${fluxion_net_args[@]}" \
   --telemetry-output "${FLUXION_TELEMETRY}" \
 )
 if [[ -n "${FLUXION_ALLOWED_CORES}" ]]; then
@@ -282,6 +308,7 @@ fi
   printf 'rate_rps=%s\n' "${RATE_RPS}"
   printf 'rate_phases=%s\n' "${RATE_PHASES}"
   printf 'duration=%s\n' "${DURATION}"
+  testbed_metadata
 } >"${OUT_ROOT}/run-metadata.env"
 run_root env "${fluxion_env[@]}" "${fluxion_cmd[@]}" \
   >"${FLUXION_LOG}" 2>&1 &
@@ -389,11 +416,8 @@ if [[ -n "${LOCAL_PORT_BASE}" ]]; then
   driver_cmd+=(--local-port-base "${LOCAL_PORT_BASE}")
 fi
 driver_status=0
-driver_launch_cmd=("${driver_cmd[@]}")
-if [[ -n "${HOST_AFFINITY_CORES}" ]]; then
-  driver_launch_cmd=(taskset -c "${HOST_AFFINITY_CORES}" "${driver_launch_cmd[@]}")
-fi
-"${driver_launch_cmd[@]}" || driver_status=$?
+testbed_spawn_driver "${driver_cmd[@]}"
+wait "${TESTBED_DRIVER_PID}" || driver_status=$?
 
 "${REPO_ROOT}/hyperflux/target/release/hf-ctl" \
   --socket "${FLUXION_SOCKET}" \

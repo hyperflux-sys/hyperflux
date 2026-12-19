@@ -96,14 +96,21 @@ MAX_CONNECTIONS="${MAX_CONNECTIONS:-4096}"
 DEFAULT_COMPUTE_ITERS="${DEFAULT_COMPUTE_ITERS:-32000}"
 MAX_HEADER_BYTES="${MAX_HEADER_BYTES:-8192}"
 DRIVER_AFFINITY_CORES="$(bench_resolve_driver_cores DRIVER_AFFINITY_CORES "${FC_VCPU_CORES:-${FC_CORES}}")"
+# Where the load driver runs (scripts/testbed.sh, eval/common/testbeds/).
+# shellcheck source=../../scripts/testbed.sh
+# shellcheck disable=SC1091
+source "${REPO_ROOT}/scripts/testbed.sh"
+testbed_load
+testbed_map_server_cpus FC_CORES FC_VCPU_CORES FC_SERVICE_CORES
+DRIVER_AFFINITY_CORES="$(testbed_driver_cores "${DRIVER_AFFINITY_CORES}")"
 
 mkdir -p "${OUT_ROOT}" "${DRIVER_OUT}"
+testbed_preflight_kernel_net "${HOST_IP}" "${NET_PREFIX}" "${OUT_ROOT}"
 
 tcp_open() {
   local host="$1"
   local port="$2"
-  # shellcheck disable=SC2016
-  timeout 0.2 bash -c 'exec 3<>"/dev/tcp/${1}/${2}"' _ "${host}" "${port}" >/dev/null 2>&1
+  testbed_tcp_open "${host}" "${port}"
 }
 
 wait_for_tcp() {
@@ -167,6 +174,7 @@ write_run_env() {
     printf 'max_connections=%s\n' "${MAX_CONNECTIONS}"
     printf 'default_compute_iters=%s\n' "${DEFAULT_COMPUTE_ITERS}"
     printf 'max_header_bytes=%s\n' "${MAX_HEADER_BYTES}"
+    testbed_metadata
   } >"${OUT_ROOT}/run.env"
 }
 
@@ -287,7 +295,7 @@ setup_tap() {
   note "creating TAP ${TAP_NAME} host=${HOST_IP}/${NET_PREFIX}"
   sudo ip tuntap add dev "${TAP_NAME}" mode tap user "$(id -un)"
   TAP_CREATED=1
-  sudo ip addr add "${HOST_IP}/${NET_PREFIX}" dev "${TAP_NAME}"
+  testbed_attach_tap "${TAP_NAME}" "${HOST_IP}" "${NET_PREFIX}"
   ip -details link show "${TAP_NAME}" >"${OUT_ROOT}/tap-link-before.txt" 2>&1 || true
   tc qdisc show dev "${TAP_NAME}" >"${OUT_ROOT}/tap-qdisc-before.txt" 2>&1 || true
   ethtool -k "${TAP_NAME}" >"${OUT_ROOT}/tap-ethtool-before.txt" 2>&1 || true
@@ -397,11 +405,8 @@ driver_cmd=(
   --out "${DRIVER_OUT}"
 )
 
-if [[ -n "${DRIVER_AFFINITY_CORES}" ]]; then
-  taskset -c "${DRIVER_AFFINITY_CORES}" "${driver_cmd[@]}"
-else
-  "${driver_cmd[@]}"
-fi
+testbed_spawn_driver "${driver_cmd[@]}"
+wait "${TESTBED_DRIVER_PID}"
 
 if ! grep -q '"errors": 0' "${DRIVER_OUT}/summary.json"; then
   die "driver reported nonzero errors; see ${DRIVER_OUT}/summary.json"
