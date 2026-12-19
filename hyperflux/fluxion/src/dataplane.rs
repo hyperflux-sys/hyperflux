@@ -829,6 +829,8 @@ pub struct Dataplane {
     pub fast_pass_timing: FastPassTimingStats,
     /// Bounded policy-call samples, enabled by FLUXION_POLICY_TIMING=1.
     pub policy_timing: PolicyTiming,
+    /// Forwarding passes run between the stages of a policy pass.
+    pub policy_stage_packet_passes: u64,
     /// Slow-pass policy ticks that skipped the elastic allocator because every
     /// schedulable VM was already at fixed full capacity.
     pub fixed_capacity_policy_skips: u64,
@@ -1213,6 +1215,7 @@ impl Dataplane {
                 enabled: fast_pass_timing_enabled,
                 ..FastPassTimingStats::default()
             },
+            policy_stage_packet_passes: 0,
             fixed_capacity_policy_skips: 0,
             policy_plan_executions: 0,
             policy_plan_decisions: 0,
@@ -1696,6 +1699,7 @@ impl Dataplane {
                 );
                 self.emit_allocation_snapshots_if_due(&metrics);
                 self.emit_tpch_alloc_profile_if_due(&metrics);
+                self.forward_packets_between_policy_stages();
 
                 if !metrics.is_empty() && !self.policy_paused {
                     // The metrics-free Packet path above handles sparse-tenant
@@ -1775,6 +1779,7 @@ impl Dataplane {
                         );
 
                         for decision in &decisions {
+                            self.forward_packets_between_policy_stages();
                             self.actuate(decision);
                         }
                     }
@@ -4727,6 +4732,7 @@ impl Dataplane {
                 "slow_pass_cycles": self.slow_pass_cycles,
                 "fast_pass_timing": fast_pass_timing,
                 "policy_timing": self.policy_timing,
+                "policy_stage_packet_passes": self.policy_stage_packet_passes,
                 "fixed_capacity_policy_skips": self.fixed_capacity_policy_skips,
                 "policy_plan_executions": self.policy_plan_executions,
                 "policy_plan_decisions": self.policy_plan_decisions,
@@ -5225,6 +5231,40 @@ impl Dataplane {
             return;
         }
         self.publish_runtime_progress_for_vm_idx(vm_idx, source_mask, lane);
+    }
+
+    /// Forward packets and publish their progress without deciding anything:
+    /// no wake rule, no policy, no admission. Wake requests it raises wait for
+    /// the next loop iteration, so a metrics snapshot a plan reads stays valid
+    /// across it.
+    fn forward_packets(&mut self) {
+        #[cfg(feature = "dpdk-net")]
+        {
+            let dpdk_backend = &mut self.dpdk_backend;
+            self.packet_service
+                .poll_once_with_external_tx(64, |frames| {
+                    dpdk_backend
+                        .as_mut()
+                        .map_or(0, |dpdk| dpdk.tx_burst_refs(frames))
+                });
+        }
+        #[cfg(not(feature = "dpdk-net"))]
+        self.packet_service.poll_once(64);
+        self.poll_packet_backend();
+        self.packet_service.flush_inline_progress_publications();
+        // End this progress-publication generation before another forwarding
+        // pass. A guest may consume the hint before it; retaining
+        // inline_published_mask would hide a later RX/TX edge.
+        self.process_packet_service_progress_requests();
+    }
+
+    /// The policy pass forwards between its stages. A frame that arrives
+    /// while the pass measures, plans or actuates otherwise waits for the
+    /// whole pass, and LC latency follows the time this thread does not
+    /// forward.
+    fn forward_packets_between_policy_stages(&mut self) {
+        self.forward_packets();
+        self.policy_stage_packet_passes = self.policy_stage_packet_passes.wrapping_add(1);
     }
 
     fn process_packet_service_progress_requests(&mut self) {
