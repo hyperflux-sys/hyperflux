@@ -7,6 +7,7 @@ import os
 import struct
 import json
 import socket
+import subprocess
 import time
 from pathlib import Path
 from typing import Any
@@ -30,13 +31,25 @@ class FluxionClient:
         pid, uid, gid = struct.unpack("3i", self.sock.getsockopt(
             socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")))
         executable = Path(f"/proc/{pid}/exe")
-        with executable.open("rb") as handle:
-            hasher = hashlib.sha256()
-            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-                hasher.update(chunk)
-            digest = hasher.hexdigest()
+        try:
+            with executable.open("rb") as handle:
+                hasher = hashlib.sha256()
+                for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                    hasher.update(chunk)
+                digest = hasher.hexdigest()
+            path = os.readlink(executable)
+        except PermissionError:
+            # The launchers start the daemon with sudo; a root process's exe
+            # link is unreadable to the client, so read it the same way.
+            try:
+                path = subprocess.run(["sudo", "-n", "readlink", str(executable)], check=True,
+                                      capture_output=True, text=True).stdout.strip()
+                digest = subprocess.run(["sudo", "-n", "sha256sum", str(executable)], check=True,
+                                        capture_output=True, text=True).stdout.split()[0]
+            except (OSError, subprocess.CalledProcessError, IndexError) as error:
+                raise BenchmarkError(f"cannot identify daemon pid {pid}: {error}") from error
         return {"pid": pid, "uid": uid, "gid": gid,
-                "executable": os.readlink(executable), "executable_sha256": digest}
+                "executable": path, "executable_sha256": digest}
 
     def close(self) -> None:
         try:
