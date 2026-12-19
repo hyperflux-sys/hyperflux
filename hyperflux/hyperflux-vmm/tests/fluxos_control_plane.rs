@@ -1985,6 +1985,19 @@ fn test_runtime_capacity_wait_observes_host_park_transition() {
         vm.serial_text()
     );
 
+    // The guest still has to join its workers and print its last line. Stopping
+    // the VM before then cuts off the output checked below.
+    assert!(
+        vm.wait_until(Duration::from_secs(5), |fixture| {
+            fixture
+                .serial_text()
+                .contains("runtime_capacity_change_probe: success")
+        }),
+        "runtime-capacity change probe did not finish after the helper parked. State: {:?}, serial: '{}'",
+        vm.control.vcpu_state(1),
+        vm.serial_text()
+    );
+
     let output = vm.finish();
     assert!(
         output.contains("runtime_capacity_change_probe: success"),
