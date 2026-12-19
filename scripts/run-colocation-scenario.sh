@@ -193,7 +193,7 @@ case "$VARIANT" in
   memcached-short)
     CONFIG="eval/scenarios/memcached-canonical-short.json"
     SCENARIO_NAME="memcached-canonical-short"
-    TPCH_Q1_CONTINUOUS_BIN="tpch_q1_continuous_query"
+    TPCH_Q1_CONTINUOUS_BIN="tpch_q1_continuous"
     ;;
   memcached-full)
     CONFIG="eval/scenarios/memcached-canonical.json"
@@ -203,7 +203,7 @@ case "$VARIANT" in
   webserver-short)
     CONFIG="eval/scenarios/webserver-canonical-short.json"
     SCENARIO_NAME="webserver-canonical-short"
-    TPCH_Q1_CONTINUOUS_BIN="tpch_q1_continuous_query"
+    TPCH_Q1_CONTINUOUS_BIN="tpch_q1_continuous"
     ;;
   webserver-full)
     CONFIG="eval/scenarios/webserver-canonical.json"

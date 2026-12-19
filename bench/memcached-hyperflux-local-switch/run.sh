@@ -343,7 +343,7 @@ boot_vm() {
   output="$("${REPO_ROOT}/hyperflux/target/release/hf-ctl" \
     --socket "${FLUXION_SOCKET}" run --config "${config}" 2>&1)"
   printf '%s\n' "${output}" >"${OUT_ROOT}/hf-ctl-run-${label}.log"
-  vm_id="$(printf '%s\n' "${output}" | sed -n 's/.*VM \([0-9][0-9]*\) created.*/\1/p' | tail -n1)"
+  vm_id="$(printf '%s\n' "${output}" | sed -n -E -e 's/.*VM ([0-9]+) created.*/\1/p' -e 's/.*VM .* created \(id=([0-9]+),.*/\1/p' | tail -n1)"
   [[ "${vm_id}" =~ ^[0-9]+$ ]] || die "could not parse ${label} VM id; see ${OUT_ROOT}/hf-ctl-run-${label}.log"
   printf '%s\n' "${vm_id}"
 }
