@@ -831,6 +831,8 @@ pub struct Dataplane {
     pub policy_timing: PolicyTiming,
     /// Forwarding passes run between the stages of a policy pass.
     pub policy_stage_packet_passes: u64,
+    /// Forwarding passes run while waiting for a donor's ParkAck.
+    pub park_ack_wait_packet_passes: u64,
     /// Slow-pass policy ticks that skipped the elastic allocator because every
     /// schedulable VM was already at fixed full capacity.
     pub fixed_capacity_policy_skips: u64,
@@ -1216,6 +1218,7 @@ impl Dataplane {
                 ..FastPassTimingStats::default()
             },
             policy_stage_packet_passes: 0,
+            park_ack_wait_packet_passes: 0,
             fixed_capacity_policy_skips: 0,
             policy_plan_executions: 0,
             policy_plan_decisions: 0,
@@ -4733,6 +4736,7 @@ impl Dataplane {
                 "fast_pass_timing": fast_pass_timing,
                 "policy_timing": self.policy_timing,
                 "policy_stage_packet_passes": self.policy_stage_packet_passes,
+                "park_ack_wait_packet_passes": self.park_ack_wait_packet_passes,
                 "fixed_capacity_policy_skips": self.fixed_capacity_policy_skips,
                 "policy_plan_executions": self.policy_plan_executions,
                 "policy_plan_decisions": self.policy_plan_decisions,
@@ -7885,7 +7889,7 @@ impl Dataplane {
     /// path so callers receive a discriminated error instead of a plain bool.
     /// See `docs/reference/cooperative-only-ablation.md` §3.2.
     fn wait_for_park_ack(
-        &self,
+        &mut self,
         vm_idx: usize,
         vcpu_id: usize,
     ) -> std::result::Result<(), TransitionError> {
@@ -7916,10 +7920,14 @@ impl Dataplane {
             hyperflux_vmm::DEFAULT_PARK_ACK_TIMEOUT
         };
 
-        if self.vms[vm_idx]
-            .control
-            .bounded_wait_park_ack(vcpu_id, timeout)
-        {
+        // The donor saves its current thread before it acknowledges. Forward
+        // packets meanwhile: several takes in one policy pass otherwise add up
+        // to long stretches in which nothing is delivered or sent.
+        let control = Arc::clone(&self.vms[vm_idx].control);
+        if control.bounded_wait_park_ack_with(vcpu_id, timeout, || {
+            self.forward_packets();
+            self.park_ack_wait_packet_passes = self.park_ack_wait_packet_passes.wrapping_add(1);
+        }) {
             Ok(())
         } else {
             self.vms[vm_idx].clear_forced_preempt(vcpu_id);

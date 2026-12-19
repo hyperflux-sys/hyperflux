@@ -1155,6 +1155,18 @@ impl ControlPlane {
     /// Returns `true` if park was acknowledged within timeout, `false` if timed out.
     /// This polls the control block status byte in a tight loop.
     pub fn bounded_wait_park_ack(&self, vcpu_id: usize, timeout: Duration) -> bool {
+        self.bounded_wait_park_ack_with(vcpu_id, timeout, std::thread::yield_now)
+    }
+
+    /// [`Self::bounded_wait_park_ack`], running `between_polls` after each
+    /// poll that found no ParkAck. A caller that owns other work, such as
+    /// packet forwarding, keeps doing it for the length of the wait.
+    pub fn bounded_wait_park_ack_with(
+        &self,
+        vcpu_id: usize,
+        timeout: Duration,
+        mut between_polls: impl FnMut(),
+    ) -> bool {
         let deadline = Instant::now() + timeout;
 
         loop {
@@ -1168,7 +1180,7 @@ impl ControlPlane {
                 return false;
             }
 
-            std::thread::yield_now();
+            between_polls();
         }
     }
 
@@ -2537,6 +2549,29 @@ mod tests {
         );
         assert_eq!(cp.state(0), VcpuState::Active(7));
         assert_eq!(cp.check_command(0), ControlCommand::None);
+    }
+
+    #[test]
+    fn bounded_wait_runs_caller_work_until_the_park_ack() {
+        let mut memory = AlignedMemory::new(0x100000);
+        let cp = ControlPlane::new(1, memory.as_mut_ptr());
+
+        cp.activate_on_core(0, 3);
+        cp.handle_guest_status(0, ControlStatus::Running)
+            .expect("guest consumes initial activate");
+        cp.try_request_park(0).expect("park request");
+
+        let mut passes = 0;
+        assert!(
+            cp.bounded_wait_park_ack_with(0, Duration::from_secs(5), || {
+                passes += 1;
+                if passes == 3 {
+                    cp.write_status(0, ControlStatus::ParkAck);
+                }
+            })
+        );
+        assert_eq!(passes, 3, "no caller work after the ParkAck is seen");
+        assert_eq!(cp.state(0), VcpuState::Parked);
     }
 
     #[test]
