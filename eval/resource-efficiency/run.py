@@ -219,6 +219,8 @@ def main():
     out.parent.mkdir(parents=True,exist_ok=True)
     storage=live_mount(out.parent)
     loaded_here=False
+    # Benchmarks never run a TEST_MODE kFlux (it bypasses the capability checks).
+    subprocess.run([str(ROOT/'scripts/kflux-require-production.sh'),'--loaded',str(KFLUX_MODULE)],check=True)
     if not module_loaded():
         if command(['modinfo','-F','vermagic',str(KFLUX_MODULE)]).split()[0]!=command(['uname','-r']):
             raise RuntimeError('kFlux module does not match running kernel')
