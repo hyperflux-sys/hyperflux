@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 /*
  * kflux_main.c - kFlux kernel module for microsecond-scale VM core scheduling
  *

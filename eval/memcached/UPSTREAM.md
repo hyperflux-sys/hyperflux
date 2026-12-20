@@ -1,21 +1,26 @@
-# Upstream Memcached Provenance And Linux Baseline
+# Memcached on Linux
 
-This directory owns the shared memcached workload generator and Linux-baseline build helpers. The upstream source checkout remains in `deps/memcached` and must not be patched in place.
+This directory has the shared memcached load generator and the scripts that build
+memcached for the Linux, Firecracker and Cloud Hypervisor baselines.
 
-## Pinned Source
+## Source
 
-- Repository: `https://github.com/memcached/memcached.git`
-- Version: `1.6.41`
-- Commit: `3824603965ecbd38e552a725dbfc4ff38ab40cb2`
-- Local path: `deps/memcached`
+`deps/memcached` is [memcached](https://github.com/memcached/memcached) 1.6.42,
+commit `f1674f0231e5d291db474c4ad297f5f069d32521`, with one local change.
+`memcached.c`, `memcached.h` and `proto_bin.c` can add server timestamps to
+binary-protocol responses. This is off unless
+`MEMCACHED_BINARY_RESPONSE_TIMING=1` is set in memcached's environment. The
+Firecracker and Cloud Hypervisor runners turn it on; `SERVER_TIMING=0` turns it
+off.
 
-## Build Policy
+## Build
 
-- Use `eval/memcached/scripts/install-deps.sh --check` to verify host prerequisites. On Ubuntu/Debian hosts, `eval/memcached/scripts/install-deps.sh --install` installs the required build/runtime tools, including `libevent-dev`.
-- Use `eval/memcached/scripts/build-upstream.sh` to copy the upstream checkout into ignored build output before running autotools.
-- `eval/memcached/scripts/build-upstream-static.sh` remains as a compatibility wrapper only. The current v1 artifact is a host-linked upstream daemon, not a fully static binary; Firecracker / Cloud Hypervisor rootfs packaging will carry the runtime libraries in a later lane.
-- Do not modify files under `deps/memcached`.
-- If a patch becomes unavoidable, store it under `eval/memcached/patches/` with a short rationale and apply it to the copied build tree only.
+- `eval/memcached/scripts/install-deps.sh --check` verifies host prerequisites.
+  `--install` installs them on Ubuntu and Debian.
+- `eval/memcached/scripts/build-upstream.sh` copies the source and builds the
+  copy, so `deps/memcached` stays clean.
+- The result is dynamically linked. The VM images include the libraries it needs.
+  `build-upstream-static.sh` is an old name for the same script.
 
 Build command:
 
@@ -34,11 +39,11 @@ Artifacts:
 - Build manifest: `eval/memcached/build/upstream/build-manifest.json`
 - Runtime dependency capture: embedded in the manifest and mirrored in `eval/memcached/build/upstream/ldd.txt`
 
-The build manifest records the upstream commit, configure flags, binary path, binary SHA-256, version output, host `uname`, and `ldd` output.
+The build manifest records the commit of this repository, configure flags, binary path, binary SHA-256, version output, host `uname`, and `ldd` output.
 
 ## Launch Policy
 
-Use `eval/memcached/scripts/launch-upstream.sh` as the low-level supervised launcher, or `bench/memcached-linux/run.sh` for a full benchmark run through the shared driver.
+`eval/memcached/scripts/launch-upstream.sh` starts only the server. `bench/memcached-linux/run.sh` runs a full benchmark with the shared driver.
 
 The launcher preserves upstream protocol behavior and constrains only the benchmark-relevant resources:
 

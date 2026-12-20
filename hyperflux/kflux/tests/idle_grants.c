@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 /*
  * Run only in an isolated VM with CPUs 0, 1 and 2 online and kflux loaded.
  * Build: cc -O2 -pthread -I.. idle_grants.c -o idle_grants

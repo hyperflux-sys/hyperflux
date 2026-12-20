@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 /*
  * A killed process must not leave its kFlux waiters parked.
  *

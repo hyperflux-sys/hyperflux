@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 /*
  * Regression for replacing a not-yet-parked task's grant across target cores.
  * Run on an isolated test machine with CPUs 0..3 online and kflux loaded.
