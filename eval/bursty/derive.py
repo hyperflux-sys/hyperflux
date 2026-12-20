@@ -7,8 +7,12 @@ import argparse
 import csv
 import json
 import math
+import sys
 from pathlib import Path
 from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'common'))
+from client_clock import snapshot_map  # noqa: E402
 
 
 CASE_LABELS = {
@@ -372,18 +376,24 @@ def aggregate(
 
 
 def lp_phase_progress(case_root):
-    """Count x264 completions against the scenario's shared host-TSC windows."""
+    """Count x264 completions against the scenario's shared host-TSC windows.
+
+    The x264 driver CSV is driver-private, so on a two-host testbed it holds
+    client TSCs; the snapshot's client clock map moves them into the server
+    domain of the phase windows.
+    """
     manifest_path = first_glob(case_root, '**/manifest.json')
     raw_path = first_glob(case_root, '**/x264/raw/latencies.csv')
     if manifest_path is None or raw_path is None:
         return {}
     manifest = load_json(manifest_path) or {}
     windows = manifest.get('phase_windows', [])
+    to_server = snapshot_map(manifest_path.parent) or (lambda tsc: tsc)
     completions = []
     with raw_path.open() as f:
         for row in csv.DictReader(f):
             if row.get('complete_tsc'):
-                completions.append(int(row['complete_tsc']))
+                completions.append(to_server(int(row['complete_tsc'])))
     result = {}
     for phase in windows:
         duration = (phase['end_offset_ns'] - phase['start_offset_ns']) / 1e9

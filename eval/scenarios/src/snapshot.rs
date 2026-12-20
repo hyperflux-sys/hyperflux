@@ -96,6 +96,28 @@ pub fn create(scenario: &Scenario, results_root: &Path) -> Result<SnapshotPaths,
     })
 }
 
+/// Manifest overrides for a two-host run, whose runner (and therefore the
+/// snapshot's creation-time TSC and calibration) is on the client host.
+pub struct ServerClockFinalize {
+    /// Creation-time `start_tsc` mapped into the server's TSC domain.
+    pub start_tsc: u64,
+    /// The server's TSC frequency, which every TSC in the snapshot now uses.
+    pub tsc_hz: u64,
+    pub testbed: serde_json::Value,
+}
+
+/// Read the creation-time `start_tsc` from `manifest.json`.
+pub fn read_start_tsc(paths: &SnapshotPaths) -> Result<u64, SnapshotError> {
+    let bytes = fs::read(paths.root.join("manifest.json"))?;
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&bytes).map_err(|e| SnapshotError::Io(std::io::Error::other(e)))?;
+    manifest["start_tsc"].as_u64().ok_or_else(|| {
+        SnapshotError::Io(std::io::Error::other(
+            "manifest.json has no integer start_tsc",
+        ))
+    })
+}
+
 /// Finalize a completed scenario run.
 ///
 /// Performs four steps in order:
@@ -117,6 +139,7 @@ pub fn finalize(
     vm_ids: Vec<VmIdMapping>,
     phase_windows: Option<Vec<eval_snapshots::PhaseWindow>>,
     fluxion_core_config: Option<FluxionCoreConfig>,
+    server_clock: Option<ServerClockFinalize>,
 ) -> Result<BTreeMap<String, u64>, SnapshotError> {
     // Step 1: flush the shared sink. Best-effort — the Mutex
     // serialization inside FileSink guarantees every completed emit
@@ -131,12 +154,19 @@ pub fn finalize(
     )?;
 
     // Step 4: rewrite manifest.json with runner-effective fields.
-    let host_tsc_hz = hyperflux_vmm::calibrated_host_tsc_khz()
-        .map_err(SnapshotError::HostTsc)?
-        .hz()
-        .ok_or(SnapshotError::HostTsc(
-            hyperflux_vmm::HostTscCalibrationError::Overflow,
-        ))?;
+    let host_tsc_hz = match &server_clock {
+        Some(clock) => clock.tsc_hz,
+        None => hyperflux_vmm::calibrated_host_tsc_khz()
+            .map_err(SnapshotError::HostTsc)?
+            .hz()
+            .ok_or(SnapshotError::HostTsc(
+                hyperflux_vmm::HostTscCalibrationError::Overflow,
+            ))?,
+    };
+    let (start_tsc, testbed) = match server_clock {
+        Some(clock) => (Some(clock.start_tsc), Some(clock.testbed)),
+        None => (None, None),
+    };
     finalize_manifest(
         &paths.root,
         FinalizeFields {
@@ -147,6 +177,8 @@ pub fn finalize(
             tsc_frequency_hz_if_known: Some(host_tsc_hz),
             phase_windows,
             fluxion_core_config,
+            start_tsc,
+            testbed,
         },
     )
     .map_err(SnapshotError::Io)?;

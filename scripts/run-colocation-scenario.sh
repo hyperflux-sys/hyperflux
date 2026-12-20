@@ -33,6 +33,18 @@
 #     webserver-full — runs eval/scenarios/webserver-canonical.json
 #             (4 × 120 s = ~10–12 min, HyperFlux-native HTTP/1.1 LC gate)
 #
+# Testbed (scripts/testbed.sh):
+#   HF_TESTBED=same-host (default) runs the load generators, Fluxion and the
+#             VMs on this host over a veth pair. A profile name such as
+#             HF_TESTBED=chameleon (eval/common/testbeds/<name>.env) runs Fluxion
+#             and the VMs here on the profile's mlx5 NIC and the runner with its
+#             load generators on the profile's client host. Run the launcher on
+#             the profile's server; prepare both hosts as described in
+#             eval/common/testbeds/README.md. HF_TESTBED_CLIENT_CORES overrides
+#             the profile's client CPU set. Every other knob below keeps its
+#             meaning; COLOCATION_HOST_CORES stays on this host. The baseline
+#             runners under bench/ read the same HF_TESTBED.
+#
 # Optional:
 #   COLOCATION_RUN_FILTER=kflux:a scripts/run-colocation-scenario.sh large-phase-query
 #             runs only one matrix cell. Accepted separator is ":" or "-".
@@ -336,6 +348,16 @@ run_root() {
   fi
 }
 
+# shellcheck source=scripts/testbed.sh
+source scripts/testbed.sh
+testbed_load
+# Core knobs count harness CPUs; a profile with TESTBED_SERVER_CPUS renumbers
+# them (scripts/testbed.sh). Helper work on the server stays on housekeeping.
+testbed_map_server_cpus COLOCATION_ALLOWED_CORES COLOCATION_CONTROL_CORE COLOCATION_DATAPLANE_CORE COLOCATION_NET_CORE
+if testbed_is_two_host && [[ -z "${COLOCATION_HOST_CORES:-}" && -n "${TESTBED_SERVER_HOUSEKEEPING_CORES:-}" ]]; then
+  COLOCATION_HOST_CORES="${TESTBED_SERVER_HOUSEKEEPING_CORES}"
+fi
+
 expand_cpu_list() {
   local list="$1"
   local part start end cpu
@@ -572,6 +594,10 @@ setup_packet_links() {
     echo "[colocation-scenario] ERROR: COLOCATION_PACKET_HOST_CIDR=${COLOCATION_PACKET_HOST_CIDR} is unsupported; workload fixtures expect host 10.77.0.1" >&2
     exit 2
   fi
+  # Two-host: the peer address lives on the client's NIC, set up by
+  # scripts/testbed-host.sh and checked by testbed_preflight_fluxion; there is
+  # no local link to create.
+  testbed_is_two_host && return 0
 
   if ! command -v ip >/dev/null; then
     echo "[colocation-scenario] ERROR: ip command is required for Packet AF_PACKET setup" >&2
@@ -823,7 +849,8 @@ PY
 cleanup() {
   local exit_code=$?
   stop_fluxion
-  if [[ "$COLOCATION_NET_MODE" == "packet" ]]; then
+  testbed_stop_clock
+  if [[ "$COLOCATION_NET_MODE" == "packet" ]] && ! testbed_is_two_host; then
     run_root ip link del "$COLOCATION_PACKET_HOST_IFACE" >/dev/null 2>&1 || true
   fi
   if [[ "$WE_LOADED_KFLUX" == "1" ]]; then
@@ -888,8 +915,12 @@ done
 if [[ -n "${COLOCATION_ALLOWED_CORES:-}" ]]; then
   FLUXION_ALLOWED_CORES="$COLOCATION_ALLOWED_CORES"
 elif [[ "$COLOCATION_CORE_POLICY" == "bounded" ]]; then
-  online_cores="$(cat /sys/devices/system/cpu/online 2>/dev/null || echo "0")"
-  FLUXION_ALLOWED_CORES="$(first_n_online_cores "$online_cores" "$COLOCATION_BOUNDED_CORES")"
+  if testbed_has_server_cpus; then
+    FLUXION_ALLOWED_CORES="$(testbed_server_cpus "0-$((COLOCATION_BOUNDED_CORES - 1))")"
+  else
+    online_cores="$(cat /sys/devices/system/cpu/online 2>/dev/null || echo "0")"
+    FLUXION_ALLOWED_CORES="$(first_n_online_cores "$online_cores" "$COLOCATION_BOUNDED_CORES")"
+  fi
 fi
 ONLINE_CORES="$(cat /sys/devices/system/cpu/online 2>/dev/null || echo "0")"
 if [[ -n "$FLUXION_ALLOWED_CORES" ]]; then
@@ -938,6 +969,13 @@ needs_webserver_guest=${NEEDS_WEBSERVER_GUEST}
 needs_x264_guest=${NEEDS_X264_GUEST}
 needs_tpch_lc_guest=${NEEDS_TPCH_LC_GUEST}
 EOF
+  testbed_metadata >>"${COLOCATION_SUMMARY_ROOT}/colocation-metadata.env"
+fi
+if testbed_is_two_host; then
+  # The runner writes its snapshots from the client.
+  mkdir -p "${COLOCATION_SNAPSHOT_ROOT:-$RUNNER_SNAPSHOT_ROOT}"
+  testbed_preflight_fluxion "$COLOCATION_PACKET_HOST_CIDR" "10.77.0.${COLOCATION_PACKET_BASE_OCTET}" \
+    "${COLOCATION_SNAPSHOT_ROOT:-$RUNNER_SNAPSHOT_ROOT}"
 fi
 
 # ── 2. ensure kflux is loaded when selected ───────────────────────────
@@ -977,7 +1015,11 @@ if [[ "$COLOCATION_SKIP_BUILD" == "1" ]]; then
 else
   echo "[colocation-scenario] building fluxion daemon + hf-ctl (release)..."
 fi
-PKG_CONFIG_PATH_FOR_DPDK="$(resolve_dpdk_pkg_config_path)"
+if testbed_is_two_host; then
+  PKG_CONFIG_PATH_FOR_DPDK="$(testbed_dpdk_pkg_config_path)"
+else
+  PKG_CONFIG_PATH_FOR_DPDK="$(resolve_dpdk_pkg_config_path)"
+fi
 export PKG_CONFIG_PATH="$PKG_CONFIG_PATH_FOR_DPDK"
 DPDK_LIB_DIR="$(PKG_CONFIG_PATH="$PKG_CONFIG_PATH" pkg-config --variable=libdir libdpdk || true)"
 if [[ -n "$DPDK_LIB_DIR" ]]; then
@@ -1047,6 +1089,7 @@ if [[ ! -x "$DERIVE_BIN" ]]; then
   echo "[colocation-scenario] ERROR: snapshot-derive missing at $DERIVE_BIN" >&2
   exit 3
 fi
+testbed_start_clock "$SOCKET_DIR"
 
 # ── 4. run the selected combinations ─────────────────────────────────
 # Each run gets its own fluxion instance + dedicated telemetry
@@ -1090,7 +1133,9 @@ run_one() {
   if [[ -n "${COLOCATION_NET_CORE:-}" ]]; then
     fluxion_cmd+=(--net-core "$COLOCATION_NET_CORE")
   fi
-  fluxion_cmd+=(--dpdk-af-packet-iface "$COLOCATION_PACKET_DPDK_IFACE")
+  local -a fluxion_net_args=()
+  mapfile -t fluxion_net_args < <(testbed_fluxion_net_args "$COLOCATION_PACKET_DPDK_IFACE")
+  fluxion_cmd+=("${fluxion_net_args[@]}")
   local -a packet_env=(
     "PKG_CONFIG_PATH=${PKG_CONFIG_PATH:-}"
     "LD_LIBRARY_PATH=${LD_LIBRARY_PATH:-}"
@@ -1167,7 +1212,9 @@ run_one() {
   if [[ -n "$FLUXION_SERVICE_CORES" ]]; then
     runner_cmd+=(--fluxion-launch-affinity-cores "$FLUXION_SERVICE_CORES")
   fi
-  if [[ -n "$COLOCATION_HOST_CORES_RESOLVED" ]]; then
+  if testbed_is_two_host; then
+    runner_cmd+=(--host-affinity-cores "$TESTBED_CLIENT_CORES")
+  elif [[ -n "$COLOCATION_HOST_CORES_RESOLVED" ]]; then
     runner_cmd+=(--host-affinity-cores "$COLOCATION_HOST_CORES_RESOLVED")
   fi
   runner_cmd+=(--net-mode packet --packet-net-base-octet "$COLOCATION_PACKET_BASE_OCTET")
@@ -1178,7 +1225,10 @@ run_one() {
   if [[ -n "$COLOCATION_HOST_CORES_RESOLVED" ]]; then
     runner_launch_cmd=(taskset -c "$COLOCATION_HOST_CORES_RESOLVED" "${runner_launch_cmd[@]}")
   fi
-  if [[ -n "${COLOCATION_TIMEOUT_SECONDS:-}" ]]; then
+  if testbed_is_two_host; then
+    testbed_run_client_runner "$socket_path" "$run_tag" "$COLOCATION_TSC_FREQ_HZ" "${runner_cmd[@]}" \
+      || runner_rc=$?
+  elif [[ -n "${COLOCATION_TIMEOUT_SECONDS:-}" ]]; then
     TPCH_DATASET_DIR="${TPCH_DATASET_DIR:-eval/tpch/dataset/sf-0.01}" \
       timeout "$COLOCATION_TIMEOUT_SECONDS" "${runner_launch_cmd[@]}" \
       || runner_rc=$?
