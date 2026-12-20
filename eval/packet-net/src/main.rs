@@ -887,6 +887,10 @@ fn remote_ssh_command() -> Result<Command> {
     if let Some(key) = env_nonempty("HF_PACKET_REMOTE_SSH_KEY") {
         cmd.arg("-i").arg(key).arg("-o").arg("IdentitiesOnly=yes");
     }
+    if let Some(known_hosts) = env_nonempty("HF_PACKET_REMOTE_KNOWN_HOSTS") {
+        cmd.arg("-o")
+            .arg(format!("UserKnownHostsFile={known_hosts}"));
+    }
     cmd.arg(peer);
     Ok(cmd)
 }

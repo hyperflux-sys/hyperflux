@@ -350,7 +350,7 @@ if [[ -n "${GUEST_ENV}" ]]; then
 fi
 RUN_OUTPUT="$("${run_cmd[@]}" 2>&1)"
 printf '%s\n' "${RUN_OUTPUT}" >"${OUT_ROOT}/hf-ctl-run.log"
-VM_ID="$(printf '%s\n' "${RUN_OUTPUT}" | sed -n 's/.*VM \([0-9][0-9]*\) created.*/\1/p' | tail -n1)"
+VM_ID="$(printf '%s\n' "${RUN_OUTPUT}" | sed -n -E -e 's/.*VM ([0-9]+) created.*/\1/p' -e 's/.*VM .* created \(id=([0-9]+),.*/\1/p' | tail -n1)"
 [[ "${VM_ID}" =~ ^[0-9]+$ ]] || die "could not parse VM id from hf-ctl run output; see ${OUT_ROOT}/hf-ctl-run.log"
 
 note "running wrk2 driver against ${DRIVER_ADDR}"

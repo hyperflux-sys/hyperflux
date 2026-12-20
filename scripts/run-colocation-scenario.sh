@@ -37,10 +37,9 @@
 #   COLOCATION_RUN_FILTER=kflux:a scripts/run-colocation-scenario.sh large-phase-query
 #             runs only one matrix cell. Accepted separator is ":" or "-".
 #
-#   COLOCATION_KFLUX_TEST_MODE=0 scripts/run-colocation-scenario.sh memcached-short
-#             uses the already-built production kFlux module. The default is 1
-#             because this harness verifies unprivileged /dev/kflux mmap before
-#             running kflux-labeled cells.
+#   kflux-labeled cells always use the production kFlux module: the launcher
+#             builds it (unless COLOCATION_SKIP_BUILD=1) and refuses a TEST_MODE
+#             build or loaded module (scripts/kflux-require-production.sh).
 #
 #   COLOCATION_SCENARIO_CONFIG=eval/scenarios/custom.json \
 #   COLOCATION_SCENARIO_NAME=custom-name \
@@ -193,7 +192,7 @@ case "$VARIANT" in
   memcached-short)
     CONFIG="eval/scenarios/memcached-canonical-short.json"
     SCENARIO_NAME="memcached-canonical-short"
-    TPCH_Q1_CONTINUOUS_BIN="tpch_q1_continuous_query"
+    TPCH_Q1_CONTINUOUS_BIN="tpch_q1_continuous"
     ;;
   memcached-full)
     CONFIG="eval/scenarios/memcached-canonical.json"
@@ -203,7 +202,7 @@ case "$VARIANT" in
   webserver-short)
     CONFIG="eval/scenarios/webserver-canonical-short.json"
     SCENARIO_NAME="webserver-canonical-short"
-    TPCH_Q1_CONTINUOUS_BIN="tpch_q1_continuous_query"
+    TPCH_Q1_CONTINUOUS_BIN="tpch_q1_continuous"
     ;;
   webserver-full)
     CONFIG="eval/scenarios/webserver-canonical.json"
@@ -288,11 +287,12 @@ COLOCATION_PACKET_HOST_CIDR="${COLOCATION_PACKET_HOST_CIDR:-10.77.0.1/24}"
 COLOCATION_PACKET_BASE_OCTET="${COLOCATION_PACKET_BASE_OCTET:-40}"
 COLOCATION_SNAPSHOT_ROOT="${COLOCATION_SNAPSHOT_ROOT:-${EVAL_RUN_DIR:-}}"
 COLOCATION_SUMMARY_ROOT="${COLOCATION_SUMMARY_ROOT:-${EVAL_RUN_DIR:-}}"
-COLOCATION_KFLUX_TEST_MODE="${COLOCATION_KFLUX_TEST_MODE:-1}"
-case "$COLOCATION_KFLUX_TEST_MODE" in
-  0|1) ;;
+# Retired knob: benchmarks never run a TEST_MODE kFlux. 0 is accepted so older
+# wrappers that set it keep working.
+case "${COLOCATION_KFLUX_TEST_MODE:-0}" in
+  0) ;;
   *)
-    die "COLOCATION_KFLUX_TEST_MODE must be 0 or 1"
+    die "COLOCATION_KFLUX_TEST_MODE was removed; kflux cells always use the production module"
     ;;
 esac
 COLOCATION_SKIP_EVALUATE="${COLOCATION_SKIP_EVALUATE:-0}"
@@ -788,12 +788,8 @@ ensure_kflux_device_access() {
   fi
 
   if command -v python3 >/dev/null 2>&1; then
-    local -a mmap_check=(python3)
-    if [[ "$COLOCATION_KFLUX_TEST_MODE" == "0" ]]; then
-      # Production mmap needs CAP_SYS_ADMIN, matching the root daemon launch.
-      mmap_check=(run_root python3)
-    fi
-    KFLUX_DEVICE="$KFLUX_DEVICE" "${mmap_check[@]}" - "$KFLUX_DEVICE" <<'PY'
+    # Production mmap needs CAP_SYS_ADMIN, matching the root daemon launch.
+    run_root python3 - "$KFLUX_DEVICE" <<'PY'
 import mmap
 import os
 import sys
@@ -811,8 +807,8 @@ try:
 except OSError as exc:
     sys.stderr.write(
         f"[colocation-scenario] ERROR: mmap preflight of {path} failed: {exc}\n"
-        "[colocation-scenario]        kflux legs require TEST_MODE=1 kflux "
-        "or a Fluxion process with CAP_SYS_ADMIN.\n"
+        "[colocation-scenario]        Fluxion maps /dev/kflux as root; check the "
+        "module load and dmesg.\n"
     )
     sys.exit(3)
 finally:
@@ -931,7 +927,7 @@ fluxion_service_cores=${FLUXION_SERVICE_CORES}
 host_affinity_cores=${COLOCATION_HOST_CORES_RESOLVED}
 snapshot_root=${COLOCATION_SNAPSHOT_ROOT}
 tpch_q1_bin=${TPCH_Q1_CONTINUOUS_BIN}
-kflux_test_mode=${COLOCATION_KFLUX_TEST_MODE}
+kflux_build=production
 skip_evaluate=${COLOCATION_SKIP_EVALUATE}
 skip_build=${COLOCATION_SKIP_BUILD}
 guest_env_override=${COLOCATION_GUEST_ENV:-}
@@ -947,17 +943,23 @@ fi
 # ── 2. ensure kflux is loaded when selected ───────────────────────────
 if [[ "$NEEDS_KFLUX" == "1" ]]; then
   if lsmod | awk '$1 == "kflux" { found = 1 } END { exit found ? 0 : 1 }'; then
-    echo "[colocation-scenario] kflux already loaded — preserving"
+    scripts/kflux-require-production.sh --loaded "$KFLUX_KO" || exit 3
+    echo "[colocation-scenario] production kflux already loaded — preserving"
   else
-    if [[ "$COLOCATION_KFLUX_TEST_MODE" == "1" ]]; then
-      echo "[colocation-scenario] building TEST_MODE=1 kflux module for unprivileged mmap preflight..."
-      make -C hyperflux/kflux TEST_MODE=1 >/dev/null
+    if [[ "$COLOCATION_SKIP_BUILD" == "0" ]]; then
+      if [[ -f "$KFLUX_KO" ]] && ! scripts/kflux-require-production.sh "$KFLUX_KO" 2>/dev/null; then
+        echo "[colocation-scenario] replacing TEST_MODE kflux build"
+        make -C hyperflux/kflux clean >/dev/null
+      fi
+      echo "[colocation-scenario] building production kflux module..."
+      make -C hyperflux/kflux >/dev/null
     fi
     if [[ ! -f "$KFLUX_KO" ]]; then
       echo "[colocation-scenario] ERROR: kflux module not built at $KFLUX_KO" >&2
-      echo "[colocation-scenario]        run \`make -C hyperflux/kflux TEST_MODE=1\` first." >&2
+      echo "[colocation-scenario]        run \`just build-kflux\` first." >&2
       exit 3
     fi
+    scripts/kflux-require-production.sh "$KFLUX_KO" || exit 3
     echo "[colocation-scenario] loading kflux ($KFLUX_KO) — sudo required"
     if sudo -n insmod "$KFLUX_KO" 2>/dev/null || sudo insmod "$KFLUX_KO"; then
       WE_LOADED_KFLUX=1

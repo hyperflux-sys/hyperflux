@@ -195,7 +195,7 @@ def preflight(a):
     if shutil.which('sudo') and capture(['sudo', '-n', 'true'])['returncode']:
         errors.append('passwordless sudo required by the existing Packet/kFlux setup')
     if not Path('/dev/kflux').exists() and not Path('/lib/modules', platform.release(), 'build').exists():
-        errors.append('matching kernel headers unavailable for TEST_MODE=1 kFlux build')
+        errors.append('matching kernel headers unavailable for the kFlux build')
     for iface in ['hf-col-host', 'hf-col-dpdk']:
         if Path('/sys/class/net', iface).exists():
             errors.append(f'{iface} already exists; refusing delegated cleanup of pre-existing interfaces')

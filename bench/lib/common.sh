@@ -157,11 +157,17 @@ BENCH_LOADED_KFLUX=0
 
 ensure_kflux() {
     # Always rebuild to ensure the module matches current source
+    local require_production="${REPO_ROOT}/scripts/kflux-require-production.sh"
+    if [[ -f "${KFLUX_DIR}/kflux.ko" ]] && ! "${require_production}" "${KFLUX_DIR}/kflux.ko" 2>/dev/null; then
+        printf '[bench] replacing TEST_MODE kflux build...\n'
+        make -C "${KFLUX_DIR}" clean
+    fi
     printf '[bench] building kflux kernel module...\n'
     make -C "${KFLUX_DIR}" || {
         printf '[bench][error] failed to build kflux\n' >&2
         return 1
     }
+    "${require_production}" "${KFLUX_DIR}/kflux.ko" || return 1
 
     if [[ -e /dev/kflux ]]; then
         # Reload: unload the old module and load the freshly built one
@@ -390,6 +396,7 @@ require_kflux() {
         printf '[bench][error] load with: sudo modprobe kflux  (or insmod path/to/kflux.ko)\n' >&2
         return 1
     fi
+    "${REPO_ROOT}/scripts/kflux-require-production.sh" --loaded "${KFLUX_DIR}/kflux.ko"
 }
 
 # require_fluxion: verify fluxion is reachable (check only, no auto-start).

@@ -234,7 +234,7 @@ bench/mini-colocation/run-memcached-x264-matrix.sh \
 
 Environment overrides are forwarded to the delegated benchmark scripts. Useful
 ones include `FIRECRACKER_BIN`, `FIRECRACKER_KERNEL`, `TPCH_DATASET_DIR`,
-`COLOCATION_KFLUX_TEST_MODE`, and `RUST_LOG`. For x264 BE, use
+and `RUST_LOG`. For x264 BE, use
 `X264_CONNECTIONS`, `X264_WORKERS`, `X264_WIDTH`, `X264_HEIGHT`,
 `X264_FRAMES`, `X264_QP`, `X264_SEARCH_RANGE`, `X264_SEED`, and
 `X264_MAX_CONNECTIONS` to override the generated scenario.
