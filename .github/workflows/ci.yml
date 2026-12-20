@@ -1,0 +1,78 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # Hosted runners cannot run the VM tests reliably. This job builds them, and
+  # runs the tests that do not use KVM. Run `just test-all` on a KVM host.
+  rust:
+    name: Rust
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the pinned toolchain
+        run: rustup toolchain install
+      - name: Build the workspace and its tests
+        working-directory: hyperflux
+        run: cargo test --workspace --all-targets --features fluxion/testing --no-run
+      - name: Test the shared types and the CLI
+        working-directory: hyperflux
+        run: cargo test -p hyperflux-common -p hf-ctl --all-targets
+      - name: Test FluxOS on the host
+        working-directory: hyperflux
+        run: cargo test --manifest-path hyperflux-fluxos/Cargo.toml --target x86_64-unknown-linux-gnu --lib -- --test-threads=1
+      - name: Test the benchmark crates
+        run: |
+          for crate in lc-common snapshots tpch memcached webserver x264 scenarios common/tsc-sync; do
+            echo "::group::eval/$crate"
+            cargo test --manifest-path "eval/$crate/Cargo.toml"
+            echo "::endgroup::"
+          done
+
+  harness:
+    name: Benchmark scripts
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check shell syntax
+        run: git ls-files -z '*.sh' ':!deps' | xargs -0 -n1 bash -n
+      - name: Test the Python scripts
+        run: |
+          for dir in eval/common eval/policy-transient eval/resource-efficiency \
+              eval/scenarios/scripts bench/core-realloc/tests bench/mini-colocation/tests; do
+            echo "::group::$dir"
+            python3 -m unittest discover -s "$dir" -p 'test_*.py'
+            echo "::endgroup::"
+          done
+      - name: Test the host tuning script
+        run: bash scripts/tests/perf-prep.test.sh
+
+  kflux:
+    name: kFlux module
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install kernel headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y linux-headers-generic
+      - name: Build the production and test modules
+        working-directory: hyperflux/kflux
+        run: |
+          KDIR="$(find /usr/src -maxdepth 1 -name 'linux-headers-*-generic' | sort -V | tail -n 1)"
+          make KDIR="$KDIR"
+          make KDIR="$KDIR" clean
+          make KDIR="$KDIR" TEST_MODE=1
