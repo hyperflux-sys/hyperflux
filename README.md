@@ -69,7 +69,7 @@ In another terminal, start a VM and read its output:
 ```bash
 ctl="hyperflux/target/release/hf-ctl --socket /tmp/fluxion.sock"
 $ctl run --config configs/hyperflux/single-vm.toml
-$ctl serial-output --name example    # ends with "many_threads final counter: 320"
+$ctl serial-output --name example    # the guest's output ends with "many_threads final counter: 320"
 $ctl list
 $ctl destroy --name example
 ```
