@@ -212,6 +212,88 @@ eval/common/tsc-sync/target/release/tsc-sync probe --server <ip:port> --tsc-freq
 `rate_ratio` should be within a few ppm of 1; `max_error_ns` is the bound runs
 will carry.
 
+## Chameleon
+
+[`scripts/chameleon.py`](../../../scripts/chameleon.py) reserves and launches
+two bare-metal nodes on [Chameleon](https://chameleoncloud.org). SSH uses each
+node's first NIC (`sharednet1`); the second is on a private VLAN for experiment
+traffic. The client is reached through the server, which has the public IP.
+
+Set up once, on the machine that runs the script:
+
+```bash
+python3 -m venv ~/.venvs/chameleon
+~/.venvs/chameleon/bin/pip install chameleon-ccauth openstacksdk
+source ~/.venvs/chameleon/bin/activate
+ccauth login --no-vendordata --auth-url https://chi.uc.chameleoncloud.org:5000/v3   # open the printed link
+ccauth discover-projects                                          # prints the project ID
+ccauth clouds-yaml --all-sites --project-id <id> --output ~/.config/openstack/clouds.yaml
+```
+
+Then, with that environment active:
+
+```bash
+scripts/chameleon.py up --days 2       # reserve, launch, wait for SSH; safe to rerun
+scripts/chameleon.py status            # time left, and SSH config for ~/.ssh/config
+scripts/chameleon.py extend --days 1
+scripts/chameleon.py down              # delete everything
+```
+
+`--help` lists the rest, such as later start times and node types. A lease lasts
+at most 7 days. **The nodes and their disks are erased when it ends**, so copy
+results off first. Only CHI@UC with the default node type has been tried.
+
+### Preparing the nodes
+
+Once per lease, as `cc`. *Both* means on each node.
+
+1. Packages (*both*), plus `nfs-kernel-server` on the server and `nfs-common`
+   on the client:
+
+   ```bash
+   sudo apt-get install -y build-essential clang pkg-config git meson ninja-build \
+     python3-pyelftools python3-numpy libnuma-dev libbsd-dev "linux-headers-$(uname -r)" \
+     "linux-tools-$(uname -r)" rdma-core libibverbs-dev ibverbs-providers ethtool jq rsync
+   ```
+
+   On the server, also install Rust with `rustup` and the `x86_64-unknown-none`
+   target, `just` (`cargo install --locked just`; Ubuntu's is too old), and, for
+   the baselines, `bench/fc-memcached/install-deps.sh --install`.
+2. Names and firewall (*both*). The `sharednet1` addresses are on `eno1np0` and
+   change with every lease:
+
+   ```bash
+   printf '%s hyperflux-server\n%s hyperflux-client\n' <server-ip> <client-ip> | sudo tee -a /etc/hosts
+   sudo firewall-cmd --permanent --zone=trusted --add-source=<other-node-ip>/32
+   sudo firewall-cmd --permanent --zone=trusted --add-interface=eno2np1
+   sudo firewall-cmd --reload
+   ```
+3. Server to client SSH. Create a key on the server, append its `.pub` to the
+   client's `~/.ssh/authorized_keys`, and run `ssh hyperflux-client true` once.
+4. Checkout. Copy this checkout to `/home/cc/hyperflux` on the server, without
+   `results/` and `target/`, and run
+   `git submodule update --init hyperflux/deps/dpdk` there. Also copy the inputs
+   Git ignores: `eval/tpch/dataset/sf-0.01` and `sf-0.1`; for the baselines,
+   `bench/firecracker-assets/bin/`, `bench/firecracker-assets/vmlinux*` and
+   `deps/cloud-hypervisor/target/release/{cloud-hypervisor,vhost_user_net}`.
+5. Shared checkout, at the same path on the client:
+
+   ```bash
+   # server
+   echo '/home/cc/hyperflux hyperflux-client(rw,sync,no_subtree_check,no_root_squash)' | sudo tee -a /etc/exports
+   sudo systemctl enable --now nfs-server && sudo exportfs -ra
+   # client
+   mkdir -p ~/hyperflux
+   echo 'hyperflux-server:/home/cc/hyperflux /home/cc/hyperflux nfs4 rw,hard,noatime,_netdev 0 0' | sudo tee -a /etc/fstab
+   sudo systemctl daemon-reload && sudo mount ~/hyperflux
+   ```
+6. [Setup](#setup), steps 2 to 4. For the Packet test, use
+   `HF_PACKET_DPDK_PCI_ADDR=0000:19:00.1`,
+   `HF_PACKET_REMOTE_PEER=hyperflux-client` and
+   `HF_PACKET_REMOTE_IFACE=eno2np1`, and add `HF_PACKET_MANAGE_HUGEPAGES=1` and
+   `HF_PACKET_ALLOW_CONFIGURED_PCI=1`, because Chameleon leaves an address on
+   the server port.
+
 ## Troubleshooting
 
 - `has no network interface`: the NIC failed or its driver did not bind; see
