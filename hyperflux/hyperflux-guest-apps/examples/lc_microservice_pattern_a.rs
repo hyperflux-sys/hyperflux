@@ -102,7 +102,7 @@ fn drain_finished_handles(handles: &mut Vec<JoinHandle>) {
 }
 
 /// `synthetic_compute` is intentionally yield-free to match the
-/// skeleton and calibration binaries and to avoid amplifying the cooperative
+/// calibration binary and to avoid amplifying the cooperative
 /// scheduler's per-yield cost on 1-vCPU legacy-smoke runs (which has
 /// no siblings to transfer to). Under the persistent-connection
 /// load on 1 active vCPU, FluxOS's preemption timer is what rotates

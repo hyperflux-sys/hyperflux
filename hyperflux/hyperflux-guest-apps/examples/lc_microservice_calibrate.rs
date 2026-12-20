@@ -1,8 +1,8 @@
 //! LC microservice Pattern A calibration binary.
 //!
-//! Runs the same `synthetic_compute` Fibonacci kernel as the
-//! `lc_microservice_skeleton` across a logspace iteration sweep and emits cycles-per-run
-//! statistics (min / p50 / max) over 100 samples per iteration count.
+//! Runs the same `synthetic_compute` Fibonacci kernel as
+//! `lc_microservice_pattern_a` across a logspace iteration sweep and emits
+//! cycles-per-run statistics (min / p50 / max) over 100 samples per iteration count.
 //!
 //! Output format (parsed by the host-side calibration test):
 //!   CAL iter=<N> min=<cycles> p50=<cycles> max=<cycles>
@@ -43,7 +43,7 @@ fn main() {
         let mut samples: Vec<u64> = Vec::with_capacity(SAMPLES_PER_POINT);
 
         for _ in 0..SAMPLES_PER_POINT {
-            // Mirror the skeleton's bracketed read_tsc_serialized measurement.
+            // Mirror Pattern A's bracketed read_tsc_serialized measurement.
             // Same-vCPU assumption: no yield/I/O between reads, so the
             // counter deltas stay on one CPU in practice.
             let tsc_start = read_tsc_serialized();
@@ -51,7 +51,7 @@ fn main() {
             let tsc_end = read_tsc_serialized();
             let cycles = tsc_end.wrapping_sub(tsc_start);
 
-            // Elision guard: same idiom as the skeleton — fold the compute
+            // Elision guard: same idiom as Pattern A — fold the compute
             // result into an observable serial side-channel so the
             // optimizer cannot discard the kernel, without polluting
             // the numeric cycle value.
