@@ -26,6 +26,7 @@ use std::time::Duration;
 
 use clap::Parser;
 use tracing::{info, warn};
+use tracing_appender::non_blocking::{NonBlocking, NonBlockingBuilder, WorkerGuard};
 
 use control::ControlServer;
 use dataplane::{ActuationBackend, Dataplane, DataplaneConfig};
@@ -52,6 +53,12 @@ struct Cli {
     #[arg(long)]
     net_core: Option<usize>,
 
+    /// Core for the thread that writes the telemetry file. The thread is
+    /// pinned to it, and it is never given to a VM. Must differ from the
+    /// dataplane and network cores. Default: the control core.
+    #[arg(long, requires = "telemetry_output")]
+    telemetry_core: Option<usize>,
+
     /// Comma-separated list or range of cores available for VMs.
     /// Example: "0-7" or "2,4,6,8". Default: all cores except control/dataplane.
     #[arg(long)]
@@ -71,9 +78,9 @@ struct Cli {
     /// dataplane silently drops records (the original behavior — preserved
     /// for every caller that does not opt in).
     ///
-    /// Parent directories are created on demand; harvest records are
-    /// flushed per-emit so a mid-run crash leaves every published
-    /// record on disk.
+    /// Parent directories are created on demand. Records are buffered and
+    /// written by a background thread on `--telemetry-core`, so a crash loses the
+    /// most recent ones; a normal shutdown writes them all.
     #[arg(long, value_name = "PATH")]
     telemetry_output: Option<PathBuf>,
 
@@ -206,6 +213,27 @@ fn spawn_stop_signal_thread(set: libc::sigset_t, cmd_tx: mpsc::Sender<control::I
         .expect("Failed to spawn stop-signal thread");
 }
 
+/// Batches of records (up to 8 KiB each) that may wait for the disk before
+/// new ones are dropped: over ten seconds of a busy run, in at most 32 MiB.
+const TELEMETRY_QUEUE_BATCHES: usize = 4096;
+
+/// Start the thread that writes the telemetry file, pinned to `core`. It
+/// inherits its affinity from the thread that starts it, which would otherwise
+/// be the dataplane, and the library has no setting for it.
+fn spawn_telemetry_writer(
+    file: std::fs::File,
+    core: usize,
+) -> std::io::Result<(NonBlocking, WorkerGuard)> {
+    thread::spawn(move || {
+        pin_thread_to_core(core)?;
+        Ok(NonBlockingBuilder::default()
+            .buffered_lines_limit(TELEMETRY_QUEUE_BATCHES)
+            .finish(file))
+    })
+    .join()
+    .expect("telemetry writer startup panicked")
+}
+
 fn main() {
     let stop_signals = block_stop_signals();
     let log_filter = if std::env::var_os("RUST_LOG").is_some() {
@@ -300,8 +328,23 @@ fn main() {
 
     info!(ctrl_core, dp_core, net_core, "Core assignment");
 
-    // 4. Compute VM-available cores (everything except ctrl + dp + net)
-    let vm_cores = topo.vm_cores_with_net(ctrl_core, dp_core, net_core, allowed_cores.as_deref());
+    let telemetry_core = cli.telemetry_core.unwrap_or(ctrl_core);
+    if cli.telemetry_core.is_some()
+        && (telemetry_core == dp_core
+            || telemetry_core == net_core
+            || !topo.cpus.contains_key(&telemetry_core))
+    {
+        eprintln!(
+            "fluxion: --telemetry-core {telemetry_core} must be an online core other than the dataplane \
+             core ({dp_core}) and the network core ({net_core})"
+        );
+        std::process::exit(2);
+    }
+
+    // 4. Compute VM-available cores (everything except ctrl + dp + net + telemetry)
+    let mut vm_cores =
+        topo.vm_cores_with_net(ctrl_core, dp_core, net_core, allowed_cores.as_deref());
+    vm_cores.retain(|&core| core != telemetry_core);
     info!(vm_cores = ?vm_cores, "Cores available for VMs");
 
     // 5. Spawn the network reactor thread before VM boot can begin.
@@ -472,15 +515,27 @@ fn main() {
     // snapshots produced by `scripts/run-colocation-scenario.sh` contain
     // `harvest_event` NDJSON records alongside the `workload_metric`
     // records emitted by the scenario runner.
+    let mut telemetry_writer = None;
     if let Some(path) = cli.telemetry_output.as_ref() {
-        match FileSink::batched(path) {
-            Ok(sink) => {
+        match FileSink::open_log(path).and_then(|file| spawn_telemetry_writer(file, telemetry_core))
+        {
+            Ok((writer, guard)) => {
+                telemetry_writer = Some((writer.error_counter(), guard));
+                let sink = FileSink::batched(writer);
                 if cli.runtime_transfer_telemetry {
                     sink.enable_runtime_transfers();
                 }
                 let sink: Arc<dyn HarvestSink> = Arc::new(sink);
                 dataplane.set_harvest_sink(sink);
-                info!(path = %path.display(), "Harvest-event sink attached");
+                info!(path = %path.display(), telemetry_core, "Harvest-event sink attached");
+                if topo.ht_sibling(dp_core) == Some(telemetry_core) {
+                    warn!(
+                        telemetry_core,
+                        dp_core,
+                        "Telemetry writer shares a physical core with the dataplane; \
+                         use --telemetry-core to move it"
+                    );
+                }
             }
             Err(e) => {
                 // Fail loudly — telemetry is the whole reason the flag
@@ -493,7 +548,18 @@ fn main() {
     }
 
     info!("Entering dataplane loop");
-    if !dataplane.run() {
+    let succeeded = dataplane.run();
+    if let Some((dropped, guard)) = telemetry_writer {
+        // Waits for the queued records; `process::exit` would skip it.
+        drop(guard);
+        if dropped.dropped_lines() > 0 {
+            warn!(
+                dropped_batches = dropped.dropped_lines(),
+                "telemetry file is incomplete: the disk could not keep up"
+            );
+        }
+    }
+    if !succeeded {
         std::process::exit(1);
     }
 }

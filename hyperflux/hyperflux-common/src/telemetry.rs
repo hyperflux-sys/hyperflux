@@ -353,15 +353,14 @@ pub trait HarvestSink: Send + Sync {
 
 /// Append-only JSON-Lines file sink.
 ///
-/// Creates parent directories on construction. [`FileSink::new`] flushes
-/// every record, so a mid-run crash keeps each published record on disk.
-/// [`FileSink::batched`] is for a caller that emits harvest events on a
-/// latency-critical thread: those stay in the buffer until it fills or the
-/// next periodic record flushes it.
+/// [`FileSink::new`] flushes every record, so a mid-run crash keeps each
+/// published record on disk. [`FileSink::batched`] is for a caller that emits
+/// harvest events on a latency-critical thread: those stay in the buffer until
+/// it fills or the next periodic record flushes it.
 #[cfg(feature = "std")]
 pub struct FileSink {
     runtime_transfer_enabled: std::sync::atomic::AtomicBool,
-    inner: std::sync::Mutex<std::io::BufWriter<std::fs::File>>,
+    inner: std::sync::Mutex<std::io::BufWriter<Box<dyn std::io::Write + Send>>>,
     flush_harvest_events: bool,
 }
 
@@ -375,37 +374,42 @@ impl FileSink {
     /// Open (or create) the telemetry log at `path` in append mode. Creates
     /// any missing parent directories.
     pub fn new<P: AsRef<std::path::Path>>(path: P) -> std::io::Result<Self> {
-        Self::open(path, true)
+        Ok(Self::with_writer(Self::open_log(path)?, true))
     }
 
-    /// As [`FileSink::new`], but a harvest event is written out with the next
-    /// allocation or policy snapshot, when the buffer fills, on
-    /// [`FileSink::flush`] or on drop. Fluxion moves thousands of cores a
-    /// second on its dataplane thread, where a write per event stalls packet
-    /// forwarding for the length of a system call.
-    pub fn batched<P: AsRef<std::path::Path>>(path: P) -> std::io::Result<Self> {
-        Self::open(path, false)
+    /// A sink over any writer, which receives whole records. A harvest event
+    /// is written out with the next allocation or policy snapshot, when the
+    /// buffer fills, on [`FileSink::flush`] or on drop. Fluxion moves thousands
+    /// of cores a second on its dataplane thread, where handing over each
+    /// event separately is too expensive.
+    pub fn batched(writer: impl std::io::Write + Send + 'static) -> Self {
+        Self::with_writer(writer, false)
     }
 
-    fn open<P: AsRef<std::path::Path>>(
-        path: P,
+    fn with_writer(
+        writer: impl std::io::Write + Send + 'static,
         flush_harvest_events: bool,
-    ) -> std::io::Result<Self> {
+    ) -> Self {
+        Self {
+            runtime_transfer_enabled: std::sync::atomic::AtomicBool::new(false),
+            inner: std::sync::Mutex::new(std::io::BufWriter::new(Box::new(writer))),
+            flush_harvest_events,
+        }
+    }
+
+    /// Open (or create) a telemetry log in append mode, creating any missing
+    /// parent directories.
+    pub fn open_log<P: AsRef<std::path::Path>>(path: P) -> std::io::Result<std::fs::File> {
         let p = path.as_ref();
         if let Some(parent) = p.parent()
             && !parent.as_os_str().is_empty()
         {
             std::fs::create_dir_all(parent)?;
         }
-        let file = std::fs::OpenOptions::new()
+        std::fs::OpenOptions::new()
             .create(true)
             .append(true)
-            .open(p)?;
-        Ok(Self {
-            runtime_transfer_enabled: std::sync::atomic::AtomicBool::new(false),
-            inner: std::sync::Mutex::new(std::io::BufWriter::new(file)),
-            flush_harvest_events,
-        })
+            .open(p)
     }
 
     /// Write out everything buffered.
@@ -831,11 +835,10 @@ mod emitter_tests {
             let log_path = tmp_dir.join(name);
             let _ = std::fs::remove_file(&log_path);
             let sink = if batched {
-                FileSink::batched(&log_path)
+                FileSink::batched(FileSink::open_log(&log_path).unwrap())
             } else {
-                FileSink::new(&log_path)
-            }
-            .unwrap();
+                FileSink::new(&log_path).unwrap()
+            };
             sink.emit(1, &event).unwrap();
             let written = std::fs::read_to_string(&log_path).unwrap();
             assert_eq!(written.is_empty(), batched, "{name} after emit");
