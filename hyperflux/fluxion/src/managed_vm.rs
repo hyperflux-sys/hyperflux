@@ -2236,18 +2236,22 @@ impl ManagedVm {
         #[cfg(any(test, feature = "testing"))]
         record_explicit_wake_outcome(explicit_wake_trace, vcpu_id, ExplicitWakeOutcome::Pending);
 
-        if Self::try_same_core_packet_resume(
-            vcpu_id,
-            control,
-            net,
-            packet_resume_cache,
-            packet_same_core_resume_attempts,
-            packet_same_core_resume_taken,
-            packet_same_core_resume_missed,
-            packet_same_core_resume_enabled,
-            vm_id,
-            packet_same_core_resume_tx,
-        ) {
+        // Only kFlux decides in one place who runs on a core. With affinity, the
+        // dataplane may have given this core away since the yield.
+        if kflux.is_some()
+            && Self::try_same_core_packet_resume(
+                vcpu_id,
+                control,
+                net,
+                packet_resume_cache,
+                packet_same_core_resume_attempts,
+                packet_same_core_resume_taken,
+                packet_same_core_resume_missed,
+                packet_same_core_resume_enabled,
+                vm_id,
+                packet_same_core_resume_tx,
+            )
+        {
             return true;
         }
 
@@ -3277,6 +3281,62 @@ mod tests {
         assert_eq!(attempts.load(Ordering::Acquire), 1);
         assert_eq!(taken.load(Ordering::Acquire), 1);
         assert_eq!(missed.load(Ordering::Acquire), 0);
+    }
+
+    /// The affinity backend may give the core away as soon as the vCPU yields,
+    /// so the vCPU must wait for a wake even when packets are queued for it.
+    #[test]
+    fn affinity_vcpu_with_queued_packets_waits_for_a_wake() {
+        let TestControlPlane { _memory, control } = test_control_plane();
+        let control = Arc::new(control);
+        control
+            .publish_wake_on_core(0, 3)
+            .expect("publish staged wake");
+        control
+            .handle_guest_status(0, ControlStatus::Running)
+            .expect("guest observes activate command");
+        let observed_seq = control.wake_completion_seq(0);
+        control
+            .handle_guest_status(0, ControlStatus::Yield)
+            .expect("guest yields");
+
+        let mut net_memory = packet_net_memory(1);
+        let net = Arc::new(std::sync::Mutex::new(
+            NetBackend::new_with_config_and_vcpus(
+                net_memory.as_mut_ptr(),
+                net_memory.len() as u64,
+                VmNetConfig::packet(0x0a00_0002, 0xffff_ff00, 0, [2, 0, 0, 0, 0, 2]),
+                1,
+            ),
+        ));
+        let frame = [0u8; 64];
+        let stats = net
+            .lock()
+            .expect("packet backend lock")
+            .push_packet_rx_batch_to_lane(0, [frame.as_slice()]);
+        assert_eq!(stats.delivered_frames, 1);
+
+        // Nothing wakes the vCPU, so the wait ends only through shutdown.
+        let woke = ManagedVm::wait_for_explicit_wake(
+            0,
+            0,
+            observed_seq,
+            &Arc::new(AtomicBool::new(true)),
+            &control,
+            None,
+            &new_explicit_wake_trace(1),
+            &net,
+            &mut PacketYieldResumeProgressCache::default(),
+            &AtomicU64::new(0),
+            &AtomicU64::new(0),
+            &AtomicU64::new(0),
+            true,
+            None,
+            &AtomicBool::new(false),
+        );
+
+        assert!(!woke);
+        assert_eq!(control.vcpu_state(0), VcpuState::Yielded);
     }
 
     #[test]
