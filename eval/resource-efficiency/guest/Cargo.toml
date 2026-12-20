@@ -8,6 +8,7 @@ guarded-markers = []
 
 [dependencies]
 hyperflux-fluxos = { path = "../../../hyperflux/hyperflux-fluxos" }
+resource-efficiency-exchange = { path = "../exchange" }
 tpch_q1 = { path = "../../../hyperflux/hyperflux-guest-apps/tpch_q1" }
 tpch-q1-common = { path = "../../tpch/tpch-q1-common" }
 

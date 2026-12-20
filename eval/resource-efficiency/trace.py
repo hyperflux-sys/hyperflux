@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Correlate actual KVM execution with buffered application markers."""
 import argparse,bisect,json,pathlib,re
-from analyze import records,load,percentile
+from analyze import records,load,percentile,placement
 from codec import lines
 
 def correlate(p):
@@ -15,6 +15,7 @@ def correlate(p):
     def ns(t):return amid+(t-a['tsc'])*slope
     names={}
     for name in ['hp','lp','peer']:
+        if not (p/f'{name}-clocks.json').exists():continue  # two-host: the peer is not a VM here
         for v in load(p/f'{name}-clocks.json')['vcpus']:names[v['host_tid']]=(name,v['vcpu_id'])
     live={}; spans={}; pattern=re.compile(r'\s*\S+\s+\d+/(\d+)\s+\[(\d+)\]\s+(\d+)\.(\d+):\s+kvm:(kvm_entry|kvm_exit):')
     for line in (p/'execution.trace').open():
@@ -51,15 +52,15 @@ def correlate(p):
             t=additional[0][0];lo=max(0,t-row['spawn_after'][0])/hz*1e6;hi=(t-row['spawn_before'][0])/hz*1e6
             reactions.append(dict(id=row['id'],lower_us=lo,upper_us=hi))
     if not events: raise ValueError('kernel trace does not overlap measured HP worker execution')
-    cfg=load(p/'scenario.json')['configuration']; violations=[]
+    scenario=load(p/'scenario.json'); placed=placement(scenario); violations=[]
     for (name,vcpu),vs in spans.items():
-        allowed={'hp':set(range(2,4)) if cfg=='fixed2' else set(range(2,10)),'lp':set(range(4,10)) if cfg=='fixed2' else (set() if cfg=='fixed8' else set(range(2,10))),'peer':{10}}[name]
+        allowed=placed[name]
         for lo,hi,c in vs:
             if ns(w[0])<=lo<=ns(w[1]) and c not in allowed:violations.append((name,vcpu,c,lo))
     # Report an upper bound to confirmed LP useful work after HP used the
     # same physical core. A Q1 scan end proves completed useful work; KVM entry
     # alone only proves runtime execution. Censor missing scan endpoints.
-    hp_ends={c:sorted(hi for (name,v),vs in spans.items() if name=='hp' for lo,hi,core in vs if core==c) for c in range(2,10)}
+    hp_ends={c:sorted(hi for (name,v),vs in spans.items() if name=='hp' for lo,hi,core in vs if core==c) for c in sorted(placed['hp']|placed['lp'])}
     recoveries=[];scan_starts=[]
     for line in lines(p/'lp.log'):
         if not line.startswith('LP,'):continue

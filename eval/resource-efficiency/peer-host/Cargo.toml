@@ -1,0 +1,15 @@
+[package]
+name = "resource-efficiency-peer-host"
+version = "0.1.0"
+edition = "2024"
+description = "Two-host resource-efficiency peer: the guest peer's protocol, run natively on the testbed client."
+
+[[bin]]
+name = "peer-host"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+hf-tsc-sync = { path = "../../common/tsc-sync" }
+resource-efficiency-exchange = { path = "../exchange" }
+serde_json = "1"

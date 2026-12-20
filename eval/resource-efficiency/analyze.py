@@ -20,10 +20,28 @@ def expected(rounds):
     return result
 
 def load(path): return json.loads(path.read_text())
+
+def placement(cfg):
+    """Server CPUs each VM may run on, from the trial's scenario.json. Trials
+    recorded before the layout was saved used workload CPUs 2-9 and helper 10."""
+    cores=cfg.get('cores') or dict(workload=list(range(2,10)),helper=10); w=cores['workload']
+    fixed2=cfg['configuration']=='fixed2'
+    return dict(hp=set(w[:2]) if fixed2 else set(w),peer={cores['helper']},
+        lp=set(w[2:]) if fixed2 else (set() if cfg['configuration']=='fixed8' else set(w)))
+
+def vm_names(cfg):
+    """VM names by Fluxion id, in creation order. Two-host runs have no peer VM."""
+    return ['hp','lp'] if cfg.get('peer')=='host' else ['hp','peer','lp']
+
 def records(p):
     info=load(p/'info-start.json'); hz=info['host_tsc_freq_hz']
-    offsets={}
+    offsets={}; host_peer=load(p/'scenario.json').get('peer')=='host'
+    # A two-host run's peer is peer-host on the client. Its stamps are already
+    # mapped to this host's TSC (offset zero), but only to within the measured
+    # bound, so cross-host orderings may be off by up to that many ticks.
+    skew=math.ceil(load(p/'peer-clock.json')['max_error_ns']*hz/1e9) if host_peer else 0
     for n in ['hp','lp','peer']:
+        if n=='peer' and host_peer: offsets[n]={0:0}; continue
         vs=load(p/f'{n}-clocks.json')['vcpus']; offsets[n]={v['vcpu_id']:v['tsc_offset'] for v in vs}
         if len(set(offsets[n].values()))>1: raise ValueError('per-vCPU offsets differ; additional endpoint IDs required')
     off={n:next(iter(v.values())) for n,v in offsets.items()}
@@ -39,7 +57,8 @@ def records(p):
                      workers=[dict(start=r[8+i*5]+off['hp'],start_vcpu=r[9+i*5],end=r[10+i*5]+off['hp'],end_vcpu=r[11+i*5],result=r[12+i*5]) for i in range(8)])
             if [x['result'] for x in row['workers']]!=checked: raise ValueError('independent host output check failed')
             order=[row[k] for k in ['start','io_start','io_end','compute_start','compute_end','end']]
-            if order!=sorted(order):raise ValueError('cross-component phase timestamps are not ordered')
+            if order[1:5]!=sorted(order[1:5]) or order[0]>order[1]+skew or order[4]>order[5]+skew:
+                raise ValueError('cross-component phase timestamps are not ordered')
             row['spawn_before']=[v+off['hp'] for v in r[48:56]]
             row['spawn_after']=[v+off['hp'] for v in r[56:64]]
             row['latency_us']=(row['end']-row['start'])/hz*1e6
@@ -73,12 +92,11 @@ def analyze(p):
         if starts:
             more=[t for t,v in starts if v!=starts[0][1]]
             if more:extra.append((more[0]-r['compute_start'])/hz*1e6)
-    samples=load(p/'samples.json');bad=[]
+    samples=load(p/'samples.json');bad=[];allowed=placement(cfg);names=vm_names(cfg)
     for sample in samples:
         for vm in sample['metrics']:
-            allowed=({0:set(range(2,4)),1:{10},2:set(range(4,10))} if cfg['configuration']=='fixed2' else {0:set(range(2,10)),1:{10},2:set() if cfg['configuration']=='fixed8' else set(range(2,10))})
             for v in vm['vcpus']:
-                if v['core_id'] is not None and v['core_id'] not in allowed[vm['vm_id']]:bad.append((vm['vm_id'],v['core_id']))
+                if v['core_id'] is not None and v['core_id'] not in allowed[names[vm['vm_id']]]:bad.append((vm['vm_id'],v['core_id']))
     harvest=[]
     if (p/'allocation.jsonl').exists():
         for line in (p/'allocation.jsonl').open():
