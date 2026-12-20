@@ -28,9 +28,12 @@ need separate Linux guest payload runners before they can be enabled.
 
 - LC mode: open-loop load only. `memcached` uses the shared memcached rate
   generator; `webserver` uses wrk2. `--rate*` controls offered load.
-- BE mode: closed-loop/saturating work. TPC-H uses `tpch_continuous`; x264
-  uses the shared `eval/x264` closed-loop driver against the HyperFlux x264
-  guest so the driver/encoder path matches the standalone x264 benchmarks.
+- BE mode: closed-loop/saturating work. TPC-H uses `tpch_continuous` and counts
+  whole Q1 queries by default (`TPCH_MODE=query_barrier`).
+  `TPCH_MODE=partition_scan` instead counts each worker's scan of its share of
+  the table, so the two throughputs are not comparable. x264 uses the shared
+  `eval/x264` closed-loop driver against the HyperFlux x264 guest so the
+  driver/encoder path matches the standalone x264 benchmarks.
 - TPC-H as LC is Q1-only in this wrapper and is intended for load sweeps, not
   for the closed-loop donor-harm path.
 - Firecracker `fc-static` applies the same LC step load shape as HyperFlux:

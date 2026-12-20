@@ -117,6 +117,7 @@ canonical_ch_net_mode() {
 MODE=""
 LC_APP=""
 BE_APP="tpch"
+TPCH_MODE="${TPCH_MODE:-query_barrier}"
 RATE_RPS=""
 RATE_LOW_QPS="5000"
 RATE_HIGH_QPS=""
@@ -226,6 +227,10 @@ done
 case "${BE_APP}" in
   tpch|x264) ;;
   *) die "--be must be tpch or x264" ;;
+esac
+case "${TPCH_MODE}" in
+  query_barrier|partition_scan) ;;
+  *) die "TPCH_MODE must be query_barrier or partition_scan" ;;
 esac
 case "${MODE}" in
   fc-alone|ch-alone|fc-static|ch-static|hyperflux-alone|hyperflux) ;;
@@ -556,6 +561,9 @@ write_manifest() {
       printf 'x264_search_range=%s\n' "${X264_SEARCH_RANGE:-16}"
       printf 'x264_seed=%s\n' "${X264_SEED:-1}"
       printf 'x264_max_connections=%s\n' "${X264_MAX_CONNECTIONS:-4096}"
+    fi
+    if [[ "${BE_APP}" == "tpch" && "${MODE}" == "hyperflux" ]]; then
+      printf 'tpch_be_mode=%s\n' "${TPCH_MODE}"
     fi
     if [[ "${LC_APP}" == "tpch" ]]; then
       printf 'tpch_lc_query=%s\n' "${TPCH_LC_QUERY:-q1}"
@@ -1509,6 +1517,15 @@ EOF
   fi
 }
 
+# The BE guest that implements TPCH_MODE. The scenario names it explicitly and the
+# colocation script builds it, so both must come from here.
+tpch_be_bin() {
+  case "${TPCH_MODE}" in
+    query_barrier) printf '%s\n' tpch_q1_continuous_query ;;
+    partition_scan) printf '%s\n' tpch_q1_continuous ;;
+  esac
+}
+
 scenario_be_json() {
   case "${BE_APP}" in
     tpch)
@@ -1520,9 +1537,9 @@ scenario_be_json() {
       "memory_mb": ${BE_MEMORY_MB:-1024},
       "guaranteed_cores": ${HF_BE_GUARANTEED_CORES},
       "spinning_vcpus": ${HF_BE_SPINNING_VCPUS},
-      "guest_elf": "hyperflux/hyperflux-guest-apps/target/x86_64-unknown-none/release/tpch_q1_continuous",
+      "guest_elf": "hyperflux/hyperflux-guest-apps/target/x86_64-unknown-none/release/$(tpch_be_bin)",
       "workload": "tpch_continuous",
-      "mode": "${TPCH_MODE:-query_barrier}",
+      "mode": "${TPCH_MODE}",
       "queries": ["q1"],
       "sf": ${TPCH_SF:-0.1},
       "dataset_dir_override": ${TPCH_DATASET_JSON:-null}
@@ -1615,6 +1632,7 @@ run_hyperflux() {
   COLOCATION_SCENARIO_CONFIG="${scenario_path}" \
   COLOCATION_SCENARIO_NAME="${scenario_name}" \
   COLOCATION_RUN_MATRIX="${ACTUATION}:a" \
+  COLOCATION_TPCH_Q1_BIN="$(tpch_be_bin)" \
   COLOCATION_BOUNDED_CORES="${COLOCATION_BOUNDED_CORES:-11}" \
   COLOCATION_SNAPSHOT_ROOT="${scenario_dir}" \
   COLOCATION_SUMMARY_ROOT="${scenario_dir}" \
