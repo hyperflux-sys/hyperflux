@@ -211,6 +211,8 @@ Like the correctness wrapper, the mlx5 benchmark wrapper supports
 benchmark's Rust host-side TCP peer on that machine by copying
 `packet-net-bench` to `/tmp`, and removes both temporary remote artifacts during
 cleanup. Set `HF_PACKET_REMOTE_BENCH_BIN` to reuse a preinstalled helper.
+Colocation experiments with a remote load generator use a testbed profile
+instead; see [eval/common/testbeds](../../../eval/common/testbeds/README.md).
 
 Packet external TX is drained on Fluxion's scheduler dataplane thread. Keep the
 default at one DPDK burst per fast pass unless a live A/B run proves otherwise:

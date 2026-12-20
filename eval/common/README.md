@@ -20,3 +20,7 @@ The goal is to keep the runtime matrix and guest app surface identical across ex
 - `scripts/install-kraftkit.sh`: pinned KraftKit install helper.
 
 Build products go under `eval/common/build` and are intentionally ignored.
+
+`testbeds/` is separate from the hello matrix: it holds the testbed profiles and
+the two-host setup guide for networked experiments
+([testbeds/README.md](testbeds/README.md)).

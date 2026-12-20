@@ -8,6 +8,12 @@ This directory is the canonical home for experiment drivers and shared evaluatio
   - ServerlessBench-inspired within-invocation TCP-wait / eight-thread-compute experiment.
   - Dynamic sharing versus fixed 2:6 and 8:0, with raw evidence under `results/resource-efficiency/`.
 
+- [common/testbeds/](common/testbeds/README.md)
+  - Where load generators run: `same-host` (default) or a two-host profile
+    (client host over an mlx5 link), selected with `HF_TESTBED` for the
+    HyperFlux launcher, the Firecracker/Cloud Hypervisor baselines and
+    resource efficiency.
+
 - `eval/run.sh`
   - Canonical entry point for creating a results directory, capturing run metadata, and optionally executing a command.
 - `eval/experiments/`
