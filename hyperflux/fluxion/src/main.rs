@@ -473,7 +473,7 @@ fn main() {
     // `harvest_event` NDJSON records alongside the `workload_metric`
     // records emitted by the scenario runner.
     if let Some(path) = cli.telemetry_output.as_ref() {
-        match FileSink::new(path) {
+        match FileSink::batched(path) {
             Ok(sink) => {
                 if cli.runtime_transfer_telemetry {
                     sink.enable_runtime_transfers();
