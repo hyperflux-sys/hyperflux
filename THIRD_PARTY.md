@@ -10,7 +10,7 @@ comes from other projects and keeps its own license.
 | Path | Upstream | Version | License | Changed here |
 | --- | --- | --- | --- | --- |
 | `deps/memcached` | [memcached](https://github.com/memcached/memcached) | 1.6.42, `f1674f0231e5d291db474c4ad297f5f069d32521` | BSD-3-Clause (`COPYING`, `LICENSE`); `LICENSE.bipbuffer`, `LICENSE.itoa_ljust` and `vendor/mcmc/LICENSE` cover the parts they name | Yes |
-| `deps/wrk2` | [wrk2](https://github.com/giltene/wrk2) | `44a94c17d8e6a0bac8559b53da76848e430cb7a7` | Apache-2.0 (`LICENSE`, `NOTICE`); bundled LuaJIT is MIT (`deps/luajit/COPYRIGHT`) | Yes |
+| `deps/wrk2` | [wrk2](https://github.com/giltene/wrk2) | `44a94c17d8e6a0bac8559b53da76848e430cb7a7` | Apache-2.0 (`LICENSE`, `NOTICE`); bundled LuaJIT is MIT (`deps/wrk2/deps/luajit/COPYRIGHT`) | Yes |
 
 Both are used only by the benchmarks. The changes are:
 

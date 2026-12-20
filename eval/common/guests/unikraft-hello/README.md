@@ -5,7 +5,7 @@ This is the local Unikraft application used by the memory-overhead matrix.
 It builds directly against the vendored Unikraft tree at `deps/unikraft` through Unikraft's make system. `Kraftfile` is kept as documentation for the intended KraftKit project shape, but the reproducible build path is:
 
 ```bash
-eval/mem-overhead/scripts/build-unikraft-hello.sh all
+eval/common/scripts/build-unikraft-hello.sh all
 ```
 
 Backends:
