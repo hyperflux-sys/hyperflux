@@ -17,15 +17,16 @@ use tracing::{debug, info, warn};
 use hyperflux_common::{
     NET_ABI_VERSION, NET_COMMAND_RING_OFFSET, NET_COMPLETION_RING_OFFSET, NET_CTRL_PORT,
     NET_CTRL_RING_LEN, NET_DESC_RING_LEN, NET_DEVICE_CONFIG_OFFSET, NET_DEVICE_PROFILE_OFFSET,
-    NET_DEVICE_STATUS_OFFSET, NET_DOORBELL_PORT, NET_PACKET_MAX_LANES,
-    NET_PACKET_RX_DECOUPLED_BUFFER_RELEASE, NET_PACKET_RX_RELEASE_BITMAP_WORDS,
-    NET_PACKET_TX_RELEASE_BITMAP_WORDS, NET_REGION_HEADER_OFFSET, NET_RX_QUEUE_OFFSET,
-    NET_TX_ACTIVITY_OFFSET, NET_TX_QUEUE_OFFSET, NET_WAKE_INTEREST_OFFSET, NetCmdKind, NetCommand,
-    NetCompletion, NetCompletionStatus, NetConnEntry, NetConnState, NetDesc, NetDeviceConfig,
-    NetDeviceProfile, NetDeviceState, NetDeviceStatus, NetError as GuestNetError, NetMode,
-    NetPacketDesc, NetPacketLane, NetPacketRxReleaseBitmap, NetPacketTxActivity,
-    NetPacketTxReleaseBitmap, NetQueueHeader, NetRegionHeader, NetRegionLayout, NetWakeInterest,
-    PKT_FLAG_FIN, PKT_FLAG_RST, net_region_layout_with_packet_buf_size, packet_default_lane_count,
+    NET_DEVICE_STATUS_OFFSET, NET_DOORBELL_PORT, NET_PACKET_LANE_TABLE_OFFSET,
+    NET_PACKET_MAX_LANES, NET_PACKET_RX_DECOUPLED_BUFFER_RELEASE,
+    NET_PACKET_RX_RELEASE_BITMAP_WORDS, NET_PACKET_TX_RELEASE_BITMAP_WORDS,
+    NET_REGION_HEADER_OFFSET, NET_RX_QUEUE_OFFSET, NET_TX_ACTIVITY_OFFSET, NET_TX_QUEUE_OFFSET,
+    NET_WAKE_INTEREST_OFFSET, NetCmdKind, NetCommand, NetCompletion, NetCompletionStatus,
+    NetConnEntry, NetConnState, NetDesc, NetDeviceConfig, NetDeviceProfile, NetDeviceState,
+    NetDeviceStatus, NetError as GuestNetError, NetMode, NetPacketDesc, NetPacketLane,
+    NetPacketRxReleaseBitmap, NetPacketTxActivity, NetPacketTxReleaseBitmap, NetQueueHeader,
+    NetRegionHeader, NetRegionLayout, NetWakeInterest, PKT_FLAG_FIN, PKT_FLAG_RST,
+    net_region_layout_with_packet_buf_size, packet_default_lane_count,
 };
 #[cfg(feature = "guest-pte-diag")]
 use hyperflux_common::{PAGE_PRESENT, PAGE_PS, PML4_ADDR, PTE_ADDR_MASK};
@@ -844,6 +845,7 @@ pub struct NetBackend {
     guest_mem_base: *mut u8,
     guest_mem_size: u64,
     net_layout: NetRegionLayout,
+    packet_lanes: Box<[NetPacketLane]>,
     enabled: bool,
     reactor_kick: Option<Arc<dyn Fn() + Send + Sync>>,
     packet_rx_busy_since_tsc: [u64; NET_PACKET_MAX_LANES as usize],
@@ -889,8 +891,12 @@ impl NetBackend {
         );
         let enabled = net_layout.size <= guest_mem_size
             && net_layout.base.saturating_add(net_layout.size) <= guest_mem_size;
+        let lane_count = net_layout.packet_lane_count.max(1);
+        let packet_lanes: Box<[NetPacketLane]> = (0..lane_count)
+            .map(|lane| NetPacketLane::new_with_lane_count(lane, lane_count))
+            .collect();
         let (packet_rx_free_slots, packet_rx_in_use_words) =
-            Self::packet_rx_slot_state_for_lane_count(device_config.mode, packet_lane_count);
+            Self::packet_rx_slot_state(device_config.mode, &packet_lanes);
         let backend = Self {
             mode: device_config.mode,
             device_config,
@@ -902,6 +908,7 @@ impl NetBackend {
             guest_mem_base,
             guest_mem_size,
             net_layout,
+            packet_lanes,
             enabled,
             reactor_kick: None,
             packet_rx_busy_since_tsc: [0; NET_PACKET_MAX_LANES as usize],
@@ -917,17 +924,16 @@ impl NetBackend {
         backend
     }
 
-    fn packet_rx_slot_state_for_lane_count(
+    fn packet_rx_slot_state(
         mode: VmNetMode,
-        packet_lane_count: usize,
+        packet_lanes: &[NetPacketLane],
     ) -> (
         Vec<VecDeque<u32>>,
         Vec<[u64; NET_PACKET_RX_RELEASE_BITMAP_WORDS]>,
     ) {
-        let mut free_lanes = Vec::with_capacity(packet_lane_count);
-        let mut in_use_lanes = Vec::with_capacity(packet_lane_count);
-        for lane in 0..packet_lane_count {
-            let meta = NetPacketLane::new_with_lane_count(lane as u16, packet_lane_count as u16);
+        let mut free_lanes = Vec::with_capacity(packet_lanes.len());
+        let mut in_use_lanes = Vec::with_capacity(packet_lanes.len());
+        for meta in packet_lanes {
             let mut free = VecDeque::new();
             if mode == VmNetMode::Packet {
                 let end = meta.rx_packet_base_idx.saturating_add(meta.rx_packet_slots);
@@ -1223,14 +1229,12 @@ impl NetBackend {
             let rx_ring = self.packet_lane_rx_ring(meta);
             let tx_head = unsafe { ptr::read_volatile(&(*tx_ring).head) };
             let tx_tail = unsafe { ptr::read_volatile(&(*tx_ring).tail) };
-            let tx_size = unsafe { ptr::read_volatile(&(*tx_ring).size) };
+            let tx_size = meta.ring_len;
             let rx_head = unsafe { ptr::read_volatile(&(*rx_ring).head) };
             let rx_tail = unsafe { ptr::read_volatile(&(*rx_ring).tail) };
-            let rx_size = unsafe { ptr::read_volatile(&(*rx_ring).size) };
-            let tx_valid =
-                Self::packet_ring_size_is_valid(tx_size) && tx_head < tx_size && tx_tail < tx_size;
-            let rx_valid =
-                Self::packet_ring_size_is_valid(rx_size) && rx_head < rx_size && rx_tail < rx_size;
+            let rx_size = meta.ring_len;
+            let tx_valid = tx_head < tx_size && tx_tail < tx_size;
+            let rx_valid = rx_head < rx_size && rx_tail < rx_size;
             let rx_free_slots = self
                 .packet_rx_free_slots
                 .get(lane_id)
@@ -1314,27 +1318,25 @@ impl NetBackend {
             );
             ptr::write_volatile(self.tx_ring(), NetQueueHeader::new(NET_DESC_RING_LEN));
             ptr::write_volatile(self.rx_ring(), NetQueueHeader::new(NET_DESC_RING_LEN));
-            for lane in 0..packet_lane_count {
-                let meta =
-                    NetPacketLane::new_with_lane_count(lane as u16, packet_lane_count as u16);
+            for (lane, &meta) in self.packet_lanes.iter().enumerate() {
                 ptr::write_volatile(self.packet_lane_ptr(lane), meta);
                 ptr::write_volatile(
-                    self.packet_lane_tx_ring_unchecked(lane),
+                    self.packet_lane_tx_ring(meta),
                     NetQueueHeader::new(meta.ring_len),
                 );
                 ptr::write_volatile(
-                    self.packet_lane_rx_ring_unchecked(lane),
+                    self.packet_lane_rx_ring(meta),
                     NetQueueHeader::new(meta.ring_len),
                 );
                 if NET_PACKET_RX_DECOUPLED_BUFFER_RELEASE {
                     ptr::write_volatile(
-                        self.packet_lane_rx_release_bitmap_unchecked(lane),
+                        self.packet_lane_rx_release_bitmap(meta),
                         NetPacketRxReleaseBitmap::new(),
                     );
                 }
                 if meta.tx_release_ring_len != 0 {
                     ptr::write_volatile(
-                        self.packet_lane_tx_release_bitmap_unchecked(lane),
+                        self.packet_lane_tx_release_bitmap(meta),
                         NetPacketTxReleaseBitmap::new(),
                     );
                 }
@@ -1419,85 +1421,20 @@ impl NetBackend {
 
     #[inline]
     fn packet_lane_ptr(&self, lane: usize) -> *mut NetPacketLane {
-        let header = unsafe { ptr::read_volatile(self.region_header()) };
-        let base = self.net_layout.base + header.packet_lane_table_offset as u64;
-        self.guest_ptr(base + (lane as u64) * header.packet_lane_entry_size as u64)
-    }
-
-    #[inline]
-    fn packet_lane_tx_ring_unchecked(&self, lane: usize) -> *mut NetQueueHeader {
-        let lane = NetPacketLane::new(lane as u16);
-        self.guest_ptr(self.net_layout.base + lane.tx_queue_offset as u64)
-    }
-
-    #[inline]
-    fn packet_lane_rx_ring_unchecked(&self, lane: usize) -> *mut NetQueueHeader {
-        let lane = NetPacketLane::new(lane as u16);
-        self.guest_ptr(self.net_layout.base + lane.rx_queue_offset as u64)
-    }
-
-    #[inline]
-    fn packet_lane_rx_release_bitmap_unchecked(
-        &self,
-        lane: usize,
-    ) -> *mut NetPacketRxReleaseBitmap {
-        let lane = NetPacketLane::new(lane as u16);
-        self.guest_ptr(self.net_layout.base + lane.rx_release_queue_offset as u64)
-    }
-
-    #[inline]
-    fn packet_lane_tx_release_bitmap_unchecked(
-        &self,
-        lane: usize,
-    ) -> *mut NetPacketTxReleaseBitmap {
         self.guest_ptr(
             self.net_layout.base
-                + hyperflux_common::packet_lane_tx_release_bitmap_offset(lane as u32),
+                + NET_PACKET_LANE_TABLE_OFFSET
+                + (lane as u64) * core::mem::size_of::<NetPacketLane>() as u64,
         )
     }
 
+    /// The layout of a lane: where its rings and packet buffers sit in the
+    /// shared region, and how long they are. The host computes it once, at
+    /// construction. The copy in the shared region is for the guest; the host
+    /// never reads it back, so a guest write there cannot redirect the host.
+    #[inline]
     fn packet_lane_meta(&self, lane: usize) -> Option<NetPacketLane> {
-        if lane >= self.packet_lane_count() {
-            return None;
-        }
-        let meta = unsafe { ptr::read_volatile(self.packet_lane_ptr(lane)) };
-        // Every lane lookup on the forwarding and policy paths lands here, so
-        // read the two bounds it checks, not the 128-byte header.
-        let header = self.region_header();
-        let header_tx_packet_slots =
-            unsafe { ptr::read_volatile(ptr::addr_of!((*header).tx_packet_slots)) };
-        let header_packet_slot_count =
-            unsafe { ptr::read_volatile(ptr::addr_of!((*header).packet_slot_count)) };
-        let tx_end = meta.tx_packet_base_idx.saturating_add(meta.tx_packet_slots);
-        let rx_end = meta.rx_packet_base_idx.saturating_add(meta.rx_packet_slots);
-        let expected_tx_release_ring_len = if meta.tx_packet_slots > meta.ring_len {
-            meta.tx_packet_slots
-        } else {
-            0
-        };
-        if meta.abi_version != NET_ABI_VERSION
-            || meta.lane_id as usize != lane
-            || meta.ring_len == 0
-            || meta.ring_len > hyperflux_common::NET_PACKET_LANE_DESC_RING_LEN
-            || !meta.ring_len.is_power_of_two()
-            || meta.tx_packet_slots < meta.ring_len
-            || meta.rx_packet_slots != meta.ring_len
-            || meta.rx_release_ring_len
-                != if NET_PACKET_RX_DECOUPLED_BUFFER_RELEASE {
-                    meta.ring_len
-                } else {
-                    0
-                }
-            || meta.tx_release_ring_len != expected_tx_release_ring_len
-            || (meta.tx_release_ring_len == 0 && meta.tx_release_bitmap_offset != 0)
-            || (meta.tx_release_ring_len != 0 && meta.tx_release_bitmap_offset == 0)
-            || tx_end > header_tx_packet_slots
-            || meta.rx_packet_base_idx < header_tx_packet_slots
-            || rx_end > header_packet_slot_count
-        {
-            return None;
-        }
-        Some(meta)
+        self.packet_lanes.get(lane).copied()
     }
 
     #[inline]
@@ -1637,11 +1574,6 @@ impl NetBackend {
         } else {
             (1u64 << lane_count) - 1
         }
-    }
-
-    #[inline]
-    fn packet_ring_size_is_valid(size: u32) -> bool {
-        size > 0 && size <= NET_DESC_RING_LEN && size.is_power_of_two()
     }
 
     #[inline]
@@ -1826,8 +1758,8 @@ impl NetBackend {
         let ring = self.packet_lane_tx_ring(meta);
         let head = unsafe { ptr::read_volatile(&(*ring).head) };
         let tail = unsafe { ptr::read_volatile(&(*ring).tail) };
-        let size = unsafe { ptr::read_volatile(&(*ring).size) };
-        if !Self::packet_ring_size_is_valid(size) || head >= size || tail >= size || head != tail {
+        let size = meta.ring_len;
+        if head >= size || tail >= size || head != tail {
             return PacketTxActivityClearOutcome::default();
         }
 
@@ -1894,6 +1826,7 @@ impl NetBackend {
         };
 
         let ring = self.packet_lane_tx_ring(meta);
+        let size = meta.ring_len;
         let mut stats = PacketTxDrainStats {
             lanes_scanned: 1,
             ..PacketTxDrainStats::default()
@@ -1908,8 +1841,7 @@ impl NetBackend {
         while processed < budget {
             let head = unsafe { ptr::read_volatile(&(*ring).head) };
             let tail = new_tail;
-            let size = unsafe { ptr::read_volatile(&(*ring).size) };
-            if !Self::packet_ring_size_is_valid(size) || head >= size || tail >= size {
+            if head >= size || tail >= size {
                 stats.invalid_desc = stats.invalid_desc.saturating_add(1);
                 stats.drops = stats.drops.saturating_add(1);
                 break;
@@ -2108,6 +2040,7 @@ impl NetBackend {
                 continue;
             };
             let ring = self.packet_lane_tx_ring(meta);
+            let size = meta.ring_len;
             aggregate.lanes_scanned = aggregate.lanes_scanned.saturating_add(1);
 
             let lane_bit = 1u64 << lane;
@@ -2125,8 +2058,7 @@ impl NetBackend {
             while remaining > 0 && lane_frames < lane_slice_budget {
                 let head = unsafe { ptr::read_volatile(&(*ring).head) };
                 let tail = new_tail;
-                let size = unsafe { ptr::read_volatile(&(*ring).size) };
-                if !Self::packet_ring_size_is_valid(size) || head >= size || tail >= size {
+                if head >= size || tail >= size {
                     if retained_tail_mask & lane_bit != 0 {
                         let (committed, committed_frames) = self.commit_packet_tx_retained_tails(
                             lane_count,
@@ -2466,6 +2398,7 @@ impl NetBackend {
                 continue;
             };
             let ring = self.packet_lane_tx_ring(meta);
+            let size = meta.ring_len;
             aggregate.lanes_scanned = aggregate.lanes_scanned.saturating_add(1);
 
             let lane_bit = 1u64 << lane;
@@ -2487,8 +2420,7 @@ impl NetBackend {
             {
                 let head = unsafe { ptr::read_volatile(&(*ring).head) };
                 let tail = new_tail;
-                let size = unsafe { ptr::read_volatile(&(*ring).size) };
-                if !Self::packet_ring_size_is_valid(size) || head >= size || tail >= size {
+                if head >= size || tail >= size {
                     if retained_tail_mask & lane_bit != 0 {
                         let (committed, committed_frames) = self.commit_packet_tx_retained_tails(
                             lane_count,
@@ -2756,6 +2688,7 @@ impl NetBackend {
         };
 
         let ring = self.packet_lane_tx_ring(meta);
+        let size = meta.ring_len;
         let mut aggregate = PacketTxDrainStats {
             lanes_scanned: 1,
             active_hint_mask_lanes: 1,
@@ -2778,8 +2711,7 @@ impl NetBackend {
         while remaining > 0 && out_frames.len() < PACKET_TX_BORROWED_INLINE_BATCH {
             let head = unsafe { ptr::read_volatile(&(*ring).head) };
             let tail = new_tail;
-            let size = unsafe { ptr::read_volatile(&(*ring).size) };
-            if !Self::packet_ring_size_is_valid(size) || head >= size || tail >= size {
+            if head >= size || tail >= size {
                 if retained_tail_mask & lane_bit != 0 {
                     let (committed, committed_frames) = self.commit_packet_tx_retained_tails(
                         lane_count,
@@ -3141,9 +3073,8 @@ impl NetBackend {
             let rx_ring = self.packet_lane_rx_ring(meta);
             let rx_head = unsafe { ptr::read_volatile(&(*rx_ring).head) };
             let rx_tail = unsafe { ptr::read_volatile(&(*rx_ring).tail) };
-            let rx_size = unsafe { ptr::read_volatile(&(*rx_ring).size) };
-            if !Self::packet_ring_size_is_valid(rx_size) || rx_head >= rx_size || rx_tail >= rx_size
-            {
+            let rx_size = meta.ring_len;
+            if rx_head >= rx_size || rx_tail >= rx_size {
                 return None;
             }
             let rx_occupancy = Self::ring_occupancy(rx_head, rx_tail, rx_size);
@@ -3181,9 +3112,8 @@ impl NetBackend {
             let tx_ring = self.packet_lane_tx_ring(meta);
             let tx_head = unsafe { ptr::read_volatile(&(*tx_ring).head) };
             let tx_tail = unsafe { ptr::read_volatile(&(*tx_ring).tail) };
-            let tx_size = unsafe { ptr::read_volatile(&(*tx_ring).size) };
-            if !Self::packet_ring_size_is_valid(tx_size) || tx_head >= tx_size || tx_tail >= tx_size
-            {
+            let tx_size = meta.ring_len;
+            if tx_head >= tx_size || tx_tail >= tx_size {
                 return None;
             }
             let tx_occupancy = Self::ring_occupancy(tx_head, tx_tail, tx_size);
@@ -3250,8 +3180,8 @@ impl NetBackend {
             let ring = self.packet_lane_tx_ring(meta);
             let head = unsafe { ptr::read_volatile(&(*ring).head) };
             let tail = unsafe { ptr::read_volatile(&(*ring).tail) };
-            let size = unsafe { ptr::read_volatile(&(*ring).size) };
-            if !Self::packet_ring_size_is_valid(size) || head >= size || tail >= size {
+            let size = meta.ring_len;
+            if head >= size || tail >= size {
                 return None;
             }
 
@@ -3384,11 +3314,7 @@ impl NetBackend {
         };
         let ring = self.packet_lane_rx_ring(meta);
         let head = self.packet_rx_deferred_head[lane];
-        let size = unsafe { ptr::read_volatile(&(*ring).size) };
-        if !Self::packet_ring_size_is_valid(size) || head >= size {
-            self.packet_rx_deferred_active_mask &= !lane_bit;
-            return false;
-        }
+        debug_assert!(head < meta.ring_len);
         unsafe {
             std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
             ptr::write_volatile(&mut (*ring).head, head);
@@ -3463,8 +3389,8 @@ impl NetBackend {
             unsafe { ptr::read_volatile(&(*ring).head) }
         };
         let mut tail = unsafe { ptr::read_volatile(&(*ring).tail) };
-        let size = unsafe { ptr::read_volatile(&(*ring).size) };
-        if !Self::packet_ring_size_is_valid(size) || head >= size || tail >= size {
+        let size = meta.ring_len;
+        if head >= size || tail >= size {
             self.packet_rx_deferred_active_mask &= !deferred_bit;
             Self::account_packet_rx_batch_drops(&mut stats, frames);
             self.increment_status_counter(|status| {
@@ -3602,8 +3528,8 @@ impl NetBackend {
         let ring = self.packet_lane_rx_ring(meta);
         let head = unsafe { ptr::read_volatile(&(*ring).head) };
         let tail = unsafe { ptr::read_volatile(&(*ring).tail) };
-        let size = unsafe { ptr::read_volatile(&(*ring).size) };
-        if !Self::packet_ring_size_is_valid(size) || head >= size || tail >= size {
+        let size = meta.ring_len;
+        if head >= size || tail >= size {
             return None;
         }
         let occupancy = Self::ring_occupancy(head, tail, size);
@@ -4678,6 +4604,59 @@ mod tests {
     }
 
     #[test]
+    fn guest_writes_to_the_lane_table_do_not_move_host_rings() {
+        let mut mem = AlignedMem::new();
+        let backend =
+            NetBackend::new_with_config(mem.as_mut_ptr(), mem.len() as u64, packet_net_config());
+        let lane = packet_lane(&backend, 0);
+        assert_eq!(
+            unsafe { ptr::read_volatile(backend.packet_lane_ptr(0)) },
+            lane,
+            "the guest sees the host's layout"
+        );
+
+        let mut moved = lane;
+        moved.tx_queue_offset = moved.rx_queue_offset;
+        moved.rx_packet_base_idx = 0;
+        unsafe { ptr::write_volatile(backend.packet_lane_ptr(0), moved) };
+
+        assert_eq!(packet_lane(&backend, 0), lane);
+        assert!(backend.packet_lane_meta(1).is_none());
+    }
+
+    #[test]
+    fn guest_writes_to_a_ring_size_do_not_change_where_the_host_wraps() {
+        let mut mem = AlignedMem::new();
+        let mut backend =
+            NetBackend::new_with_config(mem.as_mut_ptr(), mem.len() as u64, packet_net_config());
+        let tx_ring = packet_lane_tx_ring(&backend, 0);
+        let rx_ring = packet_lane_rx_ring(&backend, 0);
+        let last = NET_PACKET_LANE_RING_LEN - 1;
+        unsafe {
+            for ring in [tx_ring, rx_ring] {
+                ptr::write_volatile(&mut (*ring).size, NET_PACKET_LANE_RING_LEN * 2);
+                ptr::write_volatile(&mut (*ring).tail, last);
+            }
+            ptr::write_volatile(&mut (*rx_ring).head, last);
+        }
+
+        assert!(backend.push_packet_rx(&[1, 2, 3, 4]));
+        assert_eq!(
+            unsafe { ptr::read_volatile(&(*rx_ring).head) },
+            0,
+            "the RX head wraps at the lane's own ring length"
+        );
+        assert_eq!(backend.packet_tx_occupancy_snapshot(), Some(1));
+
+        unsafe { ptr::write_volatile(&mut (*tx_ring).head, NET_PACKET_LANE_RING_LEN) };
+        assert_eq!(
+            backend.packet_tx_occupancy_snapshot(),
+            None,
+            "an index past the lane's ring is rejected"
+        );
+    }
+
+    #[test]
     fn test_packet_backend_initializes_device_config() {
         let mut mem = AlignedMem::new();
         let backend =
@@ -5727,7 +5706,7 @@ mod tests {
         );
 
         unsafe {
-            ptr::write_volatile(&mut (*tx_ring).size, 3);
+            ptr::write_volatile(&mut (*tx_ring).head, NET_PACKET_LANE_RING_LEN);
         }
         assert_eq!(backend.packet_tx_occupancy_snapshot(), None);
     }
@@ -6005,7 +5984,7 @@ mod tests {
         let second = [5u8, 6, 7, 8, 9];
 
         unsafe {
-            ptr::write_volatile(&mut (*rx_ring).size, 3);
+            ptr::write_volatile(&mut (*rx_ring).tail, NET_PACKET_LANE_RING_LEN);
         }
 
         let stats = backend.push_packet_rx_batch([first.as_slice(), second.as_slice()]);
