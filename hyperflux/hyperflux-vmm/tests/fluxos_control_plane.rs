@@ -1050,6 +1050,73 @@ fn test_fluxos_spinning_vcpus_forced_park_bypasses_floor() {
     assert!(output.contains("FluxOS booted successfully"));
 }
 
+/// A yielded vCPU that the host resumes without an Activate command must
+/// end its wait and publish Running.
+#[test]
+fn test_fluxos_yield_resumed_without_activate_publishes_running() {
+    init_tracing();
+
+    let binary = match load_guest_app_binary("simple_boot") {
+        Some(b) => b,
+        None => {
+            info!("simple_boot binary not found, skipping test");
+            return;
+        }
+    };
+    let cores = available_vm_cores(2);
+    let vm = InteractiveVm::boot_with_active_vcpus_and_config(
+        &binary,
+        VmConfig {
+            num_vcpus: 2,
+            memory_size: 0x2000000,
+            spinning_vcpus: 1,
+            ..VmConfig::default()
+        },
+        &[(0, cores[0]), (1, cores[1])],
+    );
+    assert!(
+        vm.wait_until(Duration::from_secs(2), |fixture| {
+            fixture.serial_text().contains("FluxOS booted successfully")
+                && fixture.vcpu_state_counts() == (1, 1)
+        }),
+        "one idle vCPU should yield above the spin floor. States: [{:?}, {:?}], serial: '{}'",
+        vm.control.vcpu_state(0),
+        vm.control.vcpu_state(1),
+        vm.serial_text()
+    );
+    let yielded = usize::from(vm.control.check_yielded(1));
+    let spinning = 1 - yielded;
+
+    // With the spinning vCPU parked, the spin floor keeps the resumed vCPU
+    // from yielding again, so the status it publishes stays visible.
+    vm.request_forced_park(spinning)
+        .expect("forced park request should bypass spinning floor");
+    assert!(
+        vm.control
+            .bounded_wait_park_ack(spinning, Duration::from_millis(50)),
+        "spinning vCPU should acknowledge the forced park"
+    );
+
+    // Completing the wake as if the guest already reported Running withdraws
+    // the Activate while the vCPU thread is still held at the wake boundary.
+    vm.stage_wake(yielded, cores[yielded]);
+    vm.control
+        .handle_guest_status(yielded, ControlStatus::Running)
+        .expect("complete the wake without a command");
+
+    assert!(
+        vm.wait_until(Duration::from_secs(1), |fixture| {
+            fixture.control.check_status(yielded) == ControlStatus::Running
+        }),
+        "a vCPU resumed without Activate should publish Running. State: {:?}, status: {:?}, command: {:?}",
+        vm.control.vcpu_state(yielded),
+        vm.control.check_status(yielded),
+        vm.control.check_command(yielded)
+    );
+    let output = vm.finish();
+    assert!(output.contains("FluxOS booted successfully"));
+}
+
 #[test]
 fn test_fluxos_closure_stack_churn_survives_forced_preempt_cycles() {
     init_tracing();
