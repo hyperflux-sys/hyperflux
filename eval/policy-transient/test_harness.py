@@ -25,6 +25,10 @@ accounting=module('accounting')
 runtime=module('runtime')
 cleanup=module('cleanup_owned')
 
+def setUpModule():
+    # Runs must write below results/, which a fresh checkout does not have.
+    (runner.REPO/'results').mkdir(exist_ok=True)
+
 class HarnessTests(unittest.TestCase):
     def test_full_default_coverage_and_random_order(self):
         a=runner.parser().parse_args([])
