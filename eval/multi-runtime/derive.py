@@ -91,9 +91,6 @@ FIELDNAMES = [
     "be_p50_ms",
     "be_p99_ms",
     "be_p999_ms",
-    "colocation_verdict",
-    "real_harvest_events",
-    "stranded_wake_events",
     "lc_summary_json",
     "be_summary_json",
     "snapshot_dir",
@@ -131,8 +128,6 @@ MEDIAN_NUMERIC_FIELDS = [
     "be_p50_ms",
     "be_p99_ms",
     "be_p999_ms",
-    "real_harvest_events",
-    "stranded_wake_events",
 ]
 
 MEDIAN_FIELDNAMES = [
@@ -149,7 +144,6 @@ MEDIAN_FIELDNAMES = [
     *MEDIAN_NUMERIC_FIELDS,
     "lc_latency_valid",
     "be_backend",
-    "colocation_verdict",
 ]
 
 
@@ -341,20 +335,6 @@ def paths_for(result_dir: Path, config: str) -> tuple[Path | None, Path | None, 
     return hyperflux_paths(result_dir, config)
 
 
-def colocation_fields(snapshot: Path | None) -> dict[str, str]:
-    empty = {"colocation_verdict": "", "real_harvest_events": "", "stranded_wake_events": ""}
-    if snapshot is None:
-        return empty
-    colocation = load_json(snapshot / "derived" / "colocation_result.json")
-    if not colocation:
-        return empty
-    return {
-        "colocation_verdict": str(colocation.get("colocation_verdict", colocation.get("verdict", ""))),
-        "real_harvest_events": number(colocation.get("real_harvest_events")),
-        "stranded_wake_events": number(colocation.get("stranded_wake_events")),
-    }
-
-
 def row_status(mem: dict[str, Any] | None, exit_code: int) -> str:
     if mem is not None and exit_code == 0:
         return "ok"
@@ -433,7 +413,6 @@ def row_for(
         "snapshot_dir": str(snapshot) if snapshot else "",
         "result_dir": str(result_dir),
     }
-    row.update(colocation_fields(snapshot))
     return row
 
 
@@ -442,14 +421,6 @@ def first_nonempty(values: Any) -> str:
         if value:
             return str(value)
     return ""
-
-
-def verdict_summary(values: Any) -> str:
-    nonempty = [str(value) for value in values if value]
-    if not nonempty:
-        return ""
-    unique = sorted(set(nonempty))
-    return unique[0] if len(unique) == 1 else "+".join(unique)
 
 
 def bool_summary(values: Any) -> str:
@@ -496,7 +467,6 @@ def median_rows(rows: list[dict[str, str]]) -> list[dict[str, str]]:
                 "ok_repetitions": str(len(ok_group)),
                 "lc_backend": first_nonempty(row.get("lc_backend", "") for row in ok_group),
                 "be_backend": first_nonempty(row.get("be_backend", "") for row in ok_group),
-                "colocation_verdict": verdict_summary(row.get("colocation_verdict", "") for row in ok_group),
                 "lc_latency_valid": bool_summary(row.get("lc_latency_valid", "") for row in ok_group),
             }
             for field in MEDIAN_NUMERIC_FIELDS:

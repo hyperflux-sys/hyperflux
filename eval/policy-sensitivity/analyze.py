@@ -58,7 +58,6 @@ RUN_FIELDS = [
     "policy_lc_pair_cooldown_blocks",
     "policy_donor_burst_floor_blocks",
     "packet_classification",
-    "colocation_verdict",
 ]
 
 MEDIAN_FIELDS = [
@@ -282,12 +281,10 @@ def phase_metrics(snapshot: Path, vm_map: dict[int, dict[str, str]]) -> dict[str
     return out
 
 
-def packet_and_colocation(snapshot: Path) -> dict[str, Any]:
+def packet_fields(snapshot: Path) -> dict[str, Any]:
     packet = load_json(snapshot / "derived" / "packet-net-workload-verdict.json")
-    colocation = load_json(snapshot / "derived" / "colocation_result.json")
     return {
         "packet_classification": packet.get("classification", ""),
-        "colocation_verdict": colocation.get("colocation_verdict", colocation.get("verdict", "")),
     }
 
 
@@ -393,7 +390,7 @@ def run_rows(root: Path) -> list[dict[str, Any]]:
             vm_map = vm_map_from_manifest(manifest)
             row.update(lc_summary(snapshot, row["workload"]))
             row.update(phase_metrics(snapshot, vm_map))
-            row.update(packet_and_colocation(snapshot))
+            row.update(packet_fields(snapshot))
         rows.append(row)
     return rows
 
@@ -444,7 +441,6 @@ def median_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 "snapshot",
                 "phase_summary_present",
                 "packet_classification",
-                "colocation_verdict",
             }:
                 continue
             values = [number for row in ok_group for number in [as_float(row.get(field))] if number is not None]
