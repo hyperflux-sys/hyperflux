@@ -3605,11 +3605,10 @@ mod tests {
     }
 
     /// An LC VM with 4 dormant vCPUs and 4 free-pool cores receives
-    /// all 4 pool cores in a single tick. Verifies the relaxation of the old
-    /// one-pool-core-per-VM-per-tick gate and the consumed-dormant tracking
-    /// avoids the
-    /// `pick_dormant_vcpu` aliasing bug that motivated the conservative
-    /// shape.
+    /// all 4 pool cores in a single tick. Verifies that the old
+    /// one-pool-core-per-VM-per-tick limit is gone and that the
+    /// consumed-dormant tracking avoids the `pick_dormant_vcpu` aliasing bug
+    /// that motivated that limit.
     #[test]
     fn test_distribute_multiple_cores_to_same_lc_in_one_tick() {
         let orch = Orchestrator::new(OrchestratorConfig {

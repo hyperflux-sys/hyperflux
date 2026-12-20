@@ -1,4 +1,4 @@
-//! Integration tests for Phase 1: Host vCPU Core Pinning & Lifecycle
+//! Integration tests for host vCPU core pinning and lifecycle.
 //!
 //! Tests cover:
 //! 1. CPU affinity operations (pin/unpin/query)

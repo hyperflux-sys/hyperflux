@@ -8,7 +8,8 @@
 //!
 //! Exercises reserved-core bitmap plumbing:
 //! - one VM: `guaranteed_cores=4` → `reserved_cores.count_ones() == 4`.
-//! - two VMs, 2 cores each: bitsets disjoint (invariant **I3**).
+//! - two VMs, 2 cores each: bitsets disjoint (invariant I3 in
+//!   `hyperflux-vmm/tests/orchestrator_state_invariants.rs`).
 //! - oversubscription: `Err(NotEnoughUnreserved)`, global
 //!   `ias_reserved_cores` left untouched (rollback shape).
 //!
