@@ -1,4 +1,4 @@
-//! `snapshot-derive` — offline harvest-event deriver for colocation snapshots.
+//! `snapshot-derive` — offline analysis files for a finished snapshot.
 //!
 //! Reads a snapshot directory, loads `raw/telemetry.jsonl`, and writes
 //! `derived/harvest-enriched.jsonl` with driver throughput fields and

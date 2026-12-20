@@ -122,7 +122,7 @@ fn warmup_grace_blocks_boot_harvests() {
         // the assertion strong: even a hair-trigger orchestrator must not
         // fire during the grace window.
         queue_delay_grant_threshold_ns: 5_000,
-        // Default warmup grace (2 s: a 1 s safety margin over
+        // Default warmup grace (2 s with 1 s safety margin over
         // the observed ~1 s boot transient).
         needer_warmup_grace_ms: 2_000,
         ..OrchestratorConfig::default()
@@ -231,8 +231,8 @@ fn burst_window_fires_at_least_one_harvest() {
     //
     //   1. Spawn daemon with Pattern B config:
     //      - queue_delay_grant_threshold_ns = 10_000 (current default)
-    //      - needer_warmup_grace_ms = 2_000 (current default)
-    //      - cooldown_ms = 500 (current default)
+    //      - needer_warmup_grace_ms = 2_000 (default)
+    //      - cooldown_ms = 500 (default)
     //
     //   2. Boot LC VM (lc_microservice ELF) + adversarial-donor-compute VM
     //

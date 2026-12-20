@@ -79,8 +79,7 @@ struct Cli {
     /// spawn_with_harvest_sink` does for the in-process (CI) path.
     ///
     /// Absent (default): no harvest-event sink is attached and the
-    /// dataplane silently drops records (the original behavior — preserved
-    /// for every caller that does not opt in).
+    /// dataplane silently drops records.
     ///
     /// Parent directories are created on demand. Records are buffered and
     /// written by a background thread on `--telemetry-core`, so a crash loses the

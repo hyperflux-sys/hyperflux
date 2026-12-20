@@ -26,8 +26,8 @@
 //!     loop at any point; donor is reclaimed cleanly.
 //!   - cooperative-only mode: the park request stays pending; harvest-event
 //!     emission records a failure at the park deadline with reason
-//!     `"cooperative_only_forced_preempt_disabled"` — this is the ablation
-//!     evidence.
+//!     `"cooperative_only_forced_preempt_disabled"` — this is the
+//!     expected ablation result.
 
 #![no_std]
 #![no_main]

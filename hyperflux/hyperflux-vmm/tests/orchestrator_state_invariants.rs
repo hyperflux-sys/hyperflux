@@ -1,9 +1,7 @@
 //! Holistic state-invariant tests.
 //!
-//! These tests exercise the primitives together and verify the core state machine obeys
-//! the reservation design's contract *at the orchestrator primitive layer* before the policy layer
-//! builds on it. Each test corresponds to an invariant
-//! (catalogued below).
+//! These tests verify that the core state machine obeys its contract *at the
+//! orchestrator primitive layer*. Each test corresponds to an invariant below.
 //!
 //! **Invariant catalogue:**
 //!
@@ -667,8 +665,7 @@ fn test_bitset_upgrade_preserves_semantics() {
 /// reserved-padding mistake in `hyperflux-common::telemetry` must trip
 /// either the compile-time pin in that crate **or** this test.
 ///
-/// Total size and alignment are unchanged (128 B / 64 B-aligned, design
-/// "Layout contract: 128 B / 64-byte aligned, unchanged"). The mechanism byte
+/// Total size and alignment are unchanged (128 B / 64 B-aligned). The mechanism byte
 /// sits at offset 89 between `cores_transferred` (offset 88) and `reserved`
 /// (offset 90), and `HarvestEvent::default()` must stamp `Preemption` (= 1)
 /// — the default mechanism.

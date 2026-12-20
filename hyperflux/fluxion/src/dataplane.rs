@@ -391,8 +391,8 @@ fn policy_snapshot_from_counters(counters: PolicyCounters) -> PolicySnapshot {
     }
 }
 
-/// Mechanism stamped onto every emitted [`HarvestEvent`].
-/// The *actuator* — not the policy layer — owns this
+/// Mechanism stamped onto every emitted [`HarvestEvent`]. By design, the
+/// *actuator* — not the policy layer — owns this
 /// value, and the choice is fixed at compile time by the
 /// `harvest-mechanism-donation` Cargo feature on `hyperflux-vmm`:
 ///

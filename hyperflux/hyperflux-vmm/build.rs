@@ -176,8 +176,8 @@ fn build_fluxos(fluxos_dir: &Path) {
     // the outer hyperflux-vmm build into the fluxos sub-build. Cargo sets
     // `CARGO_FEATURE_COOPERATIVE_ONLY=1` on the build.rs env when the outer
     // crate is built with `--features cooperative-only`. The fluxos manifest
-    // declares a matching `cooperative-only` feature (interrupts.rs surface
-    // #3) so passing `--features cooperative-only` to the sub-invocation is
+    // declares a matching `cooperative-only` feature (see
+    // `interrupts.rs`) so passing `--features cooperative-only` to the sub-invocation is
     // sufficient; `exclude = ["hyperflux-fluxos"]` in the workspace root
     // means feature unification does not cover this automatically. See
     // `docs/reference/cooperative-only-ablation.md` §4.

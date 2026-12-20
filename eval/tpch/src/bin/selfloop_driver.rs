@@ -29,7 +29,8 @@
 //!
 //! ## JSONL output
 //!
-//! One `WorkloadMetric` object per line, in the format of `docs/reference/telemetry-format.md`.
+//! One `WorkloadMetric` object per line, in the format of
+//! `docs/reference/telemetry-format.md`.
 
 use std::fs;
 use std::io::{BufWriter, Write};

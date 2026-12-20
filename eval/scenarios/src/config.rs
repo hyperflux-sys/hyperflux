@@ -120,10 +120,8 @@ pub enum WorkloadKind {
         /// Number of host-side closed-loop driver threads. Each thread
         /// runs the full scheduled load at closed-loop one-in-flight,
         /// so aggregate offered concurrency = this value. Required to
-        /// produce guest-side queue depth under the policy-tuning
-        /// investigation — single-thread drivers never build runqueue
-        /// pressure (as observed during
-        /// harvest tuning). Optional; defaults to 8 when absent.
+        /// produce guest-side queue depth — single-thread drivers never build runqueue
+        /// pressure. Optional; defaults to 8 when absent.
         #[serde(default = "default_driver_concurrency")]
         driver_concurrency: u32,
         /// Pattern C only: maximum outstanding requests per persistent
@@ -2353,7 +2351,7 @@ mod tests {
         }
     }
 
-    // Tests for `guaranteed_cores` field semantics.
+    // `guaranteed_cores` field semantics.
 
     /// The canonical-short scenario ships with explicit `guaranteed_cores`
     /// — LC sized to `vcpus_max`, BE pinned to 0. The

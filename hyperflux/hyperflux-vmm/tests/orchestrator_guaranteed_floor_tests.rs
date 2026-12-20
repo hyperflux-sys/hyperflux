@@ -1,23 +1,19 @@
 //! Regression tests: `guaranteed_cores` is the only policy floor.
 //!
-//! An earlier change had introduced a second per-VM floor
-//! (`min_retained_fraction`) inside `Orchestrator::plan_reallocations`. Follow-up
-//! work reverts that addition:
-//! the only policy-enforced floor
-//! is the per-VM `guaranteed_cores` contract:
+//! The per-VM `guaranteed_cores` contract is the only floor enforced by
+//! `Orchestrator::plan_reallocations`:
 //!
 //!   *A donor can give up a core iff doing so keeps `active_core_count` at or
 //!   above `guaranteed_cores` (i.e. `active_core_count > guaranteed_cores`).*
 //!
-//! The donor-throughput bound `τ_during ≥ ((N − C)/N) × τ_baseline − ε`
+//! The donor throughput bound `τ_during ≥ ((N − C)/N) × τ_baseline − ε`
 //! is a **measured** property of HyperFlux's policy, checked offline from
 //! telemetry. It is NOT a runtime guard the policy must enforce on every
 //! harvest decision.
 //!
-//! These tests pin the post-revert behavior: a BE VM with
+//! These tests pin that behavior: a BE VM with
 //! `guaranteed_cores = 0` is fully harvestable down to zero active cores, and
 //! a VM at its `guaranteed_cores` floor cannot donate.
-//!
 
 use hyperflux_vmm::control::VcpuState;
 use hyperflux_vmm::orchestrator::{
@@ -59,8 +55,8 @@ fn dormant(vcpu_id: usize) -> VcpuMetrics {
 /// Build a BE donor with the given `guaranteed_cores` floor and an
 /// `active_count` of currently-active vCPUs (the rest dormant). Each active
 /// vCPU has a runqueue depth of 1 so `total_runqueue_depth > 0` — this would
-/// have triggered the now-removed fraction-based guard, ensuring the test
-/// would have failed under the prior code if the guard were still wired.
+/// trigger any additional fraction-based floor, so the test fails if one is
+/// introduced.
 ///
 /// `queue_delay_ns = 100` (well below the 1 µs reclaim threshold) keeps
 /// `can_donate` returning true on the per-vCPU side; the
@@ -138,8 +134,7 @@ fn cfg_no_cooldown() -> OrchestratorConfig {
 
 /// BE donor with `guaranteed_cores = 0` and `active_core_count = 1` MUST be
 /// allowed to donate its only core. `1 > 0` satisfies the floor; this is the
-/// design's "fully drainable BE" property that the extra floor had broken and
-/// its removal restores.
+/// "fully drainable BE" property.
 #[test]
 fn be_with_zero_guarantee_can_donate_its_last_core() {
     let orch = Orchestrator::new(cfg_no_cooldown());

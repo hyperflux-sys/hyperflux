@@ -58,15 +58,15 @@ struct Cli {
 
     /// Substitute the no-op stub for every VM workload. Skips daemon
     /// + VM creation entirely; still produces a structurally-valid
-    /// snapshot directory. Used for validation before the real workload
-    /// adapters land.
+    /// snapshot directory. Used to validate the plumbing without
+    /// guest binaries.
     #[arg(long)]
     workload_noop: bool,
 
     /// Connect to an already-running `fluxion` daemon
     /// at the given Unix-socket path instead of spawning a daemon
     /// in-process. Used by `scripts/run-colocation-scenario.sh` to run
-    /// four-run colocation gate against a real fluxion + kflux stack.
+    /// scenarios against a real fluxion + kflux stack.
     /// When omitted, the runner falls back to the in-process
     /// `FluxionDaemonHandle::spawn(...)` path (the CI regression).
     ///

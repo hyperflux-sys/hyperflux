@@ -460,7 +460,7 @@ fn test_memory_zeroed_after_release() {
         control_block.abi_version,
         hyperflux_common::CONTROL_PLANE_ABI_VERSION
     );
-    // `VcpuControlBlock::new()` now seeds the `oldest_ready_tsc`
+    // `VcpuControlBlock::new()` seeds the `oldest_ready_tsc`
     // sentinel `u64::MAX` into `extension_bytes[20..28]` to prevent the
     // host from reading queue-delay=boot-uptime on a fresh vCPU. The rest
     // of the 28-byte extension remains zero after reinit.

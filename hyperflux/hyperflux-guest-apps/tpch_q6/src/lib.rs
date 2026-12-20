@@ -465,9 +465,6 @@ mod tests {
     /// YIELD_EVERY must equal 4096: the cooperative-only ablation depends on it.
     #[test]
     fn test_yield_every_value() {
-        assert_eq!(
-            YIELD_EVERY, 4096,
-            "YIELD_EVERY must be exactly 4096"
-        );
+        assert_eq!(YIELD_EVERY, 4096, "YIELD_EVERY must be exactly 4096");
     }
 }

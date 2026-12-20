@@ -1,8 +1,8 @@
 //! Snapshot directory creation + manifest seeding + finalization.
 //!
 //! Thin wrapper over the `eval-snapshots` crate so the orchestrator
-//! has a single entry point for the snapshot plumbing. Beyond creation, it (this
-//! module) adds:
+//! has a single entry point for the snapshot plumbing. This
+//! module adds:
 //!
 //!   * [`finalize`] — flushes the shared telemetry sink, counts records
 //!     by `(kind, target)` into `raw/telemetry_summary.txt`, and

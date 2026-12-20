@@ -7,11 +7,10 @@
 //! adapters own the workload-specific driving loop + telemetry
 //! emission.
 //!
-//! ## Stability contract for workload adapters
+//! ## Stability contract
 //!
-//! This trait shape is **locked**: the workload adapters
-//! (LC, TPC-H, adversarial) implement against it
-//! without renegotiation. If a missing capability surfaces, it goes
+//! Every adapter implements this trait, so its shape is kept stable.
+//! If a missing capability surfaces, it goes
 //! onto [`WorkloadContext`] rather than changing [`Workload`].
 //!
 //! ## Lifecycle
@@ -22,7 +21,7 @@
 //!    [`Workload::guest_elf`]. If `Some`, the orchestrator issues
 //!    `ApiCommand::Create` + `ApiCommand::Boot` against the daemon. If
 //!    `None`, the orchestrator skips VM creation (used by the noop
-//!    stub in `--workload-noop` mode).
+//!    stub).
 //! 3. Orchestrator constructs a [`WorkloadContext`] and spawns a
 //!    dedicated `std::thread` running [`Workload::run`]. The run
 //!    method blocks until `ctx.duration` elapses or `ctx.stop_flag`
@@ -200,9 +199,7 @@ pub trait Workload: Send {
 /// intentionally additive: new capabilities come as new fields, not as
 /// new trait methods.
 ///
-/// Note: the legacy `telemetry_path: Option<PathBuf>` was
-/// replaced by `telemetry_sink: Option<Arc<dyn WorkloadMetricSink>>`
-/// so every adapter writes through the **same** `JsonlSink` instance
+/// `telemetry_sink` is shared so every adapter writes through the **same** `JsonlSink` instance
 /// the orchestrator wired into the Fluxion dataplane for harvest
 /// events. This keeps `workload_metric` and `harvest_event` records
 /// interleaved in a single `telemetry.jsonl`.
@@ -214,8 +211,8 @@ pub struct WorkloadContext {
     pub vm_id: Option<usize>,
     /// Scenario-level VM identifier from the JSON config
     /// (e.g. `"lc"`, `"be"`, `"adv"`). Used as the `vm_id` field on
-    /// emitted `WorkloadMetric` / `HarvestEvent` records so downstream tools (the colocation
-    /// evaluator) can correlate across record kinds.
+    /// emitted `WorkloadMetric` / `HarvestEvent` records so offline
+    /// analysis can correlate across record kinds.
     pub scenario_vm_id: String,
     /// VM role from the scenario JSON.
     pub role: VmRole,
@@ -311,8 +308,8 @@ impl std::fmt::Debug for WorkloadContext {
 pub enum WorkloadError {
     /// I/O failure while driving or emitting telemetry.
     Io(std::io::Error),
-    /// The adapter is not yet implemented. Returned by the adapter stub
-    /// placeholders before those tasks land.
+    /// The adapter is not yet implemented. Returned by stub
+    /// placeholders.
     NotImplemented(&'static str),
     /// A freeform workload-specific error captured at runtime.
     Other(String),
@@ -346,13 +343,12 @@ impl From<std::io::Error> for WorkloadError {
 }
 
 /// Builds a boxed [`Workload`] for a given [`VmConfig`] slot. Kept as
-/// a separate trait (rather than folded into [`Workload`]) so adapter authors
-/// can wire their adapters in without touching the orchestrator.
+/// a separate trait (rather than folded into [`Workload`]) so
+/// adapters can be added without touching the orchestrator.
 ///
 /// [`StubFactory`] returns [`noop::NoopWorkload`] for
-/// every slot in `--workload-noop` mode. The default factory will be
-/// [`DefaultFactory`], which dispatches by [`crate::config::WorkloadKind`]
-/// and is wired up as the real adapters land.
+/// every slot in `--workload-noop` mode. The default factory is
+/// [`DefaultFactory`], which dispatches by [`crate::config::WorkloadKind`].
 pub trait WorkloadFactory: Send + Sync {
     fn build(&self, vm: &VmConfig) -> Result<Box<dyn Workload>, WorkloadError>;
 }
@@ -360,7 +356,7 @@ pub trait WorkloadFactory: Send + Sync {
 /// Factory used when the runner is invoked with `--workload-noop`. It
 /// substitutes [`noop::NoopWorkload`] for every VM slot so the
 /// scenario runner can exercise its full daemon + snapshot plumbing
-/// end-to-end before the real workload adapters land.
+/// end-to-end without guest binaries.
 pub struct StubFactory;
 
 impl WorkloadFactory for StubFactory {
@@ -370,9 +366,7 @@ impl WorkloadFactory for StubFactory {
 }
 
 /// Production factory. Dispatches by [`crate::config::WorkloadKind`]
-/// to the LC / TPC-H / adversarial adapter. The LC arm comes first;
-/// the TPC-H + adversarial arms follow. Until then each arm
-/// returns `WorkloadError::NotImplemented`.
+/// to the LC / TPC-H / adversarial adapter.
 pub struct DefaultFactory {
     /// Pattern selector threaded into LC adapters. Defaults to
     /// [`LcPattern::A`] so a factory built without an explicit pattern

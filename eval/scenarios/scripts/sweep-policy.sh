@@ -43,9 +43,8 @@
 # Exit code: 0 if all 27 runs completed (individual run failures logged to
 #            CSV; the sweep itself is best-effort).  Nonzero on hard failures.
 #
-# Note:
-#   After the sweep completes, `OrchestratorConfig::default()` should
-#   be updated with the chosen defaults.  The sweep script chooses the config
+# Recommendation:
+#   The sweep script chooses the config
 #   that maximises real_harvests subject to a donor-throughput pass and recovery p99 ≤ 1000 µs.
 #   If no config achieves ≥5 real harvests (Pattern B 30s may only produce 1),
 #   the config with the most real harvests is selected and noted.

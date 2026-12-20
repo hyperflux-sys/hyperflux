@@ -1,4 +1,4 @@
-//! Offline harvest-event deriver for colocation snapshots.
+//! Offline harvest-event deriver.
 //!
 //! Fluxion's dataplane emits `harvest_event` records with the throughput + recovery
 //! fields deliberately left at defaults (`donor_throughput_pre/post = 0`,

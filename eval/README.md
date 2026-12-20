@@ -1,12 +1,12 @@
-# HyperFlux Evaluation Scaffold
+# HyperFlux evaluation
 
-This directory is the canonical home for experiment drivers and shared evaluation helpers.
+Experiment drivers and the helpers they share.
 
 ## Layout
 
 - [resource-efficiency/](resource-efficiency/README.md)
-  - ServerlessBench-inspired within-invocation TCP-wait / eight-thread-compute experiment.
-  - Dynamic sharing versus fixed 2:6 and 8:0, with raw evidence under `results/resource-efficiency/`.
+  - An invocation that waits for TCP, then computes on eight threads.
+  - Dynamic sharing versus fixed 2:6 and 8:0.
 
 - [common/testbeds/](common/testbeds/README.md)
   - Where load generators run: `same-host` (default) or a two-host profile
@@ -16,13 +16,6 @@ This directory is the canonical home for experiment drivers and shared evaluatio
 
 - `eval/run.sh`
   - Canonical entry point for creating a results directory, capturing run metadata, and optionally executing a command.
-- `eval/experiments/`
-  - Future experiment-specific drivers.
-  - Expected filenames:
-    - `exp1-microbench.sh`
-    - `exp2-burst.sh`
-    - `exp3-safety.sh`
-    - `exp4-overhead.sh`
 
 ## Operator Flow
 
@@ -34,7 +27,7 @@ This directory is the canonical home for experiment drivers and shared evaluatio
    - Use a short, stable experiment name, such as `packet-net` or `colocation`.
    - Actuation mode should be explicit: `kflux`, `affinity`, `static`, `allocator-off`, or another concrete mode.
 3. Start a run directory:
-   - `./eval/run.sh exp1 kflux pilot -- <command ...>`
+   - `./eval/run.sh colocation kflux pilot -- <command ...>`
 4. Inspect the generated run directory under `results/[exp-name]/YYYY-MM-DD/`.
 
 ## Required Per-Run Metadata
@@ -65,4 +58,4 @@ If a command is executed through `eval/run.sh`, it should also produce:
 - Keep experiment logic out of `results/`; results are data only.
 - Keep experiment naming stable across runs so result directories are easy to compare.
 - Record actuation mode explicitly even when it seems obvious from the command.
-- Do not let later tasks invent alternate output roots; `results/[exp-name]/[date]/...` is the standard.
+- Write output under `results/[exp-name]/[date]/...`.

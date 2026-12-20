@@ -94,8 +94,8 @@ pub struct RequestSample {
     pub host_submit_ns: u64,
     /// Host `Instant::elapsed().as_nanos()` at reply receive.
     pub host_reply_recv_ns: u64,
-    /// Host `rdtsc` at submit. Feeds `WorkloadMetric.submit_tsc` per
-    /// the Pattern A TSC mapping (row "submit_tsc").
+    /// Host `rdtsc` at submit. Feeds `WorkloadMetric.submit_tsc` for
+    /// Pattern A.
     pub host_submit_tsc: u64,
     /// Host-wall-clock round-trip time in nanoseconds. Measured from a
     /// short-lived `Instant::now()` captured immediately before the TCP

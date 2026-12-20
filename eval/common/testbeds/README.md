@@ -52,8 +52,7 @@ client (A)                                       server (B), runs every harness
 ## Setup
 
 1. **Profile.** [`chameleon.env`](chameleon.env) is the profile the setup was
-   tested with. Another lab profile describes a host pair that cannot
-   run yet: its server has no Ethernet mlx5 port. For other machines, run
+   tested with. For other machines, run
    `scripts/testbed-host.sh inspect` on each host, copy
    [`template.env`](template.env) to `<name>.env` and fill it in. Nothing else
    names a host, NIC or CPU of a testbed.

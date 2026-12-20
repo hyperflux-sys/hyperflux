@@ -358,8 +358,7 @@ pub struct DrainResult {
 
 // Internal constants — mirror `tpch_common` and `selfloop_driver.rs`.
 // Schema v2 adds a mandatory 1-byte host→guest `STOP_DRAIN_OPCODE`
-// prefix sent before the guest writes the DrainHeader. See
-// `tpch_common` on the guest side.
+// prefix sent before the guest writes the DrainHeader.
 const SELFLOOP_DRAIN_MAGIC: &[u8] = b"SELFLOOP";
 const SELFLOOP_DRAIN_SCHEMA_VERSION: u32 = 2;
 

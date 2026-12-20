@@ -25,7 +25,7 @@
 //! The adversarial adapter emits **no** workload-side telemetry records.
 //! Harvest events from the Fluxion dataplane (collected by the
 //! orchestrator) provide the colocation interference signal for offline
-//! colocation evaluator.
+//! analysis.
 
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;

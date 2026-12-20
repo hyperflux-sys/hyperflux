@@ -108,9 +108,6 @@ const LISTEN_BACKLOG: u32 = 4096;
 /// the envelope scales with `driver_concurrency + retries` rather than
 /// the full request volume. Legacy one-shot drivers still use one
 /// connection per request, so the cap remains generous.
-///
-/// Raised after the prior
-/// 100k-cap incident.
 const MAX_REQUESTS: u32 = 10_000_000;
 
 /// Workers per active vCPU. Pool size = active_vcpus × WORKERS_PER_VCPU.

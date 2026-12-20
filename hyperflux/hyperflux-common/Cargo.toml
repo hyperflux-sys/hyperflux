@@ -11,7 +11,7 @@ default = ["std"]
 std = []
 # Reserves the `TimingPoint` emission shape. When disabled
 # (the default in this release) the struct and helpers exist but no emission
-# code is generated. The default flips once emission is wired.
+# code is generated.
 timing-emit = []
 diagnostics = []
 # No-op stub so the workspace-level `--features cooperative-only` invocation

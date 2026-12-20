@@ -11,7 +11,6 @@
 //! A unidirectional test would let a bug through where the filter is
 //! permanently stuck open (never warming) or permanently stuck closed (always
 //! warming). Both shapes must be exercised.
-//!
 
 use hyperflux_vmm::control::VcpuState;
 use hyperflux_vmm::orchestrator::{
@@ -48,7 +47,7 @@ fn dormant(vcpu_id: usize) -> VcpuMetrics {
     }
 }
 
-/// Build the canonical two-VM needer-under-pressure scenario used by these tests:
+/// Build the canonical two-VM needer-under-pressure scenario:
 /// - vm_id=2 "adv": best-effort donor, 2 active cores, zero pressure.
 /// - vm_id=0 "lc" : latency-critical needer, 1 active core with 50µs queue
 ///   delay (well above the default 10µs grant threshold) + 1 dormant vCPU.
@@ -83,7 +82,7 @@ fn build_adv_and_lc(lc_is_warming_up: bool) -> (VmMetrics, VmMetrics) {
     (adv, lc)
 }
 
-/// Warmup filter (a): a warming-up needer is suppressed — even with textbook
+/// A warming-up needer is suppressed — even with textbook
 /// harvest geometry (high queue delay, dormant vCPU to activate, willing
 /// donor), `plan_reallocations` must produce zero decisions.
 #[test]
@@ -100,7 +99,7 @@ fn warmup_grace_suppresses_needer_decision() {
     );
 }
 
-/// Warmup filter (b): the SAME metrics without the warming-up tag must produce
+/// The SAME metrics without the warming-up tag must produce
 /// exactly one adv→lc decision. This guards against the filter being stuck
 /// closed (suppress-everything) — the regression's "other direction".
 #[test]

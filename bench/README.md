@@ -44,8 +44,7 @@ sudo scripts/perf-prep.sh restore # roll back to the pre-prepare snapshot
 disables the NMI watchdog and NUMA balancing, sets THP to `never`, steers IRQs
 and the writeback workqueue onto NUMA node1 (housekeeping), and asserts RDTSC
 passthrough and the C-state cmdline before mutating. Every report is written to
-`results/perfprep/`. Design and rationale:
-see the comments in `scripts/perf-prep.sh`.
+`results/perfprep/`.
 
 ## Benchmarks
 

@@ -14,7 +14,7 @@
 //! | `test_smoke_close_and_reopen` | RAII close + re-open from start |
 //! | `test_smoke_230mb_byte_match` | 230 MB single-file read; byte-exact verification |
 //!
-//! # TODO (follow-up)
+//! # TODO
 //! Promote to real-guest smoke once an `attached_dir_smoke` example binary is
 //! built under `hyperflux-guest-apps/examples/`. This file stays as the
 //! always-green host-side baseline.

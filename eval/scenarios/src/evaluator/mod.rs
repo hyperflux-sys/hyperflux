@@ -1,5 +1,9 @@
 //! Colocation gate evaluator — three gates plus a throughput diagnostic from a snapshot directory.
 //!
+//! A run passes the colocation gate when core transfers
+//! between a latency-critical VM and its best-effort neighbours meet the four
+//! checks defined in the submodules.
+//!
 //! # TSC-domain safety
 //!
 //! The snapshot telemetry mixes two TSC domains that MUST NOT be subtracted
@@ -365,7 +369,7 @@ fn load_snapshot_context(snapshot_dir: &Path, tsc_freq_override: Option<u64>) ->
 ///
 /// Falls back to the existing raw path selection logic (`raw/telemetry.jsonl` or
 /// `telemetry.jsonl` at root) when the enriched file does not exist.  The
-/// evaluator must still work on older snapshots that have no enriched file.
+/// evaluator must still work on snapshots that have no enriched file.
 fn load_enriched_harvest_events(snapshot_dir: &Path) -> Vec<HarvestEventRecord> {
     let enriched_path = snapshot_dir.join("derived").join("harvest-enriched.jsonl");
     if enriched_path.exists() {
@@ -569,7 +573,7 @@ pub fn parse_harvest_events(fixture: &str) -> Vec<HarvestEventRecord> {
 mod tests {
     use super::*;
 
-    /// Fabricated snapshot with zero harvest events (LC-only run).
+    /// Fabricated snapshot with zero harvest events (LC-only).
     /// Expect: all G-metrics vacuous pass; colocation_verdict = "pass".
     const NO_HARVEST_JSONL: &str = r#"
 {"kind":"workload_metric","schema_version":1,"rdtsc_at_emit":0,"target":"lc_a","query_id":1,"rtt_ns":5000,"submit_tsc":999,"exec_start_tsc":100,"exec_end_tsc":200,"reply_tsc":210}

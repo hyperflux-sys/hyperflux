@@ -14,8 +14,8 @@
 //!     never voluntarily yields between acquire and release; the
 //!     contender-side `park_current()` cooperatively sleeps but the
 //!     VMM-issued park-request against the lock-holder cannot complete.
-//!     THIS STALL/DEADLOCK IS EXPECTED — it is the ablation evidence that
-//!     cooperative-only (Ditto-equivalent) systems cannot harvest from
+//!     THIS STALL/DEADLOCK IS EXPECTED — it shows that
+//!     cooperative-only systems cannot harvest from
 //!     lock-holding donors. **Do NOT attempt to fix it.**
 //!
 //! **Yield hygiene (strictly enforced):**

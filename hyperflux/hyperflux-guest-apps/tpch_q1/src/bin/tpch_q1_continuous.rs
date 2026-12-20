@@ -8,18 +8,15 @@
 //! writes the v2 [`DrainHeader`] + metric log, then workers finish their local
 //! exit path and `main()` returns (VM halts).
 //!
-//! The binary runs long-lived workers that scan disjoint partitions,
-//! with a boot-grace period and a drain v2 wire contract.
-//! The original barrier
-//! round design was replaced after experiments showed that fixed-size barriers
-//! are fragile under elastic vCPU activation and shutdown.
+//! The drain v2 wire contract is documented in `tpch_common`. An earlier
+//! barrier-round design was replaced because fixed-size barriers are fragile under elastic vCPU activation and shutdown.
 //!
 //! ## Why this exists
 //!
 //! Under the old selfloop model, between back-to-back `execute_q1` calls all
 //! vCPUs except the main thread went idle. Orchestrator boot-harvest then
 //! parked them, leaving `active_core_count == guaranteed_cores` at policy
-//! tick time → no donation possible → the queue-delay harvest signal never fired. By
+//! tick time → no donation possible → harvest signal never fired. By
 //! keeping N workers permanently resident as movable runnable work, the vCPUs
 //! stay owned by uThreads and the harvest signal becomes actionable.
 //!
@@ -374,16 +371,14 @@ fn main() {
     // 1. Capture wall-clock baseline TSC up front.
     let start_tsc = read_tsc_serialized();
 
-    // 2. Load dataset BEFORE spawning workers (load-first design,
-    //    refined — fits within 2 s warmup grace at SF-0.01/0.1).
+    // 2. Load dataset BEFORE spawning workers (fits within 2 s warmup grace at SF-0.01/0.1).
     let ds = Arc::new(load_dataset());
     serial_println!("tpch_q1_continuous: dataset loaded ({} rows)", ds.rows);
 
     // 3. Discover N from the VM's CONFIGURED vCPU count (stable across park
     //    transitions). Using active_vcpus here would collapse n_workers to 1
     //    whenever the orchestrator has parked the other vCPUs at boot — which
-    //    is exactly how earlier colocation runs ended up structurally single-threaded
-    //    (observed in practice).
+    //    leaves the workload structurally single-threaded.
     //    Workers spawned Movable (default) can migrate when a vCPU is harvested,
     //    so oversubscribing beyond current active_vcpus is safe.
     let n_workers = runtime::capacity().configured_vcpus.max(1);

@@ -440,8 +440,7 @@ fn lc_microservice_calibrate_smoke() {
 ///
 /// The p99 at N=0 (pure spawn+join overhead) is used to apply the Pattern A/B
 /// selection rule. Realistic LC-service workloads run for N = 500 μs to
-/// 5 ms per request (not 10 μs, which was the placeholder in the rule's
-/// original text); at N_min = 500 μs the 10% threshold is 50 μs, or
+/// 5 ms per request; at N_min = 500 μs the 10% threshold is 50 μs, or
 /// ≈ 120k cycles @ 2.4 GHz / 150k cycles @ 3 GHz. We call Pattern A
 /// canonical if p99 < 100k cycles (comfortably under 10% at any frequency
 /// in 2.4–3.0 GHz), Pattern B if p99 > 200k cycles (comfortably over),

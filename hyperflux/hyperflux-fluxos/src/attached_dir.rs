@@ -1,7 +1,5 @@
 //! FluxOS guest-side client for the `attached_dir` subsystem.
 //!
-//! Implements the guest-facing API of the host's `attached_dir` service.
-//!
 //! **`no_std`:** only `core` is used. No `std` imports anywhere in this
 //! module.
 //!

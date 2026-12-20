@@ -98,8 +98,7 @@ impl FromStr for VmPriorityClass {
 
 /// Selects which published queue-delay signal the policy engine consumes.
 ///
-/// Introduced with the oldest-ready-TSC primitive (see
-/// `queue_delay_ns_oldest`). Both signals are
+/// Both signals are
 /// published unconditionally by the guest and aggregated unconditionally on
 /// the host; this enum only toggles which one the policy entry points
 /// (`needs_cores`, `can_donate`, `grant_pressure_ns`) read.
@@ -274,7 +273,7 @@ pub struct VcpuMetrics {
     /// `oldest_ready_tsc` (raw guest TSC of the head-of-queue thread) via
     /// [`crate::metrics::vcpu_queue_delay_ns`]. Populated by
     /// [`Orchestrator::read_vm_metrics`]. Distinct from the legacy averaged
-    /// `queue_delay_ns` so both signals can coexist during the A/B window.
+    /// `queue_delay_ns` so both signals can coexist for A/B comparison.
     pub queue_delay_ns_oldest: u64,
 }
 
@@ -368,9 +367,7 @@ pub struct VmMetrics {
     pub active_core_count: usize,
     pub avg_queue_delay_ns: u64,
     /// MAX across active vCPUs of per-vCPU `queue_delay_ns_oldest`; the
-    /// trigger-fidelity signal (see
-    /// [`QueueDelaySignal`]). Exposed via serde for
-    /// observability in telemetry.
+    /// trigger-fidelity signal. Exposed via serde for observability.
     pub max_queue_delay_ns: u64,
     /// Exact observed maximum, unavailable if any lane timing is incomplete.
     pub max_inactive_queue_delay_ns: Option<u64>,
@@ -599,7 +596,7 @@ impl VmMetrics {
     /// elastic-fill path: once a VM has no active vCPU, runnable work cannot
     /// reliably age its queue-delay signal, so one recovery core is allowed
     /// for positive stranded work. The active branch dispatches on `signal`
-    /// as follows: `OldestReadyMax` reads the new `max_queue_delay_ns`,
+    /// `OldestReadyMax` reads the new `max_queue_delay_ns`,
     /// `Avg` preserves the legacy `avg_queue_delay_ns` behaviour for
     /// one-release A/B comparison.
     pub fn needs_cores(&self, threshold_ns: u64, signal: QueueDelaySignal) -> bool {
@@ -1401,8 +1398,7 @@ impl Orchestrator {
     /// `donatable_cores > 0` whose priority permits preemption and whose
     /// directed pair with the needer is not in cooldown. The donor's own
     /// queue-delay does NOT gate eligibility — that was the `can_donate`
-    /// conjunct that prevented BE from donating in the Donation era (task
-    /// history).
+    /// conjunct that prevented BE from donating under the donation mechanism.
     ///
     /// Sort order: primary `grant_pressure_ns` ascending
     /// (least-congested donor first — smaller disruption cost), tiebreak on
@@ -1965,7 +1961,7 @@ impl Orchestrator {
         // under that feature — kept for preemption vs donation comparisons.
         #[cfg(feature = "harvest-mechanism-donation")]
         if matches!(self.config.harvest_mechanism, HarvestMechanism::Donation) {
-            // Legacy donation path. The original Phase 3: iterate over
+            // Legacy donation path. The earlier Phase 3: iterate over
             // `can_donate`-filtered donors sorted by donor_sort_order and
             // match them greedily to needers. Retained verbatim (modulo
             // formatting) for A/B evaluation against the new preempt path.
@@ -2791,7 +2787,7 @@ mod tests {
     // ───────────────────────────────────────────────────────────────
 
     /// Builds a VcpuMetrics whose oldest-ready delay is independent of the
-    /// legacy `queue_delay_ns`. Used by the oldest-ready tests to probe the MAX
+    /// legacy `queue_delay_ns`. Used by these tests to probe the MAX
     /// aggregation without leaking the averaged-signal semantics.
     fn make_active_vcpu_oldest(
         id: usize,
@@ -2972,7 +2968,7 @@ mod tests {
     /// MAX not mean, so one slow vCPU is not diluted).
     ///
     /// Uses `make_active_vcpu` which seeds both the legacy `queue_delay_ns`
-    /// and the newer `queue_delay_ns_oldest` identically, so we can directly
+    /// and the `queue_delay_ns_oldest` identically, so we can directly
     /// compare MAX vs AVG on the same input set.
     #[test]
     fn test_max_agg_preserves_single_worker_backpressure() {
@@ -4435,7 +4431,7 @@ mod tests {
     /// Under preemption, a donor with `active > guaranteed` is
     /// eligible EVEN IF its own queue_delay exceeds
     /// `queue_delay_reclaim_threshold_ns`. This is the whole point of
-    /// the preempt redesign: the old `can_donate` path would have rejected this donor
+    /// The old `can_donate` path would have rejected this donor
     /// via its self-congestion conjunct; the new preempt path picks it
     /// because donatable_cores > 0.
     #[test]

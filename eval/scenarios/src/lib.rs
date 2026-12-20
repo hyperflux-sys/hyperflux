@@ -13,8 +13,8 @@
 //! * [`config`] — serde deserialization for `docs/reference/scenarios-schema.md`
 //!   v1 JSON, plus validation rules.
 //! * [`workloads`] — the [`workloads::Workload`] trait that the
-//!   LC, TPC-H and adversarial adapters implement
-//!   against. Also contains the no-op stub used by `--workload-noop`.
+//!   LC, TPC-H and adversarial adapters implement. Also contains the
+//!   no-op stub used by `--workload-noop`.
 //! * [`orchestrator`] — daemon + 3-VM lifecycle glue.
 //! * [`snapshot`] — snapshot directory creation + manifest finalization
 //!   (thin wrapper around `eval-snapshots`).
@@ -31,7 +31,7 @@ pub mod orchestrator;
 pub mod snapshot;
 pub mod workloads;
 
-// Top-level re-exports keep workload adapter imports tight.
+// Top-level re-exports keep adapter imports short.
 pub use config::{
     ActuationMode, AdversarialVariant, LcPattern, LoadShape, Scenario, ScenarioError,
     TelemetryConfig, VmConfig, VmRole, WorkloadKind,

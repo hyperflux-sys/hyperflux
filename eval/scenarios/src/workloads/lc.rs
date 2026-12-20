@@ -24,8 +24,8 @@
 //! natural runqueue depth of `driver_concurrency - 1` under burst —
 //! the signal the harvest policy needs.
 //!
-//! The Pattern A/B guest binaries were refactored in the same change
-//! to spawn a long-lived connection-reader uThread per accepted
+//! The Pattern A/B guest binaries match this:
+//! they spawn a long-lived connection-reader uThread per accepted
 //! connection. Pattern C is a later benchmark variant with exactly four
 //! persistent connections, per-connection pipelining, and one short-lived
 //! worker uThread per request.
@@ -51,8 +51,8 @@
 //! and the TSC domain rules (host vs guest) are unchanged.
 //!
 //! The downstream colocation evaluator keys on these semantics; drift here
-//! is a silent analysis hazard — do NOT modify without coordinating
-//! with the evaluator.
+//! is a silent analysis hazard — do NOT modify without updating
+//! the evaluator.
 //!
 //! ## Lifecycle
 //!
@@ -719,8 +719,7 @@ impl Workload for LcWorkload {
         // `n_drivers` long-lived connection-reader uThreads inside the
         // guest — on 1 active vCPU that produces a runqueue depth of
         // `n_drivers - 1` under burst, the signal the harvest policy
-        // needs. This design was introduced in
-        // the harvest-policy tuning work.
+        // needs.
         std::thread::scope(|scope| {
             for (t_idx, mut stream) in streams.into_iter().enumerate() {
                 let t_idx = t_idx as u32;
@@ -1405,8 +1404,8 @@ fn validate_reply_id(pattern: LcPattern, expected: u32, actual: u32) -> Result<(
 }
 
 /// Build a `WorkloadMetric` from a sample. TSC field mapping is the
-/// contract shared with `lc_pattern_a_driver` (Pattern A) and `lc_pattern_b_driver`
-/// (Pattern B); see the module-level doc for the full mapping table.
+/// contract consumed by the evaluator for Patterns A and
+/// B; see the module-level doc for the full mapping table.
 ///
 /// `rtt_ns` is taken directly from `sample.rtt_ns` (host-wall-clock,
 /// measured in `send_request_on_stream`). It is NOT re-derived here to

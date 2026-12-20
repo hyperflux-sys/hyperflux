@@ -4,7 +4,7 @@
 //! `--workload-noop`. The orchestrator wires the noop stub in for
 //! every VM slot so the end-to-end plumbing (config parse → snapshot
 //! dir → manifest → driver thread join → clean exit) can be validated
-//! before the real workload adapters land.
+//! without guest binaries.
 //!
 //! The stub intentionally does not boot a VM (returns `None` from
 //! `guest_elf`), emits no telemetry, and simply sleeps on the

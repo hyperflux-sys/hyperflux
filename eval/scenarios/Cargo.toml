@@ -2,7 +2,7 @@
 name = "eval-scenarios"
 version = "0.1.0"
 edition = "2024"
-description = "Colocation scenario runner: drives 3-VM colocation scenarios against an in-process Fluxion daemon and produces structurally-valid telemetry snapshots under eval/snapshots-compatible layout."
+description = "Colocation scenario runner: drives multi-VM colocation scenarios against an in-process Fluxion daemon and produces structurally-valid telemetry snapshots under eval/snapshots-compatible layout."
 
 # Standalone crate — not a member of the hyperflux/ workspace so that
 # eval-tooling dependencies (clap, serde_json) stay isolated from the

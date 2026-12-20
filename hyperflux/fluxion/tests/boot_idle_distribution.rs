@@ -153,7 +153,7 @@ fn be_with_queued_work() -> VmMetrics {
 /// same idle pool of 3 cores, the LC VM wins all three via priority plus the
 /// is_lc scoring term.
 ///
-/// Setup (scenario 1):
+/// Setup:
 /// - managed cores = 8; free pool = {4, 5, 6}.
 /// - LC (vm_id=0): `vcpus_max=8, guaranteed=4`, Active on cores {0-3} with
 ///   queue_delay=800_000 ns (at the fast-reclaim level, a burst),
@@ -283,7 +283,7 @@ fn test_e2e_lc_under_ordinary_pressure_holds_the_pool_for_its_next_grant() {
 /// LC with `active < guaranteed` and zero runqueue does
 /// not consume idle cores; the BE VM with real queue-delay pressure receives them.
 ///
-/// Setup (scenario 2):
+/// Setup:
 /// - LC (vm_id=0): `guaranteed=4`, `active=3`, `runqueue_depth=0`. Below its
 ///   guaranteed floor but idle → `wants_more` returns false.
 /// - BE (vm_id=1): `guaranteed=0`, `active=1`, `runqueue_depth=8`,
@@ -396,7 +396,7 @@ fn test_e2e_idle_lc_below_floor_does_not_preempt_be_demand() {
 /// that the dominant `has_resv * n_cores * 4` scoring term overrides the
 /// LC-priority bonus (`is_lc * n_cores * 2`).
 ///
-/// Setup (optional scenario):
+/// Setup:
 /// - LC (vm_id=0): `reserved={0,1,2,3}`, `active=1` on core 0,
 ///   `guaranteed=2`, `runqueue_depth=3`, queue-delay pressure, and one dormant
 ///   vCPU. Once it receives core 1, it has no remaining dormant headroom.

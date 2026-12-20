@@ -116,7 +116,7 @@ pub fn init_interrupts() {
     // `docs/reference/cooperative-only-ablation.md` §3.3 — the vector stays in
     // the IDT so the ABI is stable and a stray IPI will not crash FluxOS,
     // but the handler never dispatches into the scheduler. In practice the
-    // IPI is also never injected (see surface #1 in Fluxion), so the inert
+    // IPI is also never injected by Fluxion, so the inert
     // handler is belt-and-braces.
     #[cfg(not(feature = "cooperative-only"))]
     let handler_addr = forced_preempt_handler_entry as *const () as usize;

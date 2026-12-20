@@ -15,8 +15,7 @@
 //!
 //! The scenario runner in `eval/scenarios/` needs the exact same
 //! daemon-spawn behavior to exercise 3-VM colocation; extracting to one
-//! source-of-truth keeps both consumers in lockstep (see
-//! `tests/daemon_e2e.rs`).
+//! source-of-truth keeps both consumers in lockstep.
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};

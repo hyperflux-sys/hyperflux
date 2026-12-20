@@ -84,8 +84,7 @@ fn harvest_event_default_sets_schema_version() {
         event.donor_throughput_during,
         [0u32; HARVEST_THROUGHPUT_SAMPLE_COUNT],
     );
-    // Schema v2: `mechanism` defaults to `Preemption` (1) per the production
-    // policy decision; `reserved` shrunk to 38 bytes to absorb the new field
+    // Schema v2: `mechanism` defaults to `Preemption` (1); `reserved` shrunk to 38 bytes to absorb the new field
     // without changing total size / alignment.
     assert_eq!(event.mechanism, HarvestMechanism::Preemption as u8);
     assert_eq!(event.reserved, [0u8; 38]);

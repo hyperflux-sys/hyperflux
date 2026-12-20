@@ -133,8 +133,7 @@ Each run produces the following files under `<OUT-DIR>/`:
 
 All multi-byte values are **little-endian**. The guest reads them directly via
 `core::ptr::read_unaligned` or equivalent after the VMM delivers the dataset via
-the attached-directory hypercall (see
-`hyperflux-common/src/attached_dir.rs`).
+the attached-directory hypercall (`hyperflux-common/src/attached_dir.rs`).
 
 ---
 
@@ -175,5 +174,4 @@ OPTIONS:
    guest heap. SF-1 (~6 M rows, ~228 MB) is the operational maximum.
 
 5. **Generated dataset is gitignored.** Re-run the generator to populate
-   `eval/tpch/dataset/`. The generator is the
-   authoritative specification.
+   `eval/tpch/dataset/`.

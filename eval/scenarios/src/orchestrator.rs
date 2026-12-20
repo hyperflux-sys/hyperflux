@@ -62,7 +62,7 @@ use crate::workloads::{
 ///
 /// `Full` exercises the complete daemon + VM lifecycle. Requires
 /// guest ELFs for each workload to be built and each workload
-/// adapter to be implemented (LC, TPC-H, and adversarial).
+/// adapter to be implemented.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunMode {
     Noop,
@@ -228,7 +228,7 @@ impl Orchestrator {
     /// spawning a Fluxion daemon in-process, the orchestrator
     /// connects to an already-running daemon at `socket_path` and
     /// issues `Create`/`Boot`/`Destroy` over the same JSON wire
-    /// protocol. Use this for the four-run colocation gate (real
+    /// protocol. Use this for runs against real fluxion + kflux
     /// processes; leave it unset for the CI short-variant regression,
     /// which keeps the in-process path.
     ///
@@ -264,7 +264,7 @@ impl Orchestrator {
         // ELF. Preserve `StubFactory` under `RunMode::Noop` so the
         // CLI order `--workload-noop --lc-pattern a` still reaches
         // the stub path — without this guard, a later pattern set
-        // silently reverts to `DefaultFactory` (a past regression).
+        // silently reverts to `DefaultFactory` .
         // Custom factories supplied via `with_factory` are untouched —
         // the caller is responsible for pattern wiring.
         if self.mode != RunMode::Noop {
@@ -361,7 +361,7 @@ impl Orchestrator {
                         adapters,
                     )?;
                     // In noop mode no VMs are booted — mappings reflect
-                    // that so downstream evaluation can distinguish run modes.
+                    // that so the evaluator can distinguish run modes.
                     let mappings = scenario
                         .vms
                         .iter()

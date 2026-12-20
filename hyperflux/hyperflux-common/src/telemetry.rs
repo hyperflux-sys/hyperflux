@@ -27,8 +27,8 @@
 
 /// Number of in-window donor-throughput samples captured per harvest event.
 ///
-/// `N = 8` covers a 1 ms harvest window at 125 µs sampling cadence (matches
-/// the sub-ms sampling target). The choice keeps the full struct at 128
+/// `N = 8` covers a 1 ms harvest window at 125 µs sampling cadence (sub-ms
+/// sampling). The choice keeps the full struct at 128
 /// bytes = 2 cache lines, a small power-of-two multiple of the cache-line
 /// size used elsewhere in `hyperflux-common`.
 pub const HARVEST_THROUGHPUT_SAMPLE_COUNT: usize = 8;
@@ -61,7 +61,7 @@ pub const HARVEST_RECOVERY_PENDING: u64 = u64::MAX;
 /// - `Donation` (legacy, ablation only): the actuator waits for the donor
 ///   vCPU to cooperatively park itself before claiming the core. Retained
 ///   behind the `harvest-mechanism-donation` Cargo feature on
-///   `hyperflux-vmm` for preemption vs donation comparisons.
+///   `hyperflux-vmm` for A/B comparison against the earlier mechanism.
 ///
 /// The repr is `u8` so the discriminant matches the byte stored in
 /// [`HarvestEvent::mechanism`]. Adding a variant is a schema-breaking change
@@ -809,11 +809,9 @@ impl WorkloadMetricSink for JsonlSink {
 // ---------------------------------------------------------------------------
 // TimingPoint stub.
 //
-// Emission is not wired yet. We freeze the struct shape and the
-// closed `phase` enum HERE so emission can be wired without re-negotiating
-// the format. The stub is gated behind the `timing-emit` Cargo feature,
-// defaulted off in this release; the default will flip once
-// emission is wired into dataplane + vmm.
+// Emission is not wired yet. The struct shape and the closed `phase` enum are
+// frozen here so emission can be added without changing the format. The stub is gated behind the `timing-emit` Cargo feature,
+// defaulted off in this release.
 //
 // See `docs/reference/telemetry-format.md` §3.2 for the shape contract.
 // ---------------------------------------------------------------------------

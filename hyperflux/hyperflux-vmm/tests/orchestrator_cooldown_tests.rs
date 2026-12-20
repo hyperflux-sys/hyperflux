@@ -22,7 +22,6 @@
 //! **Clock precision note**: sleeps include a ~20 ms margin to avoid flakiness
 //! on slow CI. `cooldown_ms = 500` is the default; the test uses a shorter
 //! `100 ms` cooldown so the full sequence runs in < 300 ms.
-//!
 
 use std::thread;
 use std::time::Duration;

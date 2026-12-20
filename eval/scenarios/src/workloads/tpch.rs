@@ -4,14 +4,11 @@
 //!
 //! ## Design: daemon-owned VM
 //!
-//! Originally this adapter bypassed the Fluxion daemon and called
-//! [`hyperflux_vmm::Vm::new`] directly, because `ApiCommand::Boot` had
-//! no `attached_dirs` field.  The daemon protocol was later extended to
-//! carry `attached_dirs` on Boot, so this adapter now follows the
+//! `ApiCommand::Boot` carries `attached_dirs`, so this adapter follows the
 //! same daemon-Create → daemon-Boot path as the LC and adversarial
 //! adapters.  One host process hosts at most one KVM reactor (the
-//! daemon's); mixing a daemon VM with a standalone library VM is no
-//! longer possible, which was the root cause of an earlier end-to-end hang.
+//! daemon's); mixing a daemon VM with a standalone library VM is not
+//! possible.
 //!
 //! ## Q1+Q6 handling — Q1 only
 //!
@@ -20,7 +17,7 @@
 //! deferred to a future enhancement.  If the config contains more than
 //! one query, a warning is logged.
 //!
-//! ## Run loop (schema v2)
+//! ## Run loop (drain schema v2)
 //!
 //! Single boot, single drain. The host is now in control of when the
 //! guest stops:
@@ -57,8 +54,7 @@ use crate::config::{TpchContinuousMode, TpchQuery};
 const Q1_DRAIN_PORT: u16 = 9093;
 
 /// Host→guest control opcode (drain protocol v2). Mirrors
-/// `tpch_common::STOP_DRAIN_OPCODE` on the guest side; see
-/// its documentation. Sent as a
+/// `tpch_common::STOP_DRAIN_OPCODE` on the guest side. Sent as a
 /// 1-byte prefix on the drain TCP stream before the guest writes
 /// `DrainHeader`.
 const STOP_DRAIN_OPCODE: u8 = 0x01;
@@ -186,7 +182,7 @@ impl Workload for TpchWorkload {
             return Ok(());
         };
 
-        // Schema v2: the guest listener binds 9093 at boot and
+        // Drain schema v2: the guest listener binds 9093 at boot and
         // blocks on accept() for the entire scenario. Host owns the
         // stop decision: the orchestrator raises `ctx.stop_flag` after the
         // measured window and after any post-run drain-capacity guard has run.

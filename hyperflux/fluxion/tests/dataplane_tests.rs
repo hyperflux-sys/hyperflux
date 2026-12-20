@@ -7778,7 +7778,7 @@ fn test_zero_core_pool_admission_does_not_emit_harvest_event() {
 // cooperative-only) = 4 regression cells. The full-mode cells (A, C) run on
 // the canonical regression surface and anchor the reclaim-success path for
 // each fixture. The cooperative-only cells (B, D) are `#[cfg]`-gated to the
-// `cooperative-only` feature — they exercise the ablation's failure
+// `cooperative-only` feature — they exercise the ablation failure
 // path and MUST be deterministic, non-hanging, and produce a
 // `HarvestEvent` failure record (cores_transferred:0,
 // recovery_point_tsc:HARVEST_RECOVERY_PENDING) through the normal emit path.
@@ -7944,8 +7944,7 @@ fn test_adversarial_donor_lock_holding_hyperflux_full() {
 /// `park_wait_result = false` simulates the adversarial donor that never
 /// reaches a cooperative yield point. Expected: harvest FAILS → one
 /// `HarvestEvent` with `cores_transferred:0` and the
-/// `HARVEST_RECOVERY_PENDING` sentinel in `recovery_point_tsc`. This is the
-/// cooperative-only ablation's raw material. Test completes in bounded time — NOT a hang.
+/// `HARVEST_RECOVERY_PENDING` sentinel in `recovery_point_tsc`. Test completes in bounded time — NOT a hang.
 #[cfg(feature = "cooperative-only")]
 #[test]
 fn test_adversarial_donor_compute_cooperative_only() {

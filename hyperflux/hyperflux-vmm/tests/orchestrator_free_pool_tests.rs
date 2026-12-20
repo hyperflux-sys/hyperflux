@@ -1,6 +1,6 @@
 //! Regression tests: free-core pool for parked cores.
 //!
-//! The free pool introduces a new reallocation event kind — **pool activation** — that is
+//! The free-core pool has its own reallocation event kind — **pool activation** — that is
 //! semantically distinct from a harvest:
 //!
 //! * **Harvest** = take a core from an actively-executing donor VM. Emits a
@@ -10,13 +10,11 @@
 //!   free-core pool) to a needer. No donor, no donor-harm attribution, no
 //!   `HarvestEvent` emission.
 //!
-//! These tests pin the free-pool semantics: `plan_reallocations` drains the
+//! These tests pin the semantics: `plan_reallocations` drains the
 //! free-core pool first (pool-first), then falls through to the existing
 //! donor-hunt loop for the remaining needers. Mixing the two on a single
 //! tick yields one `PoolActivation` decision + one `Harvest` decision — both
 //! valid, each carrying the correct `from_pool` discriminator.
-//!
-//! See also:
 
 use hyperflux_vmm::control::VcpuState;
 use hyperflux_vmm::orchestrator::{
@@ -66,7 +64,7 @@ fn lc_needer(vm_id: usize) -> VmMetrics {
     )
 }
 
-/// BE donor above its `guaranteed_cores` floor — drainable under the current
+/// BE donor above its `guaranteed_cores` floor — drainable under the
 /// regime (`guaranteed_cores` is the only floor).
 fn be_donor(
     vm_id: usize,

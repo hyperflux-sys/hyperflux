@@ -77,9 +77,6 @@ const LISTEN_BACKLOG: u32 = 4096;
 /// the envelope scales with `driver_concurrency + retries` rather than
 /// the full request volume. Legacy one-shot drivers still use one
 /// connection per request, so the cap remains generous.
-///
-/// Raised after the prior
-/// 100k-cap incident.
 const MAX_REQUESTS: u32 = 10_000_000;
 
 /// Drain completed connection-reader handles when the pending vec reaches
@@ -112,8 +109,7 @@ fn drain_finished_handles(handles: &mut Vec<JoinHandle>) {
 /// between the `driver_concurrency` long-lived reader uThreads;
 /// additional voluntary yields during compute would shorten each
 /// reader's slice below the scheduler tick and collapse the visible
-/// runqueue depth. That is the
-/// yield-cadence rationale.
+/// runqueue depth.
 #[inline(never)]
 fn synthetic_compute(iterations: u32) -> u64 {
     let mut a: u64 = 1;

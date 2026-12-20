@@ -776,8 +776,7 @@ impl ManagedVm {
             cold_admission_gates: Vec::new(),
             running_since: None,
             // Empty bitmap by default; the dataplane overwrites this at
-            // attach time via `Orchestrator::acquire_reserved_cores`.
-            // Pre-sized to `RESERVED_CORES_CAPACITY` so the attach
+            // attach time via `Orchestrator::acquire_reserved_cores`. Pre-sized to `RESERVED_CORES_CAPACITY` so the attach
             // path can `insert` without a grow.
             reserved_cores: FixedBitSet::with_capacity(RESERVED_CORES_CAPACITY),
             allowed_cores: None,
@@ -2736,8 +2735,7 @@ impl ManagedVm {
             self.status = VmStatus::Stopped;
             // Warm-pool reuse path: clearing here means the next boot_internal
             // will re-stamp running_since, so the grace window restarts per
-            // VM lifecycle rather than carrying over from the prior tenant
-            // (see the `running_since` field).
+            // VM lifecycle rather than carrying over from the prior tenant.
             self.running_since = None;
             info!(vm_id = self.id, "VM stopped (warm — threads parked)");
             return;
@@ -2762,8 +2760,7 @@ impl ManagedVm {
 
         self.join_vcpu_threads();
         self.status = VmStatus::Stopped;
-        // Maintain the "Some iff Running" invariant on the cold shutdown path
-        // (see the `running_since` field).
+        // Maintain the "Some iff Running" invariant on the cold shutdown path.
         self.running_since = None;
         info!(vm_id = self.id, "VM stopped");
     }

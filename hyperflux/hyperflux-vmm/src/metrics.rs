@@ -247,7 +247,7 @@ pub struct CollectedMetrics {
 /// when the head-of-queue thread became runnable) into a host-side queue
 /// delay in nanoseconds.
 ///
-/// Implements the host consumer of the guest's oldest-ready TSC:
+/// Host consumer of the guest's oldest-ready TSC:
 /// 1. Sentinel `u64::MAX` → empty queue, return 0.
 /// 2. Translate host TSC to the guest domain via the stored `tsc_offset`
 ///    captured at VM bring-up by [`capture_tsc_offset`].
@@ -829,7 +829,7 @@ mod tests {
 
     #[test]
     fn test_vcpu_queue_delay_ns_normal_path_matches_expected_delay() {
-        // Normal path: host_tsc_khz = 3_200_000, tsc_offset = +1_000_000,
+        // Normal: host_tsc_khz = 3_200_000, tsc_offset = +1_000_000,
         // oldest = host_now - tsc_offset - 3_200_000 cycles → 1_000_000 ns (1 ms).
         let host_now_tsc: u64 = 100_000_000;
         let tsc_offset: i64 = 1_000_000;
