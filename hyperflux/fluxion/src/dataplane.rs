@@ -1212,7 +1212,10 @@ impl Dataplane {
             slow_pass_cycles,
             slow_pass_executions: 0,
             fast_pass_executions: 0,
-            policy_timing: PolicyTiming::new(env_bool("FLUXION_POLICY_TIMING", false), poll_interval_us),
+            policy_timing: PolicyTiming::new(
+                env_bool("FLUXION_POLICY_TIMING", false),
+                poll_interval_us,
+            ),
             fast_pass_timing: FastPassTimingStats {
                 enabled: fast_pass_timing_enabled,
                 ..FastPassTimingStats::default()
@@ -1291,8 +1294,7 @@ impl Dataplane {
     /// Emit an aborted / failed harvest. The sentinel
     /// [`HARVEST_RECOVERY_PENDING`] in `recovery_point_tsc` marks the event
     /// as "not yet recovered"; `cores_transferred = 0` flags a failed
-    /// reallocation so analysis can bucket failures separately from
-    /// successes without needing an extra field.
+    /// reallocation, and `reason` is written as `failure_reason`.
     fn emit_harvest_failure(&mut self, ctx: &HarvestContext, reason: &'static str) {
         self.finish_runtime_transfer(ctx.harvest_id, reason);
         let Some(sink) = self.harvest_sink.as_ref() else {
@@ -1309,7 +1311,7 @@ impl Dataplane {
         event.cores_transferred = 0;
         event.mechanism = HARVEST_MECHANISM as u8;
         event.schema_version = TELEMETRY_SCHEMA_VERSION;
-        if let Err(err) = sink.emit(now, &event) {
+        if let Err(err) = sink.emit_failure(now, &event, reason) {
             warn!(
                 harvest_id = ctx.harvest_id,
                 reason,
@@ -6946,6 +6948,7 @@ impl Dataplane {
             //    KFLUX_IOC_PARK is the self-dispatch point for the pre-staged
             //    ACTIVATE above. Waking it here only creates a stale
             //    park/re-yield loop and does not provide a ParkAck.
+            let mut recipient_has_core = false;
             let donor_handoff = match self.request_kflux_donor_handoff(
                 donor_idx,
                 decision.donor_vcpu,
@@ -6954,21 +6957,19 @@ impl Dataplane {
             ) {
                 Some(handoff) => handoff,
                 None => {
-                    self.restore_kflux_core_owner(donor_idx, decision.donor_vcpu, decision.core_id);
-                    let _ = self.vms[recipient_idx].cancel_kflux_activation(
-                        decision.recipient_vcpu,
-                        decision.core_id,
-                        "kFlux park request rejected",
-                    );
-                    self.rollback_staged_wake(
+                    if self.abort_kflux_handoff(
+                        donor_idx,
                         recipient_idx,
-                        decision.recipient_vcpu,
-                        decision.core_id,
+                        decision,
+                        staged_command,
                         staged_previous,
-                    );
-                    // Donor park request rejected.
-                    self.emit_harvest_failure(&harvest_ctx, "kflux_park_request_rejected");
-                    return;
+                    ) {
+                        // Donor park request rejected.
+                        self.emit_harvest_failure(&harvest_ctx, "kflux_park_request_rejected");
+                        return;
+                    }
+                    recipient_has_core = true;
+                    KfluxDonorHandoff::AlreadyQuiesced
                 }
             };
 
@@ -6984,34 +6985,31 @@ impl Dataplane {
             };
 
             if let Err(park_err) = park_ack_result {
-                warn!(
-                    donor_vm = decision.donor_vm,
-                    donor_vcpu = decision.donor_vcpu,
-                    ?park_err,
-                    "Park ACK timeout, skipping reallocation"
-                );
-                self.restore_kflux_core_owner(donor_idx, decision.donor_vcpu, decision.core_id);
-                self.interrupt_vcpu_on_core(donor_idx, decision.donor_vcpu, decision.core_id);
-                let _ = self.vms[recipient_idx].cancel_kflux_activation(
-                    decision.recipient_vcpu,
-                    decision.core_id,
-                    "kFlux park ACK timeout",
-                );
-                self.rollback_staged_wake(
+                if self.abort_kflux_handoff(
+                    donor_idx,
                     recipient_idx,
-                    decision.recipient_vcpu,
-                    decision.core_id,
+                    decision,
+                    staged_command,
                     staged_previous,
-                );
-                // Park-ACK timeout on kFlux path. Under
-                // `cooperative-only`, `park_ack_failure_reason` remaps this
-                // to `cooperative_only_forced_preempt_disabled` so
-                // analysis can bucket ablation failures distinctly.
-                self.emit_harvest_failure(
-                    &harvest_ctx,
-                    park_ack_failure_reason(&park_err, "kflux_park_ack_timeout"),
-                );
-                return;
+                ) {
+                    warn!(
+                        donor_vm = decision.donor_vm,
+                        donor_vcpu = decision.donor_vcpu,
+                        ?park_err,
+                        "Park ACK timeout, skipping reallocation"
+                    );
+                    self.interrupt_vcpu_on_core(donor_idx, decision.donor_vcpu, decision.core_id);
+                    // Park-ACK timeout on kFlux path. Under
+                    // `cooperative-only`, `park_ack_failure_reason` remaps this
+                    // to `cooperative_only_forced_preempt_disabled` so
+                    // analysis can bucket ablation failures distinctly.
+                    self.emit_harvest_failure(
+                        &harvest_ctx,
+                        park_ack_failure_reason(&park_err, "kflux_park_ack_timeout"),
+                    );
+                    return;
+                }
+                recipient_has_core = true;
             }
 
             // 5. The donor's ParkAck only proves the guest reached the reclaim
@@ -7021,8 +7019,16 @@ impl Dataplane {
             //    leave the parked state before we report the reallocation as
             //    complete.
             if self.kflux.is_some()
+                && !recipient_has_core
                 && let Err(error) = self.vms[recipient_idx]
                     .finalize_kflux_staged_wake_on_core(staged_command, "kFlux staged wake")
+                && self.abort_kflux_handoff(
+                    donor_idx,
+                    recipient_idx,
+                    decision,
+                    staged_command,
+                    staged_previous,
+                )
             {
                 warn!(
                     recipient_vm = decision.recipient_vm,
@@ -7030,18 +7036,6 @@ impl Dataplane {
                     core_id = decision.core_id,
                     %error,
                     "kFlux staged wake did not complete after donor ParkAck"
-                );
-                self.restore_kflux_core_owner(donor_idx, decision.donor_vcpu, decision.core_id);
-                let _ = self.vms[recipient_idx].cancel_kflux_activation(
-                    decision.recipient_vcpu,
-                    decision.core_id,
-                    "kFlux staged wake incomplete",
-                );
-                self.rollback_staged_wake(
-                    recipient_idx,
-                    decision.recipient_vcpu,
-                    decision.core_id,
-                    staged_previous,
                 );
                 // Post-ACK: kFlux staged wake did not complete.
                 self.emit_harvest_failure(&harvest_ctx, "kflux_staged_wake_incomplete");
@@ -7901,16 +7895,51 @@ impl Dataplane {
         }
     }
 
+    /// Returns `false` if the vCPU thread already took the core.
     fn rollback_staged_wake(
         &self,
         vm_idx: usize,
         vcpu_id: usize,
         core_id: usize,
         previous: hyperflux_vmm::control::VcpuState,
-    ) {
-        let _ = self.vms[vm_idx]
+    ) -> bool {
+        self.vms[vm_idx]
             .control
-            .rollback_wake(vcpu_id, previous, core_id);
+            .rollback_wake(vcpu_id, previous, core_id)
+    }
+
+    /// Give the core back to the donor after a kFlux handoff did not finish.
+    ///
+    /// Returns `false` if the recipient already has the core. The transfer then
+    /// happened and the caller completes it; the donor's wake-up stays staged
+    /// and runs when the recipient leaves.
+    fn abort_kflux_handoff(
+        &mut self,
+        donor_idx: usize,
+        recipient_idx: usize,
+        decision: &hyperflux_vmm::orchestrator::ReallocationDecision,
+        staged_command: KfluxCommand,
+        staged_previous: VcpuState,
+    ) -> bool {
+        // Read this first: the next command resets the slot's status.
+        let recipient_has_core =
+            self.kflux_grant_state_for(recipient_idx, staged_command) == KfluxGrantState::Complete;
+        // A core's slot holds one command, so the donor's wake-up also withdraws
+        // the recipient's. It must be the last command written here: a later
+        // one would replace it and could leave the donor asleep.
+        self.restore_kflux_core_owner(donor_idx, decision.donor_vcpu, decision.core_id);
+        if recipient_has_core
+            || !self.rollback_staged_wake(
+                recipient_idx,
+                decision.recipient_vcpu,
+                decision.core_id,
+                staged_previous,
+            )
+        {
+            return false;
+        }
+        self.orchestrator.record_failed_transfer(decision.core_id);
+        true
     }
 
     /// Wait for the donor to acknowledge the park request.
