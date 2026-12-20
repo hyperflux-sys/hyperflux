@@ -485,7 +485,7 @@ pub struct LoadPhase {
 }
 
 /// Runner-effective load timeline. Legacy step functions are translated into
-/// this form so all workloads and evaluators consume one clock contract.
+/// this form so all workloads and analyses consume one clock contract.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EffectivePhasePlan {
     pub total_duration_s: u64,

@@ -7463,8 +7463,8 @@ fn test_cmd_create_rejects_vcpus_exceeding_layout_limit() {
 //   (a) The JSON-Lines sink contains exactly N `"kind":"harvest_event"`
 //       records — every harvest is attributed, over the subset of
 //       inline emission sites.
-//   (b) Every record carries `stall_count:0` — the mechanism guarantee
-//       (no stranded work), which the
+//   (b) Every record carries `stall_count:0` — the no-stranded-work
+//       guarantee, which the
 //       cooperative-donor fixture is expected to satisfy trivially because
 //       no guest work is enqueued in the test harness.
 //   (c) Every record carries the pinned `schema_version:2` field
@@ -7895,7 +7895,7 @@ fn test_adversarial_donor_compute_hyperflux_full() {
     );
     assert!(
         event.contains("\"stall_count\":0"),
-        "compute-bound × full must report stall_count:0 (stranded-work mechanism \
+        "compute-bound × full must report stall_count:0 (no-stranded-work \
          guarantee). Got: {event}"
     );
     // schema_version bumped 1 → 2 for `mechanism: u8`.
@@ -7931,7 +7931,7 @@ fn test_adversarial_donor_lock_holding_hyperflux_full() {
     assert!(
         event.contains("\"stall_count\":0"),
         "lock-holding × full must report stall_count:0 (ACK-boundary steal \
-         preserves stall_count=0 even under lock contention). Got: {event}"
+         keeps stall_count at 0 even under lock contention). Got: {event}"
     );
     // schema_version bumped 1 → 2 for `mechanism: u8`.
     assert!(event.contains("\"schema_version\":2"));

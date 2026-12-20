@@ -12,13 +12,13 @@
 //! is stable across host and guest.
 //!
 //! The fields answer four questions about each harvest:
-//! - Stranded work: `stall_count` should be 0 under HyperFlux full,
-//!   non-zero under cooperative-only ablation.
-//! - Donor throughput during the harvest: checked via
-//!   `donor_throughput_pre` vs `donor_throughput_during`.
-//! - Donor recovery time: checked via `recovery_point_tsc` vs `harvest_end_tsc`.
-//! - Coverage: every harvest site emits one record; covered by
-//!   schema-version pinning.
+//! - Stranded work: `stall_count` should be 0 under HyperFlux full and is
+//!   non-zero under the cooperative-only ablation.
+//! - Donor throughput during the harvest: `donor_throughput_pre` vs
+//!   `donor_throughput_during`.
+//! - Donor recovery time: `recovery_point_tsc` vs `harvest_end_tsc`.
+//! - Coverage: every harvest site emits one record, so every harvest can be
+//!   measured.
 //!
 //! Schema version is bumped whenever any field changes size, is added, or is
 //! removed; downstream consumers refuse to parse records with a mismatched
@@ -106,7 +106,7 @@ impl HarvestMechanism {
 /// - Offset  36: `recipient_vm_id`         (u32)
 /// - Offset  40: `donor_throughput_pre`    (u32)
 /// - Offset  44: `donor_throughput_post`   (u32)
-/// - Offset  48: `stall_count`          (u32)
+/// - Offset  48: `stall_count`             (u32)
 /// - Offset  52: `schema_version`          (u32)
 /// - Offset  56: `donor_throughput_during` ([u32; 8])
 /// - Offset  88: `cores_transferred`       (u8)

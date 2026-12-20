@@ -89,7 +89,7 @@ pub struct Manifest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub telemetry_summary: Option<std::collections::BTreeMap<String, u64>>,
     /// Runner-effective phase windows in host-TSC time. Warmup phases are
-    /// retained here and in raw artifacts, while evaluators use `measured`
+    /// retained here and in raw artifacts, while analyses use `measured`
     /// to choose headline windows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub phase_windows: Option<Vec<PhaseWindow>>,

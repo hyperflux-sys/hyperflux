@@ -65,9 +65,9 @@ fn dormant(vcpu_id: usize) -> VcpuMetrics {
 /// no queue pressure) + best-effort needer (vm_id=0, 1 active core with
 /// 50 µs queue delay, 1 dormant vCPU ready to receive).
 ///
-/// `donor_depth=1` ensures `total_runqueue_depth > 0` so the retained-fraction guard runs;
-/// the donor has 2 active cores, so after donating 1 it retains 1 ≥
-/// `ceil(0.5 × 2) = 1`, which passes the retained-fraction check with the default fraction.
+/// `donor_depth=1` keeps `total_runqueue_depth > 0`. The donor has 2 active
+/// cores and `guaranteed_cores = 0`, so it stays above its floor after
+/// donating 1.
 fn build_scenario() -> (VmMetrics, VmMetrics) {
     let donor = VmMetrics::from_vcpus_with_priority_and_scheduling(
         2,

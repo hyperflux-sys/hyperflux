@@ -50,9 +50,8 @@
 //! `exec_start - submit` delta more tightly tracks scheduling latency —
 //! and the TSC domain rules (host vs guest) are unchanged.
 //!
-//! The downstream colocation evaluator keys on these semantics; drift here
-//! is a silent analysis hazard — do NOT modify without updating
-//! the evaluator.
+//! `snapshot-derive` keys on these semantics; drift here is a silent
+//! analysis hazard — do NOT modify without updating the deriver.
 //!
 //! ## Lifecycle
 //!
@@ -1404,7 +1403,7 @@ fn validate_reply_id(pattern: LcPattern, expected: u32, actual: u32) -> Result<(
 }
 
 /// Build a `WorkloadMetric` from a sample. TSC field mapping is the
-/// contract consumed by the evaluator for Patterns A and
+/// contract consumed by `snapshot-derive` for Patterns A and
 /// B; see the module-level doc for the full mapping table.
 ///
 /// `rtt_ns` is taken directly from `sample.rtt_ns` (host-wall-clock,

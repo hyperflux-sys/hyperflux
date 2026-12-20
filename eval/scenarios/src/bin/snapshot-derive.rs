@@ -28,7 +28,8 @@ use clap::Parser;
 use eval_scenarios::derive::harvest::{derive_enriched_events_with_tsc, write_enriched_events};
 use eval_scenarios::derive::phase_summary::write_phase_summary;
 
-/// Offline deriver for harvest_event throughput + recovery fields.
+/// Offline deriver for harvest_event throughput + recovery fields and the
+/// per-phase summary.
 #[derive(Debug, Parser)]
 #[command(name = "snapshot-derive", about, version)]
 struct Cli {

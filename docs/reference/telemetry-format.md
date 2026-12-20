@@ -10,7 +10,7 @@ Canonical path:
 results/<exp-name>/<YYYYMMDDTHHMMSSZ>/telemetry.jsonl
 ```
 
-The log is **append-only**. Workload drivers and the in-process scenario runner write each record before continuing. The Fluxion daemon buffers harvest events until the next snapshot (100 ms) or 8 KiB, and a background thread pinned to `--telemetry-core` (default: the control core) writes them. A crash loses what was still buffered or queued. If the disk falls far behind, batches are dropped and the daemon logs `telemetry file is incomplete` at shutdown. Disk write errors are not reported. The scenario runner writes the log to `raw/telemetry.jsonl` in its snapshot directory; the evaluator accepts both locations.
+The log is **append-only**. Workload drivers and the in-process scenario runner write each record before continuing. The Fluxion daemon buffers harvest events until the next snapshot (100 ms) or 8 KiB, and a background thread pinned to `--telemetry-core` (default: the control core) writes them. A crash loses what was still buffered or queued. If the disk falls far behind, batches are dropped and the daemon logs `telemetry file is incomplete` at shutdown. Disk write errors are not reported. The scenario runner writes the log to `raw/telemetry.jsonl` in its snapshot directory; `snapshot-derive` accepts both locations.
 
 ---
 

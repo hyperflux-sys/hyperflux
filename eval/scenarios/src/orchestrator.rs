@@ -236,12 +236,10 @@ impl Orchestrator {
     /// cannot wire its `HarvestSink` into the daemon's dataplane
     /// (the dataplane lives in another process). Workload-metric
     /// records still land in the snapshot's `telemetry.jsonl`;
-    /// harvest-event records are emitted by the daemon process and
-    /// are not currently captured into the same file. The colocation
-    /// evaluator gates on `attribution` for harvest events
-    /// emitted by the in-process path; external-mode runs surface
-    /// `attribution = 0/0` (vacuous) until the daemon gains a
-    /// `--telemetry-output <path>` flag.
+    /// harvest-event records are written by the daemon through its
+    /// `--telemetry-output <path>` flag, and
+    /// `scripts/run-colocation-scenario.sh` appends them to the
+    /// snapshot afterwards.
 
     pub fn with_mode(mut self, mode: RunMode) -> Self {
         self.mode = mode;
@@ -361,7 +359,7 @@ impl Orchestrator {
                         adapters,
                     )?;
                     // In noop mode no VMs are booted — mappings reflect
-                    // that so the evaluator can distinguish run modes.
+                    // that so analyses can distinguish run modes.
                     let mappings = scenario
                         .vms
                         .iter()

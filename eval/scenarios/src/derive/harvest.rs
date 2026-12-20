@@ -55,8 +55,8 @@ pub const PRE_POST_WINDOW_S: f64 = 1.0;
 pub const ROLLING_RECOVERY_WINDOW_S: f64 = 0.200;
 
 /// Recovery window used when driver metrics carry enough information to model
-/// work as execution intervals rather than point completions. The recovery bound
-/// is 1 ms, so interval-backed recovery can be tested at that resolution.
+/// work as execution intervals rather than point completions, so recovery can
+/// be resolved to 1 ms.
 pub const INTERVAL_RECOVERY_WINDOW_S: f64 = 0.001;
 
 /// Fraction of donor_throughput_pre required for recovery (95 %).
@@ -69,12 +69,13 @@ pub const DEFAULT_RECOVERY_GRACE_S: f64 = 3.0;
 /// `HARVEST_THROUGHPUT_SAMPLE_COUNT = 8`).
 pub const MAX_DURING_BUCKETS: usize = 8;
 
-/// Minimum expected interval-equivalent work in an interval-backed throughput bucket.
+/// Minimum expected interval-equivalent work in an interval-backed throughput
+/// bucket.
 ///
 /// Microsecond-scale harvests are shorter than low-QPS BE query intervals, so
 /// a fixed 1 ms bucket can round to zero even when the donor keeps making
-/// steady progress. Use a small adaptive window for interval metrics so the throughput check
-/// reflects throughput retention instead of sparse sampling phase.
+/// steady progress. Use a small adaptive window for interval metrics so the
+/// buckets reflect throughput retention instead of sparse sampling phase.
 const MIN_INTERVAL_EXPECTED_SAMPLES: f64 = 4.0;
 
 /// Minimum point-sample bucket-width in cycles = ~125 µs at `tsc_freq`
@@ -251,7 +252,7 @@ pub struct EnrichedHarvestEvent {
     /// Recovery origin after donor cores return. Absent on legacy snapshots
     /// and on events deferred because the active loan has not ended.
     recovery_start_tsc: Option<u64>,
-    /// Reason this harvest is excluded from recovery scoring.
+    /// Reason this harvest is excluded from recovery measurement.
     recovery_deferred_reason: Option<String>,
     /// Diagnostic: donor active-core count around the post-transfer snapshot.
     donor_active_cores_at_harvest: Option<u32>,
@@ -289,9 +290,9 @@ pub fn derive_enriched_events(snapshot_dir: &Path) -> io::Result<Vec<EnrichedHar
 }
 
 /// Like [`derive_enriched_events`], but an explicit TSC-frequency override wins
-/// over the snapshot manifest. Colocation gate drivers use this to keep offline
-/// derivation and evaluation in the same TSC conversion domain when snapshots
-/// do not carry an invariant TSC frequency.
+/// over the snapshot manifest. The colocation run script uses this to keep
+/// offline derivation in the runner's TSC conversion domain when snapshots do
+/// not carry an invariant TSC frequency.
 pub fn derive_enriched_events_with_tsc(
     snapshot_dir: &Path,
     tsc_freq_override: Option<u64>,
@@ -368,12 +369,11 @@ pub fn derive_enriched_events_with_tsc(
     let saw_lc_after_nominal_release = lc_pressure_release_tsc
         .map(|floor| saw_lc_allocation_at_or_after(&allocations_by_vm, &ctx.lc_vm_ids, floor))
         .unwrap_or(false);
-    let global_defer_reason =
-        if saw_lc_after_nominal_release && observed_lc_release_tsc.is_none() {
-            Some("lc_pressure_not_released")
-        } else {
-            None
-        };
+    let global_defer_reason = if saw_lc_after_nominal_release && observed_lc_release_tsc.is_none() {
+        Some("lc_pressure_not_released")
+    } else {
+        None
+    };
     let recovery_floor_tsc = observed_lc_release_tsc.or(lc_pressure_release_tsc);
 
     let mut enriched = Vec::with_capacity(raw_harvests.len());
@@ -1220,7 +1220,7 @@ fn index_allocations_by_vm(
 fn serialize_enriched_jsonl(ev: &EnrichedHarvestEvent, out: &mut String) {
     // Preserve the exact key order emitted by
     // hyperflux_common::telemetry::serialize_harvest_event_jsonl() so downstream
-    // consumers (colocation-evaluate) see an identical shape.
+    // consumers see an identical shape.
     let _ = write!(
         out,
         "{{\"kind\":\"{kind}\",\"schema_version\":{sv},\"rdtsc_at_emit\":{rdtsc},\

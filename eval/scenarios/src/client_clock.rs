@@ -4,7 +4,7 @@
 //! In a same-host run, the runner, its load generators, Fluxion and the guests
 //! read one invariant TSC, so every TSC in a snapshot is directly comparable.
 //! In a two-host run the runner and its load generators read the client
-//! machine's TSC while Fluxion and the guests read the server's. The evaluator
+//! machine's TSC while Fluxion and the guests read the server's. The deriver
 //! compares client-stamped fields (request submit times, record emit times,
 //! phase windows) against Fluxion's harvest and allocation records, so the
 //! runner converts every client-stamped TSC into the server's TSC domain
