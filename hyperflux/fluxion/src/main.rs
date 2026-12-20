@@ -30,7 +30,7 @@ use tracing_appender::non_blocking::{NonBlocking, NonBlockingBuilder, WorkerGuar
 
 use control::ControlServer;
 use dataplane::{ActuationBackend, Dataplane, DataplaneConfig};
-use hyperflux_common::telemetry::{FileSink, HarvestSink};
+use hyperflux_common::telemetry::{HarvestSink, JsonlSink, open_log};
 use hyperflux_vmm::orchestrator::OrchestratorConfig;
 use topology::{Topology, parse_cpu_list_for_pool, pin_thread_to_core};
 
@@ -70,7 +70,7 @@ struct Cli {
 
     /// Path to the telemetry log that the dataplane will
     /// append `harvest_event` NDJSON records to. When set, fluxion opens
-    /// its own `FileSink` at this path and wires it into the dataplane
+    /// its own `JsonlSink` at this path and wires it into the dataplane
     /// as the `HarvestSink` — mirroring what `FluxionDaemonHandle::
     /// spawn_with_harvest_sink` does for the in-process (CI) path.
     ///
@@ -517,11 +517,10 @@ fn main() {
     // records emitted by the scenario runner.
     let mut telemetry_writer = None;
     if let Some(path) = cli.telemetry_output.as_ref() {
-        match FileSink::open_log(path).and_then(|file| spawn_telemetry_writer(file, telemetry_core))
-        {
+        match open_log(path).and_then(|file| spawn_telemetry_writer(file, telemetry_core)) {
             Ok((writer, guard)) => {
                 telemetry_writer = Some((writer.error_counter(), guard));
-                let sink = FileSink::batched(writer);
+                let sink = JsonlSink::batched(writer);
                 if cli.runtime_transfer_telemetry {
                     sink.enable_runtime_transfers();
                 }

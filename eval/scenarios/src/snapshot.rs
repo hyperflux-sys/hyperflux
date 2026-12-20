@@ -22,7 +22,7 @@ use std::sync::Arc;
 use eval_snapshots::{
     FinalizeFields, FluxionCoreConfig, VmIdMapping, create_snapshot, finalize_manifest,
 };
-use hyperflux_common::telemetry::FileSink;
+use hyperflux_common::telemetry::JsonlSink;
 
 use crate::config::{ActuationMode, LcPattern, Scenario};
 
@@ -62,7 +62,7 @@ impl From<std::io::Error> for SnapshotError {
 
 /// Paths + shared telemetry sink produced by [`create`]. Consumed by
 /// the orchestrator so workload adapters and the Fluxion dataplane all
-/// emit through the same `FileSink`.
+/// emit through the same `JsonlSink`.
 pub struct SnapshotPaths {
     /// Absolute path of the per-run snapshot directory
     /// (e.g. `results/colocation-canonical/20260423T143022Z/`).
@@ -74,7 +74,7 @@ pub struct SnapshotPaths {
     /// spawn_with_harvest_sink`) and `WorkloadMetricSink` (consumed by
     /// each [`crate::workloads::Workload`] adapter via
     /// [`crate::workloads::WorkloadContext::telemetry_sink`]).
-    pub sink: Arc<FileSink>,
+    pub sink: Arc<JsonlSink>,
 }
 
 /// Seed a new snapshot directory under the scenario's `snapshot_root`.
@@ -88,7 +88,7 @@ pub fn create(scenario: &Scenario, results_root: &Path) -> Result<SnapshotPaths,
         serde_json::to_value(scenario).map_err(SnapshotError::InvalidExperimentConfig)?;
     let root = create_snapshot(results_root, &scenario.name, exp_config)?;
     let telemetry_path = root.join("raw").join(&scenario.telemetry.file_name);
-    let sink = Arc::new(FileSink::new(&telemetry_path).map_err(SnapshotError::Io)?);
+    let sink = Arc::new(JsonlSink::open(&telemetry_path).map_err(SnapshotError::Io)?);
     Ok(SnapshotPaths {
         root,
         telemetry_path,
@@ -100,7 +100,7 @@ pub fn create(scenario: &Scenario, results_root: &Path) -> Result<SnapshotPaths,
 ///
 /// Performs four steps in order:
 ///
-///   1. Flush the shared [`FileSink`] so all buffered records reach disk.
+///   1. Flush the shared [`JsonlSink`] so all buffered records reach disk.
 ///   2. Walk the resulting `telemetry.jsonl` and count records by
 ///      `(kind, target)`. `target` is absent on `harvest_event` records,
 ///      so that key collapses to just `"harvest_event"`.
@@ -119,7 +119,7 @@ pub fn finalize(
     fluxion_core_config: Option<FluxionCoreConfig>,
 ) -> Result<BTreeMap<String, u64>, SnapshotError> {
     // Step 1: flush the shared sink. Best-effort — the Mutex
-    // serialization inside FileSink guarantees every completed emit
+    // serialization inside JsonlSink guarantees every completed emit
     // already wrote, but pending buffered bytes drain here.
     paths.sink.flush().map_err(SnapshotError::Io)?;
 

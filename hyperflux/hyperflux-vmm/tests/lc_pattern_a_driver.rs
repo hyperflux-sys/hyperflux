@@ -15,7 +15,7 @@ use std::sync::{Mutex, MutexGuard, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use hyperflux_common::telemetry::{FileSink, WorkloadMetric, WorkloadMetricSink};
+use hyperflux_common::telemetry::{JsonlSink, WorkloadMetric, WorkloadMetricSink};
 use hyperflux_vmm::VCpu;
 use tracing::info;
 
@@ -278,7 +278,7 @@ pub fn run_pattern_a_workload(
 // WorkloadMetric telemetry emission
 //
 // Emits one `workload_metric` NDJSON record per Pattern-A sample into the
-// unified telemetry log consumed by `FileSink`. Mirrors the TPC-H
+// unified telemetry log consumed by `JsonlSink`. Mirrors the TPC-H
 // driver's post-reply emission (`eval/tpch/src/bin/driver.rs:295-310`) and
 // the Pattern-B emission in `lc_pattern_b_driver.rs` with the following
 // LC-specific semantic overloading of `WorkloadMetric`:
@@ -331,7 +331,7 @@ fn per_test_telemetry_path(tag: &str) -> PathBuf {
 /// driver has no stable host-rdtsc path at the point of emission-building
 /// (`host_submit_tsc` already captures the host clock at submit time).
 fn emit_pattern_a_workload_metrics(telemetry_path: &Path, samples: &[RequestSample]) {
-    let sink = FileSink::new(telemetry_path).expect("open FileSink for lc_a telemetry");
+    let sink = JsonlSink::open(telemetry_path).expect("open JsonlSink for lc_a telemetry");
     for sm in samples {
         let rtt_ns = sm.host_reply_recv_ns.saturating_sub(sm.host_submit_ns);
         let metric = WorkloadMetric {

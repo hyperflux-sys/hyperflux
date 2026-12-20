@@ -17,7 +17,7 @@ use std::sync::{Mutex, MutexGuard, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use hyperflux_common::telemetry::{FileSink, WorkloadMetric, WorkloadMetricSink};
+use hyperflux_common::telemetry::{JsonlSink, WorkloadMetric, WorkloadMetricSink};
 use hyperflux_vmm::VCpu;
 use tracing::info;
 
@@ -380,7 +380,7 @@ fn write_pattern_b_artifact(
 // WorkloadMetric telemetry emission
 //
 // Emits one `workload_metric` NDJSON record per Pattern-B sample into the
-// unified telemetry log consumed by `FileSink`. This mirrors the
+// unified telemetry log consumed by `JsonlSink`. This mirrors the
 // TPC-H driver's post-reply emission (`eval/tpch/src/bin/driver.rs:295-310`)
 // with the following LC-specific semantic overloading of `WorkloadMetric`:
 //
@@ -423,7 +423,7 @@ fn per_test_telemetry_path(tag: &str) -> PathBuf {
 /// `rdtsc_at_emit` is passed as 0 per the telemetry.rs docstring — the
 /// driver has no stable host-rdtsc path and uses the documented placeholder.
 fn emit_pattern_b_workload_metrics(telemetry_path: &Path, samples: &[PatternBSample]) {
-    let sink = FileSink::new(telemetry_path).expect("open FileSink for lc_b telemetry");
+    let sink = JsonlSink::open(telemetry_path).expect("open JsonlSink for lc_b telemetry");
     for sm in samples {
         let rtt_ns = sm.host_reply_recv_ns.saturating_sub(sm.host_submit_ns);
         let metric = WorkloadMetric {

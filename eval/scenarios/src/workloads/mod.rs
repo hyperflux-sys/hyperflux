@@ -202,7 +202,7 @@ pub trait Workload: Send {
 ///
 /// Note: the legacy `telemetry_path: Option<PathBuf>` was
 /// replaced by `telemetry_sink: Option<Arc<dyn WorkloadMetricSink>>`
-/// so every adapter writes through the **same** `FileSink` instance
+/// so every adapter writes through the **same** `JsonlSink` instance
 /// the orchestrator wired into the Fluxion dataplane for harvest
 /// events. This keeps `workload_metric` and `harvest_event` records
 /// interleaved in a single `telemetry.jsonl`.

@@ -7526,9 +7526,9 @@ fn run_n_successful_harvests_with_sink(log_path: &Path, n: usize) {
     dataplane.test_hooks.pool_affinity = Some(Arc::new(|_, _| true));
     dataplane.test_hooks.core_affinity = Some(Arc::new(|_, _| true));
 
-    // Attach the unified-log FileSink.
-    let sink = hyperflux_common::telemetry::FileSink::new(log_path)
-        .expect("open FileSink for regression log");
+    // Attach the unified-log JsonlSink.
+    let sink = hyperflux_common::telemetry::JsonlSink::open(log_path)
+        .expect("open JsonlSink for regression log");
     dataplane.set_harvest_sink(Arc::new(sink));
 
     // Alternate donor/recipient roles each iteration so the transferred core
@@ -7677,8 +7677,8 @@ fn test_wake_stranded_vms_does_not_emit_harvest_event() {
     let mut dataplane = test_dataplane(vec![7], vec![stranded.vm]);
     dataplane.test_hooks.core_affinity = Some(Arc::new(|_, _| true));
 
-    let sink = hyperflux_common::telemetry::FileSink::new(&log_path)
-        .expect("open FileSink for free-pool wake regression");
+    let sink = hyperflux_common::telemetry::JsonlSink::open(&log_path)
+        .expect("open JsonlSink for free-pool wake regression");
     dataplane.set_harvest_sink(Arc::new(sink));
 
     let metrics = vec![VmMetrics::from_vcpus_with_priority(
@@ -7741,8 +7741,8 @@ fn test_zero_core_pool_admission_does_not_emit_harvest_event() {
     dataplane.test_hooks.core_affinity = Some(Arc::new(|_, _| true));
     dataplane.rebuild_free_core_pool();
 
-    let sink = hyperflux_common::telemetry::FileSink::new(&log_path)
-        .expect("open FileSink for stranded pool-admission regression");
+    let sink = hyperflux_common::telemetry::JsonlSink::open(&log_path)
+        .expect("open JsonlSink for stranded pool-admission regression");
     dataplane.set_harvest_sink(Arc::new(sink));
 
     let metrics = VmMetrics::from_vcpus_with_priority(
@@ -7848,8 +7848,8 @@ fn test_harvest_event_recovery_queue_retry_success_shares_harvest_id() {
     dataplane.test_hooks.pool_affinity = Some(Arc::new(|_, _| false));
     dataplane.test_hooks.core_affinity = Some(Arc::new(|_, _| false));
 
-    let sink = hyperflux_common::telemetry::FileSink::new(&log_path)
-        .expect("open FileSink for recovery-queue regression");
+    let sink = hyperflux_common::telemetry::JsonlSink::open(&log_path)
+        .expect("open JsonlSink for recovery-queue regression");
     dataplane.set_harvest_sink(Arc::new(sink));
 
     dataplane.actuate(&successful_transfer_decision());
@@ -7942,8 +7942,8 @@ fn test_harvest_event_recovery_queue_retry_exhaustion_then_fault_shares_harvest_
     dataplane.test_hooks.pool_affinity = Some(Arc::new(|_, _| true));
     dataplane.test_hooks.core_affinity = Some(Arc::new(|_, _| false));
 
-    let sink = hyperflux_common::telemetry::FileSink::new(&log_path)
-        .expect("open FileSink for recovery-queue fault regression");
+    let sink = hyperflux_common::telemetry::JsonlSink::open(&log_path)
+        .expect("open JsonlSink for recovery-queue fault regression");
     dataplane.set_harvest_sink(Arc::new(sink));
 
     dataplane.actuate(&successful_transfer_decision());
@@ -8072,8 +8072,8 @@ fn run_adversarial_donor_mocked(
 
     let log_path = harvest_event_coverage_temp_log_path(tag);
     let _ = std::fs::remove_file(&log_path);
-    let sink = hyperflux_common::telemetry::FileSink::new(&log_path)
-        .expect("open FileSink for adversarial-donor regression");
+    let sink = hyperflux_common::telemetry::JsonlSink::open(&log_path)
+        .expect("open JsonlSink for adversarial-donor regression");
     dataplane.set_harvest_sink(Arc::new(sink));
 
     let decision = ReallocationDecision {
@@ -8398,7 +8398,7 @@ fn runtime_transfer_concurrent_lanes_reject_stale_evidence_and_retain_shutdown()
     }
     let mut dp = test_dataplane(vec![1, 2, 3, 4], vec![donor.vm, recipient.vm]);
     let path = harvest_event_coverage_temp_log_path("runtime-concurrent");
-    let sink = Arc::new(hyperflux_common::telemetry::FileSink::new(&path).unwrap());
+    let sink = Arc::new(hyperflux_common::telemetry::JsonlSink::open(&path).unwrap());
     sink.enable_runtime_transfers();
     dp.set_harvest_sink(sink);
     dp.test_hooks.park_wait_result = Some(true);
@@ -8464,7 +8464,7 @@ fn runtime_transfer_failure_is_not_repaired_by_donor_restoration() {
     runtime_recipient_parked(&mut recipient, 0);
     let mut dp = test_dataplane(vec![1, 2], vec![donor.vm, recipient.vm]);
     let path = harvest_event_coverage_temp_log_path("runtime-failure");
-    let sink = Arc::new(hyperflux_common::telemetry::FileSink::new(&path).unwrap());
+    let sink = Arc::new(hyperflux_common::telemetry::JsonlSink::open(&path).unwrap());
     sink.enable_runtime_transfers();
     dp.set_harvest_sink(sink);
     dp.test_hooks.park_wait_result = Some(true);
@@ -8498,7 +8498,7 @@ fn runtime_transfer_reactivation_vm_reuse_timeout_and_default_off() {
         let mut dp = test_dataplane(vec![1, 2], vec![donor.vm, recipient.vm]);
         dp.host_tsc_khz = hyperflux_vmm::calibrated_host_tsc_khz().unwrap();
         let path = harvest_event_coverage_temp_log_path(outcome);
-        let sink = Arc::new(hyperflux_common::telemetry::FileSink::new(&path).unwrap());
+        let sink = Arc::new(hyperflux_common::telemetry::JsonlSink::open(&path).unwrap());
         if outcome != "disabled" {
             sink.enable_runtime_transfers();
         }

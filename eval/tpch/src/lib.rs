@@ -192,7 +192,7 @@ pub fn parse_q6_reply(buf: &[u8], target: &str, rtt: Duration) -> Option<QueryRe
 /// Implementations MUST be `Send + Sync`; the driver may call `on_reply` from
 /// multiple threads in future iterations.
 ///
-/// Wired to `FileSink::emit_metric(&WorkloadMetric { … })` in
+/// Wired to `JsonlSink::emit_metric(&WorkloadMetric { … })` in
 /// `hyperflux-common`.
 pub trait TelemetrySink: Send + Sync {
     fn on_reply(&self, reply: &QueryReply);
@@ -274,7 +274,7 @@ impl WorkloadMetric {
 /// `WorkloadMetric` NDJSON record and appends it to a log file.
 ///
 /// Creates parent directories on construction; flushes per record.
-/// Compatible with hyperflux-common's `FileSink` log format: both record types
+/// Compatible with hyperflux-common's `JsonlSink` log format: both record types
 /// use `"kind"` as the discriminator so they can coexist in one `.jsonl` file.
 pub struct WorkloadMetricFileSink {
     inner: std::sync::Mutex<std::io::BufWriter<std::fs::File>>,
