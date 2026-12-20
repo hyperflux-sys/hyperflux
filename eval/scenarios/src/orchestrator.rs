@@ -1392,6 +1392,9 @@ struct HyperfluxVmBootConfig {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct HyperfluxVmToml {
+    /// Control-plane name for standalone launches. Scenarios name VMs by `id`.
+    #[serde(default, rename = "name")]
+    _name: Option<String>,
     max_cores: usize,
     memory: usize,
     elf: PathBuf,

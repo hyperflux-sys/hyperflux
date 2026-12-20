@@ -55,6 +55,7 @@ def main() -> int:
     core_rows: list[dict[str, Any]] = []
     harvest_rows: list[dict[str, Any]] = []
     metric_bins: dict[tuple[str, int], dict[str, Any]] = {}
+    tpch_id_gcd = 0
 
     for rec in read_jsonl(telemetry):
         kind = rec.get("kind")
@@ -67,7 +68,14 @@ def main() -> int:
             if row:
                 harvest_rows.append(row)
         elif kind == "workload_metric":
+            if rec.get("target") == "q1":
+                tpch_id_gcd = math.gcd(tpch_id_gcd, int(rec.get("query_id") or 0))
             add_workload_metric(metric_bins, rec, phases, phase_zero_tsc, tsc_hz, args.bin_seconds)
+
+    # A full guest log keeps only ids divisible by a growing stride. Count every completion.
+    for (app, _bin), entry in metric_bins.items():
+        if app == APP_BY_TARGET["q1"][0]:
+            entry["count"] *= max(1, tpch_id_gcd)
 
     app_rows = summarize_metric_bins(metric_bins, args.bin_seconds)
     app_rows.extend(load_webserver_intervals(raw_dir, phases))
