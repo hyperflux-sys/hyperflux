@@ -131,14 +131,21 @@ else
   DRIVER_BACKEND_LABEL="firecracker"
 fi
 DRIVER_AFFINITY_CORES="$(bench_resolve_driver_cores DRIVER_AFFINITY_CORES "${FC_VCPU_CORES:-${FC_CORES}}")"
+# Where the load driver runs (scripts/testbed.sh, eval/common/testbeds/).
+# shellcheck source=../../scripts/testbed.sh
+# shellcheck disable=SC1091
+source "${REPO_ROOT}/scripts/testbed.sh"
+testbed_load
+testbed_map_server_cpus FC_CORES FC_VCPU_CORES FC_SERVICE_CORES
+DRIVER_AFFINITY_CORES="$(testbed_driver_cores "${DRIVER_AFFINITY_CORES}")"
 
 mkdir -p "${OUT_ROOT}" "${DRIVER_OUT}"
+testbed_preflight_kernel_net "${HOST_IP}" "${NET_PREFIX}" "${OUT_ROOT}"
 
 tcp_open() {
   local host="$1"
   local port="$2"
-  # shellcheck disable=SC2016
-  timeout 0.2 bash -c 'exec 3<>"/dev/tcp/${1}/${2}"' _ "${host}" "${port}" >/dev/null 2>&1
+  testbed_tcp_open "${host}" "${port}"
 }
 
 wait_for_tcp() {
@@ -260,6 +267,7 @@ write_run_env() {
     printf 'server_timing_rx_source=%s\n' "${SERVER_TIMING_RX_SOURCE}"
     printf 'server_timing_tsc_khz=%s\n' "${SERVER_TIMING_TSC_KHZ}"
     printf 'driver_backend_label=%s\n' "${DRIVER_BACKEND_LABEL}"
+    testbed_metadata
   } >"${OUT_ROOT}/run.env"
 }
 
@@ -400,7 +408,7 @@ setup_tap() {
   note "creating TAP ${TAP_NAME} host=${HOST_IP}/${NET_PREFIX}"
   sudo ip tuntap add dev "${TAP_NAME}" mode tap user "$(id -un)"
   TAP_CREATED=1
-  sudo ip addr add "${HOST_IP}/${NET_PREFIX}" dev "${TAP_NAME}"
+  testbed_attach_tap "${TAP_NAME}" "${HOST_IP}" "${NET_PREFIX}"
   ip -details link show "${TAP_NAME}" >"${OUT_ROOT}/tap-link-before.txt" 2>&1 || true
   tc qdisc show dev "${TAP_NAME}" >"${OUT_ROOT}/tap-qdisc-before.txt" 2>&1 || true
   ethtool -k "${TAP_NAME}" >"${OUT_ROOT}/tap-ethtool-before.txt" 2>&1 || true
@@ -580,12 +588,8 @@ if [[ -n "${LOCAL_PORT_BASE}" ]]; then
   driver_cmd+=(--local-port-base "${LOCAL_PORT_BASE}")
 fi
 
-if [[ -n "${DRIVER_AFFINITY_CORES}" ]]; then
-  taskset -c "${DRIVER_AFFINITY_CORES}" "${driver_cmd[@]}" &
-else
-  "${driver_cmd[@]}" &
-fi
-driver_pid=$!
+testbed_spawn_driver "${driver_cmd[@]}"
+driver_pid="${TESTBED_DRIVER_PID}"
 signal_driver_started "${driver_pid}"
 driver_rc=0
 wait "${driver_pid}" || driver_rc=$?

@@ -79,8 +79,16 @@ SEED="${SEED:-1}"
 WORKERS="${WORKERS:-${FC_VCPUS}}"
 MAX_CONNECTIONS="${MAX_CONNECTIONS:-4096}"
 DRIVER_AFFINITY_CORES="$(bench_resolve_driver_cores DRIVER_AFFINITY_CORES "${FC_VCPU_CORES:-${FC_CORES}}")"
+# Where the load driver runs (scripts/testbed.sh, eval/common/testbeds/).
+# shellcheck source=../../scripts/testbed.sh
+# shellcheck disable=SC1091
+source "${REPO_ROOT}/scripts/testbed.sh"
+testbed_load
+testbed_map_server_cpus FC_CORES FC_VCPU_CORES FC_SERVICE_CORES
+DRIVER_AFFINITY_CORES="$(testbed_driver_cores "${DRIVER_AFFINITY_CORES}")"
 
 mkdir -p "${OUT_ROOT}" "${DRIVER_OUT}"
+testbed_preflight_kernel_net "${HOST_IP}" "${NET_PREFIX}" "${OUT_ROOT}"
 
 require_cmd() {
   command -v "$1" >/dev/null 2>&1 || die "$1 required ($2)"
@@ -89,8 +97,7 @@ require_cmd() {
 tcp_open() {
   local host="$1"
   local port="$2"
-  # shellcheck disable=SC2016
-  timeout 0.2 bash -c 'exec 3<>"/dev/tcp/${1}/${2}"' _ "${host}" "${port}" >/dev/null 2>&1
+  testbed_tcp_open "${host}" "${port}"
 }
 
 wait_for_tcp() {
@@ -217,7 +224,7 @@ setup_tap() {
   note "creating TAP ${TAP_NAME} host=${HOST_IP}/${NET_PREFIX}"
   sudo ip tuntap add dev "${TAP_NAME}" mode tap user "$(id -un)"
   TAP_CREATED=1
-  sudo ip addr add "${HOST_IP}/${NET_PREFIX}" dev "${TAP_NAME}"
+  testbed_attach_tap "${TAP_NAME}" "${HOST_IP}" "${NET_PREFIX}"
   sudo ip link set "${TAP_NAME}" up
   ip -details link show "${TAP_NAME}" >"${OUT_ROOT}/tap-link.txt" 2>&1 || true
 }
@@ -247,6 +254,7 @@ write_run_env() {
     printf 'guest_server_cpus=%s\n' "${GUEST_SERVER_CPUS}"
     printf 'driver_affinity_cores=%s\n' "${DRIVER_AFFINITY_CORES:-disabled}"
     printf 'tap_name=%s\n' "${TAP_NAME}"
+    testbed_metadata
   } >"${OUT_ROOT}/run.env"
 }
 
@@ -373,13 +381,8 @@ driver_cmd=(
   --telemetry-log "${DRIVER_OUT}/telemetry.jsonl"
 )
 
-if [[ -n "${DRIVER_AFFINITY_CORES}" ]]; then
-  taskset -c "${DRIVER_AFFINITY_CORES}" "${driver_cmd[@]}" \
-    >"${DRIVER_OUT}/stdout.log" 2>"${DRIVER_OUT}/stderr.log" &
-else
-  "${driver_cmd[@]}" >"${DRIVER_OUT}/stdout.log" 2>"${DRIVER_OUT}/stderr.log" &
-fi
-driver_pid=$!
+testbed_spawn_driver "${driver_cmd[@]}" >"${DRIVER_OUT}/stdout.log" 2>"${DRIVER_OUT}/stderr.log"
+driver_pid="${TESTBED_DRIVER_PID}"
 signal_driver_started "${driver_pid}"
 driver_rc=0
 wait "${driver_pid}" || driver_rc=$?

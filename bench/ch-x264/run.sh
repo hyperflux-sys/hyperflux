@@ -198,8 +198,16 @@ WORKERS="${WORKERS:-${CH_VCPUS}}"
 MAX_CONNECTIONS="${MAX_CONNECTIONS:-4096}"
 DRIVER_BACKEND_LABEL="${BACKEND_LABEL:-cloud-hypervisor-${CH_NET_MODE}}"
 DRIVER_AFFINITY_CORES="$(bench_resolve_driver_cores DRIVER_AFFINITY_CORES "${CH_VCPU_CORES:-${CH_CORES}}")"
+# Where the load driver runs (scripts/testbed.sh, eval/common/testbeds/).
+# shellcheck source=../../scripts/testbed.sh
+# shellcheck disable=SC1091
+source "${REPO_ROOT}/scripts/testbed.sh"
+testbed_load
+testbed_map_server_cpus CH_CORES CH_VCPU_CORES CH_SERVICE_CORES CH_VHOST_BACKEND_CORES
+DRIVER_AFFINITY_CORES="$(testbed_driver_cores "${DRIVER_AFFINITY_CORES}")"
 
 mkdir -p "${OUT_ROOT}" "${DRIVER_OUT}"
+testbed_preflight_kernel_net "${HOST_IP}" "${NET_PREFIX}" "${OUT_ROOT}"
 
 [[ "${CH_NET_QUEUES}" =~ ^[1-9][0-9]*$ ]] || die "CH_NET_QUEUES must be a positive integer"
 [[ "${CH_NET_QUEUE_SIZE}" =~ ^[1-9][0-9]*$ ]] || die "CH_NET_QUEUE_SIZE must be a positive integer"
@@ -229,8 +237,7 @@ NET_MASK="${NET_MASK:-$(prefix_to_netmask "${NET_PREFIX}")}"
 tcp_open() {
   local host="$1"
   local port="$2"
-  # shellcheck disable=SC2016
-  timeout 0.2 bash -c 'exec 3<>"/dev/tcp/${1}/${2}"' _ "${host}" "${port}" >/dev/null 2>&1
+  testbed_tcp_open "${host}" "${port}"
 }
 
 process_running() {
@@ -407,7 +414,7 @@ setup_tap() {
   fi
   sudo ip tuntap add dev "${TAP_NAME}" mode tap user "$(id -un)" "${tap_flags[@]}"
   TAP_CREATED=1
-  sudo ip addr add "${HOST_IP}/${NET_PREFIX}" dev "${TAP_NAME}"
+  testbed_attach_tap "${TAP_NAME}" "${HOST_IP}" "${NET_PREFIX}"
   ip -details link show "${TAP_NAME}" >"${OUT_ROOT}/tap-link-before.txt" 2>&1 || true
   tc qdisc show dev "${TAP_NAME}" >"${OUT_ROOT}/tap-qdisc-before.txt" 2>&1 || true
   ethtool -k "${TAP_NAME}" >"${OUT_ROOT}/tap-ethtool-before.txt" 2>&1 || true
@@ -497,6 +504,7 @@ write_run_env() {
     printf 'net_prefix=%s\n' "${NET_PREFIX}"
     printf 'net_mask=%s\n' "${NET_MASK}"
     printf 'driver_backend_label=%s\n' "${DRIVER_BACKEND_LABEL}"
+    testbed_metadata
   } >"${OUT_ROOT}/run.env"
 }
 
@@ -566,6 +574,7 @@ start_vhost_user_net_backend() {
       >"${CH_VHOST_USER_NET_LOG}" 2>&1 &
   fi
   VHOST_USER_NET_PID=$!
+  testbed_release_tap_address "${TAP_NAME}"
 }
 
 require_cmd cargo "build x264 binaries"
@@ -677,13 +686,8 @@ driver_cmd=(
   --telemetry-log "${DRIVER_OUT}/telemetry.jsonl"
 )
 
-if [[ -n "${DRIVER_AFFINITY_CORES}" ]]; then
-  taskset -c "${DRIVER_AFFINITY_CORES}" "${driver_cmd[@]}" \
-    >"${DRIVER_OUT}/stdout.log" 2>"${DRIVER_OUT}/stderr.log" &
-else
-  "${driver_cmd[@]}" >"${DRIVER_OUT}/stdout.log" 2>"${DRIVER_OUT}/stderr.log" &
-fi
-driver_pid=$!
+testbed_spawn_driver "${driver_cmd[@]}" >"${DRIVER_OUT}/stdout.log" 2>"${DRIVER_OUT}/stderr.log"
+driver_pid="${TESTBED_DRIVER_PID}"
 signal_driver_started "${driver_pid}"
 driver_rc=0
 wait "${driver_pid}" || driver_rc=$?
