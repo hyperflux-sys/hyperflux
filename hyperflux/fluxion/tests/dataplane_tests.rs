@@ -432,6 +432,7 @@ fn test_dataplane_with_optional_kflux(
         fast_pass_timing: FastPassTimingStats::default(),
         policy_stage_packet_passes: 0,
         park_ack_wait_packet_passes: 0,
+        forced_vcpu_stops: 0,
         fixed_capacity_policy_skips: 0,
         policy_plan_executions: 0,
         policy_plan_decisions: 0,
@@ -3066,6 +3067,120 @@ fn test_wake_stranded_vms_live_releases_zero_core_forced_park_vm() {
         "wake_stranded_vms did not wake the zero-core parked VM. State: {:?}, serial: '{}'",
         dataplane.vms[0].control.vcpu_state(0),
         serial_text(&dataplane.vms[0])
+    );
+}
+
+/// Moves a core away from a guest that never parks, then gives that guest a
+/// core again.
+#[cfg(not(feature = "cooperative-only"))]
+fn check_host_stops_a_guest_that_never_parks(
+    cores: Vec<usize>,
+    kflux: Option<Arc<KfluxHandle>>,
+    stubborn: &Path,
+    other: &Path,
+) {
+    let config = || VmConfig {
+        num_vcpus: 1,
+        memory_size: 0x20_00000,
+        ..VmConfig::default()
+    };
+    let donor = boot_zero_core_vm(
+        0,
+        config(),
+        VmPriorityClass::BestEffort,
+        stubborn,
+        kflux.clone(),
+    );
+    let recipient = boot_zero_core_vm(
+        1,
+        config(),
+        VmPriorityClass::LatencyCritical,
+        other,
+        kflux.clone(),
+    );
+    let mut dataplane =
+        test_dataplane_with_optional_kflux(cores.clone(), vec![donor, recipient], kflux);
+    admit_initial_vcpus(&mut dataplane, 0, &[(0, cores[0])]);
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            serial_text(&dataplane.vms[0]).contains("park_ignoring_guest: round 2")
+        }),
+        "guest did not start: '{}'",
+        serial_text(&dataplane.vms[0])
+    );
+
+    // Nothing happens until the recipient thread waits in kFlux, so retry.
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            dataplane.actuate(&ReallocationDecision::harvest(0, 0, 1, 0, cores[0]));
+            dataplane.vms[0].control.vcpu_state(0) == VcpuState::Stopped
+        }),
+        "the host did not stop the donor: state={:?}",
+        dataplane.vms[0].control.vcpu_state(0)
+    );
+    assert_eq!(dataplane.forced_vcpu_stops, 1);
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            serial_text(&dataplane.vms[1]).contains("parking_recovery_probe: starting")
+        }),
+        "recipient did not run on the donor's core: state={:?}",
+        dataplane.vms[1].control.vcpu_state(0)
+    );
+    let stopped_at = serial_text(&dataplane.vms[0]).len();
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(
+        serial_text(&dataplane.vms[0]).len(),
+        stopped_at,
+        "a stopped vCPU must not run guest code"
+    );
+
+    assert!(
+        wait_until(Duration::from_secs(2), || dataplane
+            .wake_vcpu(0, 0, cores[1])),
+        "could not wake the stopped vCPU"
+    );
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            dataplane.test_poll_pending_kflux_grants();
+            serial_text(&dataplane.vms[0]).len() > stopped_at
+        }),
+        "the frozen thread did not continue after the wake: state={:?}",
+        dataplane.vms[0].control.vcpu_state(0)
+    );
+}
+
+// A `cooperative-only` build cannot stop a vCPU.
+#[cfg(not(feature = "cooperative-only"))]
+#[test]
+fn test_host_stops_a_guest_that_never_parks() {
+    install_sigusr1_handler();
+    let (Some(stubborn), Some(other)) = (
+        guest_app_path("park_ignoring_guest"),
+        guest_app_path("parking_recovery_probe"),
+    ) else {
+        return;
+    };
+    check_host_stops_a_guest_that_never_parks(available_vm_cores(2), None, &stubborn, &other);
+}
+
+#[cfg(not(feature = "cooperative-only"))]
+#[test]
+fn test_live_kflux_host_stops_a_guest_that_never_parks() {
+    install_sigusr1_handler();
+    let Some(context) = live_kflux_context(2) else {
+        return;
+    };
+    let (Some(stubborn), Some(other)) = (
+        guest_app_path("park_ignoring_guest"),
+        guest_app_path("parking_recovery_probe"),
+    ) else {
+        return;
+    };
+    check_host_stops_a_guest_that_never_parks(
+        context.cores.clone(),
+        Some(context.kflux.clone()),
+        &stubborn,
+        &other,
     );
 }
 

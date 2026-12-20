@@ -34,6 +34,7 @@ const STATE_PARKING: u64 = 2;
 const STATE_PARKED: u64 = 3;
 const STATE_YIELDED: u64 = 4;
 const STATE_ACTIVATING: u64 = 5;
+const STATE_STOPPED: u64 = 6;
 
 #[inline(always)]
 fn pack_state(discriminant: u64, core_id: usize) -> u64 {
@@ -109,12 +110,18 @@ pub enum VcpuState {
     Parked,
     /// vCPU has voluntarily yielded its core.
     Yielded,
+    /// The host took the vCPU out of the guest because it did not park in time.
+    ///
+    /// The thread it was running is frozen with it, along with any lock that
+    /// thread holds, so only waking this vCPU lets that work continue.
+    Stopped,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QuiesceReason {
     VoluntaryCede,
     ReclaimAcked,
+    HostStopped,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -173,6 +180,7 @@ impl VcpuState {
             STATE_PARKING => VcpuState::Parking(core_id),
             STATE_PARKED => VcpuState::Parked,
             STATE_YIELDED => VcpuState::Yielded,
+            STATE_STOPPED => VcpuState::Stopped,
             _ => VcpuState::Dormant, // defensive fallback
         }
     }
@@ -186,6 +194,7 @@ impl VcpuState {
             VcpuState::Parking(c) => pack_state(STATE_PARKING, c),
             VcpuState::Parked => pack_state(STATE_PARKED, 0),
             VcpuState::Yielded => pack_state(STATE_YIELDED, 0),
+            VcpuState::Stopped => pack_state(STATE_STOPPED, 0),
         }
     }
 
@@ -193,6 +202,7 @@ impl VcpuState {
         match self {
             VcpuState::Parked => Some(QuiesceReason::ReclaimAcked),
             VcpuState::Yielded => Some(QuiesceReason::VoluntaryCede),
+            VcpuState::Stopped => Some(QuiesceReason::HostStopped),
             _ => None,
         }
     }
@@ -510,7 +520,9 @@ impl ControlPlane {
             match self.vcpu_state(vcpu_id) {
                 VcpuState::Active(_) | VcpuState::Parking(_) => active_mask |= 1u64 << vcpu_id,
                 VcpuState::Activating(_) => {}
-                VcpuState::Parked | VcpuState::Yielded => quiesced_mask |= 1u64 << vcpu_id,
+                VcpuState::Parked | VcpuState::Yielded | VcpuState::Stopped => {
+                    quiesced_mask |= 1u64 << vcpu_id
+                }
                 VcpuState::Dormant => {}
             }
         }
@@ -911,6 +923,17 @@ impl ControlPlane {
         }
     }
 
+    /// Record that the host took a vCPU out of the guest instead of waiting
+    /// longer for its ParkAck. Called by the vCPU's own thread between two
+    /// `KVM_RUN` calls, so no guest code runs afterwards until it is woken.
+    ///
+    /// Fails if the vCPU acknowledged the park request first.
+    pub fn stop_parking_vcpu(&self, vcpu_id: usize) -> bool {
+        let current = self.vcpu_state(vcpu_id);
+        matches!(current, VcpuState::Parking(_))
+            && self.compare_exchange_state(vcpu_id, current, VcpuState::Stopped)
+    }
+
     /// Activate a vCPU without core tracking (legacy API).
     pub fn activate(&self, vcpu_id: usize) {
         if let Err(error) = self.publish_wake_on_core(vcpu_id, 0) {
@@ -938,7 +961,7 @@ impl ControlPlane {
     ) -> std::result::Result<VcpuState, TransitionError> {
         let previous = self.vcpu_state(vcpu_id);
         match previous {
-            VcpuState::Dormant | VcpuState::Parked | VcpuState::Yielded => {
+            VcpuState::Dormant | VcpuState::Parked | VcpuState::Yielded | VcpuState::Stopped => {
                 if !self.compare_exchange_state(vcpu_id, previous, VcpuState::Activating(core_id)) {
                     return Err(Self::illegal_transition(
                         self.vcpu_state(vcpu_id),
@@ -947,10 +970,12 @@ impl ControlPlane {
                 }
                 self.write_status(vcpu_id, ControlStatus::Idle);
                 self.write_command(vcpu_id, ControlCommand::Activate);
-                if previous == VcpuState::Parked {
+                // A stopped guest may have read the park request already and
+                // still acknowledge it after this wake.
+                if matches!(previous, VcpuState::Parked | VcpuState::Stopped) {
                     self.allow_stale_park_statuses(vcpu_id);
                 }
-                if matches!(previous, VcpuState::Parked | VcpuState::Yielded) {
+                if previous.needs_explicit_wake() {
                     self.allow_activate_supersede(vcpu_id);
                 } else {
                     self.clear_activate_supersede(vcpu_id);
@@ -1395,6 +1420,7 @@ impl ControlPlane {
                     }
                     return Some(BackendGrantCompletion::SelfQuiesced);
                 }
+                VcpuState::Stopped => return Some(BackendGrantCompletion::SelfQuiesced),
                 VcpuState::Dormant | VcpuState::Parking(_) => return None,
             }
         }
@@ -1422,6 +1448,7 @@ impl ControlPlane {
                 }
                 VcpuState::Parked
                 | VcpuState::Yielded
+                | VcpuState::Stopped
                 | VcpuState::Dormant
                 | VcpuState::Parking(_) => {
                     return false;
@@ -1463,10 +1490,7 @@ impl ControlPlane {
         ) {
             return true;
         }
-        if !matches!(
-            self.vcpu_state(vcpu_id),
-            VcpuState::Yielded | VcpuState::Parked
-        ) {
+        if !self.needs_explicit_wake(vcpu_id) {
             return false;
         }
         self.wake_on_core(vcpu_id, core_id).is_ok() && self.complete_backend_wake(vcpu_id)
@@ -2341,6 +2365,45 @@ mod tests {
         unsafe { ptr::write_volatile(sequence, VcpuControlTiming::encode_event_seq(9, false)) };
         assert_eq!(cp.read_timing_snapshot(0), Some(timing));
         assert_eq!(cp.read_inactive_queue_delay_ns(0), Some(17_000));
+    }
+
+    #[test]
+    fn stopping_a_parking_vcpu_lets_a_wake_resume_it() {
+        let mut memory = AlignedMemory::new(0x100000);
+        let cp = ControlPlane::new(1, memory.as_mut_ptr());
+        cp.activate_on_core(0, 3);
+        cp.handle_guest_status(0, ControlStatus::Running).unwrap();
+        assert!(!cp.stop_parking_vcpu(0), "nobody asked it to park");
+
+        cp.try_request_park(0).unwrap();
+        assert!(cp.stop_parking_vcpu(0));
+        assert_eq!(cp.vcpu_state(0), VcpuState::Stopped);
+        assert!(cp.needs_explicit_wake(0));
+        assert!(!cp.is_voluntary_idle(0));
+        assert!(!cp.is_reclaim_safe_for_transfer(0));
+        assert_eq!(cp.core_assignment(0), None);
+
+        assert_eq!(cp.wake_on_core(0, 5), Ok(VcpuState::Stopped));
+        assert!(cp.complete_backend_wake(0));
+        // The guest read the old park request before it was stopped.
+        assert_eq!(
+            cp.handle_guest_status(0, ControlStatus::ParkAck),
+            Ok(GuestStatusAction::Continue)
+        );
+        assert_eq!(cp.vcpu_state(0), VcpuState::Active(5));
+        assert_eq!(cp.check_command(0), ControlCommand::Activate);
+    }
+
+    #[test]
+    fn a_park_ack_wins_over_a_late_stop() {
+        let mut memory = AlignedMemory::new(0x100000);
+        let cp = ControlPlane::new(1, memory.as_mut_ptr());
+        cp.activate_on_core(0, 3);
+        cp.handle_guest_status(0, ControlStatus::Running).unwrap();
+        cp.try_request_park(0).unwrap();
+        cp.handle_guest_status(0, ControlStatus::ParkAck).unwrap();
+        assert!(!cp.stop_parking_vcpu(0));
+        assert_eq!(cp.vcpu_state(0), VcpuState::Parked);
     }
 
     #[test]

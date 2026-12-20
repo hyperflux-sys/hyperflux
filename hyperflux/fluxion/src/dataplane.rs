@@ -457,10 +457,12 @@ const KFLUX_ASYNC_GRANT_KICK_AFTER: std::time::Duration = std::time::Duration::f
 const KFLUX_CANCEL_GRANT_DEADLINE: std::time::Duration = std::time::Duration::from_millis(10);
 const KFLUX_CANCEL_GRANT_KICK_AFTER: std::time::Duration = std::time::Duration::from_millis(2);
 const KFLUX_GRANT_TIMEOUT_CORE_BACKOFF: std::time::Duration = std::time::Duration::from_millis(50);
-// kFlux forced-park completion can include one KVM interrupt-window round trip.
-// HyperFlux must not cancel the ParkRequest at the first 1 ms poll tick or the
-// guest can repeatedly miss the reclaim command under compute-heavy BE work.
-const KFLUX_PARK_ACK_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(10);
+// How long a guest gets to park by itself. It normally takes tens of
+// microseconds; a guest that keeps interrupts off can take longer.
+const PARK_DEADLINE: std::time::Duration = std::time::Duration::from_millis(10);
+// How long the host gets to take a vCPU out of the guest after that.
+const STOP_DEADLINE: std::time::Duration = std::time::Duration::from_millis(10);
+const STOP_INTERRUPT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(1);
 #[cfg(not(any(test, feature = "testing")))]
 const REALLOCATION_LATENCY_WARN_THRESHOLD: std::time::Duration =
     std::time::Duration::from_millis(1);
@@ -833,6 +835,8 @@ pub struct Dataplane {
     pub policy_stage_packet_passes: u64,
     /// Forwarding passes run while waiting for a donor's ParkAck.
     pub park_ack_wait_packet_passes: u64,
+    /// vCPUs the host took out of the guest because they did not park in time.
+    pub forced_vcpu_stops: u64,
     /// Slow-pass policy ticks that skipped the elastic allocator because every
     /// schedulable VM was already at fixed full capacity.
     pub fixed_capacity_policy_skips: u64,
@@ -894,6 +898,7 @@ fn vcpu_state_profile_label(state: VcpuState) -> &'static str {
         VcpuState::Parking(_) => "parking",
         VcpuState::Parked => "parked",
         VcpuState::Yielded => "yielded",
+        VcpuState::Stopped => "stopped",
     }
 }
 
@@ -1222,6 +1227,7 @@ impl Dataplane {
             },
             policy_stage_packet_passes: 0,
             park_ack_wait_packet_passes: 0,
+            forced_vcpu_stops: 0,
             fixed_capacity_policy_skips: 0,
             policy_plan_executions: 0,
             policy_plan_decisions: 0,
@@ -1369,7 +1375,7 @@ impl Dataplane {
                         activating += 1;
                     }
                     VcpuState::Parking(_) => parking += 1,
-                    VcpuState::Parked => parked += 1,
+                    VcpuState::Parked | VcpuState::Stopped => parked += 1,
                     VcpuState::Yielded => yielded += 1,
                     VcpuState::Dormant => dormant += 1,
                 }
@@ -2907,8 +2913,12 @@ impl Dataplane {
     /// Used by scheduler-owned admission paths to find a quiescent vCPU to
     /// activate for pending guest work.
     fn next_inactive_vcpu(&self, vm_idx: usize) -> Option<usize> {
+        // A stopped vCPU goes first: no other vCPU can finish its frozen thread.
         (0..self.vms[vm_idx].config.num_vcpus)
-            .find(|&vcpu_id| self.vcpu_wakeable_now(vm_idx, vcpu_id))
+            .filter(|&vcpu_id| self.vcpu_wakeable_now(vm_idx, vcpu_id))
+            .min_by_key(|&vcpu_id| {
+                self.vms[vm_idx].control.vcpu_state(vcpu_id) != VcpuState::Stopped
+            })
     }
 
     fn vcpu_has_wakeable_state(&self, vm_idx: usize, vcpu_id: usize) -> bool {
@@ -4746,6 +4756,7 @@ impl Dataplane {
                 "policy_timing": self.policy_timing,
                 "policy_stage_packet_passes": self.policy_stage_packet_passes,
                 "park_ack_wait_packet_passes": self.park_ack_wait_packet_passes,
+                "forced_vcpu_stops": self.forced_vcpu_stops,
                 "fixed_capacity_policy_skips": self.fixed_capacity_policy_skips,
                 "policy_plan_executions": self.policy_plan_executions,
                 "policy_plan_decisions": self.policy_plan_decisions,
@@ -7068,12 +7079,9 @@ impl Dataplane {
                     );
                     self.vms[recipient_idx].mark_scheduler_admitted();
                 }
-                None if matches!(
-                    self.vms[recipient_idx]
-                        .control
-                        .vcpu_state(decision.recipient_vcpu),
-                    VcpuState::Parked | VcpuState::Yielded
-                ) =>
+                None if self.vms[recipient_idx]
+                    .control
+                    .needs_explicit_wake(decision.recipient_vcpu) =>
                 {
                     debug!(
                         recipient_vm = decision.recipient_vm,
@@ -7854,6 +7862,8 @@ impl Dataplane {
         core_id: usize,
     ) -> Option<hyperflux_vmm::control::VcpuState> {
         self.prepare_runtime_wake(vm_idx, vcpu_id);
+        // It may have parked by itself just after the host asked it to stop.
+        self.vms[vm_idx].clear_stop(vcpu_id);
         match self.vms[vm_idx].control.wake_on_core(vcpu_id, core_id) {
             Ok(previous) => Some(previous),
             Err(e) => {
@@ -7942,17 +7952,13 @@ impl Dataplane {
         true
     }
 
-    /// Wait for the donor to acknowledge the park request.
+    /// Wait until a vCPU that was asked to park has stopped.
     ///
-    /// Returns `Ok(())` if the guest acked within the bounded timeout. Returns
-    /// `Err(TransitionError::ForcedPreemptDisabled)` under the
-    /// `cooperative-only` ablation build when the
-    /// guest did not reach a cooperative yield point before the timeout — in
-    /// default builds this same situation would be resolved by forced-preempt
-    /// IPI injection. Returns the sentinel `Err(TransitionError::IllegalTransition
-    /// { op: LifecycleOp::ConfirmPark, .. })` on the default build's timeout
-    /// path so callers receive a discriminated error instead of a plain bool.
-    /// See `docs/reference/cooperative-only-ablation.md` §3.2.
+    /// A guest that does not acknowledge in time is taken out of `KVM_RUN` by
+    /// the host, so the request is never withdrawn. The `cooperative-only`
+    /// build measures the system without that power: it withdraws the request
+    /// and returns `ForcedPreemptDisabled` (see
+    /// `docs/reference/cooperative-only-ablation.md` §3.2).
     fn wait_for_park_ack(
         &mut self,
         vm_idx: usize,
@@ -7970,34 +7976,55 @@ impl Dataplane {
         }
 
         #[cfg(any(test, feature = "testing"))]
-        let timeout = self
-            .test_hooks
-            .park_wait_timeout
-            .unwrap_or(if self.kflux.is_some() {
-                KFLUX_PARK_ACK_TIMEOUT
-            } else {
-                hyperflux_vmm::DEFAULT_PARK_ACK_TIMEOUT
-            });
+        let park_deadline = self.test_hooks.park_wait_timeout.unwrap_or(PARK_DEADLINE);
         #[cfg(not(any(test, feature = "testing")))]
-        let timeout = if self.kflux.is_some() {
-            KFLUX_PARK_ACK_TIMEOUT
-        } else {
-            hyperflux_vmm::DEFAULT_PARK_ACK_TIMEOUT
-        };
+        let park_deadline = PARK_DEADLINE;
 
         // The donor saves its current thread before it acknowledges. Forward
         // packets meanwhile: several takes in one policy pass otherwise add up
         // to long stretches in which nothing is delivered or sent.
         let control = Arc::clone(&self.vms[vm_idx].control);
-        if control.bounded_wait_park_ack_with(vcpu_id, timeout, || {
+        let started = std::time::Instant::now();
+        let mut last_interrupt = None;
+        while let VcpuState::Parking(core_id) = control.vcpu_state(vcpu_id) {
+            if control.poll_park_status(vcpu_id) {
+                let _ = control.confirm_park(vcpu_id);
+                continue;
+            }
+
+            let waited = started.elapsed();
+            if waited >= park_deadline {
+                if cfg!(feature = "cooperative-only") || waited >= park_deadline + STOP_DEADLINE {
+                    self.vms[vm_idx].clear_stop(vcpu_id);
+                    self.vms[vm_idx].clear_forced_preempt(vcpu_id);
+                    if control.cancel_park(vcpu_id).is_err() {
+                        continue;
+                    }
+                    return Err(park_ack_timeout_error(&control, vcpu_id));
+                }
+                if last_interrupt
+                    .is_none_or(|at: std::time::Instant| at.elapsed() >= STOP_INTERRUPT_INTERVAL)
+                {
+                    last_interrupt = Some(std::time::Instant::now());
+                    self.vms[vm_idx].request_stop(vcpu_id);
+                    self.interrupt_vcpu_on_core(vm_idx, vcpu_id, core_id);
+                }
+            }
+
             self.forward_packets();
             self.park_ack_wait_packet_passes = self.park_ack_wait_packet_passes.wrapping_add(1);
-        }) {
-            Ok(())
-        } else {
-            self.vms[vm_idx].clear_forced_preempt(vcpu_id);
-            Err(park_ack_timeout_error(&self.vms[vm_idx].control, vcpu_id))
         }
+
+        if control.vcpu_state(vcpu_id) == VcpuState::Stopped {
+            self.forced_vcpu_stops = self.forced_vcpu_stops.saturating_add(1);
+            warn!(
+                vm_id = self.vms[vm_idx].id,
+                vcpu_id,
+                waited_us = started.elapsed().as_micros() as u64,
+                "guest did not park in time; stopped its vCPU"
+            );
+        }
+        Ok(())
     }
 
     fn wait_for_kflux_core_released(&self, core_id: usize, timeout: std::time::Duration) -> bool {
@@ -9020,10 +9047,9 @@ impl Dataplane {
                 );
                 self.vms[vm_idx].mark_scheduler_admitted();
             }
-            None if matches!(
-                self.vms[vm_idx].control.vcpu_state(pending.vcpu_id),
-                VcpuState::Parked | VcpuState::Yielded
-            ) =>
+            None if self.vms[vm_idx]
+                .control
+                .needs_explicit_wake(pending.vcpu_id) =>
             {
                 debug!(
                     vm_id = pending.vm_id,

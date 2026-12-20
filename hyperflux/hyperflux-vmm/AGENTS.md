@@ -8,7 +8,10 @@ execution and integration tests with a host reactor for independent I/O progress
 
 `control.rs` owns host lifecycle state. A late guest `Running` acknowledgement
 must not clear a newer `ParkRequest`. `Yielded` needs an explicit wake but is not
-reclaim-safe; only guest `ParkAck` followed by host `Parked` permits donor transfer.
+reclaim-safe; only guest `ParkAck` followed by host `Parked` leaves all its work movable.
+A guest that does not park in time is taken out of `KVM_RUN` by its own host thread
+(`Stopped`). Its core can be given away, but the thread it was running is frozen with
+it and may hold locks, so policy reports it as waiting work and wakes it first.
 `Activating(core)` reserves placement until the backend completes the wake.
 The dataplane and the vCPU's own thread both change this state, so every transition
 is a compare-exchange from the state it was decided on. A plain store can erase a
