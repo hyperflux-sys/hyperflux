@@ -27,6 +27,8 @@ use std::time::Duration;
 use clap::Parser;
 use tracing::{info, warn};
 use tracing_appender::non_blocking::{NonBlocking, NonBlockingBuilder, WorkerGuard};
+use tracing_subscriber::prelude::*;
+use tracing_throttle::{Policy, TracingRateLimitLayer};
 
 use control::ControlServer;
 use dataplane::{ActuationBackend, Dataplane, DataplaneConfig};
@@ -213,6 +215,20 @@ fn spawn_stop_signal_thread(set: libc::sigset_t, cmd_tx: mpsc::Sender<control::I
         .expect("Failed to spawn stop-signal thread");
 }
 
+/// Let an identical log line through 10 times, then once a second. The
+/// dataplane retries a failing core transfer every few microseconds, and
+/// writing a warning for each attempt slows down everything else it does.
+/// Lines that name a different VM, vCPU or core are counted separately.
+fn log_repeat_limit() -> TracingRateLimitLayer {
+    TracingRateLimitLayer::builder()
+        .with_policy(Policy::token_bucket(10.0, 1.0).expect("valid log limit"))
+        // Differs on every slow-reallocation warning.
+        .with_excluded_fields(vec!["elapsed_us".to_string()])
+        .with_max_signatures(1024)
+        .build()
+        .expect("valid log limit")
+}
+
 /// Batches of records (up to 8 KiB each) that may wait for the disk before
 /// new ones are dropped: over ten seconds of a busy run, in at most 32 MiB.
 const TELEMETRY_QUEUE_BATCHES: usize = 4096;
@@ -241,7 +257,12 @@ fn main() {
     } else {
         tracing_subscriber::EnvFilter::new("fluxion=info")
     };
-    tracing_subscriber::fmt().with_env_filter(log_filter).init();
+    let repeat_limit = log_repeat_limit();
+    let log_counts = repeat_limit.metrics().clone();
+    tracing_subscriber::registry()
+        .with(log_filter)
+        .with(tracing_subscriber::fmt::layer().with_filter(repeat_limit))
+        .init();
 
     let cli = Cli::parse();
 
@@ -558,7 +579,59 @@ fn main() {
             );
         }
     }
+    if log_counts.events_suppressed() > 0 {
+        warn!(
+            suppressed = log_counts.events_suppressed(),
+            "repeated log lines were left out"
+        );
+    }
     if !succeeded {
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    #[test]
+    fn repeated_log_lines_are_limited_per_vm_and_core() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let writer = log.clone();
+        let limit = log_repeat_limit();
+        let counts = limit.metrics().clone();
+        let layer = tracing_subscriber::fmt::layer()
+            .with_ansi(false)
+            .with_writer(move || VecWriter(writer.clone()))
+            .with_filter(limit);
+        tracing::subscriber::with_default(tracing_subscriber::registry().with(layer), || {
+            for attempt in 0..1000u64 {
+                for vcpu_id in 0..2 {
+                    warn!(vcpu_id, elapsed_us = attempt, "transfer failed");
+                }
+            }
+        });
+        let log = String::from_utf8(log.lock().unwrap().clone()).unwrap();
+        for vcpu in ["vcpu_id=0", "vcpu_id=1"] {
+            let lines = log.lines().filter(|line| line.contains(vcpu)).count();
+            // A slow test run may earn a few one-per-second extras.
+            assert!((10..20).contains(&lines), "{lines} lines for {vcpu:?}");
+        }
+        assert_eq!(
+            log.lines().count() as u64 + counts.events_suppressed(),
+            2000
+        );
+    }
+
+    struct VecWriter(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for VecWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().write(buf)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
     }
 }
