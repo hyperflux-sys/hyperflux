@@ -488,7 +488,7 @@ impl ControlPlane {
         unsafe {
             let block_ptr =
                 self.control_region.add(vcpu_id * CONTROL_BLOCK_SIZE) as *mut VcpuControlBlock;
-            ptr::write_volatile(&raw mut (*block_ptr).command, cmd as u8);
+            VcpuControlBlock::publish_command(block_ptr, cmd);
         }
     }
 
