@@ -307,16 +307,6 @@ fn test_dataplane_with_optional_kflux(
 ) -> Dataplane {
     let (_tx, rx) = mpsc::channel();
     let (packet_same_core_resume_tx, packet_same_core_resume_rx) = mpsc::channel();
-    // The kflux path uses pre-staged ACTIVATE so the donor responds faster;
-    // keep it close to the 1ms production target with a small CI margin.
-    // The affinity path has no pre-staging, so loaded guests need more slack
-    // to poll the ParkRequest command byte before bounded_wait_park_ack
-    // times out and cancel_park fires.
-    let park_wait_timeout = Some(if kflux.is_some() {
-        Duration::from_millis(2)
-    } else {
-        Duration::from_millis(5)
-    });
     let max_vcpus_per_vm = vm_cores.len().min(hyperflux_common::MAX_SUPPORTED_VCPUS);
     let core_bit_capacity = vm_cores
         .iter()
@@ -400,7 +390,7 @@ fn test_dataplane_with_optional_kflux(
         #[cfg(feature = "dpdk-net")]
         packet_external_tx_drain_bursts_per_pass: 1,
         test_hooks: DataplaneTestHooks {
-            park_wait_timeout,
+            park_wait_timeout: None,
             ..DataplaneTestHooks::default()
         },
         shutdown_requested: false,
@@ -427,7 +417,6 @@ fn test_dataplane_with_optional_kflux(
         policy_timing: Default::default(),
         fast_pass_timing: FastPassTimingStats::default(),
         policy_stage_packet_passes: 0,
-        park_ack_wait_packet_passes: 0,
         forced_vcpu_stops: 0,
         fixed_capacity_policy_skips: 0,
         policy_plan_executions: 0,
@@ -4080,54 +4069,6 @@ fn test_actuate_kflux_accepts_stale_owner_after_donor_park_ack() {
         *kflux_activations.lock().unwrap(),
         vec![(202, 1)],
         "ParkAck makes the stale donor outcome safe without donor rollback"
-    );
-}
-
-#[test]
-fn test_actuate_kflux_supersedes_cancelled_donor_activate() {
-    let donor = test_vm(0, 101);
-    let recipient = test_vm(1, 202);
-    donor
-        .vm
-        .control
-        .publish_wake_on_core(0, 1)
-        .expect("activate donor");
-    donor
-        .vm
-        .control
-        .handle_guest_status(0, ControlStatus::Running)
-        .expect("clear initial activate command");
-    donor.vm.control.try_request_park(0).expect("park donor");
-    donor.vm.control.cancel_park(0).expect("cancel donor park");
-    assert_eq!(donor.vm.control.vcpu_state(0), VcpuState::Active(1));
-    assert_eq!(donor.vm.control.check_command(0), ControlCommand::Activate);
-
-    let mut dataplane = test_dataplane(vec![1, 2], vec![donor.vm, recipient.vm]);
-    dataplane.test_hooks.force_kflux = true;
-    dataplane.test_hooks.park_wait_result = Some(true);
-    let kflux_activations = Arc::new(Mutex::new(Vec::new()));
-    let observed_activations = Arc::clone(&kflux_activations);
-    dataplane.test_hooks.kflux_activate = Some(Arc::new(move |tid, core| {
-        observed_activations.lock().unwrap().push((tid, core));
-        true
-    }));
-
-    dataplane.test_actuate_and_wait(&successful_transfer_decision());
-
-    assert_eq!(
-        dataplane.vms[0].control.vcpu_state(0),
-        VcpuState::Parked,
-        "kFlux handoff should rearm ParkRequest instead of spinning on cancelled Activate"
-    );
-    assert_eq!(
-        dataplane.vms[1].control.vcpu_state(0),
-        VcpuState::Active(1),
-        "recipient should receive the transferred core after superseded donor park"
-    );
-    assert_eq!(
-        *kflux_activations.lock().unwrap(),
-        vec![(202, 1)],
-        "successful retry should not need donor self-activation rollback"
     );
 }
 
@@ -7916,9 +7857,8 @@ fn test_zero_core_pool_admission_does_not_emit_harvest_event() {
 // are logical/named in these tests — the dataplane is exercised via the
 // mocked harness (same pattern as
 // `test_harvest_event_coverage_regression_*`). The mock injects a bounded
-// `park_wait_result` so the cooperative-only failure surfaces deterministically
-// as an `Err(TransitionError::ForcedPreemptDisabled)` (via the `cooperative-only`
-// gate) instead of hanging on a guest that never cooperatively yields.
+// `park_wait_result` so the cooperative-only failure is recorded at the park
+// deadline instead of hanging on a guest that never cooperatively yields.
 //
 // Runbook:
 //   A, C (full):             cargo test --features fluxion/testing -- \
@@ -8069,8 +8009,8 @@ fn test_adversarial_donor_lock_holding_hyperflux_full() {
 
 /// Cell B: compute-bound adversarial donor × cooperative-only ablation.
 /// Under `--features cooperative-only`, the host skips the IPI
-/// injection, returns `ForcedPreemptDisabled` on park-ack
-/// timeout, and the guest installs the inert IDT handler. The mocked
+/// injection and does not stop the vCPU at the deadline, and the
+/// guest installs the inert IDT handler. The mocked
 /// `park_wait_result = false` simulates the adversarial donor that never
 /// reaches a cooperative yield point. Expected: harvest FAILS → one
 /// `HarvestEvent` with `cores_transferred:0` and the
