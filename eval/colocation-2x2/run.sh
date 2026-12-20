@@ -9,6 +9,27 @@
 
 set -euo pipefail
 
+usage() {
+  cat <<'EOF'
+Usage:
+  eval/colocation-2x2/run.sh
+
+Runs two latency-critical VMs (memcached, webserver) and two best-effort VMs
+(TPC-H, x264) together for 150 seconds. Set options in the environment:
+
+  COLOCATION_RUN_MATRIX      Actuation and pattern to run [default: kflux:a]
+  COLOCATION_BOUNDED_CORES   Cores for services and VMs [default: 19]
+  COLOCATION_SNAPSHOT_ROOT   Result root [default: eval/colocation-2x2/results]
+  TPCH_DATASET_DIR           TPC-H SF-0.1 data [default: eval/tpch/dataset/sf-0.1]
+EOF
+}
+
+case "${1:-}" in
+  "") ;;
+  -h|--help) usage; exit 0 ;;
+  *) echo "[colocation-2x2] ERROR: unknown argument '$1'" >&2; usage >&2; exit 2 ;;
+esac
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 CONFIG="${COLOCATION_2X2_CONFIG:-$SCRIPT_DIR/scenario-full.json}"

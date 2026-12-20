@@ -1,61 +1,60 @@
-# HyperFlux evaluation
+# Experiments
 
-Experiment drivers and the helpers they share.
+Each experiment here answers one question, usually across several workloads or
+systems. They build on the smaller benchmarks in [`bench/`](../bench/README.md).
 
-## Layout
+New here? Start with [Reproducing the benchmarks](../docs/reproducing.md). It
+covers machine setup, inputs and a first run.
 
-- [resource-efficiency/](resource-efficiency/README.md)
-  - An invocation that waits for TCP, then computes on eight threads.
-  - Dynamic sharing versus fixed 2:6 and 8:0.
+## Experiments
 
-- [common/testbeds/](common/testbeds/README.md)
-  - Where load generators run: `same-host` (default) or a two-host profile
-    (client host over an mlx5 link), selected with `HF_TESTBED` for the
-    HyperFlux launcher, the Firecracker/Cloud Hypervisor baselines and
-    resource efficiency.
+| Directory | What it measures |
+| --- | --- |
+| [`cold-start/`](cold-start/README.md) | Time to start a small VM on HyperFlux and other systems |
+| [`warm-start/`](warm-start/README.md) | The same from each system's pre-started or saved state |
+| [`burst-startup/`](burst-startup/README.md) | Start delay when thousands of VMs are requested at once |
+| [`mem-overhead/`](mem-overhead/README.md) | Host memory used by a small VM on HyperFlux and other systems |
+| [`core-transfer-colocation/`](core-transfer-colocation/README.md) | Time to move a core between two busy VMs |
+| [`alone-measure/`](alone-measure/README.md) | Latency of each latency-critical program without a neighbor |
+| [`colocation-sweep/`](colocation-sweep/README.md) | Latency over a range of loads with a best-effort VM |
+| [`multi-runtime/`](multi-runtime/README.md) | The same pairing on HyperFlux, Firecracker and Cloud Hypervisor |
+| [`bursty/`](bursty/README.md) | Latency and core movement when load changes suddenly |
+| [`colocation-2x2/`](colocation-2x2/README.md) | Two latency-critical and two best-effort VMs together |
+| [`resource-efficiency/`](resource-efficiency/README.md) | Lending out cores while a request waits for the network |
+| [`policy-sensitivity/`](policy-sensitivity/README.md) | Effect of allocation settings under steady load |
+| [`policy-transient/`](policy-transient/README.md) | Effect of allocation settings while load changes |
+| [`packet-net/`](packet-net/README.md) | Networking latency and throughput |
 
-- `eval/run.sh`
-  - Canonical entry point for creating a results directory, capturing run metadata, and optionally executing a command.
+## Shared pieces
 
-## Operator Flow
+| Directory | Contents |
+| --- | --- |
+| [`common/`](common/README.md) | Small guests and launch code for the cross-system comparisons |
+| [`common/REPETITIONS.md`](common/REPETITIONS.md) | Repeated runs with fresh VMs and shuffled order |
+| [`common/testbeds/`](common/testbeds/README.md) | Running load generators on a second machine |
+| `scenarios/` | Runs a set of VMs and loads described in JSON ([format](../docs/reference/scenarios-schema.md)) |
+| [`tpch/`](tpch/README.md) | TPC-H data, query programs and load generator |
+| [`memcached/`](memcached/UPSTREAM.md) | Memcached load generator and Linux build |
+| [`x264/`](x264/README.md), `webserver/` | Load generators for the video encoder and web server |
+| `lc-common/`, `snapshots/` | Request arrival times, and result directory layout |
 
-1. Prepare the host:
-   - `just bootstrap-check`
-   - `just bootstrap-install`
-   - Until the next login shell refreshes groups, use `sg kvm -c '...'` for KVM-backed commands.
-2. Choose the experiment name and actuation mode:
-   - Use a short, stable experiment name, such as `packet-net` or `colocation`.
-   - Actuation mode should be explicit: `kflux`, `affinity`, `static`, `allocator-off`, or another concrete mode.
-3. Start a run directory:
-   - `./eval/run.sh colocation kflux pilot -- <command ...>`
-4. Inspect the generated run directory under `results/[exp-name]/YYYY-MM-DD/`.
+## Recording a command
 
-## Required Per-Run Metadata
+`eval/run.sh` runs any command and keeps its output with a description of the
+machine:
 
-Every run directory must contain at least:
+```bash
+eval/run.sh NAME ACTUATION [LABEL] -- COMMAND...
+eval/run.sh startup kflux pilot -- bench/vm-startup/run.sh
+```
 
-- `metadata.env`
-  - UTC date/time
-  - hostname
-  - kernel release
-  - git commit
-  - git dirty state
-  - experiment name
-  - actuation mode
-  - optional label
-- `command.txt`
-  - The exact command intended for the run.
-- `notes.md`
-  - Free-form operator notes including host topology, isolated cores, and workload-specific details.
+`ACTUATION` records how cores are assigned, for example `kflux` or `affinity`. It
+is a label and does not change the command. The run directory is
+`results/NAME/YYYY-MM-DD/HHMMSS-ACTUATION-LABEL/`:
 
-If a command is executed through `eval/run.sh`, it should also produce:
-
-- `stdout.log`
-- `stderr.log`
-
-## Design Rules
-
-- Keep experiment logic out of `results/`; results are data only.
-- Keep experiment naming stable across runs so result directories are easy to compare.
-- Record actuation mode explicitly even when it seems obvious from the command.
-- Write output under `results/[exp-name]/[date]/...`.
+| File | Contents |
+| --- | --- |
+| `metadata.env` | Time, hostname, user, kernel, commit, uncommitted changes and labels |
+| `command.txt` | The command |
+| `stdout.log`, `stderr.log` | Its output |
+| `notes.md` | A template for your notes, such as core placement |

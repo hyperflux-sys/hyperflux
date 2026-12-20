@@ -70,16 +70,13 @@ Run the default kFlux-backed, non-yielding measurement:
 just bench-core-realloc-hyperflux
 ```
 
-Run the historical yielding workload separately:
+Run the yielding workload separately:
 
 ```bash
 WORKLOAD=yielding just bench-core-realloc-hyperflux
 ```
 
-`WORKLOAD=non-yielding` explicitly selects the new default. This backports the
-workload distinction from a related prototype without adding its execution backends or
-measurement instrumentation. Runs made before this selector used the yielding
-probe; do not relabel their results as non-yielding.
+Do not combine results from the two workloads: they exercise different paths.
 
 Custom configuration:
 
@@ -129,9 +126,9 @@ These are two intervals on the same VM/vCPU. They exclude the socket round
 trip and do not measure cross-VM donor-to-recipient transfer or first recipient
 guest progress. The client leaves `guest_visible_ns` empty. Selecting the
 non-yielding probe establishes the workload, not per-sample proof of interrupt
-handler entry. This harness does not classify boundary races or provide
-interrupt-path timestamps. Report yielding and non-yielding results
-separately, using these endpoint names.
+handler entry. This harness does not classify boundary races or timestamp the
+interrupt path. Report yielding and non-yielding results separately, using
+these endpoint names.
 
 ### Regression checks
 
@@ -382,7 +379,3 @@ Cloud Hypervisor and Kata are conventional hotplug baselines:
 - HyperFlux exercises Fluxion's vCPU lifecycle mechanism directly. Compare it
   to CH/Kata as a timescale gap, but interpret the `add`/`remove`
   rows as schedule/deschedule, not ACPI CPU online/offline.
-
-Related:
-
-- `bench/park-wake/` records the older standalone park/wake benchmark sketch.

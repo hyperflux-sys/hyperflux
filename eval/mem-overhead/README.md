@@ -89,6 +89,6 @@ Outputs:
 - Direct Firecracker currently uses `/opt/kata/bin/firecracker` unless a `deps/firecracker` build is added.
 - Direct Cloud Hypervisor uses `deps/cloud-hypervisor/target/release/cloud-hypervisor` when built, otherwise the installed Kata copy.
 - Direct Linux VMM targets use `/opt/kata/share/kata-containers/vmlinux.container` as the guest kernel. This keeps Cloud Hypervisor and Firecracker comparable on the current host, but the kernel is a host prerequisite rather than a vendored artifact.
-- KraftKit is pinned to v0.12.13 by `scripts/install-kraftkit.sh` and installed under `eval/mem-overhead/tools/kraftkit/`.
+- KraftKit is pinned to v0.12.13 by `eval/common/scripts/install-kraftkit.sh` and installed under `eval/mem-overhead/tools/kraftkit/`.
 - Unikraft is built directly with `deps/unikraft/Makefile`; the local Kraftfile documents the intended KraftKit shape, but the make path avoids registry/package fetches.
 - `unikraft-qemu` and `unikraft-kvm` use the same QEMU-target Unikraft image; the harness launches it with QEMU TCG or QEMU KVM respectively. `unikraft-firecracker` uses a Firecracker-target Unikraft image.

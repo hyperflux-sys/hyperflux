@@ -43,7 +43,8 @@ HARNESS_TOML="$REPO_ROOT/eval/tpch/Cargo.toml"
 # ─── sanity checks ────────────────────────────────────────────────────────
 if [[ ! -d "$TPCH_KIT" ]]; then
     echo "error: $TPCH_KIT not found." >&2
-    echo "Expected the tpch-kit sources at third_party/tpch-kit/." >&2
+    echo "Get the TPC-H generator first:" >&2
+    echo "  git clone https://github.com/gregrahn/tpch-kit.git third_party/tpch-kit" >&2
     exit 1
 fi
 if [[ ! -f "$TPCH_KIT/dists.dss" ]]; then

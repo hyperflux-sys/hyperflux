@@ -4,9 +4,8 @@ A testbed says where the load generators run relative to the system under
 test. Every networked harness reads the same selector, `HF_TESTBED`, through
 [`scripts/testbed.sh`](../../../scripts/testbed.sh):
 
-- `same-host` (default): on the same host as the VMs. This is the historical
-  path. It needs no profile and is unchanged, so earlier results stay
-  reproducible with the commands recorded beside them.
+- `same-host` (default): on the same host as the VMs. It needs no
+  profile.
 - `<name>`, or a path to an `.env`: on the client host named by the profile,
   across one physical mlx5 link.
 

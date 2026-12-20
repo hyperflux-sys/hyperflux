@@ -1,0 +1,140 @@
+# HyperFlux
+
+HyperFlux runs serverless workloads in KVM virtual machines and moves physical
+cores between running VMs. It is built to do this at microsecond timescales, so
+a VM can give up idle cores and get them back when load returns.
+
+A virtual CPU is an ordinary host thread. Giving a VM another core means placing
+one of its waiting vCPU threads on that core, with no CPU hotplug and no guest
+reboot. The guest runtime cooperates: it moves its own threads off a vCPU before
+the host takes the core away.
+
+HyperFlux is under active development. Interfaces and configuration can change.
+
+## Components
+
+| Path | Component |
+| --- | --- |
+| [`hyperflux/fluxion`](hyperflux/fluxion) | Fluxion, the host daemon. It creates VMs, assigns cores and routes packets. |
+| [`hyperflux/hyperflux-vmm`](hyperflux/hyperflux-vmm) | The KVM virtual machine monitor, a library used by Fluxion. |
+| [`hyperflux/hyperflux-fluxos`](hyperflux/hyperflux-fluxos) | FluxOS, the guest runtime: threads, memory allocation and TCP/IP. |
+| [`hyperflux/kflux`](hyperflux/kflux) | kFlux, a Linux kernel module that assigns cores through shared memory. |
+| [`hyperflux/hf-ctl`](hyperflux/hf-ctl) | The command-line client for Fluxion. |
+| [`hyperflux/hyperflux-common`](hyperflux/hyperflux-common) | Types and memory layout shared by host and guest. |
+| [`hyperflux/apps`](hyperflux/apps) | Memcached-compatible server, web server and video encoder for FluxOS. |
+| [`hyperflux/hyperflux-guest-apps`](hyperflux/hyperflux-guest-apps) | Example guests and test programs. |
+| [`bench`](bench/README.md), [`eval`](eval/README.md) | Benchmarks. |
+
+Guest programs are `no_std` Rust programs linked with FluxOS. HyperFlux does not
+run Linux binaries or container images.
+
+Fluxion can assign cores in two ways. The **kFlux** module is the fast path and
+the one the benchmarks use. The **affinity** fallback uses `sched_setaffinity`;
+it is slower but needs no kernel module.
+
+## Requirements
+
+- An x86-64 Linux host with KVM, and read/write access to `/dev/kvm`
+- [rustup](https://rustup.rs); the repository selects the Rust toolchain
+- [just](https://github.com/casey/just)
+- A C toolchain, and kernel headers if you build kFlux
+
+Development and testing use Ubuntu 24.04 with kernel 6.8 on Intel Xeon. Other
+systems may work but have not been tested.
+
+## Quick start
+
+This runs one VM with the affinity fallback. It needs no root access and no
+kernel module.
+
+```bash
+just bootstrap-check     # lists anything missing
+just build-host          # builds the host programs and the example guests
+```
+
+`just bootstrap-install` installs missing packages on Ubuntu and Debian.
+
+Start the daemon:
+
+```bash
+hyperflux/target/release/fluxion --socket /tmp/fluxion.sock \
+  --allowed-cores 0-7 --actuation-backend affinity
+```
+
+Fluxion uses two of the cores you allow, one of them busy-polling, and gives the
+rest to VMs.
+
+In another terminal, start a VM and read its output:
+
+```bash
+ctl="hyperflux/target/release/hf-ctl --socket /tmp/fluxion.sock"
+$ctl run --config configs/hyperflux/single-vm.toml
+$ctl serial-output --name example    # ends with "many_threads final counter: 320"
+$ctl list
+$ctl destroy --name example
+```
+
+Stop the daemon with Ctrl-C.
+
+### With kFlux
+
+```bash
+just build-kflux
+sudo insmod hyperflux/kflux/kflux.ko
+sudo hyperflux/target/release/fluxion --socket /tmp/fluxion.sock \
+  --allowed-cores 0-7 --actuation-backend kflux
+```
+
+Use `hf-ctl` as before. After you stop Fluxion, remove the module with
+`sudo rmmod kflux`. Loading kFlux replaces the host's CPU idle handling until you
+remove it, so use a machine you can reboot.
+
+### Before running on a shared machine
+
+- Only root and the user who started Fluxion can use its control socket. To let
+  others in, start Fluxion with `--socket-group` and a group name or number. Name
+  a group you trust with the daemon's account: a client can create and destroy
+  VMs and give them host directories, with the daemon's privileges.
+- Do not load a kFlux module built with `TEST_MODE=1`. It skips the module's
+  privilege checks.
+
+## Writing a guest program
+
+Start from an example in
+[`hyperflux/hyperflux-guest-apps/examples`](hyperflux/hyperflux-guest-apps/examples);
+its [guide](hyperflux/hyperflux-guest-apps/AGENTS.md) explains how to add one.
+[`configs/hyperflux`](configs/hyperflux) has VM configurations, including ones
+with networking.
+
+## Benchmarks
+
+[docs/reproducing.md](docs/reproducing.md) explains how to prepare a machine and
+run each benchmark, including the comparisons with Firecracker, Cloud Hypervisor
+and other systems.
+
+## Tests
+
+```bash
+just test-all
+```
+
+This needs `/dev/kvm` but not root or kFlux. `just --list` shows the suites for
+single components. The `*-live` suites also test kFlux: they load a test build of
+the module and need `sudo`.
+
+## Documentation
+
+- [Reproducing the benchmarks](docs/reproducing.md)
+- [Packet networking](hyperflux/fluxion/docs/packet.md)
+- [Telemetry format](docs/reference/telemetry-format.md) and
+  [transfer telemetry](docs/reference/runtime-transfer-telemetry.md)
+- [Colocation scenario files](docs/reference/scenarios-schema.md)
+- Each component's `AGENTS.md` describes its design rules. They are written for
+  people as well as coding agents.
+
+## License
+
+HyperFlux is licensed under the [Apache License 2.0](LICENSE), except the kFlux
+kernel module in `hyperflux/kflux/`, which is licensed under the
+[GNU General Public License, version 2](hyperflux/kflux/LICENSE).
+[THIRD_PARTY.md](THIRD_PARTY.md) lists code from other projects.

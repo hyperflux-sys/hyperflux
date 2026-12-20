@@ -258,6 +258,8 @@ bench/fc-memcached/tune-network.sh
 It writes `network-tuning.csv` plus per-case run artifacts under
 `results/fc-memcached-network-tuning/<timestamp>/`.
 
-The older same-path NOOP calibration lane is deprecated. Use the
-`server_rx_ready_to_reply_start_*` fields from memcached summaries to measure
-guest socket/stream-ready-to-send latency directly.
+Run the sweep on your own machine before you change the profile. The best setting
+depends on the kernel, the load and the number of connections.
+
+To measure time inside the guest, from a readable socket to the reply, use the
+`server_rx_ready_to_reply_start_*` fields in the summaries.

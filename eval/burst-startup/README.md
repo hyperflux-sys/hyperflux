@@ -38,9 +38,9 @@ The default setup is tuned for the best current HyperFlux one-shot burst path:
   KVM can hold thousands of per-VM descriptors during a 5K burst.
 - control and dataplane cores default to `0` and `1`.
 - VM vCPU placement defaults to cores `3-<75% mark>` when enough CPUs exist
-  (`3-23` on this 32-CPU host).
+  (`3-23` with 32 CPUs).
 - the driver defaults to the final quarter of the online CPU set when enough
-  CPUs exist (`24-31` on this 32-CPU host).
+  CPUs exist (`24-31` with 32 CPUs).
 - VM shape defaults to one vCPU, 32 MiB memory, no guaranteed core reservation,
   and no guest spin floor.
 

@@ -5,8 +5,7 @@ VMs through HyperFlux's existing `core_transfer` actuation path. Each transfer
 starts with a running donor and a recipient parked with ParkAck. It measures
 from the dataplane's transfer-request start through observation of fresh
 **recipient application progress**, rather than stopping at host activation.
-It uses ordinary HyperFlux vCPU threads and KVM_RUN. No other backend or API is
-involved.
+It uses ordinary HyperFlux vCPU threads and KVM_RUN.
 
 ## Running
 

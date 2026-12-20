@@ -1,7 +1,7 @@
 # eval/tpch — TPC-H Dataset, Apps, and Driver
 
-Produces column-oriented binary files for the 7 `lineitem` fields consumed by
-TPC-H Q1 and Q6.
+Produces column-oriented binary files for the 7 `lineitem` fields that TPC-H Q1
+and Q6 read. Other queries are not supported.
 
 ---
 
@@ -70,32 +70,38 @@ cargo run --manifest-path eval/tpch/Cargo.toml --release \
 `--rate-rps` enables open-loop load. The driver samples aggregate inter-arrivals
 from an exponential distribution with rate `rate_rps` and dispatches requests
 round-robin across persistent TCP connection workers. Without `--rate-rps`, the
-driver keeps the legacy fixed-iteration behavior from the scenario JSON.
+driver runs the fixed number of iterations in the scenario JSON.
 
 ---
 
-## How to generate SF-1 via real dbgen
+## Generate the dataset
 
-1. Obtain TPC-H dbgen from:
-   - Community port: <https://github.com/electrum/tpch-dbgen>
-   - Official TPC tools: <https://www.tpc.org/tpch/> (requires free registration)
+Benchmarks use data from the TPC-H generator, `dbgen`. Its license does not allow
+us to include it. Get the version these benchmarks were tested with:
 
-2. Build dbgen per its README.
+```bash
+git clone https://github.com/gregrahn/tpch-kit.git third_party/tpch-kit
+git -C third_party/tpch-kit checkout 852ad0a5ee31ebefeed884cea4188781dd9613a3
+```
 
-3. Run the generator:
-   ```bash
-   cargo run --manifest-path eval/tpch/Cargo.toml -- \
-     --mode dbgen --sf 1 --out eval/tpch/dataset/sf-1 \
-     --dbgen-path /path/to/dbgen
-   ```
-   If `dbgen` is on your `PATH` you can omit `--dbgen-path`.
+Then build `dbgen` and convert its output with one script:
 
-   What happens internally:
-   - Spawns `dbgen -s 1 -T L` in a temp directory.
-   - Reads `lineitem.tbl` (pipe-delimited text).
-   - Parses each field, scales decimals ×100, converts dates to days-since-epoch.
-   - Writes the 7 binary column files and `manifest.json`.
-   - Cleans up the temp directory.
+```bash
+eval/tpch/scripts/gen-dataset.sh --sf 0.1    # writes eval/tpch/dataset/sf-0.1
+```
+
+| Scale factor | Rows | Used by |
+| --- | --- | --- |
+| 0.01 | about 60,000 | `bench/fc-tpch`, `bench/hyperflux-tpch` |
+| 0.1 | about 600,000 | The colocation and policy experiments |
+| 1 | about 6,000,000 | Larger runs; see the limits below |
+
+To use another `dbgen`, run the converter yourself:
+
+```bash
+cargo run --release --manifest-path eval/tpch/Cargo.toml --bin tpch-dataset-gen -- \
+  --mode dbgen --sf 1 --out eval/tpch/dataset/sf-1 --dbgen-path /path/to/dbgen
+```
 
 ---
 
@@ -166,9 +172,7 @@ OPTIONS:
    (TPC license). The generator will fail loudly with a clear error message and
    install instructions if `dbgen` is not found.
 
-3. **Q13 columns not included.** There are no `orders` and `customer`
-   tables. Only `lineitem` columns needed by Q1 + Q6 are
-   generated.
+3. **Only Q1 and Q6.** Only the `lineitem` columns those queries read are generated.
 
 4. **No SF-10+.** FluxOS does not implement disk-backed storage; SF-10 would exceed
    guest heap. SF-1 (~6 M rows, ~228 MB) is the operational maximum.
