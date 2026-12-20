@@ -66,7 +66,10 @@ struct LcSummary {
 
 #[derive(Debug, Default, Serialize)]
 struct BeSummary {
+    /// Completed work items, after undoing the guest log's thinning.
     samples: u64,
+    /// One in this many completions was logged; 1 means all of them.
+    sample_stride: u64,
     throughput_qps: f64,
 }
 
@@ -135,6 +138,8 @@ struct PhaseAccumulator {
     lc_matched_unemitted: u64,
     lc_unaccounted: u64,
     be_samples: u64,
+    tpch_records: u64,
+    tpch_stride: u64,
     core_samples: BTreeMap<u32, Vec<u32>>,
     harvest_total: u64,
     harvest_real: u64,
@@ -196,6 +201,7 @@ fn scan_telemetry(
 ) -> io::Result<()> {
     let file = File::open(path)?;
     let reader = BufReader::new(file);
+    let mut tpch_id_gcd = 0;
     for line in reader.lines() {
         let line = line?;
         let trimmed = line.trim();
@@ -206,12 +212,23 @@ fn scan_telemetry(
             continue;
         };
         match value.get("kind").and_then(|v| v.as_str()) {
-            Some("workload_metric") => bin_workload_metric(&value, phases, accumulators),
+            Some("workload_metric") => {
+                if is_tpch_target(&value) {
+                    tpch_id_gcd = gcd(tpch_id_gcd, value_u64(&value, "query_id"));
+                }
+                bin_workload_metric(&value, phases, accumulators)
+            }
             Some("allocation_snapshot") => bin_allocation_snapshot(&value, phases, accumulators),
             Some("harvest_event") => bin_harvest_event(&value, phases, accumulators),
             Some("policy_snapshot") => bin_policy_snapshot(&value, phases, accumulators),
             _ => {}
         }
+    }
+    // The guest numbers completions from 0. When its log fills it doubles a stride and
+    // keeps only ids divisible by it, so the ids that remain reveal the stride. Use
+    // every record in the run: the stride applies to all of it.
+    for accumulator in accumulators {
+        accumulator.tpch_stride = tpch_id_gcd;
     }
     Ok(())
 }
@@ -350,7 +367,11 @@ fn bin_workload_metric(
             accumulators[idx].lc_rtt_ns.push(rtt_ns);
         }
     } else if is_be_target(target) {
-        accumulators[idx].be_samples = accumulators[idx].be_samples.saturating_add(1);
+        if is_tpch_target(value) {
+            accumulators[idx].tpch_records += 1;
+        } else {
+            accumulators[idx].be_samples = accumulators[idx].be_samples.saturating_add(1);
+        }
     }
 }
 
@@ -437,6 +458,22 @@ fn is_be_target(target: &str) -> bool {
     target.starts_with('q') || target.ends_with("_be")
 }
 
+/// Continuous TPC-H records are targeted at their query, `q1` or `q6`.
+fn is_tpch_target(value: &Value) -> bool {
+    value
+        .get("target")
+        .and_then(|v| v.as_str())
+        .is_some_and(|target| target.starts_with('q'))
+}
+
+fn gcd(a: u64, b: u64) -> u64 {
+    if b == 0 {
+        a
+    } else {
+        gcd(b, a % b)
+    }
+}
+
 fn phase_index(phases: &[ManifestPhaseWindow], tsc: u64) -> Option<usize> {
     phases
         .iter()
@@ -446,6 +483,8 @@ fn phase_index(phases: &[ManifestPhaseWindow], tsc: u64) -> Option<usize> {
 fn summarize_phase(phase: &ManifestPhaseWindow, accumulator: PhaseAccumulator) -> PhaseSummary {
     let duration_s =
         (phase.end_offset_ns.saturating_sub(phase.start_offset_ns) as f64) / 1_000_000_000.0;
+    let sample_stride = accumulator.tpch_stride.max(1);
+    let be_samples = accumulator.be_samples + accumulator.tpch_records * sample_stride;
     let mut lc = summarize_lc(accumulator.lc_rtt_ns);
     if accumulator.lc_driver_observed {
         // The LC driver owns phase membership because it creates the
@@ -497,9 +536,10 @@ fn summarize_phase(phase: &ManifestPhaseWindow, accumulator: PhaseAccumulator) -
         end_tsc: phase.end_tsc,
         lc,
         be: BeSummary {
-            samples: accumulator.be_samples,
+            samples: be_samples,
+            sample_stride,
             throughput_qps: if duration_s > 0.0 {
-                accumulator.be_samples as f64 / duration_s
+                be_samples as f64 / duration_s
             } else {
                 0.0
             },
@@ -751,6 +791,7 @@ mod tests {
         assert_eq!(parsed["phases"][1]["lc"]["emitted"], 2);
         assert_eq!(parsed["phases"][1]["lc"]["p99_rtt_ns"], 77);
         assert_eq!(parsed["phases"][1]["be"]["samples"], 1);
+        assert_eq!(parsed["phases"][1]["be"]["sample_stride"], 1);
         assert_eq!(parsed["phases"][1]["lc"]["late_dropped"], 1);
         assert_eq!(parsed["phases"][1]["lc"]["in_flight"], 1);
         assert_eq!(parsed["phases"][1]["lc"]["unaccounted"], 0);
@@ -767,6 +808,44 @@ mod tests {
         );
         assert_eq!(parsed["phases"][1]["policy"]["lc_harvest_grants"], 3);
         assert_eq!(parsed["phases"][1]["policy"]["donor_burst_floor_blocks"], 4);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn thinned_tpch_log_reports_completions_not_records() {
+        let dir = fresh_dir("thinned");
+        let window = |name: &str, start: u64| {
+            serde_json::json!({
+                "name": name, "measured": true, "lc_pressure": false, "lc_rate_qps": null,
+                "start_offset_ns": start * 10_000_000, "end_offset_ns": (start + 100) * 10_000_000,
+                "start_tsc": start, "end_tsc": start + 100
+            })
+        };
+        let manifest =
+            serde_json::json!({ "phase_windows": [window("first", 0), window("second", 100)] });
+        fs::write(dir.join("manifest.json"), manifest.to_string()).unwrap();
+        // 200 completions, one per tick, of which the guest kept every fourth.
+        let mut telemetry: String = (0..200)
+            .step_by(4)
+            .map(|id| {
+                format!(
+                    "{{\"kind\":\"workload_metric\",\"target\":\"q1\",\"query_id\":{id},\"rdtsc_at_emit\":{id}}}\n"
+                )
+            })
+            .collect();
+        // Other best-effort apps do not thin their records, whatever their ids look like.
+        telemetry.push_str(
+            "{\"kind\":\"workload_metric\",\"target\":\"x264_be\",\"query_id\":6,\"rdtsc_at_emit\":150}\n",
+        );
+        fs::write(dir.join("raw").join("telemetry.jsonl"), telemetry).unwrap();
+
+        let (json, _md) = write_phase_summary(&dir).unwrap().expect("phase summary");
+        let parsed: Value = serde_json::from_slice(&fs::read(json).unwrap()).unwrap();
+        assert_eq!(parsed["phases"][0]["be"]["samples"], 100);
+        assert_eq!(parsed["phases"][0]["be"]["sample_stride"], 4);
+        assert_eq!(parsed["phases"][0]["be"]["throughput_qps"], 100.0);
+        assert_eq!(parsed["phases"][1]["be"]["samples"], 101);
 
         let _ = fs::remove_dir_all(&dir);
     }
