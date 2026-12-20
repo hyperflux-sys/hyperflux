@@ -923,14 +923,14 @@ impl ControlPlane {
         }
     }
 
-    /// Record that the host took a vCPU out of the guest instead of waiting
-    /// longer for its ParkAck. Called by the vCPU's own thread between two
+    /// Record that the host took a vCPU out of the guest because its core did
+    /// not come back in time. Called by the vCPU's own thread between two
     /// `KVM_RUN` calls, so no guest code runs afterwards until it is woken.
     ///
-    /// Fails if the vCPU acknowledged the park request first.
-    pub fn stop_parking_vcpu(&self, vcpu_id: usize) -> bool {
+    /// Fails if the vCPU left its core by itself first.
+    pub fn stop_vcpu(&self, vcpu_id: usize) -> bool {
         let current = self.vcpu_state(vcpu_id);
-        matches!(current, VcpuState::Parking(_))
+        matches!(current, VcpuState::Active(_) | VcpuState::Parking(_))
             && self.compare_exchange_state(vcpu_id, current, VcpuState::Stopped)
     }
 
@@ -2368,15 +2368,13 @@ mod tests {
     }
 
     #[test]
-    fn stopping_a_parking_vcpu_lets_a_wake_resume_it() {
+    fn stopping_a_vcpu_lets_a_wake_resume_it() {
         let mut memory = AlignedMemory::new(0x100000);
         let cp = ControlPlane::new(1, memory.as_mut_ptr());
         cp.activate_on_core(0, 3);
         cp.handle_guest_status(0, ControlStatus::Running).unwrap();
-        assert!(!cp.stop_parking_vcpu(0), "nobody asked it to park");
-
         cp.try_request_park(0).unwrap();
-        assert!(cp.stop_parking_vcpu(0));
+        assert!(cp.stop_vcpu(0));
         assert_eq!(cp.vcpu_state(0), VcpuState::Stopped);
         assert!(cp.needs_explicit_wake(0));
         assert!(!cp.is_voluntary_idle(0));
@@ -2402,7 +2400,7 @@ mod tests {
         cp.handle_guest_status(0, ControlStatus::Running).unwrap();
         cp.try_request_park(0).unwrap();
         cp.handle_guest_status(0, ControlStatus::ParkAck).unwrap();
-        assert!(!cp.stop_parking_vcpu(0));
+        assert!(!cp.stop_vcpu(0));
         assert_eq!(cp.vcpu_state(0), VcpuState::Parked);
     }
 

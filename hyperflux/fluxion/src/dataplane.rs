@@ -462,6 +462,7 @@ const KFLUX_GRANT_TIMEOUT_CORE_BACKOFF: std::time::Duration = std::time::Duratio
 const PARK_DEADLINE: std::time::Duration = std::time::Duration::from_millis(10);
 // How long the host gets to take a vCPU out of the guest after that.
 const STOP_DEADLINE: std::time::Duration = std::time::Duration::from_millis(10);
+const HANDOFF_COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(50);
 const STOP_INTERRUPT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(1);
 #[cfg(not(any(test, feature = "testing")))]
 const REALLOCATION_LATENCY_WARN_THRESHOLD: std::time::Duration =
@@ -556,6 +557,25 @@ pub struct PendingKfluxGrant {
     pub core_id: usize,
     pub previous_state: VcpuState,
     pub stage: PendingKfluxGrantStage,
+    /// Set when the core comes from a running donor instead of the free pool.
+    pub handoff: Option<PendingHandoff>,
+}
+
+/// The donor side of a pending transfer. The host keeps asking the donor for
+/// the core until it has left; the request is never undone.
+#[derive(Debug, Clone, Copy)]
+#[doc(hidden)]
+pub struct PendingHandoff {
+    donor_vm: VmId,
+    donor_vcpu: usize,
+    donor_owner: Option<KfluxCoreOwner>,
+    harvest_ctx: HarvestContext,
+    started: std::time::Instant,
+    last_interrupt: Option<std::time::Instant>,
+    donor_left: bool,
+    /// Stop the donor now instead of giving its guest time to park.
+    stop_now: bool,
+    failure_reported: bool,
 }
 
 #[derive(Default)]
@@ -564,12 +584,6 @@ pub struct DonorRestoreStats {
     pub retry_total: u64,
     pub recovered_total: u64,
     pub fault_total: u64,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum KfluxDonorHandoff {
-    ParkAckRequired,
-    AlreadyQuiesced,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3211,6 +3225,11 @@ impl Dataplane {
             None => return ApiResponse::error(format!("VM {vm_id} not found")),
         };
 
+        // Commands naming this VM's threads must retire before they exit.
+        self.stop_handoff_donors(Some(vm_id));
+        self.wait_for_handoffs(|grant| {
+            grant.vm_id == vm_id || grant.handoff.is_some_and(|h| h.donor_vm == vm_id)
+        });
         self.poll_runtime_transfers();
         for vcpu in 0..self.vms[pos].control.num_vcpus() {
             self.close_runtime_lane(pos, vcpu, "vm_destroyed");
@@ -6560,6 +6579,7 @@ impl Dataplane {
         let initial_faults = self.kflux_backend_faults;
         let deadline = Instant::now() + Duration::from_secs(2);
         let mut last_kick = Instant::now();
+        self.stop_handoff_donors(None);
         loop {
             for pending in &self.pending_kflux_grants {
                 commands.insert(
@@ -6873,25 +6893,149 @@ impl Dataplane {
             return;
         }
 
+        if self.kflux_core_has_pending_grant(decision.core_id) {
+            return;
+        }
+
         // Begin harvest-event context. From here, every early
         // return must emit a failure event so every harvest attempt is recorded.
         let harvest_ctx = self.begin_harvest(decision);
 
         if self.uses_kflux_path() {
-            // Capture the selected donor before publishing any command that
-            // can install the recipient on this core.
-            let donor_core_owner = if let Some(kflux) = self.kflux.as_ref() {
-                let Some(&donor_tid) = self.vms[donor_idx].vcpu_tids.get(decision.donor_vcpu)
-                else {
-                    warn!(
-                        donor_vm = decision.donor_vm,
-                        donor_vcpu = decision.donor_vcpu,
-                        core_id = decision.core_id,
-                        "kFlux handoff donor has no host TID"
+            self.start_kflux_handoff(donor_idx, recipient_idx, decision, harvest_ctx);
+            return;
+        }
+
+        // ── Affinity fallback: no shm to pre-stage ──
+        //
+        // Original ordering: request park → wait ACK → activate.
+
+        if !self.request_forced_park_with_yield_retry(
+            donor_idx,
+            decision.donor_vcpu,
+            decision.core_id,
+        ) {
+            // Affinity path: donor park request rejected.
+            self.emit_harvest_failure(&harvest_ctx, "affinity_park_request_rejected");
+            return;
+        }
+
+        let park_ack_result = self.wait_for_park_ack(donor_idx, decision.donor_vcpu);
+
+        if let Err(park_err) = park_ack_result {
+            warn!(
+                donor_vm = decision.donor_vm,
+                donor_vcpu = decision.donor_vcpu,
+                ?park_err,
+                "Park ACK timeout, skipping reallocation"
+            );
+            self.interrupt_vcpu_on_core(donor_idx, decision.donor_vcpu, decision.core_id);
+            // Affinity path: park-ACK timeout. Under
+            // `cooperative-only`, `park_ack_failure_reason` remaps this
+            // to `cooperative_only_forced_preempt_disabled` so
+            // analysis can bucket ablation failures distinctly.
+            self.emit_harvest_failure(
+                &harvest_ctx,
+                park_ack_failure_reason(&park_err, "affinity_park_ack_timeout"),
+            );
+            return;
+        }
+
+        if !self.unpin_vcpu_from_vm_pool(donor_idx, decision.donor_vcpu) {
+            // Affinity path: sched_setaffinity unpin failed. Emit the
+            // initial actuate-site failure FIRST so timeline ordering is
+            // preserved if `recover_affinity_donor_or_fault` emits a
+            // downstream fault keyed by the same harvest_id.
+            self.emit_harvest_failure(&harvest_ctx, "affinity_unpin_failed");
+            self.recover_affinity_donor_or_fault(
+                donor_idx,
+                decision.donor_vcpu,
+                decision.core_id,
+                "unpin failure",
+                Some(harvest_ctx),
+            );
+            return;
+        }
+
+        let staged_previous =
+            match self.stage_wake(recipient_idx, decision.recipient_vcpu, decision.core_id) {
+                Some(previous) => previous,
+                None => {
+                    // Affinity: recipient staging rejected after donor unpin.
+                    // Emit the initial failure first; recovery emissions follow
+                    // (see `PendingDonorRestore::harvest_ctx`).
+                    self.emit_harvest_failure(&harvest_ctx, "affinity_stage_wake_rejected");
+                    self.recover_affinity_donor_or_fault(
+                        donor_idx,
+                        decision.donor_vcpu,
+                        decision.core_id,
+                        "recipient wake staging failure",
+                        Some(harvest_ctx),
                     );
-                    self.emit_harvest_failure(&harvest_ctx, "kflux_donor_owner_missing");
                     return;
-                };
+                }
+            };
+
+        if !self.actuate_staged_wake(
+            recipient_idx,
+            decision.recipient_vcpu,
+            decision.core_id,
+            staged_previous,
+        ) {
+            self.rollback_staged_wake(
+                recipient_idx,
+                decision.recipient_vcpu,
+                decision.core_id,
+                staged_previous,
+            );
+            // Affinity: recipient pin (sched_setaffinity) failed. Emit
+            // initial failure first; recovery emissions (if any) follow.
+            self.emit_harvest_failure(&harvest_ctx, "affinity_actuate_staged_wake_failed");
+            self.recover_affinity_donor_or_fault(
+                donor_idx,
+                decision.donor_vcpu,
+                decision.core_id,
+                "recipient wake actuation failure",
+                Some(harvest_ctx),
+            );
+            return;
+        }
+
+        self.vms[recipient_idx]
+            .control
+            .complete_wake(decision.recipient_vcpu);
+        self.interrupt_vcpu_on_core(recipient_idx, decision.recipient_vcpu, decision.core_id);
+
+        self.finish_transfer(
+            decision.recipient_vm,
+            decision.recipient_vcpu,
+            decision.core_id,
+            &harvest_ctx,
+            started.elapsed(),
+        );
+    }
+
+    /// Start moving a core from a running donor to the recipient, and return
+    /// without waiting for either. `poll_pending_kflux_grants` finishes it.
+    ///
+    /// The recipient's activation is staged first. The donor's thread finds it
+    /// when it enters `kflux_park()` and hands the core over directly.
+    fn start_kflux_handoff(
+        &mut self,
+        donor_idx: usize,
+        recipient_idx: usize,
+        decision: &hyperflux_vmm::orchestrator::ReallocationDecision,
+        harvest_ctx: HarvestContext,
+    ) {
+        // Name the donor as the core's owner before any command is published
+        // that can install the recipient there.
+        let donor_owner = match self.kflux.as_ref() {
+            Some(kflux) => {
+                let donor_tid = self.vms[donor_idx]
+                    .vcpu_tids
+                    .get(decision.donor_vcpu)
+                    .copied()
+                    .unwrap_or(0);
                 match kflux.capture_core_owner(decision.core_id, donor_tid) {
                     Ok(owner) => Some(owner),
                     Err(error) => {
@@ -6906,342 +7050,215 @@ impl Dataplane {
                         return;
                     }
                 }
-            } else {
-                // The no-device kFlux path exists only for deterministic
-                // unit-test hooks. Production uses a real kFlux handle.
-                None
-            };
-
-            // ── kFlux path: direct handoff ──
-            //
-            // Pre-stage the ACTIVATE command in kflux_shm BEFORE requesting
-            // the donor to park. When the donor enters kflux_park(), it finds
-            // gen != last_gen → dispatches ACTIVATE → pins + wakes recipient
-            // → then sleeps. One schedule() call, no cpuidle roundtrip.
-
-            // 1. Set recipient ControlPlane to Active before kflux wakes it.
-            //    The vCPU thread resumes from the unified explicit-wake boundary.
-            let staged_previous =
-                match self.stage_wake(recipient_idx, decision.recipient_vcpu, decision.core_id) {
-                    Some(previous) => previous,
-                    None => {
-                        // Pre-actuate stage failure: no state change yet,
-                        // but emit so the aborted attempt is recorded.
-                        self.emit_harvest_failure(&harvest_ctx, "kflux_stage_wake_rejected");
-                        return;
-                    }
-                };
-
-            // 2. Pre-stage ACTIVATE in kflux_shm (writes to shm, bumps gen).
-            //    No side effect until dispatched by kflux_park() or kflux_idle().
-            let staged_command = match self.prestage_kflux_handoff_wake(
-                recipient_idx,
-                decision.recipient_vcpu,
-                decision.core_id,
-            ) {
-                Some(command) => command,
-                None => {
-                    self.rollback_staged_wake(
-                        recipient_idx,
-                        decision.recipient_vcpu,
-                        decision.core_id,
-                        staged_previous,
-                    );
-                    // kFlux ACTIVATE pre-stage failed after stage_wake.
-                    self.emit_harvest_failure(&harvest_ctx, "kflux_actuate_staged_wake_failed");
-                    return;
-                }
-            };
-
-            // 3. Request the donor to park if it is still active. If the donor
-            //    already reached Yielded/Parked after policy took its snapshot,
-            //    leave it at that explicit wake boundary: its next
-            //    KFLUX_IOC_PARK is the self-dispatch point for the pre-staged
-            //    ACTIVATE above. Waking it here only creates a stale
-            //    park/re-yield loop and does not provide a ParkAck.
-            let mut recipient_has_core = false;
-            let donor_handoff = match self.request_kflux_donor_handoff(
-                donor_idx,
-                decision.donor_vcpu,
-                decision.core_id,
-                donor_core_owner,
-            ) {
-                Some(handoff) => handoff,
-                None => {
-                    if self.abort_kflux_handoff(
-                        donor_idx,
-                        recipient_idx,
-                        decision,
-                        staged_command,
-                        staged_previous,
-                    ) {
-                        // Donor park request rejected.
-                        self.emit_harvest_failure(&harvest_ctx, "kflux_park_request_rejected");
-                        return;
-                    }
-                    recipient_has_core = true;
-                    KfluxDonorHandoff::AlreadyQuiesced
-                }
-            };
-
-            // 4. Spin-wait for guest ACK only when this transaction actually
-            //    issued a ParkRequest. A yielded/parked donor has already
-            //    crossed the guest scheduler boundary, so the backend grant
-            //    completion below is the transfer proof.
-            let park_ack_result = match donor_handoff {
-                KfluxDonorHandoff::ParkAckRequired => {
-                    self.wait_for_park_ack(donor_idx, decision.donor_vcpu)
-                }
-                KfluxDonorHandoff::AlreadyQuiesced => Ok(()),
-            };
-
-            if let Err(park_err) = park_ack_result {
-                if self.abort_kflux_handoff(
-                    donor_idx,
-                    recipient_idx,
-                    decision,
-                    staged_command,
-                    staged_previous,
-                ) {
-                    warn!(
-                        donor_vm = decision.donor_vm,
-                        donor_vcpu = decision.donor_vcpu,
-                        ?park_err,
-                        "Park ACK timeout, skipping reallocation"
-                    );
-                    self.interrupt_vcpu_on_core(donor_idx, decision.donor_vcpu, decision.core_id);
-                    // Park-ACK timeout on kFlux path. Under
-                    // `cooperative-only`, `park_ack_failure_reason` remaps this
-                    // to `cooperative_only_forced_preempt_disabled` so
-                    // analysis can bucket ablation failures distinctly.
-                    self.emit_harvest_failure(
-                        &harvest_ctx,
-                        park_ack_failure_reason(&park_err, "kflux_park_ack_timeout"),
-                    );
-                    return;
-                }
-                recipient_has_core = true;
             }
+            // The no-device kFlux path exists only for deterministic unit
+            // tests. Production uses a real kFlux handle.
+            None => None,
+        };
 
-            // 5. The donor's ParkAck only proves the guest reached the reclaim
-            //    boundary; it does not prove the donor thread has already
-            //    executed kflux_park() and consumed the staged ACTIVATE on the
-            //    transferred core. Wait for the recipient waiter to actually
-            //    leave the parked state before we report the reallocation as
-            //    complete.
-            if self.kflux.is_some()
-                && !recipient_has_core
-                && let Err(error) = self.vms[recipient_idx]
-                    .finalize_kflux_staged_wake_on_core(staged_command, "kFlux staged wake")
-                && self.abort_kflux_handoff(
-                    donor_idx,
-                    recipient_idx,
-                    decision,
-                    staged_command,
-                    staged_previous,
-                )
-            {
-                warn!(
-                    recipient_vm = decision.recipient_vm,
-                    recipient_vcpu = decision.recipient_vcpu,
-                    core_id = decision.core_id,
-                    %error,
-                    "kFlux staged wake did not complete after donor ParkAck"
-                );
-                // Post-ACK: kFlux staged wake did not complete.
-                self.emit_harvest_failure(&harvest_ctx, "kflux_staged_wake_incomplete");
-                return;
-            }
-            match self.vms[recipient_idx]
-                .control
-                .complete_backend_grant_on_core_result(decision.recipient_vcpu, decision.core_id)
-            {
-                Some(BackendGrantCompletion::Active) => {
-                    self.nudge_vcpu_after_wake(
-                        recipient_idx,
-                        decision.recipient_vcpu,
-                        decision.core_id,
-                        staged_previous,
-                    );
-                    self.orchestrator.record_allocation(
-                        decision.recipient_vm,
-                        decision.recipient_vcpu,
-                        decision.core_id,
-                    );
-                    self.vms[recipient_idx].mark_scheduler_admitted();
-                }
-                Some(BackendGrantCompletion::SelfQuiesced) => {
-                    debug!(
-                        recipient_vm = decision.recipient_vm,
-                        recipient_vcpu = decision.recipient_vcpu,
-                        core_id = decision.core_id,
-                        "kFlux staged wake completed and recipient self-quiesced before host poll"
-                    );
-                    self.vms[recipient_idx].mark_scheduler_admitted();
-                }
-                None if self.vms[recipient_idx]
-                    .control
-                    .needs_explicit_wake(decision.recipient_vcpu) =>
-                {
-                    debug!(
-                        recipient_vm = decision.recipient_vm,
-                        recipient_vcpu = decision.recipient_vcpu,
-                        core_id = decision.core_id,
-                        "kFlux staged wake raced with recipient self-quiesce after reconciliation"
-                    );
-                    self.vms[recipient_idx].mark_scheduler_admitted();
-                }
-                None => {
-                    warn!(
-                        recipient_vm = decision.recipient_vm,
-                        recipient_vcpu = decision.recipient_vcpu,
-                        core_id = decision.core_id,
-                        state = ?self.vms[recipient_idx]
-                            .control
-                            .vcpu_state(decision.recipient_vcpu),
-                        "kFlux staged wake completed but host state could not be reconciled"
-                    );
-                    self.emit_harvest_failure(&harvest_ctx, "kflux_grant_reconcile_failed");
-                    return;
-                }
-            }
-        } else {
-            // ── Affinity fallback: no shm to pre-stage ──
-            //
-            // Original ordering: request park → wait ACK → activate.
-
-            if !self.request_forced_park_with_yield_retry(
-                donor_idx,
-                decision.donor_vcpu,
-                decision.core_id,
-            ) {
-                // Affinity path: donor park request rejected.
-                self.emit_harvest_failure(&harvest_ctx, "affinity_park_request_rejected");
-                return;
-            }
-
-            let park_ack_result = self.wait_for_park_ack(donor_idx, decision.donor_vcpu);
-
-            if let Err(park_err) = park_ack_result {
-                warn!(
-                    donor_vm = decision.donor_vm,
-                    donor_vcpu = decision.donor_vcpu,
-                    ?park_err,
-                    "Park ACK timeout, skipping reallocation"
-                );
-                self.interrupt_vcpu_on_core(donor_idx, decision.donor_vcpu, decision.core_id);
-                // Affinity path: park-ACK timeout. Under
-                // `cooperative-only`, `park_ack_failure_reason` remaps this
-                // to `cooperative_only_forced_preempt_disabled` so
-                // analysis can bucket ablation failures distinctly.
-                self.emit_harvest_failure(
-                    &harvest_ctx,
-                    park_ack_failure_reason(&park_err, "affinity_park_ack_timeout"),
-                );
-                return;
-            }
-
-            if !self.unpin_vcpu_from_vm_pool(donor_idx, decision.donor_vcpu) {
-                // Affinity path: sched_setaffinity unpin failed. Emit the
-                // initial actuate-site failure FIRST so timeline ordering is
-                // preserved if `recover_affinity_donor_or_fault` emits a
-                // downstream fault keyed by the same harvest_id.
-                self.emit_harvest_failure(&harvest_ctx, "affinity_unpin_failed");
-                self.recover_affinity_donor_or_fault(
-                    donor_idx,
-                    decision.donor_vcpu,
-                    decision.core_id,
-                    "unpin failure",
-                    Some(harvest_ctx),
-                );
-                return;
-            }
-
-            let staged_previous =
-                match self.stage_wake(recipient_idx, decision.recipient_vcpu, decision.core_id) {
-                    Some(previous) => previous,
-                    None => {
-                        // Affinity: recipient staging rejected after donor unpin.
-                        // Emit the initial failure first; recovery emissions follow
-                        // (see `PendingDonorRestore::harvest_ctx`).
-                        self.emit_harvest_failure(&harvest_ctx, "affinity_stage_wake_rejected");
-                        self.recover_affinity_donor_or_fault(
-                            donor_idx,
-                            decision.donor_vcpu,
-                            decision.core_id,
-                            "recipient wake staging failure",
-                            Some(harvest_ctx),
-                        );
-                        return;
-                    }
-                };
-
-            if !self.actuate_staged_wake(
-                recipient_idx,
-                decision.recipient_vcpu,
-                decision.core_id,
-                staged_previous,
-            ) {
-                self.rollback_staged_wake(
-                    recipient_idx,
-                    decision.recipient_vcpu,
-                    decision.core_id,
-                    staged_previous,
-                );
-                // Affinity: recipient pin (sched_setaffinity) failed. Emit
-                // initial failure first; recovery emissions (if any) follow.
-                self.emit_harvest_failure(&harvest_ctx, "affinity_actuate_staged_wake_failed");
-                self.recover_affinity_donor_or_fault(
-                    donor_idx,
-                    decision.donor_vcpu,
-                    decision.core_id,
-                    "recipient wake actuation failure",
-                    Some(harvest_ctx),
-                );
-                return;
-            }
-
-            self.vms[recipient_idx]
-                .control
-                .complete_wake(decision.recipient_vcpu);
-            self.interrupt_vcpu_on_core(recipient_idx, decision.recipient_vcpu, decision.core_id);
-        }
-
-        // Record allocation for hysteresis tracking.
-        self.orchestrator.record_allocation(
-            decision.recipient_vm,
+        let Some(previous_state) =
+            self.stage_wake(recipient_idx, decision.recipient_vcpu, decision.core_id)
+        else {
+            self.emit_harvest_failure(&harvest_ctx, "kflux_stage_wake_rejected");
+            return;
+        };
+        let Some(command) = self.prestage_kflux_handoff_wake(
+            recipient_idx,
             decision.recipient_vcpu,
             decision.core_id,
+        ) else {
+            self.rollback_staged_wake(
+                recipient_idx,
+                decision.recipient_vcpu,
+                decision.core_id,
+                previous_state,
+            );
+            self.emit_harvest_failure(&harvest_ctx, "kflux_actuate_staged_wake_failed");
+            return;
+        };
+        let mut handoff = PendingHandoff {
+            donor_vm: decision.donor_vm,
+            donor_vcpu: decision.donor_vcpu,
+            donor_owner,
+            harvest_ctx,
+            started: std::time::Instant::now(),
+            last_interrupt: None,
+            donor_left: false,
+            stop_now: false,
+            failure_reported: false,
+        };
+        self.drive_donor(decision.core_id, &mut handoff);
+        self.push_pending_kflux_grant(
+            recipient_idx,
+            decision.recipient_vcpu,
+            decision.core_id,
+            previous_state,
+            command,
+            Some(handoff),
         );
-        self.clear_pending_network_wakes_for_vm(decision.recipient_vm);
-        if decision.recipient_vcpu < 64 {
-            self.clear_packet_lane_residency(decision.recipient_vm, decision.recipient_vcpu);
+    }
+
+    /// Get a pending handoff's donor one step closer to leaving its core, and
+    /// return whether it has left.
+    ///
+    /// Called on every fast pass. It asks the guest to park and repeats the
+    /// interrupt, because FluxOS drops one that lands in a scheduler window.
+    /// After the deadline it also stops the vCPU from the host side.
+    fn drive_donor(&mut self, core_id: usize, handoff: &mut PendingHandoff) -> bool {
+        let Some(vm_idx) = self
+            .vms
+            .iter()
+            .position(|vm| vm.id == handoff.donor_vm && vm.retains_assigned_cores())
+        else {
+            return true;
+        };
+        let vcpu_id = handoff.donor_vcpu;
+        let on_core = |dataplane: &Self| {
+            matches!(
+                dataplane.vms[vm_idx].control.vcpu_state(vcpu_id),
+                VcpuState::Active(core) | VcpuState::Parking(core) if core == core_id
+            )
+        };
+        if !on_core(self) {
+            return true;
         }
-        self.maybe_warn_on_slow_reallocation(decision, started.elapsed());
+
+        // Also covers a donor that yielded and then resumed on the same core.
+        // The request waits while the guest has not taken its last wake yet.
+        let asked_now = matches!(
+            self.vms[vm_idx].control.vcpu_state(vcpu_id),
+            VcpuState::Active(_)
+        ) && (self.vms[vm_idx].publish_forced_park(vcpu_id).is_ok()
+            || self.vms[vm_idx]
+                .publish_forced_park_superseding_activate(vcpu_id)
+                .is_ok());
+        #[cfg(any(test, feature = "testing"))]
+        if self.test_hooks.park_wait_result == Some(true) {
+            let _ = self.vms[vm_idx].control.confirm_park(vcpu_id);
+        }
+        if self.vms[vm_idx].control.poll_park_status(vcpu_id) {
+            let _ = self.vms[vm_idx].control.confirm_park(vcpu_id);
+        }
+
+        let repeat_due = handoff
+            .last_interrupt
+            .is_none_or(|at| at.elapsed() >= STOP_INTERRUPT_INTERVAL);
+        if on_core(self) && (asked_now || repeat_due) {
+            let late = handoff.stop_now || handoff.started.elapsed() >= self.park_deadline();
+            if cfg!(feature = "cooperative-only") && !handoff.stop_now {
+                // This build measures the system without the power to preempt
+                // or stop a guest. Record the failure and keep waiting.
+                if late && !handoff.failure_reported {
+                    handoff.failure_reported = true;
+                    self.emit_harvest_failure(
+                        &handoff.harvest_ctx,
+                        "cooperative_only_forced_preempt_disabled",
+                    );
+                }
+            } else {
+                if late {
+                    self.vms[vm_idx].request_stop(vcpu_id);
+                } else {
+                    self.vms[vm_idx].queue_forced_preempt(vcpu_id);
+                }
+                handoff.last_interrupt = Some(std::time::Instant::now());
+                self.interrupt_vcpu_on_core_exact(vm_idx, vcpu_id, core_id, handoff.donor_owner);
+            }
+        }
+
+        !on_core(self)
+    }
+
+    /// Stop the donors of pending handoffs that involve a VM about to go away,
+    /// or of all of them. The transfers then complete without their guests.
+    fn stop_handoff_donors(&mut self, vm_id: Option<VmId>) {
+        for pending in &mut self.pending_kflux_grants {
+            if let Some(handoff) = pending.handoff.as_mut()
+                && vm_id.is_none_or(|id| id == pending.vm_id || id == handoff.donor_vm)
+            {
+                handoff.stop_now = true;
+                handoff.last_interrupt = None;
+            }
+        }
+    }
+
+    fn park_deadline(&self) -> std::time::Duration {
+        #[cfg(any(test, feature = "testing"))]
+        if let Some(deadline) = self.test_hooks.park_wait_timeout {
+            return deadline;
+        }
+        PARK_DEADLINE
+    }
+
+    /// Call once when a vCPU has left its core after a request.
+    fn count_forced_stop(&mut self, vm_id: VmId, vcpu_id: usize, asked_at: std::time::Instant) {
+        let stopped = self
+            .vms
+            .iter()
+            .any(|vm| vm.id == vm_id && vm.control.vcpu_state(vcpu_id) == VcpuState::Stopped);
+        if stopped {
+            self.forced_vcpu_stops = self.forced_vcpu_stops.saturating_add(1);
+            warn!(
+                vm_id,
+                vcpu_id,
+                waited_us = asked_at.elapsed().as_micros() as u64,
+                "guest did not park in time; stopped its vCPU"
+            );
+        }
+    }
+
+    /// Account for a core that has reached its recipient.
+    fn finish_transfer(
+        &mut self,
+        vm_id: VmId,
+        vcpu_id: usize,
+        core_id: usize,
+        harvest_ctx: &HarvestContext,
+        elapsed: std::time::Duration,
+    ) {
+        // Record allocation for hysteresis tracking.
+        self.orchestrator.record_allocation(vm_id, vcpu_id, core_id);
+        self.clear_pending_network_wakes_for_vm(vm_id);
+        if vcpu_id < 64 {
+            self.clear_packet_lane_residency(vm_id, vcpu_id);
+        }
+        self.maybe_warn_on_slow_reallocation(vm_id, vcpu_id, core_id, harvest_ctx, elapsed);
 
         // Emit the completed harvest event. One core per
         // `actuate()` call today; the byte in the schema reserves room for
         // future batched transfers.
         self.runtime_transfer_host_complete(harvest_ctx.harvest_id);
-        self.emit_harvest_success(&harvest_ctx, 1);
+        self.emit_harvest_success(harvest_ctx, 1);
+    }
+
+    /// Report that a pending handoff gave its recipient nothing. The donor has
+    /// left by now, so the core goes back to the free pool by itself.
+    fn report_failed_handoff(&mut self, pending: &PendingKfluxGrant, reason: &'static str) {
+        if let Some(handoff) = pending.handoff
+            && !handoff.failure_reported
+        {
+            self.emit_harvest_failure(&handoff.harvest_ctx, reason);
+        }
     }
 
     fn maybe_warn_on_slow_reallocation(
         &self,
-        decision: &hyperflux_vmm::orchestrator::ReallocationDecision,
+        recipient_vm: VmId,
+        recipient_vcpu: usize,
+        core_id: usize,
+        harvest_ctx: &HarvestContext,
         elapsed: std::time::Duration,
     ) {
         #[cfg(any(test, feature = "testing"))]
-        let _ = (decision, elapsed);
+        let _ = (recipient_vm, recipient_vcpu, core_id, harvest_ctx, elapsed);
 
         #[cfg(not(any(test, feature = "testing")))]
         if elapsed > REALLOCATION_LATENCY_WARN_THRESHOLD {
             warn!(
-                donor_vm = decision.donor_vm,
-                donor_vcpu = decision.donor_vcpu,
-                recipient_vm = decision.recipient_vm,
-                recipient_vcpu = decision.recipient_vcpu,
-                core_id = decision.core_id,
+                donor_vm = harvest_ctx.donor_vm_id,
+                recipient_vm,
+                recipient_vcpu,
+                core_id,
                 kflux = self.uses_kflux_path(),
                 elapsed_us = elapsed.as_micros() as u64,
                 threshold_us = REALLOCATION_LATENCY_WARN_THRESHOLD.as_micros() as u64,
@@ -7773,6 +7790,9 @@ impl Dataplane {
             core_id,
         );
         self.actuate(&decision);
+        self.wait_for_handoffs(|grant| {
+            grant.vm_id == recipient_vm && grant.vcpu_id == recipient_vcpu
+        });
         let finished_tsc = host_tsc_now_fence();
 
         let recipient_state_after = self.vms[recipient_idx].control.vcpu_state(recipient_vcpu);
@@ -7855,6 +7875,32 @@ impl Dataplane {
         )
     }
 
+    /// Drive the handoffs a control command depends on to their end.
+    fn wait_for_handoffs(&mut self, involved: impl Fn(&PendingKfluxGrant) -> bool) {
+        let deadline = std::time::Instant::now() + HANDOFF_COMMAND_TIMEOUT;
+        loop {
+            self.poll_pending_kflux_grants();
+            let pending = self
+                .pending_kflux_grants
+                .iter()
+                .any(|grant| grant.handoff.is_some() && involved(grant));
+            if !pending || std::time::Instant::now() >= deadline {
+                return;
+            }
+            self.forward_packets();
+        }
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn test_actuate_and_wait(
+        &mut self,
+        decision: &hyperflux_vmm::orchestrator::ReallocationDecision,
+    ) {
+        self.actuate(decision);
+        self.wait_for_handoffs(|_| true);
+    }
+
     fn stage_wake(
         &mut self,
         vm_idx: usize,
@@ -7905,7 +7951,6 @@ impl Dataplane {
         }
     }
 
-    /// Returns `false` if the vCPU thread already took the core.
     fn rollback_staged_wake(
         &self,
         vm_idx: usize,
@@ -7916,40 +7961,6 @@ impl Dataplane {
         self.vms[vm_idx]
             .control
             .rollback_wake(vcpu_id, previous, core_id)
-    }
-
-    /// Give the core back to the donor after a kFlux handoff did not finish.
-    ///
-    /// Returns `false` if the recipient already has the core. The transfer then
-    /// happened and the caller completes it; the donor's wake-up stays staged
-    /// and runs when the recipient leaves.
-    fn abort_kflux_handoff(
-        &mut self,
-        donor_idx: usize,
-        recipient_idx: usize,
-        decision: &hyperflux_vmm::orchestrator::ReallocationDecision,
-        staged_command: KfluxCommand,
-        staged_previous: VcpuState,
-    ) -> bool {
-        // Read this first: the next command resets the slot's status.
-        let recipient_has_core =
-            self.kflux_grant_state_for(recipient_idx, staged_command) == KfluxGrantState::Complete;
-        // A core's slot holds one command, so the donor's wake-up also withdraws
-        // the recipient's. It must be the last command written here: a later
-        // one would replace it and could leave the donor asleep.
-        self.restore_kflux_core_owner(donor_idx, decision.donor_vcpu, decision.core_id);
-        if recipient_has_core
-            || !self.rollback_staged_wake(
-                recipient_idx,
-                decision.recipient_vcpu,
-                decision.core_id,
-                staged_previous,
-            )
-        {
-            return false;
-        }
-        self.orchestrator.record_failed_transfer(decision.core_id);
-        true
     }
 
     /// Wait until a vCPU that was asked to park has stopped.
@@ -7975,10 +7986,7 @@ impl Dataplane {
             return Err(park_ack_timeout_error(&self.vms[vm_idx].control, vcpu_id));
         }
 
-        #[cfg(any(test, feature = "testing"))]
-        let park_deadline = self.test_hooks.park_wait_timeout.unwrap_or(PARK_DEADLINE);
-        #[cfg(not(any(test, feature = "testing")))]
-        let park_deadline = PARK_DEADLINE;
+        let park_deadline = self.park_deadline();
 
         // The donor saves its current thread before it acknowledges. Forward
         // packets meanwhile: several takes in one policy pass otherwise add up
@@ -8015,15 +8023,7 @@ impl Dataplane {
             self.park_ack_wait_packet_passes = self.park_ack_wait_packet_passes.wrapping_add(1);
         }
 
-        if control.vcpu_state(vcpu_id) == VcpuState::Stopped {
-            self.forced_vcpu_stops = self.forced_vcpu_stops.saturating_add(1);
-            warn!(
-                vm_id = self.vms[vm_idx].id,
-                vcpu_id,
-                waited_us = started.elapsed().as_micros() as u64,
-                "guest did not park in time; stopped its vCPU"
-            );
-        }
+        self.count_forced_stop(self.vms[vm_idx].id, vcpu_id, started);
         Ok(())
     }
 
@@ -8204,190 +8204,6 @@ impl Dataplane {
         }
     }
 
-    fn reconcile_kflux_handoff_preempt(
-        &self,
-        vm_idx: usize,
-        vcpu_id: usize,
-        core_id: usize,
-        exact_owner: Option<KfluxCoreOwner>,
-    ) -> Option<KfluxDonorHandoff> {
-        let outcome =
-            self.deliver_kflux_forced_preempt_exact(vm_idx, vcpu_id, core_id, exact_owner);
-        for attempt in 0..DONOR_YIELDED_PARK_RETRY_ATTEMPTS {
-            let state = self.vms[vm_idx].control.vcpu_state(vcpu_id);
-            if state.is_voluntary_idle() || state.is_reclaim_safe_for_transfer() {
-                debug!(
-                    vm_id = self.vms[vm_idx].id,
-                    vcpu_id,
-                    core_id,
-                    ?state,
-                    attempt,
-                    "donor quiesced while exact kFlux preemption was being delivered"
-                );
-                return Some(KfluxDonorHandoff::AlreadyQuiesced);
-            }
-            match outcome {
-                CoreOwnerInterrupt::Delivered => {
-                    return Some(KfluxDonorHandoff::ParkAckRequired);
-                }
-                CoreOwnerInterrupt::StaleOwner => {
-                    if attempt < 8 {
-                        std::hint::spin_loop();
-                    } else {
-                        std::thread::yield_now();
-                    }
-                }
-                CoreOwnerInterrupt::Failed => return None,
-            }
-        }
-
-        warn!(
-            vm_id = self.vms[vm_idx].id,
-            vcpu_id,
-            core_id,
-            attempts = DONOR_YIELDED_PARK_RETRY_ATTEMPTS,
-            state = ?self.vms[vm_idx].control.vcpu_state(vcpu_id),
-            "exact kFlux donor owner did not stabilize during handoff"
-        );
-        None
-    }
-
-    fn request_kflux_donor_handoff(
-        &mut self,
-        vm_idx: usize,
-        vcpu_id: usize,
-        core_id: usize,
-        donor_core_owner: Option<KfluxCoreOwner>,
-    ) -> Option<KfluxDonorHandoff> {
-        for _attempt in 0..DONOR_YIELDED_PARK_RETRY_ATTEMPTS {
-            let current = self.vms[vm_idx].control.vcpu_state(vcpu_id);
-            if current.is_voluntary_idle() || current.is_reclaim_safe_for_transfer() {
-                debug!(
-                    vm_id = self.vms[vm_idx].id,
-                    vcpu_id,
-                    core_id,
-                    ?current,
-                    "kFlux donor already quiesced after staged handoff; skipping ParkAck wait"
-                );
-                return Some(KfluxDonorHandoff::AlreadyQuiesced);
-            }
-
-            match self.vms[vm_idx].publish_forced_park(vcpu_id) {
-                Ok(()) => {
-                    let handoff = self.reconcile_kflux_handoff_preempt(
-                        vm_idx,
-                        vcpu_id,
-                        core_id,
-                        donor_core_owner,
-                    );
-                    if handoff.is_none() {
-                        self.vms[vm_idx].clear_forced_preempt(vcpu_id);
-                        let _ = self.vms[vm_idx].control.cancel_park(vcpu_id);
-                    }
-                    return handoff;
-                }
-                Err(TransitionError::IllegalTransition {
-                    from,
-                    op: LifecycleOp::RequestPark,
-                }) if from.is_voluntary_idle() || from.is_reclaim_safe_for_transfer() => {
-                    debug!(
-                        vm_id = self.vms[vm_idx].id,
-                        vcpu_id,
-                        core_id,
-                        ?from,
-                        "kFlux donor quiesced while requesting handoff; skipping ParkAck wait"
-                    );
-                    return Some(KfluxDonorHandoff::AlreadyQuiesced);
-                }
-                Err(TransitionError::IllegalTransition {
-                    from: VcpuState::Active(_),
-                    op: LifecycleOp::RequestPark,
-                }) if self.vms[vm_idx].control.check_command(vcpu_id)
-                    == ControlCommand::Activate =>
-                {
-                    if let Ok(result) =
-                        self.vms[vm_idx].publish_forced_park_superseding_activate(vcpu_id)
-                    {
-                        if result == SupersedeParkResult::ParkRequestArmed {
-                            let handoff = self.reconcile_kflux_handoff_preempt(
-                                vm_idx,
-                                vcpu_id,
-                                core_id,
-                                donor_core_owner,
-                            );
-                            if handoff.is_none() {
-                                self.vms[vm_idx].clear_forced_preempt(vcpu_id);
-                                let _ = self.vms[vm_idx].control.cancel_park(vcpu_id);
-                            }
-                            return handoff;
-                        }
-                        debug!(
-                            vm_id = self.vms[vm_idx].id,
-                            vcpu_id,
-                            core_id,
-                            "kFlux donor ParkRequest superseded pending Activate from cancelled handoff"
-                        );
-                        return Some(KfluxDonorHandoff::ParkAckRequired);
-                    }
-                    std::thread::yield_now();
-                }
-                Err(error) => {
-                    warn!(
-                        vm_id = self.vms[vm_idx].id,
-                        vcpu_id,
-                        core_id,
-                        ?error,
-                        "kFlux donor park request rejected"
-                    );
-                    return None;
-                }
-            }
-        }
-
-        warn!(
-            vm_id = self.vms[vm_idx].id,
-            vcpu_id,
-            core_id,
-            attempts = DONOR_YIELDED_PARK_RETRY_ATTEMPTS,
-            "kFlux donor did not reach a stable handoff state across repeated park retries"
-        );
-        None
-    }
-
-    fn restore_kflux_core_owner(&self, vm_idx: usize, vcpu_id: usize, core_id: usize) {
-        if let Some(kflux) = self.kflux.as_ref() {
-            let Some(&tid) = self.vms[vm_idx].vcpu_tids.get(vcpu_id) else {
-                return;
-            };
-
-            // Timeout recovery must overwrite the previously staged recipient
-            // command even when the donor has not entered PF_KFLUX_PARKED yet.
-            // If the donor later calls KFLUX_IOC_PARK on this core, the kernel
-            // self-dispatch fast path recognizes "activate my own tid" and
-            // returns without sleeping. Waiting for the parked marker here can
-            // leave a stale recipient wake in the core slot and strand the donor
-            // behind a host state that has already rolled back to Active.
-            if let Err(error) = kflux.activate(tid, core_id) {
-                warn!(
-                    vm_id = self.vms[vm_idx].id,
-                    vcpu_id,
-                    tid,
-                    core_id,
-                    %error,
-                    "failed to stage kFlux donor self-activate during timeout recovery"
-                );
-            }
-            return;
-        }
-
-        #[cfg(any(test, feature = "testing"))]
-        if let Some(hook) = &self.test_hooks.kflux_activate
-            && let Some(&tid) = self.vms[vm_idx].vcpu_tids.get(vcpu_id)
-        {
-            let _ = hook(tid, core_id);
-        }
-    }
-
     #[doc(hidden)]
     pub fn wake_vcpu(&mut self, vm_idx: usize, vcpu_id: usize, core_id: usize) -> bool {
         if !self.vms[vm_idx].allows_core(core_id) {
@@ -8542,7 +8358,9 @@ impl Dataplane {
         if self.kflux.is_some() {
             match self.vms[vm_idx].stage_kflux_activation(vcpu_id, core_id, "kFlux staged wake") {
                 Ok(command) => {
-                    self.push_pending_kflux_grant(vm_idx, vcpu_id, core_id, previous, command);
+                    self.push_pending_kflux_grant(
+                        vm_idx, vcpu_id, core_id, previous, command, None,
+                    );
                     return true;
                 }
                 Err(e) => {
@@ -8861,6 +8679,7 @@ impl Dataplane {
         core_id: usize,
         previous_state: VcpuState,
         command: KfluxCommand,
+        handoff: Option<PendingHandoff>,
     ) {
         let vm_id = self.vms[vm_idx].id;
         self.pending_kflux_grants
@@ -8890,6 +8709,7 @@ impl Dataplane {
                 deadline: submitted_at + KFLUX_ASYNC_GRANT_DEADLINE,
                 kicked: false,
             },
+            handoff,
         });
     }
 
@@ -8897,6 +8717,11 @@ impl Dataplane {
         #[cfg(any(test, feature = "testing"))]
         if let Some(hook) = &self.test_hooks.kflux_grant_state {
             return hook(command);
+        }
+        // Without a device, the staged activation runs as soon as it is polled.
+        #[cfg(any(test, feature = "testing"))]
+        if self.kflux.is_none() && self.test_hooks.force_kflux {
+            return KfluxGrantState::Complete;
         }
 
         self.vms[vm_idx].kflux_grant_state(command)
@@ -9069,11 +8894,25 @@ impl Dataplane {
                     late_after_cancel,
                     "kFlux grant completed but host state could not be reconciled"
                 );
+                self.report_failed_handoff(&pending, "kflux_grant_reconcile_failed");
+                return;
             }
+        }
+        if let Some(handoff) = pending.handoff
+            && !handoff.failure_reported
+        {
+            self.finish_transfer(
+                pending.vm_id,
+                pending.vcpu_id,
+                pending.core_id,
+                &handoff.harvest_ctx,
+                handoff.started.elapsed(),
+            );
         }
     }
 
-    fn rollback_pending_kflux_wake(&self, vm_idx: usize, pending: PendingKfluxGrant) {
+    fn rollback_pending_kflux_wake(&mut self, vm_idx: usize, pending: PendingKfluxGrant) {
+        self.report_failed_handoff(&pending, "kflux_grant_failed");
         self.rollback_staged_wake(
             vm_idx,
             pending.vcpu_id,
@@ -9088,6 +8927,7 @@ impl Dataplane {
         pending: PendingKfluxGrant,
         reason: &'static str,
     ) {
+        self.report_failed_handoff(&pending, "kflux_backend_fault");
         self.kflux_backend_faults = self.kflux_backend_faults.saturating_add(1);
         self.kflux_quarantined_cores.insert(pending.core_id);
 
@@ -9178,8 +9018,32 @@ impl Dataplane {
         let now = std::time::Instant::now();
         let mut idx = 0;
         while idx < self.pending_kflux_grants.len() {
-            let pending = self.pending_kflux_grants[idx];
+            let mut pending = self.pending_kflux_grants[idx];
+            // The core cannot arrive before the donor has left it, so the
+            // grant's own deadline starts then.
+            if let Some(handoff) = pending.handoff.as_mut() {
+                let donor_left = self.drive_donor(pending.core_id, handoff);
+                if donor_left && !handoff.donor_left {
+                    self.count_forced_stop(handoff.donor_vm, handoff.donor_vcpu, handoff.started);
+                    if let PendingKfluxGrantStage::Activating {
+                        submitted_at,
+                        deadline,
+                        ..
+                    } = &mut pending.stage
+                    {
+                        *submitted_at = now;
+                        *deadline = now + KFLUX_ASYNC_GRANT_DEADLINE;
+                    }
+                }
+                handoff.donor_left = donor_left;
+                self.pending_kflux_grants[idx] = pending;
+                if !donor_left {
+                    idx += 1;
+                    continue;
+                }
+            }
             let Some(vm_idx) = self.vms.iter().position(|vm| vm.id == pending.vm_id) else {
+                self.report_failed_handoff(&pending, "recipient_vm_gone");
                 self.pending_kflux_grants.remove(idx);
                 continue;
             };
