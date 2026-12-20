@@ -2307,13 +2307,25 @@ impl Scheduler {
         self.handle_control_plane();
         if self.park_requested {
             self.enter_parking();
+        } else {
+            // The vCPU executes again, so the yield is over. A host Activate
+            // ended it above; a resume that carried no command ends it here,
+            // and the status must not keep showing Yield.
+            self.end_wait();
+            self.write_status_fast(ControlStatus::Running);
         }
     }
 
-    fn clear_pending_park_request(&mut self) {
-        self.park_requested = false;
-        self.park_request_observed_tsc = 0;
+    /// Undo what entering a yield or a forced park did to scheduler state.
+    ///
+    /// A vCPU executes only once the host has resumed it, so every return
+    /// from a wait runs this, whether or not an Activate command came with
+    /// the resume. A vCPU that ran on with the flag set would have its
+    /// running siblings drain its whole movable queue after every thread
+    /// switch.
+    fn end_wait(&mut self) {
         self.parked_draining.store(false, Ordering::Release);
+        self.mark_resident();
         // No metrics publication here. The published snapshot is a function of
         // the two run queues, and every mutation of either one publishes a
         // complete snapshot, so nothing this could write is stale: the resume
@@ -2329,8 +2341,9 @@ impl Scheduler {
     }
 
     fn resume_after_activate(&mut self, transfer_token: u64) {
-        self.clear_pending_park_request();
-        self.mark_resident();
+        self.park_requested = false;
+        self.park_request_observed_tsc = 0;
+        self.end_wait();
         self.write_status_fast(ControlStatus::Running);
         if transfer_token != 0 {
             // Keep the endpoint inside the guest, after the resume work above.
@@ -4739,6 +4752,36 @@ mod sched_oldest_ready_tests {
         assert!(!Scheduler::should_yield_for_external_io_waiters(
             1, 0, false, false
         ));
+    }
+
+    /// A vCPU that executes again after a wait must stop being a victim its
+    /// siblings drain, also when no Activate command came with the resume.
+    #[test]
+    fn ended_wait_stops_siblings_draining_the_queue() {
+        const WAITER: usize = MAX_SUPPORTED_VCPUS - 1;
+        let waiter = Box::leak(Box::new(crate::percpu::PerVcpu::new(WAITER)));
+        waiter
+            .scheduler
+            .movable_run_queue
+            .lock()
+            .enqueue_preserving_timestamp(mk_thread(100, ThreadPlacement::Movable));
+        SCHEDULERS[WAITER].store(waiter, Ordering::SeqCst);
+        let sibling = Scheduler::new(0);
+        let drained_by_sibling =
+            || sibling.select_parked_steal_victim(MAX_SUPPORTED_VCPUS, 0, 1) == Some(WAITER);
+
+        waiter
+            .scheduler
+            .parked_draining
+            .store(true, Ordering::Release);
+        assert!(drained_by_sibling(), "a waiting vCPU's queue is drained");
+
+        waiter.scheduler.end_wait();
+        assert!(!drained_by_sibling(), "a running vCPU keeps its queue");
+        assert!(waiter.scheduler.resident_accounted);
+
+        waiter.scheduler.release_resident_for_forced_parking();
+        SCHEDULERS[WAITER].store(ptr::null_mut(), Ordering::SeqCst);
     }
 
     #[test]
