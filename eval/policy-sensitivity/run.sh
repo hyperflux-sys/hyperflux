@@ -43,9 +43,8 @@ Options:
   --poll-values LIST       Override policy-interval sweep values in us
   --cooldown-values LIST   Override cooldown sweep values in ms
   --dry-run                Generate scenarios/manifests without running VMs
-  --extract-only           Only regenerate CSVs/figures from --out-root
+  --extract-only           Only regenerate CSVs from --out-root
   --skip-build             Reuse existing host/guest/workload binaries per cell
-  --skip-plot              Do not run the plotting script
   --quick                  One repetition and short phases for local smoke
   --help                   Show this help
 EOF
@@ -68,8 +67,6 @@ COOLDOWN_VALUES="${COOLDOWN_VALUES:-0 50 100 250 500 1000}"
 DRY_RUN=0
 EXTRACT_ONLY=0
 SKIP_BUILD=0
-SKIP_PLOT=0
-PLOT_PYTHON="${PLOT_PYTHON:-}"
 
 while [[ "$#" -gt 0 ]]; do
   case "$1" in
@@ -90,7 +87,6 @@ while [[ "$#" -gt 0 ]]; do
     --dry-run) DRY_RUN=1; shift ;;
     --extract-only) EXTRACT_ONLY=1; shift ;;
     --skip-build) SKIP_BUILD=1; shift ;;
-    --skip-plot) SKIP_PLOT=1; shift ;;
     --quick)
       REPETITIONS=1
       PRIME_S=2
@@ -153,7 +149,6 @@ cooldown_values_ms=${COOLDOWN_VALUES}
 dry_run=${DRY_RUN}
 extract_only=${EXTRACT_ONLY}
 skip_build=${SKIP_BUILD}
-skip_plot=${SKIP_PLOT}
 EOF
 }
 
@@ -195,17 +190,6 @@ selected_axes() {
     printf '%s\n' min-hold policy-interval cooldown
   else
     printf '%s\n' "${AXIS}"
-  fi
-}
-
-plot_python() {
-  if [[ -n "${PLOT_PYTHON}" ]]; then
-    [[ -x "${PLOT_PYTHON}" ]] || die "PLOT_PYTHON is not executable: ${PLOT_PYTHON}"
-    printf '%s\n' "${PLOT_PYTHON}"
-  elif [[ -x "${REPO_ROOT}/plots/.venv/bin/python" ]]; then
-    printf '%s\n' "${REPO_ROOT}/plots/.venv/bin/python"
-  else
-    command -v python3 || die "python3 not found and no bundled plotting Python is available"
   fi
 }
 
@@ -300,23 +284,5 @@ fi
 
 note "extracting policy sensitivity CSVs"
 "${SCRIPT_DIR}/analyze.py" --root "${OUT_ROOT}"
-
-if [[ "${SKIP_PLOT}" == "0" ]]; then
-  note "generating figures"
-  PLOT_PY="$(plot_python)"
-  "${PLOT_PY}" "${REPO_ROOT}/plots/plotting/plot_policy_sensitivity.py" \
-    --csv "${OUT_ROOT}/metrics-median.csv" \
-    --out-dir "${OUT_ROOT}/figures"
-
-  mkdir -p "${REPO_ROOT}/plots/data/policy-sensitivity"
-  cp "${OUT_ROOT}/run.env" "${REPO_ROOT}/plots/data/policy-sensitivity/run.env"
-  cp "${OUT_ROOT}/run-manifest.csv" "${REPO_ROOT}/plots/data/policy-sensitivity/run-manifest.csv"
-  cp "${OUT_ROOT}/metrics.csv" "${REPO_ROOT}/plots/data/policy-sensitivity/metrics.csv"
-  cp "${OUT_ROOT}/metrics-median.csv" "${REPO_ROOT}/plots/data/policy-sensitivity/metrics-median.csv"
-  cp "${OUT_ROOT}/summary.md" "${REPO_ROOT}/plots/data/policy-sensitivity/summary.md"
-  "${PLOT_PY}" "${REPO_ROOT}/plots/plotting/plot_policy_sensitivity.py" \
-    --csv "${REPO_ROOT}/plots/data/policy-sensitivity/metrics-median.csv" \
-    --out-dir "${REPO_ROOT}/plots/figures"
-fi
 
 note "result root: ${OUT_ROOT}"

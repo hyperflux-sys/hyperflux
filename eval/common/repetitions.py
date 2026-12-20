@@ -2,7 +2,6 @@
 """Independent attempt scheduling for the existing evaluation entry points."""
 from __future__ import annotations
 import argparse
-import csv
 import fcntl
 import hashlib
 import json
@@ -16,12 +15,7 @@ import sys
 import time
 
 REPO = Path(__file__).resolve().parents[2]
-DATA = REPO / 'plots/data'
-
-
-def rows(path):
-    with Path(path).open() as f:
-        return list(csv.DictReader(f))
+CAMPAIGNS = REPO / 'eval/common/campaigns.json'
 
 
 def write_json(path, value):
@@ -61,7 +55,7 @@ def output_storage(root):
 def provenance():
     return dict(source_hashes={str(p.relative_to(REPO)): hashlib.sha256(p.read_bytes()).hexdigest()
                 for p in list((REPO/'eval/common').glob('repetition*.py')) +
-                [REPO/'eval/memcached/src/driver.rs', REPO/'bench/mini-colocation/run.sh', REPO/'scripts/run-colocation-scenario.sh'] +
+                [CAMPAIGNS, REPO/'eval/memcached/src/driver.rs', REPO/'bench/mini-colocation/run.sh', REPO/'scripts/run-colocation-scenario.sh'] +
                 [REPO/'eval'/s/n for s in ['multi-runtime','bursty','colocation-sweep','alone-measure'] for n in ['run.sh','derive.py']]}, commit=capture(['git', 'rev-parse', 'HEAD']),
                 dirty=capture(['git', 'status', '--porcelain']),
                 diff=capture(['git', 'diff', '--binary']), host=platform.node(),
@@ -75,29 +69,17 @@ def provenance():
 
 def make_plan(suite, repetitions=5, seed=20260922, mode='full', cases=None, rates=None,
               arms=None):
-    cells = []
+    matrix = json.loads(CAMPAIGNS.read_text())[suite]
     if suite == 'multi-runtime':
-        source = rows(DATA / suite / 'metrics.csv')
-        cells = sorted({(r['config'], int(r['rate'])) for r in source})
+        cells = sorted((c, r) for c in matrix['cases'] for r in matrix['rates'])
         if mode in {'pilot', 'smoke'}:
             cells = [(c, r) for c, r in cells if c in {
                 'hyperflux-alone-nospin', 'hyperflux-colocated', 'ch-alone-tap', 'ch-static-tap'}
                 and r in {25000, 65000}]
     elif suite == 'bursty':
-        manifest = dict(line.split('=', 1) for line in (DATA / suite / 'run.env').read_text().splitlines() if '=' in line)
-        cells = [(c, 0) for c in manifest['cases'].split()]
+        cells = [(c, 0) for c in matrix['cases']]
     else:
-        source = rows(DATA / 'colocation-sweep/summary.csv')
-        selected_arms = list(arms) if arms is not None else ['colocated', 'isolated', 'isolated-spin8']
-        required_settings = ({'nospin'} if 'isolated' in selected_arms else set()) | (
-            {'spin8'} if 'isolated-spin8' in selected_arms else set())
-        refs = {(r['app'], int(r['rate_rps']), r['setting'])
-                for r in rows(DATA / 'alone-measure/summary.csv')}
-        cells = sorted({(r['case'], int(r['rate_rps'])) for r in source})
-        for c, r in cells:
-            for setting in required_settings:
-                if (c.split('-')[0], r, setting) not in refs:
-                    raise ValueError(f'No historical {setting} reference for {c} {r}')
+        cells = sorted((c, r) for c, rates_ in matrix['rates'].items() for r in rates_)
         if mode in {'pilot', 'smoke'}:
             cells = [(c, r) for c, r in cells if r == (100 if c == 'tpch-x264' else 30000)]
     if cases:
@@ -339,11 +321,6 @@ def main():
                 copied = root/'source'/relative
                 copied.parent.mkdir(parents=True, exist_ok=True)
                 copied.write_bytes((REPO/relative).read_bytes())
-            history = root / 'historical'
-            history.mkdir()
-            for source in [DATA / 'multi-runtime/run.env', DATA / 'multi-runtime/run-extra-60k-65k.env',
-                           DATA / 'bursty/run.env', DATA / 'colocation-sweep/summary.csv', DATA / 'alone-measure/summary.csv']:
-                (history / (source.parent.name + '-' + source.name)).write_bytes(source.read_bytes())
         execution_inputs = {name: digest for name, digest in campaign['provenance'].get('source_hashes', {}).items()
                             if name.endswith('.sh') or name.endswith('driver.rs') or name == 'eval/common/repetitions.py'}
         with open('/tmp/hyperflux-eval.lock', 'a') as host_lock:

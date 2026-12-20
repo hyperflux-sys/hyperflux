@@ -157,11 +157,11 @@ def verify_source_defaults():
 
 
 def plot_python():
-    preferred = os.environ.get('PLOT_PYTHON')
-    if preferred:
-        return preferred
-    bundled = REPO/'plots/.venv/bin/python'
-    return str(bundled) if bundled.exists() else sys.executable
+    return os.environ.get('PLOT_PYTHON') or sys.executable
+
+
+def can_plot():
+    return subprocess.run([plot_python(), '-c', 'import matplotlib'], stderr=subprocess.DEVNULL).returncode == 0
 
 
 def placement():
@@ -351,7 +351,9 @@ def write_manifest(root):
 
 def analyze(root, plot=True):
     subprocess.run([sys.executable, str(HERE/'analyze.py'), '--root', str(root)], check=True)
-    if plot:
+    if plot and not can_plot():
+        print(f'skipping plots: {plot_python()} cannot import matplotlib (set PLOT_PYTHON to one that can)', file=sys.stderr)
+    elif plot:
         subprocess.run([plot_python(), str(HERE/'plot.py'), '--root', str(root)], check=True)
 
 

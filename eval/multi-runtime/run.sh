@@ -370,15 +370,16 @@ if [[ "${SKIP_EXTRACT}" == "0" && "${DRY_RUN}" == "0" ]]; then
 fi
 
 if [[ "${SKIP_PLOT}" == "0" && "${SKIP_EXTRACT}" == "0" && "${DRY_RUN}" == "0" ]]; then
-  note "plotting latency trends"
-  PLOT_PYTHON="${PLOT_PYTHON:-${REPO_ROOT}/plots/.venv/bin/python}"
-  if [[ ! -x "${PLOT_PYTHON}" ]]; then
-    PLOT_PYTHON="python3"
+  PLOT_PYTHON="${PLOT_PYTHON:-python3}"
+  if ! "${PLOT_PYTHON}" -c "import matplotlib, pandas" 2>/dev/null; then
+    note "skipping plots: ${PLOT_PYTHON} cannot import matplotlib, pandas (set PLOT_PYTHON to one that can)"
+  else
+    note "plotting latency trends"
+    "${PLOT_PYTHON}" "${SCRIPT_DIR}/plot.py" \
+      --csv "${OUT_ROOT}/metrics-median.csv" \
+      --out-dir "${OUT_ROOT}/figures" \
+      --include-partial
   fi
-  "${PLOT_PYTHON}" "${SCRIPT_DIR}/plot.py" \
-    --csv "${OUT_ROOT}/metrics-median.csv" \
-    --out-dir "${OUT_ROOT}/figures" \
-    --include-partial
 fi
 
 note "result root: ${OUT_ROOT}"

@@ -1,0 +1,31 @@
+{
+  "multi-runtime": {
+    "cases": [
+      "fc-alone",
+      "ch-alone-tap",
+      "ch-alone-vhost-user-net",
+      "hyperflux-alone-nospin",
+      "hyperflux-alone-spin8",
+      "fc-static",
+      "ch-static-tap",
+      "ch-static-vhost-user-net",
+      "hyperflux-colocated"
+    ],
+    "rates": [5000, 15000, 25000, 35000, 45000, 55000, 60000, 65000]
+  },
+  "bursty": {
+    "cases": [
+      "hyperflux-colocated",
+      "fc-cgroup-colocated",
+      "ch-cgroup-vhost-colocated",
+      "ch-hotplug-vhost-colocated"
+    ]
+  },
+  "colocation-sweep": {
+    "rates": {
+      "memcached-tpch": [10000, 20000, 30000, 40000, 50000, 60000, 70000, 80000, 90000, 100000],
+      "tpch-x264": [50, 100, 150, 200, 250, 300, 350, 400, 450, 500],
+      "webserver-tpch": [10000, 20000, 30000, 40000, 50000, 60000, 70000]
+    }
+  }
+}

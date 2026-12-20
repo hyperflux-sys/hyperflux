@@ -1,0 +1,248 @@
+{
+  "schema_version": 1,
+  "mode": "calibration",
+  "seed": 20260922,
+  "seconds": 2,
+  "duration_rule": "same fixed duration across configurations and repetitions within each work/wait point",
+  "rounds_per_worker": [
+    1000,
+    10000,
+    100000
+  ],
+  "worker_count": 8,
+  "wait_us": [
+    100,
+    1000
+  ],
+  "repetitions": 1,
+  "p99_minimum_completions": 10000,
+  "tail_sample_target": 15000,
+  "traffic": "one persistent connection; one outstanding invocation; closed loop",
+  "inclusion": "all attempts; no success-driven replacement; partial crossing invocation retained separately",
+  "trials": [
+    {
+      "configuration": "fixed2",
+      "rounds": 100000,
+      "wait_us": 100,
+      "seconds": 2,
+      "trace": true,
+      "kernel_trace": true,
+      "telemetry": false
+    },
+    {
+      "configuration": "dynamic",
+      "rounds": 100000,
+      "wait_us": 100,
+      "seconds": 2,
+      "trace": true,
+      "kernel_trace": true,
+      "telemetry": false
+    },
+    {
+      "configuration": "fixed8",
+      "rounds": 100000,
+      "wait_us": 1000,
+      "seconds": 2,
+      "trace": true,
+      "kernel_trace": true,
+      "telemetry": false
+    },
+    {
+      "configuration": "fixed8",
+      "rounds": 10000,
+      "wait_us": 100,
+      "seconds": 2,
+      "trace": true,
+      "kernel_trace": true,
+      "telemetry": false
+    },
+    {
+      "configuration": "fixed8",
+      "rounds": 1000,
+      "wait_us": 1000,
+      "seconds": 2,
+      "trace": true,
+      "kernel_trace": true,
+      "telemetry": false
+    },
+    {
+      "configuration": "fixed2",
+      "rounds": 1000,
+      "wait_us": 1000,
+      "seconds": 2,
+      "trace": true,
+      "kernel_trace": true,
+      "telemetry": false
+    },
+    {
+      "configuration": "fixed8",
+      "rounds": 100000,
+      "wait_us": 100,
+      "seconds": 2,
+      "trace": true,
+      "kernel_trace": true,
+      "telemetry": false
+    },
+    {
+      "configuration": "dynamic",
+      "rounds": 10000,
+      "wait_us": 1000,
+      "seconds": 2,
+      "trace": false,
+      "kernel_trace": false,
+      "telemetry": false,
+      "instrumentation_repeat": 1
+    },
+    {
+      "configuration": "dynamic",
+      "rounds": 10000,
+      "wait_us": 1000,
+      "seconds": 2,
+      "trace": false,
+      "kernel_trace": false,
+      "telemetry": false,
+      "instrumentation_repeat": 0
+    },
+    {
+      "configuration": "dynamic",
+      "rounds": 10000,
+      "wait_us": 100,
+      "seconds": 2,
+      "trace": true,
+      "kernel_trace": true,
+      "telemetry": false
+    },
+    {
+      "configuration": "fixed2",
+      "rounds": 10000,
+      "wait_us": 100,
+      "seconds": 2,
+      "trace": true,
+      "kernel_trace": true,
+      "telemetry": false
+    },
+    {
+      "configuration": "dynamic",
+      "rounds": 10000,
+      "wait_us": 1000,
+      "seconds": 2,
+      "trace": true,
+      "kernel_trace": true,
+      "telemetry": false
+    },
+    {
+      "configuration": "fixed2",
+      "rounds": 10000,
+      "wait_us": 1000,
+      "seconds": 2,
+      "trace": true,
+      "kernel_trace": true,
+      "telemetry": false
+    },
+    {
+      "configuration": "dynamic",
+      "rounds": 10000,
+      "wait_us": 1000,
+      "seconds": 2,
+      "trace": false,
+      "kernel_trace": false,
+      "telemetry": false,
+      "instrumentation_repeat": 2
+    },
+    {
+      "configuration": "dynamic",
+      "rounds": 100000,
+      "wait_us": 1000,
+      "seconds": 2,
+      "trace": true,
+      "kernel_trace": true,
+      "telemetry": false
+    },
+    {
+      "configuration": "fixed2",
+      "rounds": 1000,
+      "wait_us": 100,
+      "seconds": 2,
+      "trace": true,
+      "kernel_trace": true,
+      "telemetry": false
+    },
+    {
+      "configuration": "fixed8",
+      "rounds": 1000,
+      "wait_us": 100,
+      "seconds": 2,
+      "trace": true,
+      "kernel_trace": true,
+      "telemetry": false
+    },
+    {
+      "configuration": "dynamic",
+      "rounds": 10000,
+      "wait_us": 1000,
+      "seconds": 2,
+      "trace": true,
+      "kernel_trace": false,
+      "telemetry": false,
+      "instrumentation_repeat": 0
+    },
+    {
+      "configuration": "dynamic",
+      "rounds": 1000,
+      "wait_us": 100,
+      "seconds": 2,
+      "trace": true,
+      "kernel_trace": true,
+      "telemetry": false
+    },
+    {
+      "configuration": "fixed2",
+      "rounds": 100000,
+      "wait_us": 1000,
+      "seconds": 2,
+      "trace": true,
+      "kernel_trace": true,
+      "telemetry": false
+    },
+    {
+      "configuration": "dynamic",
+      "rounds": 1000,
+      "wait_us": 1000,
+      "seconds": 2,
+      "trace": true,
+      "kernel_trace": true,
+      "telemetry": false
+    },
+    {
+      "configuration": "fixed8",
+      "rounds": 10000,
+      "wait_us": 1000,
+      "seconds": 2,
+      "trace": true,
+      "kernel_trace": true,
+      "telemetry": false
+    },
+    {
+      "configuration": "dynamic",
+      "rounds": 10000,
+      "wait_us": 1000,
+      "seconds": 2,
+      "trace": true,
+      "kernel_trace": false,
+      "telemetry": false,
+      "instrumentation_repeat": 1
+    },
+    {
+      "configuration": "dynamic",
+      "rounds": 10000,
+      "wait_us": 1000,
+      "seconds": 2,
+      "trace": true,
+      "kernel_trace": false,
+      "telemetry": false,
+      "instrumentation_repeat": 2
+    }
+  ],
+  "guarded_markers": true,
+  "purpose": "Diagnostic-only paired TSC/vCPU markers; the primary sweep does not use these binaries."
+}

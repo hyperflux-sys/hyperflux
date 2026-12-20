@@ -4,22 +4,11 @@
 from __future__ import annotations
 
 import argparse
-import sys
 from pathlib import Path
 
 import matplotlib.pyplot as plt
 from matplotlib.lines import Line2D
 import pandas as pd
-
-
-REPO_ROOT = Path(__file__).resolve().parents[2]
-STYLE_DIR = REPO_ROOT / "plots" / "plotting"
-if STYLE_DIR.exists():
-    sys.path.insert(0, str(STYLE_DIR))
-try:
-    from style import plot_style
-except Exception:  # pragma: no cover - matplotlib defaults are an acceptable fallback.
-    plot_style = None
 
 
 PERCENTILES = [
@@ -89,7 +78,6 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--out-dir", required=True, type=Path, help="Output directory")
     parser.add_argument("--out-prefix", default="multi_runtime_memcached_latency")
     parser.add_argument("--include-partial", action="store_true", help="Plot partial rows with metrics")
-    parser.add_argument("--template", default="acm", help="Plot style template")
     return parser.parse_args()
 
 
@@ -119,18 +107,11 @@ def plot_latency(
     missing: pd.DataFrame,
     out_dir: Path,
     out_prefix: str,
-    template: str,
 ) -> list[Path]:
-    if plot_style is not None:
-        style = plot_style(template, font_size=9)
-        figsize = style.full(height=6.0)
-    else:
-        figsize = (7.0, 6.0)
-
     fig, axes = plt.subplots(
         nrows=len(PERCENTILES),
         ncols=2,
-        figsize=figsize,
+        figsize=(7.0, 6.0),
         sharex=True,
         constrained_layout=True,
     )
@@ -224,7 +205,7 @@ def main() -> int:
     df, missing = load_data(args.csv, args.include_partial)
     if df.empty:
         raise SystemExit("no plottable rows; check metrics status or use --include-partial")
-    outputs = plot_latency(df, missing, args.out_dir, args.out_prefix, args.template)
+    outputs = plot_latency(df, missing, args.out_dir, args.out_prefix)
     for path in outputs:
         print(path)
     return 0
