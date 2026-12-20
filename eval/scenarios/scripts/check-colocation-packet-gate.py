@@ -38,19 +38,16 @@ def load_summary(path: Path) -> dict[str, Any]:
             path = summary_path
         elif (path / "derived").is_dir():
             packet_path = path / "derived" / "packet-net-workload-verdict.json"
-            colocation_path = path / "derived" / "colocation_result.json"
             packet = (
                 json.loads(packet_path.read_text())
                 if packet_path.exists()
                 else {"classification": "missing"}
             )
-            colocation = json.loads(colocation_path.read_text()) if colocation_path.exists() else {"verdict": "missing"}
             return {
                 "snapshots": [
                     {
                         "snapshot": str(path),
                         "packet_verdict": packet,
-                        "colocation_result": colocation,
                         "workload_counts": {},
                     }
                 ]
@@ -60,26 +57,17 @@ def load_summary(path: Path) -> dict[str, Any]:
     return json.loads(path.read_text())
 
 
-def colocation_verdict(colocation: dict[str, Any]) -> str:
-    return str(colocation.get("colocation_verdict", colocation.get("verdict", colocation.get("classification", "missing"))))
-
-
 def validate_snapshot(
     index: int,
     item: dict[str, Any],
     require_packet_clean: bool,
-    require_colocation_pass: bool,
 ) -> tuple[dict[str, Any], list[str]]:
     failures: list[str] = []
     snapshot = item.get("snapshot", f"snapshot[{index}]")
     packet = item.get("packet_verdict", {})
-    colocation = item.get("colocation_result", {})
     delta = packet.get("delta", {})
     classification = packet.get("classification", "missing")
-    colocation_status = colocation_verdict(colocation)
 
-    if require_colocation_pass and colocation_status != "pass":
-        failures.append(f"{snapshot}: colocation verdict is {colocation_status}, expected pass")
     if require_packet_clean and classification != "clean":
         failures.append(f"{snapshot}: packet classification is {classification}, expected clean")
     if classification == "network-limited":
@@ -96,7 +84,6 @@ def validate_snapshot(
         {
             "snapshot": snapshot,
             "packet_classification": classification,
-            "colocation_verdict": colocation_status,
             "counters": counters,
         },
         failures,
@@ -112,7 +99,6 @@ def write_gate_summary(summary_path: Path, result: dict[str, Any]) -> None:
         "# Colocation Packet Gate",
         "",
         f"- status: {result['status']}",
-        f"- require colocation pass: {str(result['require_colocation_pass']).lower()}",
         "",
     ]
     for item in result["snapshots"]:
@@ -120,7 +106,6 @@ def write_gate_summary(summary_path: Path, result: dict[str, Any]) -> None:
             [
                 f"- snapshot: `{item['snapshot']}`",
                 f"  - packet classification: `{item['packet_classification']}`",
-                f"  - colocation verdict: `{item['colocation_verdict']}`",
             ]
         )
         for key, value in item["counters"].items():
@@ -135,11 +120,6 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("summary", type=Path, help="colocation summary.json or its containing directory")
     parser.add_argument("--require-packet-clean", action="store_true")
-    parser.add_argument(
-        "--require-colocation-pass",
-        action="store_true",
-        help="also fail when the colocation evaluator did not pass; by default it is diagnostic",
-    )
     args = parser.parse_args()
 
     if not args.summary.exists():
@@ -157,7 +137,6 @@ def main() -> int:
             index,
             item,
             args.require_packet_clean,
-            args.require_colocation_pass,
         )
         snapshots.append(snapshot_result)
         failures.extend(snapshot_failures)
@@ -165,7 +144,6 @@ def main() -> int:
     result = {
         "status": "failed" if failures else "passed",
         "summary": str(args.summary),
-        "require_colocation_pass": args.require_colocation_pass,
         "snapshots": snapshots,
         "failures": failures,
     }

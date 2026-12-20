@@ -1675,7 +1675,6 @@ run_hyperflux_alone() {
   COLOCATION_BOUNDED_CORES="${COLOCATION_BOUNDED_CORES:-10}" \
   COLOCATION_SNAPSHOT_ROOT="${scenario_dir}" \
   COLOCATION_SUMMARY_ROOT="${scenario_dir}" \
-  COLOCATION_SKIP_EVALUATE=1 \
   COLOCATION_TIMEOUT_SECONDS="${COLOCATION_TIMEOUT_SECONDS:-900}" \
     "${REPO_ROOT}/scripts/run-colocation-scenario.sh" short || rc=$?
 

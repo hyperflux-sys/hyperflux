@@ -381,12 +381,11 @@ run-colocation-pattern-c:
   {{ repo_root }}/eval/run.sh colocation pattern-c af-packet -- env COLOCATION_TIMEOUT_SECONDS=180 {{ repo_root }}/scripts/run-colocation-scenario.sh pattern-c
 
 # Run Pattern A through the external Packet AF_PACKET colocation path and
-# validate hard Packet networking guardrails. The colocation verdict is diagnostic
-# evidence here; use `run-colocation short` for the strict colocation gate.
+# validate hard Packet networking guardrails.
 run-colocation-pattern-a-packet-gate:
   #!/usr/bin/env bash
   set -euo pipefail
-  {{ repo_root }}/eval/run.sh colocation pattern-a af-packet -- bash -lc 'set -euo pipefail; scenario_status=0; env -u PKG_CONFIG_PATH RUST_LOG=error COLOCATION_RUN_MATRIX=affinity:a COLOCATION_TIMEOUT_SECONDS=180 {{ repo_root }}/scripts/run-colocation-scenario.sh short || scenario_status=$?; python3 {{ repo_root }}/eval/scenarios/scripts/check-colocation-packet-gate.py "${EVAL_RUN_DIR}/summary.json"; if [[ "$scenario_status" -ne 0 ]]; then echo "[colocation-packet-gate] scenario exited $scenario_status; the colocation verdict is diagnostic for this Packet gate"; fi'
+  {{ repo_root }}/eval/run.sh colocation pattern-a af-packet -- bash -lc 'set -euo pipefail; env -u PKG_CONFIG_PATH RUST_LOG=error COLOCATION_RUN_MATRIX=affinity:a COLOCATION_TIMEOUT_SECONDS=180 {{ repo_root }}/scripts/run-colocation-scenario.sh short; python3 {{ repo_root }}/eval/scenarios/scripts/check-colocation-packet-gate.py "${EVAL_RUN_DIR}/summary.json"'
 
 # Build/load kFlux TEST_MODE, run Fluxion suite with eager allocation, then unload.
 test-fluxion-eager-live:
@@ -494,11 +493,11 @@ test-colocation-short:
 #
 # Wraps `scripts/run-colocation-scenario.sh`. Default variant is `short`
 # (4 × 30 s ≈ 4 min). Use `just run-colocation full` for the
-# full 4 × 120 s gate (~12 min). The script:
+# full 4 × 120 s run (~12 min). The script:
 #   1. ensures kflux is loaded when a kflux run is selected,
 #   2. starts a private `fluxion` daemon on a per-run socket,
 #   3. invokes colocation-runner --fluxion-socket for each selected run,
-#   4. evaluates verdict via `colocation-evaluate`,
+#   4. derives each snapshot's analysis files and writes a summary,
 #   5. tears down only what it started (preserves pre-existing
 #      kflux/fluxion state).
 run-colocation variant="short":

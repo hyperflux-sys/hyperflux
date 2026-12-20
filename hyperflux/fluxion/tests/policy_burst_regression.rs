@@ -215,9 +215,7 @@ fn warmup_grace_blocks_boot_harvests() {
 ///
 /// **Authoritative burst regression**: `./scripts/run-colocation-scenario.sh full`
 /// (4 × 120-second canonical runs) is where a
-/// harvest at the burst is checked.  The sweep script
-/// `eval/scenarios/scripts/sweep-policy.sh` uses Pattern B + affinity and
-/// can confirm ≥1 real harvest per 30-second run with the tuned defaults.
+/// harvest at the burst is checked.
 ///
 /// Re-enable this test once an in-process burst workload driver is available,
 /// such as a dedicated micro-benchmark guest ELF.

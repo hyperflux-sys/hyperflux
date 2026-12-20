@@ -22,10 +22,6 @@ name = "colocation-runner"
 path = "src/bin/colocation-runner.rs"
 
 [[bin]]
-name = "colocation-evaluate"
-path = "src/bin/colocation-evaluate.rs"
-
-[[bin]]
 name = "snapshot-derive"
 path = "src/bin/snapshot-derive.rs"
 

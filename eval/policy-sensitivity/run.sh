@@ -250,7 +250,6 @@ run_cell() {
   FLUXION_MIN_HOLD_US="${min_hold_us}" \
   FLUXION_COOLDOWN_MS="${cooldown_ms}" \
   COLOCATION_SKIP_BUILD="${SKIP_BUILD}" \
-  COLOCATION_SKIP_EVALUATE=1 \
   "${REPO_ROOT}/bench/mini-colocation/run.sh" "${args[@]}" \
     > >(tee "${run_dir}/stdout.log") \
     2> >(tee "${run_dir}/stderr.log" >&2) || rc=$?

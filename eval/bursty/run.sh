@@ -1090,7 +1090,6 @@ run_hyperflux_colocation_case() {
     printf 'hyperflux_control_core=%s\n' "${DEFAULT_HF_CONTROL_CORE}"
     printf 'hyperflux_dataplane_core=%s\n' "${DEFAULT_HF_DATAPLANE_CORE}"
     printf 'hyperflux_host_cores=%s\n' "${DEFAULT_DRIVER_CORES}"
-    printf 'skip_evaluate=%s\n' "${COLOCATION_SKIP_EVALUATE:-1}"
     printf 'tpch_mode=%s\n' "${TPCH_MODE_VALUE}"
     printf 'tpch_sf=%s\n' "${TPCH_SF_VALUE}"
     printf 'tpch_dataset_dir=%s\n' "${TPCH_DATASET_DIR_VALUE}"
@@ -1114,7 +1113,6 @@ run_hyperflux_colocation_case() {
   COLOCATION_HOST_CORES="${DEFAULT_DRIVER_CORES}" \
   COLOCATION_SNAPSHOT_ROOT="${case_root}" \
   COLOCATION_SUMMARY_ROOT="${case_root}" \
-  COLOCATION_SKIP_EVALUATE="${COLOCATION_SKIP_EVALUATE:-1}" \
   COLOCATION_TIMEOUT_SECONDS="${COLOCATION_TIMEOUT_SECONDS:-900}" \
     "${REPO_ROOT}/scripts/run-colocation-scenario.sh" "$(colocation_variant)" \
     > >(tee "${case_root}/stdout.log") \

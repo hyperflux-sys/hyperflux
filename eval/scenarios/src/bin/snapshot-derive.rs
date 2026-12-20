@@ -3,8 +3,8 @@
 //! Reads a snapshot directory, loads `raw/telemetry.jsonl`, and writes
 //! `derived/harvest-enriched.jsonl` with driver throughput fields and
 //! post-release recovery anchors that Fluxion's dataplane deliberately leaves
-//! out to stay small. Run once per snapshot before
-//! `colocation-evaluate`.
+//! out to stay small, plus the per-phase summary in
+//! `derived/phase-summary.json`. Run once per snapshot.
 //!
 //! # Usage
 //!
@@ -25,10 +25,8 @@ use std::process::ExitCode;
 
 use clap::Parser;
 
-use eval_scenarios::evaluator::harvest_derive::{
-    derive_enriched_events_with_tsc, write_enriched_events,
-};
-use eval_scenarios::evaluator::phase_summary::write_phase_summary;
+use eval_scenarios::derive::harvest::{derive_enriched_events_with_tsc, write_enriched_events};
+use eval_scenarios::derive::phase_summary::write_phase_summary;
 
 /// Offline deriver for harvest_event throughput + recovery fields.
 #[derive(Debug, Parser)]

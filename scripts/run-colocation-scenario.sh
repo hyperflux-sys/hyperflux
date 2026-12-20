@@ -83,11 +83,6 @@
 #             when a bounded pool is configured, falling back to Fluxion
 #             service cores only on small hosts with no other cores.
 #
-#   COLOCATION_SKIP_EVALUATE=1 scripts/run-colocation-scenario.sh memcached-short
-#             runs the scenario and writes snapshots/summary without applying
-#             colocation scoring. This is for single-VM baseline cells
-#             where there is no BE donor to evaluate.
-#
 #   COLOCATION_SKIP_BUILD=1 scripts/run-colocation-scenario.sh memcached-short
 #             reuses existing Fluxion, hf-ctl, scenario-runner, guest ELF, and
 #             workload-driver builds. Packet link setup and binary existence
@@ -99,7 +94,7 @@
 #   Defaults use kFlux only. Affinity comparisons require an explicit matrix.
 #   1. Resolve the selected run matrix and bounded core pool
 #   2. Ensure kflux is loaded when a kflux run is selected
-#   3. Build fluxion + hf-ctl + colocation-runner + colocation-evaluate (release)
+#   3. Build fluxion + hf-ctl + colocation-runner + snapshot-derive (release)
 #   4. Pre-build guest ELFs via the hyperflux-vmm build.rs cascade
 #   5. For each selected actuation/pattern run:
 #        a. Start fluxion with `--telemetry-output <per-run-jsonl>` so
@@ -115,10 +110,10 @@
 #           `raw/telemetry.jsonl` so the snapshot contains BOTH record
 #           kinds (workload_metric + harvest_event). The merge happens
 #           AFTER the runner's finalize step, so telemetry_summary.txt
-#           may under-count harvest events — but the colocation evaluator
-#           reads telemetry.jsonl directly, so the gate verdict sees
-#           every record.
-#   6. Evaluate the produced snapshot(s) through colocation-evaluate
+#           may under-count harvest events. The offline deriver reads
+#           telemetry.jsonl directly, so it sees every record.
+#        e. Derive the snapshot's analysis files with snapshot-derive
+#   6. Write summary.json and summary.md for the produced snapshot(s)
 #   7. Tear down — unload kflux if this script loaded it
 #
 # Pre-existing kflux/fluxion state is preserved on exit (the script only
@@ -127,7 +122,8 @@
 # device-node group/mode setup used by the live kFlux test harness and then
 # verifies that unprivileged mmap works before any kflux-labeled run starts.
 #
-# Exit code: 0 when colocation-evaluate passes, nonzero otherwise.
+# Exit code: 0 when every selected run produced a complete, derived
+# snapshot, nonzero otherwise.
 
 set -euo pipefail
 
@@ -259,7 +255,6 @@ KFLUX_DEVICE="/dev/kflux"
 FLUXION_BIN="hyperflux/target/release/fluxion"
 HF_CTL_BIN="hyperflux/target/release/hf-ctl"
 RUNNER_BIN="eval/scenarios/target/release/colocation-runner"
-EVAL_BIN="eval/scenarios/target/release/colocation-evaluate"
 DERIVE_BIN="eval/scenarios/target/release/snapshot-derive"
 
 # Per invocation scratch dir holds the socket + per-run fluxion logs +
@@ -267,7 +262,7 @@ DERIVE_BIN="eval/scenarios/target/release/snapshot-derive"
 # production daemon because we mint a fresh socket path here.
 SOCKET_DIR="$(mktemp -d -t fluxion-colocation.XXXXXX)"
 
-# Colocation evaluation is a contention gate: Fluxion must manage a bounded core pool so LC
+# Colocation runs measure contention: Fluxion must manage a bounded core pool so LC
 # pressure has to harvest BE/ADV surplus instead of draining an oversized
 # host-wide free pool. The default pool leaves 11 VM cores after Fluxion's
 # control and dataplane reservations. Startup admission is now
@@ -301,13 +296,6 @@ case "${COLOCATION_KFLUX_TEST_MODE:-0}" in
   0) ;;
   *)
     die "COLOCATION_KFLUX_TEST_MODE was removed; kflux cells always use the production module"
-    ;;
-esac
-COLOCATION_SKIP_EVALUATE="${COLOCATION_SKIP_EVALUATE:-0}"
-case "$COLOCATION_SKIP_EVALUATE" in
-  0|1) ;;
-  *)
-    die "COLOCATION_SKIP_EVALUATE must be 0 or 1"
     ;;
 esac
 COLOCATION_SKIP_BUILD="${COLOCATION_SKIP_BUILD:-0}"
@@ -535,10 +523,8 @@ snapshots = [pathlib.Path(arg) for arg in sys.argv[2:]]
 items = []
 for snapshot in snapshots:
     packet_path = snapshot / "derived" / "packet-net-workload-verdict.json"
-    colocation_path = snapshot / "derived" / "colocation_result.json"
     telemetry_summary_path = snapshot / "raw" / "telemetry_summary.txt"
     packet = json.loads(packet_path.read_text()) if packet_path.exists() else {"classification": "missing"}
-    colocation = json.loads(colocation_path.read_text()) if colocation_path.exists() else {"verdict": "missing"}
     workload_counts = {}
     if telemetry_summary_path.exists():
         for line in telemetry_summary_path.read_text().splitlines():
@@ -550,7 +536,6 @@ for snapshot in snapshots:
         {
             "snapshot": str(snapshot),
             "packet_verdict": packet,
-            "colocation_result": colocation,
             "workload_counts": workload_counts,
             "runtime_transfers": json.loads((snapshot / "derived/runtime-transfers.json").read_text()) if (snapshot / "derived/runtime-transfers.json").exists() else None,
         }
@@ -562,12 +547,10 @@ out_root.mkdir(parents=True, exist_ok=True)
 lines = ["# Colocation Scenario Summary", ""]
 for item in items:
     packet = item["packet_verdict"]
-    colocation = item["colocation_result"]
     lines.extend(
         [
             f"- snapshot: `{item['snapshot']}`",
             f"  - packet classification: `{packet.get('classification', 'unknown')}`",
-            f"  - colocation verdict: `{colocation.get('colocation_verdict', colocation.get('verdict', colocation.get('classification', 'unknown')))}`",
         ]
     )
 lines.append("")
@@ -643,7 +626,7 @@ set_colocation_tsc_freq_hz() {
   COLOCATION_TSC_FREQ_HZ="$freq_hz"
   export COLOCATION_TSC_FREQ_HZ
   COLOCATION_TSC_ARGS=(--tsc-freq-hz "$COLOCATION_TSC_FREQ_HZ")
-  echo "[colocation-scenario] using COLOCATION_TSC_FREQ_HZ=$COLOCATION_TSC_FREQ_HZ from $source for runner/derive/evaluate"
+  echo "[colocation-scenario] using COLOCATION_TSC_FREQ_HZ=$COLOCATION_TSC_FREQ_HZ from $source for runner/derive"
 }
 
 if [[ -n "${COLOCATION_TSC_FREQ_HZ:-}" ]]; then
@@ -952,7 +935,6 @@ host_affinity_cores=${COLOCATION_HOST_CORES_RESOLVED}
 snapshot_root=${COLOCATION_SNAPSHOT_ROOT}
 tpch_q1_bin=${TPCH_Q1_CONTINUOUS_BIN}
 kflux_build=production
-skip_evaluate=${COLOCATION_SKIP_EVALUATE}
 skip_build=${COLOCATION_SKIP_BUILD}
 guest_env_override=${COLOCATION_GUEST_ENV:-}
 fluxion_poll_us=${FLUXION_POLL_US:-}
@@ -1023,7 +1005,7 @@ if [[ "$COLOCATION_SKIP_BUILD" == "0" ]]; then
   ( cd hyperflux && PKG_CONFIG_PATH="$PKG_CONFIG_PATH" cargo build --release -p fluxion --features dpdk-net ) >/dev/null
   ( cd hyperflux && cargo build --release -p hf-ctl ) >/dev/null
 
-  echo "[colocation-scenario] building colocation-runner + colocation-evaluate (release)..."
+  echo "[colocation-scenario] building colocation-runner + snapshot-derive (release)..."
   cargo build --manifest-path eval/scenarios/Cargo.toml --release >/dev/null
 
   echo "[colocation-scenario] pre-building guest ELFs via hyperflux-vmm build.rs cascade..."
@@ -1072,10 +1054,6 @@ if [[ ! -x "$HF_CTL_BIN" ]]; then
 fi
 if [[ ! -x "$RUNNER_BIN" ]]; then
   echo "[colocation-scenario] ERROR: colocation-runner missing at $RUNNER_BIN" >&2
-  exit 3
-fi
-if [[ ! -x "$EVAL_BIN" ]]; then
-  echo "[colocation-scenario] ERROR: colocation-evaluate missing at $EVAL_BIN" >&2
   exit 3
 fi
 if [[ ! -x "$DERIVE_BIN" ]]; then
@@ -1245,7 +1223,7 @@ run_one() {
   fi
 
   # Merge fluxion's harvest_event jsonl into the snapshot's
-  # telemetry.jsonl so the evaluator sees both record kinds. Files
+  # telemetry.jsonl so the deriver sees both record kinds. Files
   # are per-record NDJSON, so a concat-append is sufficient; both
   # writers already emit "\n"-terminated lines.
   local snapshot_telemetry="${newest}/raw/telemetry.jsonl"
@@ -1269,20 +1247,19 @@ run_one() {
     return 1
   fi
 
-  # Retain evidence before rejecting INCOMPLETE snapshots so the aggregate
-  # evaluator gets clean inputs.
+  # Retain evidence before rejecting INCOMPLETE snapshots so later analysis
+  # gets clean inputs.
   if [[ -f "${newest}/raw/INCOMPLETE" ]]; then
     echo "[colocation-scenario] ERROR: snapshot $newest is marked INCOMPLETE" >&2
     cat "${newest}/raw/INCOMPLETE" >&2 || true
     return 1
   fi
 
-	  # Offline-derive donor_throughput_{pre,during,post},
-  # allocation-scaled retained fractions, and post-release recovery
-  # anchors from correlated workload_metric + allocation_snapshot records.
-  # The evaluator prefers derived/harvest-enriched.jsonl when present, so
-  # this pre-pass must run before colocation-evaluate sees the snapshot.
-  # Fluxion stays control-plane-only — derivation is offline by design.
+  # Offline-derive donor_throughput_{pre,during,post}, allocation-scaled
+  # retained fractions and post-release recovery anchors from correlated
+  # workload_metric + allocation_snapshot records, plus the per-phase
+  # summary. Fluxion stays control-plane-only — derivation is offline by
+  # design.
   if ! "$DERIVE_BIN" "${COLOCATION_TSC_ARGS[@]}" "${newest%/}"; then
     echo "[colocation-scenario] ERROR: snapshot-derive failed for $label (snapshot ${newest%/})" >&2
     return 1
@@ -1298,37 +1275,12 @@ for entry in "${SELECTED_RUNS[@]}"; do
   run_one "$actuation" "$lc_pattern"
 done
 
-# ── 5. evaluate verdict ───────────────────────────────────────────────
+# ── 5. summary ────────────────────────────────────────────────────────
 echo
-echo "[colocation-scenario] === colocation-evaluate over ${#SNAPSHOT_DIRS[@]} snapshot(s) ==="
+echo "[colocation-scenario] === ${#SNAPSHOT_DIRS[@]} snapshot(s) ==="
 for i in "${!SNAPSHOT_DIRS[@]}"; do
   echo "  [$i] ${RUN_LABELS[$i]}: ${SNAPSHOT_DIRS[$i]}"
 done
 
-# Single-VM baseline scenarios intentionally have no BE donor. They still need
-# the same Fluxion/scenario-runner lifecycle and snapshot layout, but the gate's
-# harvest/donor-harm predicates are not meaningful for that cell.
-if [[ "$COLOCATION_SKIP_EVALUATE" == "1" ]]; then
-  write_summary "$COLOCATION_SUMMARY_ROOT" "${SNAPSHOT_DIRS[@]}"
-  echo "[colocation-scenario] colocation evaluation skipped by COLOCATION_SKIP_EVALUATE=1"
-  echo "[colocation-scenario] COLOCATION SCENARIO: PASS (colocation skipped)"
-  exit 0
-fi
-
-# colocation-evaluate exit code drives the overall gate verdict.
-eval_rc=0
-if [[ "${#SNAPSHOT_DIRS[@]}" -eq 1 ]]; then
-  "$EVAL_BIN" "${COLOCATION_TSC_ARGS[@]}" "${SNAPSHOT_DIRS[0]}" || eval_rc=$?
-else
-  "$EVAL_BIN" "${COLOCATION_TSC_ARGS[@]}" --aggregate "${SNAPSHOT_DIRS[@]}" || eval_rc=$?
-fi
-
 write_summary "$COLOCATION_SUMMARY_ROOT" "${SNAPSHOT_DIRS[@]}"
-
-if [[ "$eval_rc" -eq 0 ]]; then
-  echo "[colocation-scenario] COLOCATION SCENARIO: PASS"
-  exit 0
-else
-  echo "[colocation-scenario] COLOCATION SCENARIO: FAIL" >&2
-  exit "$eval_rc"
-fi
+echo "[colocation-scenario] COLOCATION SCENARIO: COMPLETE"

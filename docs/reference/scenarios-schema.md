@@ -1,6 +1,6 @@
 # Scenario Schema (v1) — `eval/scenarios/*.json`
 
-Read by the scenario runner and `colocation-evaluate` in `eval/scenarios/`. Runs write the
+Read by the scenario runner in `eval/scenarios/`. Runs write the
 records described in [telemetry-format.md](telemetry-format.md).
 
 A scenario JSON describes one invocation of a multi-VM colocation experiment: workload roles, load shape, telemetry output paths, and actuation-mode defaults. The runner (`cargo run -p eval-scenarios --bin colocation-runner -- --config <path>`) reads this file, starts a Fluxion daemon in-process, boots the listed VMs, drives them for `duration_s` seconds, and snapshots everything into `snapshot_root/<YYYYMMDDTHHMMSSZ>/`.

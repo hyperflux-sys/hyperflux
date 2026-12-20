@@ -256,7 +256,7 @@ just run-colocation-pattern-a-packet-gate
 
 That wrapper starts an external Fluxion with AF_PACKET, boots the short
 colocation workload with Packet VM IPs (`10.77.0.40+` by default), enables guest
-Packet profiling, runs `snapshot-derive`/`colocation-evaluate`, and writes
+Packet profiling, runs `snapshot-derive`, and writes
 `derived/packet-net-workload-verdict.json` into the scenario snapshot.
 The workload gate uses a bounded core pool by default
 (`COLOCATION_CORE_POLICY=bounded`, `COLOCATION_BOUNDED_CORES=13`)
@@ -267,9 +267,7 @@ idle host-wide cores. Set `COLOCATION_CORE_POLICY=host-wide` or provide
 the `affinity:a` short scenario through the same external AF_PACKET path and
 then validates `summary.json` with
 `eval/scenarios/scripts/check-colocation-packet-gate.py`. That gate requires the
-hard Packet networking symptoms to be absent and records the colocation verdict as
-diagnostic context. Non-network diagnostic classifications such as
-`guest-runtime-limited` remain visible in the generated
+hard Packet networking symptoms to be absent. Non-network diagnostic
+classifications such as `guest-runtime-limited` remain visible in the generated
 `colocation-packet-gate.json` / `.md` without being treated as Packet
-correctness failures. Use `run-colocation short` when the strict colocation policy
-gate is the target.
+correctness failures.

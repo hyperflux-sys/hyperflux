@@ -237,7 +237,7 @@ def run_attempt(trial, attempt, order, a, root):
     # Pin the experiment contract. Other ambient tuning overrides are rejected in main.
     env.update({ENV[k]: str(trial[k]) for k in ENV})
     env.update(WARMUP_SECONDS='0', COLOCATION_SKIP_BUILD=str(int(a.skip_build)),
-               COLOCATION_SKIP_EVALUATE='1', COLOCATION_BOUNDED_CORES='10',
+               COLOCATION_BOUNDED_CORES='10',
                COLOCATION_TIMEOUT_SECONDS=str(a.timeout_sec), SEED=str(trial['seed']),
                COLOCATION_FAILURE_ROOT=str(directory/'failure-telemetry'))
     env['MEMCACHED_CONNECTIONS'] = str(getattr(a, 'memcached_connections', 64))

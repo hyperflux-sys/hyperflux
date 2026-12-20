@@ -223,7 +223,6 @@ run_app_setting() {
   MINI_SWEEP_STRICT="${STRICT}" \
   TPCH_SF="${TPCH_SF_VALUE}" \
   TPCH_DATASET_DIR="${TPCH_DATASET_DIR_VALUE}" \
-  COLOCATION_SKIP_EVALUATE=1 \
   "${REPO_ROOT}/bench/mini-colocation/sweep-load.sh" "${args[@]}" \
     > >(tee "${cell_dir}/stdout.log") \
     2> >(tee "${cell_dir}/stderr.log" >&2) || rc=$?

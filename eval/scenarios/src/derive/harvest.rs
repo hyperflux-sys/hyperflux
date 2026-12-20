@@ -42,7 +42,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use crate::evaluator::HARVEST_RECOVERY_PENDING;
+use hyperflux_common::telemetry::HARVEST_RECOVERY_PENDING;
 
 // ---------------------------------------------------------------------------
 // Tunables
@@ -60,7 +60,7 @@ pub const ROLLING_RECOVERY_WINDOW_S: f64 = 0.200;
 pub const INTERVAL_RECOVERY_WINDOW_S: f64 = 0.001;
 
 /// Fraction of donor_throughput_pre required for recovery (95 %).
-pub const RECOVERY_THROUGHPUT_FRACTION: f64 = crate::evaluator::recovery::RECOVERY_THROUGHPUT_FRACTION;
+pub const RECOVERY_THROUGHPUT_FRACTION: f64 = 0.95;
 
 /// Grace-period for recovery detection after the recovery start (3 s).
 pub const DEFAULT_RECOVERY_GRACE_S: f64 = 3.0;
