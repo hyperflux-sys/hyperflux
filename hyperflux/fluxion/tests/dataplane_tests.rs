@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 use fixedbitset::FixedBitSet;
 use fluxion::dataplane::{
     Dataplane, DataplaneTestHooks, DonorRestoreStats, FastPassTimingStats,
-    MAX_PENDING_DONOR_RESTORE_RETRIES, PacketCoreLease, PendingDonorRestore, PendingKfluxGrant,
-    PendingKfluxGrantStage, RecentYield, RuntimeCongestionStats,
+    MAX_PENDING_DONOR_RESTORE_RETRIES, PacketCoreLease, PendingDonorRestore, PendingGrant,
+    PendingGrantStage, RecentYield, RuntimeCongestionStats,
 };
 use fluxion::managed_vm::{
     ExplicitWakeOutcome, ManagedVm, PacketSameCoreResumeEvent, RESERVED_CORES_CAPACITY,
@@ -338,11 +338,11 @@ fn test_dataplane_with_optional_kflux(
         vm_cores,
         assigned_core_scratch: FixedBitSet::with_capacity(core_bit_capacity),
         reserved_restore_core_scratch: FixedBitSet::with_capacity(core_bit_capacity),
-        pending_kflux_core_scratch: FixedBitSet::with_capacity(core_bit_capacity),
+        pending_grant_core_scratch: FixedBitSet::with_capacity(core_bit_capacity),
         free_core_scratch: FixedBitSet::with_capacity(core_bit_capacity),
         vcpu_spawner,
         pending_donor_restores: Vec::new(),
-        pending_kflux_grants: Vec::new(),
+        pending_grants: Vec::new(),
         kflux_core_backoff_until: Default::default(),
         kflux_async_grant_timeouts: 0,
         kflux_cancel_timeouts: 0,
@@ -952,11 +952,11 @@ fn admit_initial_vcpus(dataplane: &mut Dataplane, vm_idx: usize, active_vcpus: &
     if dataplane.kflux.is_some() {
         assert!(
             wait_until(Duration::from_secs(10), || {
-                dataplane.test_poll_pending_kflux_grants();
+                dataplane.test_poll_pending_grants();
 
                 for &(vcpu_id, core_id) in active_vcpus {
                     let state = dataplane.vms[vm_idx].control.vcpu_state(vcpu_id);
-                    let grant_pending = dataplane.pending_kflux_grants.iter().any(|grant| {
+                    let grant_pending = dataplane.pending_grants.iter().any(|grant| {
                         grant.vm_id == dataplane.vms[vm_idx].id && grant.vcpu_id == vcpu_id
                     });
                     if !grant_pending && state == VcpuState::Dormant {
@@ -970,7 +970,7 @@ fn admit_initial_vcpus(dataplane: &mut Dataplane, vm_idx: usize, active_vcpus: &
 
                 active_vcpus.iter().all(|&(vcpu_id, _)| {
                     let state = dataplane.vms[vm_idx].control.vcpu_state(vcpu_id);
-                    let grant_pending = dataplane.pending_kflux_grants.iter().any(|grant| {
+                    let grant_pending = dataplane.pending_grants.iter().any(|grant| {
                         grant.vm_id == dataplane.vms[vm_idx].id && grant.vcpu_id == vcpu_id
                     });
                     !grant_pending
@@ -983,7 +983,7 @@ fn admit_initial_vcpus(dataplane: &mut Dataplane, vm_idx: usize, active_vcpus: &
                 .iter()
                 .map(|&(vcpu_id, _)| dataplane.vms[vm_idx].control.vcpu_state(vcpu_id))
                 .collect::<Vec<_>>(),
-            dataplane.pending_kflux_grants,
+            dataplane.pending_grants,
             serial_text(&dataplane.vms[vm_idx])
         );
     }
@@ -3141,7 +3141,7 @@ fn check_host_stops_a_guest_that_never_parks(
     );
     assert!(
         wait_until(Duration::from_secs(5), || {
-            dataplane.test_poll_pending_kflux_grants();
+            dataplane.test_poll_pending_grants();
             serial_text(&dataplane.vms[0]).len() > stopped_at
         }),
         "the frozen thread did not continue after the wake: state={:?}",
@@ -4158,7 +4158,7 @@ fn test_kflux_handoff_stays_pending_until_the_donor_leaves() {
     // A second decision for the core must not start over.
     for _ in 0..2 {
         dataplane.actuate(&successful_transfer_decision());
-        dataplane.test_poll_pending_kflux_grants();
+        dataplane.test_poll_pending_grants();
         assert_eq!(
             dataplane.vms[0].control.vcpu_state(0),
             VcpuState::Parking(1)
@@ -4167,14 +4167,14 @@ fn test_kflux_handoff_stays_pending_until_the_donor_leaves() {
             dataplane.vms[1].control.vcpu_state(0),
             VcpuState::Activating(1)
         );
-        assert_eq!(dataplane.pending_kflux_grants.len(), 1);
+        assert_eq!(dataplane.pending_grants.len(), 1);
     }
 
     // What the donor's own thread does once it sees the stop request.
     assert!(dataplane.vms[0].control.stop_vcpu(0));
-    dataplane.test_poll_pending_kflux_grants();
+    dataplane.test_poll_pending_grants();
 
-    assert!(dataplane.pending_kflux_grants.is_empty());
+    assert!(dataplane.pending_grants.is_empty());
     assert_eq!(dataplane.vms[0].control.vcpu_state(0), VcpuState::Stopped);
     assert_eq!(dataplane.forced_vcpu_stops, 1);
     assert_eq!(dataplane.vms[1].control.vcpu_state(0), VcpuState::Active(1));
@@ -4209,7 +4209,7 @@ fn test_kflux_handoff_asks_again_when_the_donor_resumes_on_its_core() {
         .publish_wake_on_core(0, 1)
         .expect("donor resumes on the same core");
     publish_test_running(&dataplane.vms[0], 0);
-    dataplane.test_poll_pending_kflux_grants();
+    dataplane.test_poll_pending_grants();
 
     assert_eq!(control.vcpu_state(0), VcpuState::Parking(1));
     assert_eq!(control.check_command(0), ControlCommand::ParkRequest);
@@ -4705,12 +4705,12 @@ fn stage_test_kflux_activation(
     } else {
         (now, now + Duration::from_secs(1))
     };
-    dataplane.pending_kflux_grants.push(PendingKfluxGrant {
+    dataplane.pending_grants.push(PendingGrant {
         vm_id: dataplane.vms[0].id,
         vcpu_id: 0,
         core_id,
         previous_state: previous,
-        stage: PendingKfluxGrantStage::Activating {
+        stage: PendingGrantStage::Activating {
             command,
             submitted_at,
             deadline,
@@ -4744,16 +4744,16 @@ fn test_kflux_activate_timeout_tracks_cancel_before_rollback() {
         true,
     );
 
-    dataplane.test_poll_pending_kflux_grants();
+    dataplane.test_poll_pending_grants();
 
     assert_eq!(dataplane.kflux_async_grant_timeouts, 1);
-    assert_eq!(dataplane.pending_kflux_grants.len(), 1);
+    assert_eq!(dataplane.pending_grants.len(), 1);
     assert_eq!(
         dataplane.vms[0].control.vcpu_state(0),
         VcpuState::Activating(3)
     );
-    match dataplane.pending_kflux_grants[0].stage {
-        PendingKfluxGrantStage::Cancelling {
+    match dataplane.pending_grants[0].stage {
+        PendingGrantStage::Cancelling {
             activate_command,
             cancel_command,
             activate_accepted_at_cancel,
@@ -4767,9 +4767,9 @@ fn test_kflux_activate_timeout_tracks_cancel_before_rollback() {
     }
 
     states.lock().unwrap().insert(2, KfluxGrantState::Cancelled);
-    dataplane.test_poll_pending_kflux_grants();
+    dataplane.test_poll_pending_grants();
 
-    assert!(dataplane.pending_kflux_grants.is_empty());
+    assert!(dataplane.pending_grants.is_empty());
     assert_eq!(dataplane.vms[0].control.vcpu_state(0), VcpuState::Dormant);
 }
 
@@ -4795,12 +4795,12 @@ fn test_kflux_late_activation_during_cancel_is_reconciled() {
         },
         true,
     );
-    dataplane.test_poll_pending_kflux_grants();
+    dataplane.test_poll_pending_grants();
 
     states.lock().unwrap().insert(1, KfluxGrantState::Complete);
-    dataplane.test_poll_pending_kflux_grants();
+    dataplane.test_poll_pending_grants();
 
-    assert!(dataplane.pending_kflux_grants.is_empty());
+    assert!(dataplane.pending_grants.is_empty());
     assert_eq!(dataplane.vms[0].control.vcpu_state(0), VcpuState::Active(3));
     assert_eq!(dataplane.kflux_late_activate_after_cancel, 1);
 }
@@ -4839,9 +4839,9 @@ fn test_kflux_completed_explicit_wake_does_not_request_forced_preempt() {
     );
 
     let forced_requests_before = dataplane.vms[0].info().forced_preemption[0].requests;
-    dataplane.test_poll_pending_kflux_grants();
+    dataplane.test_poll_pending_grants();
 
-    assert!(dataplane.pending_kflux_grants.is_empty());
+    assert!(dataplane.pending_grants.is_empty());
     assert_eq!(dataplane.vms[0].control.vcpu_state(0), VcpuState::Active(3));
     assert_eq!(
         dataplane.vms[0].info().forced_preemption[0].requests,
@@ -4872,12 +4872,12 @@ fn test_kflux_cancel_ok_means_activation_already_running() {
         },
         true,
     );
-    dataplane.test_poll_pending_kflux_grants();
+    dataplane.test_poll_pending_grants();
 
     states.lock().unwrap().insert(2, KfluxGrantState::Complete);
-    dataplane.test_poll_pending_kflux_grants();
+    dataplane.test_poll_pending_grants();
 
-    assert!(dataplane.pending_kflux_grants.is_empty());
+    assert!(dataplane.pending_grants.is_empty());
     assert_eq!(dataplane.vms[0].control.vcpu_state(0), VcpuState::Active(3));
     assert_eq!(dataplane.kflux_late_activate_after_cancel, 1);
 }
@@ -4910,7 +4910,7 @@ fn test_kflux_unaccepted_cancel_timeout_rolls_back_without_fault() {
         },
         true,
     );
-    dataplane.test_poll_pending_kflux_grants();
+    dataplane.test_poll_pending_grants();
 
     *snapshot.lock().unwrap() = Some(KfluxCoreSnapshot {
         generation: 1,
@@ -4925,8 +4925,8 @@ fn test_kflux_unaccepted_cancel_timeout_rolls_back_without_fault() {
     });
 
     let now = Instant::now();
-    match &mut dataplane.pending_kflux_grants[0].stage {
-        PendingKfluxGrantStage::Cancelling {
+    match &mut dataplane.pending_grants[0].stage {
+        PendingGrantStage::Cancelling {
             activate_accepted_at_cancel,
             submitted_at,
             deadline,
@@ -4939,9 +4939,9 @@ fn test_kflux_unaccepted_cancel_timeout_rolls_back_without_fault() {
         other => panic!("expected cancel-pending kFlux transaction, got {other:?}"),
     }
 
-    dataplane.test_poll_pending_kflux_grants();
+    dataplane.test_poll_pending_grants();
 
-    assert!(dataplane.pending_kflux_grants.is_empty());
+    assert!(dataplane.pending_grants.is_empty());
     assert_eq!(dataplane.kflux_cancel_timeouts, 1);
     assert_eq!(dataplane.kflux_backend_faults, 0);
     assert!(!dataplane.kflux_quarantined_cores.contains(&3));
@@ -4988,11 +4988,11 @@ fn test_kflux_pending_waiter_timeout_stays_activating_without_cancel() {
         true,
     );
     let before_poll = Instant::now();
-    dataplane.test_poll_pending_kflux_grants();
+    dataplane.test_poll_pending_grants();
 
-    assert_eq!(dataplane.pending_kflux_grants.len(), 1);
-    match dataplane.pending_kflux_grants[0].stage {
-        PendingKfluxGrantStage::Activating {
+    assert_eq!(dataplane.pending_grants.len(), 1);
+    match dataplane.pending_grants[0].stage {
+        PendingGrantStage::Activating {
             command,
             submitted_at,
             deadline,
@@ -5089,7 +5089,7 @@ fn test_legacy_shutdown_retires_unconsumed_activation_before_teardown() {
 
     assert!(consumed.load(Ordering::SeqCst));
     assert!(query_count.load(Ordering::SeqCst) >= 2);
-    assert!(dataplane.pending_kflux_grants.is_empty());
+    assert!(dataplane.pending_grants.is_empty());
     assert!(dataplane.vms.is_empty());
     assert_eq!(dataplane.kflux_unaccepted_command_deferrals, 1);
     assert_eq!(dataplane.kflux_backend_faults, 0);
@@ -5140,7 +5140,7 @@ fn test_legacy_shutdown_failed_query_does_not_hide_nonterminal_slot() {
     );
 
     assert!(!dataplane.test_shutdown_all_vms_for_teardown());
-    assert!(dataplane.pending_kflux_grants.is_empty());
+    assert!(dataplane.pending_grants.is_empty());
     assert!(
         kicked.load(Ordering::SeqCst),
         "nonterminal exact slot must be serviced"
@@ -5182,7 +5182,7 @@ fn test_legacy_shutdown_rejects_different_completed_generation() {
     );
 
     assert!(!dataplane.test_shutdown_all_vms_for_teardown());
-    assert!(dataplane.pending_kflux_grants.is_empty());
+    assert!(dataplane.pending_grants.is_empty());
     assert_eq!(dataplane.vms.len(), 1);
     assert_eq!(dataplane.vms[0].status, VmStatus::Running);
 }
@@ -5219,7 +5219,7 @@ fn test_shutdown_retires_latest_cancellation_generation() {
     );
 
     dataplane.test_hooks.kflux_grant_state = Some(Arc::new(|_| KfluxGrantState::Cancelled));
-    dataplane.pending_kflux_grants[0].stage = PendingKfluxGrantStage::Cancelling {
+    dataplane.pending_grants[0].stage = PendingGrantStage::Cancelling {
         activate_command: KfluxCommand {
             core_id: 3,
             generation: 1,
@@ -5234,7 +5234,7 @@ fn test_shutdown_retires_latest_cancellation_generation() {
         kicked: false,
     };
     assert!(dataplane.test_shutdown_all_vms_for_teardown());
-    assert!(dataplane.pending_kflux_grants.is_empty());
+    assert!(dataplane.pending_grants.is_empty());
     assert!(dataplane.vms.is_empty());
 }
 
@@ -5273,7 +5273,7 @@ fn test_shutdown_reports_failure_without_joining_unretired_targets() {
     let control = dataplane.vms[0].control.clone();
     dataplane.shutdown_requested = true;
     assert!(!dataplane.run());
-    assert!(dataplane.pending_kflux_grants.is_empty());
+    assert!(dataplane.pending_grants.is_empty());
     assert!(dataplane.vms.is_empty());
     assert_eq!(control.vcpu_state(0), VcpuState::Dormant);
     assert!(
@@ -5328,11 +5328,11 @@ fn test_kflux_unaccepted_current_activation_extends_without_cancel() {
         true,
     );
     let before_poll = Instant::now();
-    dataplane.test_poll_pending_kflux_grants();
+    dataplane.test_poll_pending_grants();
 
-    assert_eq!(dataplane.pending_kflux_grants.len(), 1);
-    match dataplane.pending_kflux_grants[0].stage {
-        PendingKfluxGrantStage::Activating {
+    assert_eq!(dataplane.pending_grants.len(), 1);
+    match dataplane.pending_grants[0].stage {
+        PendingGrantStage::Activating {
             command,
             submitted_at,
             deadline,
@@ -5394,12 +5394,12 @@ fn test_kflux_unaccepted_current_cancel_extends_without_abandoning_wake() {
         .wake_on_core(0, 3)
         .expect("stage wake");
     let now = Instant::now();
-    dataplane.pending_kflux_grants.push(PendingKfluxGrant {
+    dataplane.pending_grants.push(PendingGrant {
         vm_id: dataplane.vms[0].id,
         vcpu_id: 0,
         core_id: 3,
         previous_state: previous,
-        stage: PendingKfluxGrantStage::Cancelling {
+        stage: PendingGrantStage::Cancelling {
             activate_command: KfluxCommand {
                 core_id: 3,
                 generation: 1,
@@ -5417,11 +5417,11 @@ fn test_kflux_unaccepted_current_cancel_extends_without_abandoning_wake() {
     });
 
     let before_poll = Instant::now();
-    dataplane.test_poll_pending_kflux_grants();
+    dataplane.test_poll_pending_grants();
 
-    assert_eq!(dataplane.pending_kflux_grants.len(), 1);
-    match dataplane.pending_kflux_grants[0].stage {
-        PendingKfluxGrantStage::Cancelling {
+    assert_eq!(dataplane.pending_grants.len(), 1);
+    match dataplane.pending_grants[0].stage {
+        PendingGrantStage::Cancelling {
             activate_command,
             cancel_command,
             submitted_at,
@@ -5463,12 +5463,12 @@ fn test_kflux_cancel_timeout_faults_vm_and_quarantines_core() {
         .wake_on_core(0, 3)
         .expect("stage wake");
     let now = Instant::now();
-    dataplane.pending_kflux_grants.push(PendingKfluxGrant {
+    dataplane.pending_grants.push(PendingGrant {
         vm_id: dataplane.vms[0].id,
         vcpu_id: 0,
         core_id: 3,
         previous_state: previous,
-        stage: PendingKfluxGrantStage::Cancelling {
+        stage: PendingGrantStage::Cancelling {
             activate_command: KfluxCommand {
                 core_id: 3,
                 generation: 1,
@@ -5485,9 +5485,9 @@ fn test_kflux_cancel_timeout_faults_vm_and_quarantines_core() {
         handoff: None,
     });
 
-    dataplane.test_poll_pending_kflux_grants();
+    dataplane.test_poll_pending_grants();
 
-    assert!(dataplane.pending_kflux_grants.is_empty());
+    assert!(dataplane.pending_grants.is_empty());
     assert_eq!(dataplane.kflux_cancel_timeouts, 1);
     assert_eq!(dataplane.kflux_backend_faults, 1);
     assert!(dataplane.kflux_quarantined_cores.contains(&3));

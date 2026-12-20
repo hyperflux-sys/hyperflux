@@ -521,7 +521,7 @@ pub struct PendingDonorRestore {
 
 #[derive(Debug, Clone, Copy)]
 #[doc(hidden)]
-pub enum PendingKfluxGrantStage {
+pub enum PendingGrantStage {
     Activating {
         command: KfluxCommand,
         submitted_at: std::time::Instant,
@@ -538,7 +538,7 @@ pub enum PendingKfluxGrantStage {
     },
 }
 
-impl PendingKfluxGrantStage {
+impl PendingGrantStage {
     fn command_generation(self) -> u32 {
         match self {
             Self::Activating { command, .. } => command.generation,
@@ -551,12 +551,12 @@ impl PendingKfluxGrantStage {
 
 #[derive(Debug, Clone, Copy)]
 #[doc(hidden)]
-pub struct PendingKfluxGrant {
+pub struct PendingGrant {
     pub vm_id: VmId,
     pub vcpu_id: usize,
     pub core_id: usize,
     pub previous_state: VcpuState,
-    pub stage: PendingKfluxGrantStage,
+    pub stage: PendingGrantStage,
     /// Set when the core comes from a running donor instead of the free pool.
     pub handoff: Option<PendingHandoff>,
 }
@@ -649,7 +649,7 @@ pub struct Dataplane {
     #[doc(hidden)]
     pub reserved_restore_core_scratch: FixedBitSet,
     #[doc(hidden)]
-    pub pending_kflux_core_scratch: FixedBitSet,
+    pub pending_grant_core_scratch: FixedBitSet,
     #[doc(hidden)]
     pub free_core_scratch: FixedBitSet,
     /// Dedicated parent thread for cold vCPU birth.
@@ -659,7 +659,7 @@ pub struct Dataplane {
     /// Host-owned recovery queue for donors that failed immediate restore.
     pub pending_donor_restores: Vec<PendingDonorRestore>,
     /// Accepted kFlux grants whose target vCPU has not completed activation yet.
-    pub pending_kflux_grants: Vec<PendingKfluxGrant>,
+    pub pending_grants: Vec<PendingGrant>,
     /// kFlux cores that recently failed to consume an async activation grant.
     ///
     /// The free-core pool is rebuilt from VM state every tick. Without a short
@@ -1146,13 +1146,13 @@ impl Dataplane {
             vm_cores: config.vm_cores,
             assigned_core_scratch: FixedBitSet::with_capacity(core_bit_capacity),
             reserved_restore_core_scratch: FixedBitSet::with_capacity(core_bit_capacity),
-            pending_kflux_core_scratch: FixedBitSet::with_capacity(core_bit_capacity),
+            pending_grant_core_scratch: FixedBitSet::with_capacity(core_bit_capacity),
             free_core_scratch: FixedBitSet::with_capacity(core_bit_capacity),
             vcpu_spawner,
             max_vcpus_per_vm,
             host_tsc_khz,
             pending_donor_restores: Vec::new(),
-            pending_kflux_grants: Vec::new(),
+            pending_grants: Vec::new(),
             kflux_core_backoff_until: FastHashMap::default(),
             kflux_async_grant_timeouts: 0,
             kflux_cancel_timeouts: 0,
@@ -1488,7 +1488,7 @@ impl Dataplane {
                 needs_cores,
                 runtime_source_mask = metric.runtime_congestion.source_mask,
                 runtime_grant_ns = metric.runtime_congestion.max_grant_delay_ns,
-                pending_kflux_grants = self.pending_kflux_grants.len(),
+                pending_grants = self.pending_grants.len(),
                 yields = metric.total_yield_count,
                 steals = metric.total_steal_count,
                 vcpus = %vcpu_summary,
@@ -1666,7 +1666,7 @@ impl Dataplane {
             // Complete or roll back asynchronous kFlux grants. Deadline grain
             // is `KFLUX_ASYNC_GRANT_DEADLINE = 10 ms`, so fast-pass placement
             // is comfortable.
-            self.poll_pending_kflux_grants();
+            self.poll_pending_grants();
             self.poll_runtime_transfers();
             mark_fast_pass_section!(kflux_grant_cycles);
 
@@ -4753,7 +4753,7 @@ impl Dataplane {
             "unaccepted_command_deferrals": self.kflux_unaccepted_command_deferrals,
             "core_backoff_blocks": self.kflux_core_backoff_blocks,
             "active_core_backoffs": active_kflux_core_backoffs,
-            "pending_async_grants": self.pending_kflux_grants.len(),
+            "pending_async_grants": self.pending_grants.len(),
         });
 
         ApiResponse::ok_with_data(
@@ -4998,7 +4998,7 @@ impl Dataplane {
 
     fn can_skip_fixed_capacity_policy(&self, metrics: &[VmMetrics]) -> bool {
         self.pending_donor_restores.is_empty()
-            && self.pending_kflux_grants.is_empty()
+            && self.pending_grants.is_empty()
             && Self::metrics_are_fixed_full_capacity(metrics)
     }
 
@@ -6041,7 +6041,7 @@ impl Dataplane {
                 .iter()
                 .any(|pending| pending.preferred_core == core_id)
             || self
-                .pending_kflux_grants
+                .pending_grants
                 .iter()
                 .any(|grant| grant.core_id == core_id)
             || self.core_in_kflux_backoff_at(core_id, now)
@@ -6581,24 +6581,24 @@ impl Dataplane {
         let mut last_kick = Instant::now();
         self.stop_handoff_donors(None);
         loop {
-            for pending in &self.pending_kflux_grants {
+            for pending in &self.pending_grants {
                 commands.insert(
                     pending.core_id,
                     match pending.stage {
-                        PendingKfluxGrantStage::Activating { command, .. } => command.generation,
-                        PendingKfluxGrantStage::Cancelling { cancel_command, .. } => {
+                        PendingGrantStage::Activating { command, .. } => command.generation,
+                        PendingGrantStage::Cancelling { cancel_command, .. } => {
                             cancel_command.generation
                         }
                     },
                 );
             }
-            self.poll_pending_kflux_grants();
-            for pending in &self.pending_kflux_grants {
+            self.poll_pending_grants();
+            for pending in &self.pending_grants {
                 commands.insert(
                     pending.core_id,
                     match pending.stage {
-                        PendingKfluxGrantStage::Activating { command, .. } => command.generation,
-                        PendingKfluxGrantStage::Cancelling { cancel_command, .. } => {
+                        PendingGrantStage::Activating { command, .. } => command.generation,
+                        PendingGrantStage::Cancelling { cancel_command, .. } => {
                             cancel_command.generation
                         }
                     },
@@ -6642,12 +6642,12 @@ impl Dataplane {
                     incomplete.push(core_id);
                 }
             }
-            if self.pending_kflux_grants.is_empty() && incomplete.is_empty() {
+            if self.pending_grants.is_empty() && incomplete.is_empty() {
                 return true;
             }
             if Instant::now() >= deadline {
                 error!(
-                    pending = self.pending_kflux_grants.len(),
+                    pending = self.pending_grants.len(),
                     ?incomplete,
                     "legacy grants did not retire before teardown deadline"
                 );
@@ -6655,7 +6655,7 @@ impl Dataplane {
             }
             // Polling normally owns the kicks. If it removed an entry without
             // terminal evidence, keep its exact publication live until retired.
-            if self.pending_kflux_grants.is_empty()
+            if self.pending_grants.is_empty()
                 && last_kick.elapsed() >= Duration::from_millis(1)
             {
                 if let Err(error) = self.interrupt_kflux_cores(&incomplete) {
@@ -6676,7 +6676,7 @@ impl Dataplane {
 
     fn shutdown_all_vms_for_teardown(&mut self) -> bool {
         // Published commands must retire before their target threads exit.
-        if !self.pending_kflux_grants.is_empty() && !self.drain_legacy_grants_for_teardown() {
+        if !self.pending_grants.is_empty() && !self.drain_legacy_grants_for_teardown() {
             return false;
         }
         self.drain_runtime_transfers();
@@ -6893,7 +6893,7 @@ impl Dataplane {
             return;
         }
 
-        if self.kflux_core_has_pending_grant(decision.core_id) {
+        if self.core_has_pending_grant(decision.core_id) {
             return;
         }
 
@@ -7016,7 +7016,7 @@ impl Dataplane {
     }
 
     /// Start moving a core from a running donor to the recipient, and return
-    /// without waiting for either. `poll_pending_kflux_grants` finishes it.
+    /// without waiting for either. `poll_pending_grants` finishes it.
     ///
     /// The recipient's activation is staged first. The donor's thread finds it
     /// when it enters `kflux_park()` and hands the core over directly.
@@ -7088,7 +7088,7 @@ impl Dataplane {
             failure_reported: false,
         };
         self.drive_donor(decision.core_id, &mut handoff);
-        self.push_pending_kflux_grant(
+        self.push_pending_grant(
             recipient_idx,
             decision.recipient_vcpu,
             decision.core_id,
@@ -7172,7 +7172,7 @@ impl Dataplane {
     /// Stop the donors of pending handoffs that involve a VM about to go away,
     /// or of all of them. The transfers then complete without their guests.
     fn stop_handoff_donors(&mut self, vm_id: Option<VmId>) {
-        for pending in &mut self.pending_kflux_grants {
+        for pending in &mut self.pending_grants {
             if let Some(handoff) = pending.handoff.as_mut()
                 && vm_id.is_none_or(|id| id == pending.vm_id || id == handoff.donor_vm)
             {
@@ -7233,7 +7233,7 @@ impl Dataplane {
 
     /// Report that a pending handoff gave its recipient nothing. The donor has
     /// left by now, so the core goes back to the free pool by itself.
-    fn report_failed_handoff(&mut self, pending: &PendingKfluxGrant, reason: &'static str) {
+    fn report_failed_handoff(&mut self, pending: &PendingGrant, reason: &'static str) {
         if let Some(handoff) = pending.handoff
             && !handoff.failure_reported
         {
@@ -7350,7 +7350,7 @@ impl Dataplane {
         let now = std::time::Instant::now();
         self.assigned_core_scratch.clear();
         self.reserved_restore_core_scratch.clear();
-        self.pending_kflux_core_scratch.clear();
+        self.pending_grant_core_scratch.clear();
         self.free_core_scratch.clear();
 
         for vm in self.vms.iter().filter(|vm| vm.retains_assigned_cores()) {
@@ -7364,8 +7364,8 @@ impl Dataplane {
             self.reserved_restore_core_scratch
                 .grow_and_insert(pending.preferred_core);
         }
-        for grant in &self.pending_kflux_grants {
-            self.pending_kflux_core_scratch
+        for grant in &self.pending_grants {
+            self.pending_grant_core_scratch
                 .grow_and_insert(grant.core_id);
         }
 
@@ -7375,7 +7375,7 @@ impl Dataplane {
             let core = self.vm_cores[core_idx];
             let base_assignable = !self.assigned_core_scratch.contains(core)
                 && !self.reserved_restore_core_scratch.contains(core)
-                && !self.pending_kflux_core_scratch.contains(core)
+                && !self.pending_grant_core_scratch.contains(core)
                 && !self.kflux_quarantined_cores.contains(&core)
                 && self.kflux_core_slot_is_idle(core);
             if !base_assignable {
@@ -7403,15 +7403,15 @@ impl Dataplane {
             .set_free_pool(self.free_core_scratch.ones());
     }
 
-    fn pending_kflux_cores(&self) -> HashSet<usize> {
-        self.pending_kflux_grants
+    fn pending_grant_cores(&self) -> HashSet<usize> {
+        self.pending_grants
             .iter()
             .map(|grant| grant.core_id)
             .collect()
     }
 
-    fn kflux_core_has_pending_grant(&self, core_id: usize) -> bool {
-        self.pending_kflux_grants
+    fn core_has_pending_grant(&self, core_id: usize) -> bool {
+        self.pending_grants
             .iter()
             .any(|grant| grant.core_id == core_id)
     }
@@ -7466,7 +7466,7 @@ impl Dataplane {
         self.prune_packet_lane_leases();
         let now = std::time::Instant::now();
         let reserved = self.reserved_restore_cores();
-        let pending_kflux_cores = self.pending_kflux_cores();
+        let pending_grant_cores = self.pending_grant_cores();
         let assigned: HashSet<usize> = self
             .vms
             .iter()
@@ -7488,7 +7488,7 @@ impl Dataplane {
             }
             if assigned.contains(&core)
                 || reserved.contains(&core)
-                || pending_kflux_cores.contains(&core)
+                || pending_grant_cores.contains(&core)
                 || self.kflux_quarantined_cores.contains(&core)
                 || self.packet_core_reserved_by_lease(core, now)
                 || !self.kflux_core_slot_is_idle(core)
@@ -7586,7 +7586,7 @@ impl Dataplane {
                 "Core {core_id} is reserved for pending donor restore"
             ));
         }
-        if self.kflux.is_some() && self.kflux_core_has_pending_grant(core_id) {
+        if self.kflux.is_some() && self.core_has_pending_grant(core_id) {
             return ApiResponse::error(format!("Core {core_id} already has a pending kFlux grant"));
         }
 
@@ -7876,12 +7876,12 @@ impl Dataplane {
     }
 
     /// Drive the handoffs a control command depends on to their end.
-    fn wait_for_handoffs(&mut self, involved: impl Fn(&PendingKfluxGrant) -> bool) {
+    fn wait_for_handoffs(&mut self, involved: impl Fn(&PendingGrant) -> bool) {
         let deadline = std::time::Instant::now() + HANDOFF_COMMAND_TIMEOUT;
         loop {
-            self.poll_pending_kflux_grants();
+            self.poll_pending_grants();
             let pending = self
-                .pending_kflux_grants
+                .pending_grants
                 .iter()
                 .any(|grant| grant.handoff.is_some() && involved(grant));
             if !pending || std::time::Instant::now() >= deadline {
@@ -8074,7 +8074,7 @@ impl Dataplane {
             }
 
             if self.kflux.is_some() {
-                self.poll_pending_kflux_grants();
+                self.poll_pending_grants();
             }
 
             if std::time::Instant::now() >= deadline {
@@ -8228,7 +8228,7 @@ impl Dataplane {
             }
         }
 
-        if self.kflux.is_some() && self.kflux_core_has_pending_grant(core_id) {
+        if self.kflux.is_some() && self.core_has_pending_grant(core_id) {
             debug!(
                 vm_id = self.vms[vm_idx].id,
                 vcpu_id,
@@ -8358,7 +8358,7 @@ impl Dataplane {
         if self.kflux.is_some() {
             match self.vms[vm_idx].stage_kflux_activation(vcpu_id, core_id, "kFlux staged wake") {
                 Ok(command) => {
-                    self.push_pending_kflux_grant(
+                    self.push_pending_grant(
                         vm_idx, vcpu_id, core_id, previous, command, None,
                     );
                     return true;
@@ -8672,7 +8672,7 @@ impl Dataplane {
         });
     }
 
-    fn push_pending_kflux_grant(
+    fn push_pending_grant(
         &mut self,
         vm_idx: usize,
         vcpu_id: usize,
@@ -8682,7 +8682,7 @@ impl Dataplane {
         handoff: Option<PendingHandoff>,
     ) {
         let vm_id = self.vms[vm_idx].id;
-        self.pending_kflux_grants
+        self.pending_grants
             .retain(|grant| !(grant.vm_id == vm_id && grant.vcpu_id == vcpu_id));
         let submitted_at = std::time::Instant::now();
         if self.tpch_wake_profile_enabled {
@@ -8698,12 +8698,12 @@ impl Dataplane {
                 "HF_TPCH_KFLUX_GRANT_SUBMIT"
             );
         }
-        self.pending_kflux_grants.push(PendingKfluxGrant {
+        self.pending_grants.push(PendingGrant {
             vm_id,
             vcpu_id,
             core_id,
             previous_state,
-            stage: PendingKfluxGrantStage::Activating {
+            stage: PendingGrantStage::Activating {
                 command,
                 submitted_at,
                 deadline: submitted_at + KFLUX_ASYNC_GRANT_DEADLINE,
@@ -8811,9 +8811,9 @@ impl Dataplane {
             );
         }
 
-        match &mut self.pending_kflux_grants[idx].stage {
-            PendingKfluxGrantStage::Activating { kicked, .. }
-            | PendingKfluxGrantStage::Cancelling { kicked, .. } => {
+        match &mut self.pending_grants[idx].stage {
+            PendingGrantStage::Activating { kicked, .. }
+            | PendingGrantStage::Cancelling { kicked, .. } => {
                 *kicked = true;
             }
         }
@@ -8823,7 +8823,7 @@ impl Dataplane {
     fn complete_pending_kflux_activation(
         &mut self,
         vm_idx: usize,
-        pending: PendingKfluxGrant,
+        pending: PendingGrant,
         late_after_cancel: bool,
     ) {
         if late_after_cancel {
@@ -8911,7 +8911,7 @@ impl Dataplane {
         }
     }
 
-    fn rollback_pending_kflux_wake(&mut self, vm_idx: usize, pending: PendingKfluxGrant) {
+    fn rollback_pending_kflux_wake(&mut self, vm_idx: usize, pending: PendingGrant) {
         self.report_failed_handoff(&pending, "kflux_grant_failed");
         self.rollback_staged_wake(
             vm_idx,
@@ -8924,7 +8924,7 @@ impl Dataplane {
     fn fault_kflux_backend_transaction(
         &mut self,
         vm_idx: usize,
-        pending: PendingKfluxGrant,
+        pending: PendingGrant,
         reason: &'static str,
     ) {
         self.report_failed_handoff(&pending, "kflux_backend_fault");
@@ -8958,7 +8958,7 @@ impl Dataplane {
         &mut self,
         idx: usize,
         vm_idx: usize,
-        pending: PendingKfluxGrant,
+        pending: PendingGrant,
         activate_command: KfluxCommand,
         activate_accepted_at_cancel: bool,
         now: std::time::Instant,
@@ -8968,7 +8968,7 @@ impl Dataplane {
         {
             Ok(Some(cancel_command)) => {
                 self.backoff_kflux_core(pending.core_id, now);
-                self.pending_kflux_grants[idx].stage = PendingKfluxGrantStage::Cancelling {
+                self.pending_grants[idx].stage = PendingGrantStage::Cancelling {
                     activate_command,
                     cancel_command,
                     activate_accepted_at_cancel,
@@ -8991,7 +8991,7 @@ impl Dataplane {
                     pending,
                     "kFlux cancel command was not published",
                 );
-                self.pending_kflux_grants.remove(idx);
+                self.pending_grants.remove(idx);
                 false
             }
             Err(error) => {
@@ -9008,24 +9008,24 @@ impl Dataplane {
                     pending,
                     "kFlux cancel command publish failed",
                 );
-                self.pending_kflux_grants.remove(idx);
+                self.pending_grants.remove(idx);
                 false
             }
         }
     }
 
-    fn poll_pending_kflux_grants(&mut self) {
+    fn poll_pending_grants(&mut self) {
         let now = std::time::Instant::now();
         let mut idx = 0;
-        while idx < self.pending_kflux_grants.len() {
-            let mut pending = self.pending_kflux_grants[idx];
+        while idx < self.pending_grants.len() {
+            let mut pending = self.pending_grants[idx];
             // The core cannot arrive before the donor has left it, so the
             // grant's own deadline starts then.
             if let Some(handoff) = pending.handoff.as_mut() {
                 let donor_left = self.drive_donor(pending.core_id, handoff);
                 if donor_left && !handoff.donor_left {
                     self.count_forced_stop(handoff.donor_vm, handoff.donor_vcpu, handoff.started);
-                    if let PendingKfluxGrantStage::Activating {
+                    if let PendingGrantStage::Activating {
                         submitted_at,
                         deadline,
                         ..
@@ -9036,7 +9036,7 @@ impl Dataplane {
                     }
                 }
                 handoff.donor_left = donor_left;
-                self.pending_kflux_grants[idx] = pending;
+                self.pending_grants[idx] = pending;
                 if !donor_left {
                     idx += 1;
                     continue;
@@ -9044,12 +9044,12 @@ impl Dataplane {
             }
             let Some(vm_idx) = self.vms.iter().position(|vm| vm.id == pending.vm_id) else {
                 self.report_failed_handoff(&pending, "recipient_vm_gone");
-                self.pending_kflux_grants.remove(idx);
+                self.pending_grants.remove(idx);
                 continue;
             };
 
             match pending.stage {
-                PendingKfluxGrantStage::Activating {
+                PendingGrantStage::Activating {
                     command,
                     submitted_at,
                     deadline,
@@ -9057,7 +9057,7 @@ impl Dataplane {
                 } => match self.kflux_grant_state_for(vm_idx, command) {
                     KfluxGrantState::Complete => {
                         self.complete_pending_kflux_activation(vm_idx, pending, false);
-                        self.pending_kflux_grants.remove(idx);
+                        self.pending_grants.remove(idx);
                     }
                     KfluxGrantState::Pending if now < deadline => {
                         if !kicked {
@@ -9087,8 +9087,8 @@ impl Dataplane {
                                 slot = ?slot_snapshot,
                                 "kFlux pending-waiter activation still waiting for target vCPU park"
                             );
-                            self.pending_kflux_grants[idx].stage =
-                                PendingKfluxGrantStage::Activating {
+                            self.pending_grants[idx].stage =
+                                PendingGrantStage::Activating {
                                     command,
                                     submitted_at: now,
                                     deadline: now + KFLUX_ASYNC_GRANT_DEADLINE,
@@ -9124,8 +9124,8 @@ impl Dataplane {
                                 slot = ?slot_snapshot,
                                 "kFlux activation generation is still current but unconsumed; extending instead of cancelling"
                             );
-                            self.pending_kflux_grants[idx].stage =
-                                PendingKfluxGrantStage::Activating {
+                            self.pending_grants[idx].stage =
+                                PendingGrantStage::Activating {
                                     command,
                                     submitted_at: now,
                                     deadline: now + KFLUX_ASYNC_GRANT_DEADLINE,
@@ -9171,10 +9171,10 @@ impl Dataplane {
                             "kFlux grant failed; rolling back staged wake"
                         );
                         self.rollback_pending_kflux_wake(vm_idx, pending);
-                        self.pending_kflux_grants.remove(idx);
+                        self.pending_grants.remove(idx);
                     }
                 },
-                PendingKfluxGrantStage::Cancelling {
+                PendingGrantStage::Cancelling {
                     activate_command,
                     cancel_command,
                     activate_accepted_at_cancel,
@@ -9185,12 +9185,12 @@ impl Dataplane {
                     match self.kflux_grant_state_for(vm_idx, activate_command) {
                         KfluxGrantState::Complete => {
                             self.complete_pending_kflux_activation(vm_idx, pending, true);
-                            self.pending_kflux_grants.remove(idx);
+                            self.pending_grants.remove(idx);
                             continue;
                         }
                         KfluxGrantState::Failed(_) => {
                             self.rollback_pending_kflux_wake(vm_idx, pending);
-                            self.pending_kflux_grants.remove(idx);
+                            self.pending_grants.remove(idx);
                             continue;
                         }
                         KfluxGrantState::Cancelled | KfluxGrantState::Pending => {}
@@ -9199,11 +9199,11 @@ impl Dataplane {
                     match self.kflux_grant_state_for(vm_idx, cancel_command) {
                         KfluxGrantState::Complete => {
                             self.complete_pending_kflux_activation(vm_idx, pending, true);
-                            self.pending_kflux_grants.remove(idx);
+                            self.pending_grants.remove(idx);
                         }
                         KfluxGrantState::Cancelled | KfluxGrantState::Failed(_) => {
                             self.rollback_pending_kflux_wake(vm_idx, pending);
-                            self.pending_kflux_grants.remove(idx);
+                            self.pending_grants.remove(idx);
                         }
                         KfluxGrantState::Pending if now < deadline => {
                             if !kicked {
@@ -9249,8 +9249,8 @@ impl Dataplane {
                                     slot = ?cancel_slot_snapshot,
                                     "kFlux cancel generation is still current but unconsumed; extending instead of abandoning"
                                 );
-                                self.pending_kflux_grants[idx].stage =
-                                    PendingKfluxGrantStage::Cancelling {
+                                self.pending_grants[idx].stage =
+                                    PendingGrantStage::Cancelling {
                                         activate_command,
                                         cancel_command,
                                         activate_accepted_at_cancel,
@@ -9285,7 +9285,7 @@ impl Dataplane {
                                 );
                                 self.rollback_pending_kflux_wake(vm_idx, pending);
                             }
-                            self.pending_kflux_grants.remove(idx);
+                            self.pending_grants.remove(idx);
                         }
                     }
                 }
@@ -9295,8 +9295,8 @@ impl Dataplane {
 
     #[cfg(any(test, feature = "testing"))]
     #[doc(hidden)]
-    pub fn test_poll_pending_kflux_grants(&mut self) {
-        self.poll_pending_kflux_grants();
+    pub fn test_poll_pending_grants(&mut self) {
+        self.poll_pending_grants();
     }
 
     #[doc(hidden)]

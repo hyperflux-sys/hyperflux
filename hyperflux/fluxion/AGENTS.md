@@ -31,7 +31,7 @@ also enter scheduler-owned wake handling.
   a recipient. Signal that exact owner and never retarget after `ESTALE`.
   Affinity fallback uses TID signals.
 - A kFlux handoff is pending until it completes: `actuate()` stages the recipient
-  and returns, and `poll_pending_kflux_grants()` keeps asking the donor for the
+  and returns, and `poll_pending_grants()` keeps asking the donor for the
   core, then stops its vCPU after `PARK_DEADLINE`. Never hand the core back to the
   donor. A command that must report the outcome polls with `wait_for_handoffs()`.
 - `guaranteed_cores` reserves a floor; `max_cores` is VM width; `spinning_vcpus`
