@@ -22,7 +22,8 @@ hyperflux-fluxos = { path = "../../hyperflux-fluxos", optional = true }
 
 [profile.release]
 panic = "abort"
-opt-level = "z"
+opt-level = 3
+codegen-units = 1
 lto = true
 
 [profile.dev]

@@ -55,6 +55,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # of truth. Path crosses the workspace boundary intentionally — same
 # pattern as how eval/snapshots consumes hyperflux-common.
 eval-lc-common = { path = "../../eval/lc-common" }
+# Reads guest manifests in tests/guest_build_profile.rs.
+toml = "0.8"
 
 [build-dependencies]
 toml = "0.8"

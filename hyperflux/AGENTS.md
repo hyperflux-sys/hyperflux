@@ -9,3 +9,10 @@ host builds. Changes to guest fixtures can therefore affect VMM builds and tests
 Use the root [build guidance](../AGENTS.md#build-and-validation) and
 [Justfile](../Justfile) for commands, and the affected crate's `AGENTS.md` for
 contracts. Cargo manifests and build scripts own dependency and target details.
+
+A guest ELF compiles FluxOS together with its application, and Cargo reads
+`[profile]` only from the workspace root. Every guest workspace root therefore
+declares the release profile in `hyperflux-fluxos/Cargo.toml`;
+`hyperflux-vmm/tests/guest_build_profile.rs` checks the guests in this repository,
+and FluxOS's build script warns when it is compiled size-optimized. Measurements
+taken with differently built guests do not compare.
