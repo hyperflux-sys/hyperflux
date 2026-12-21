@@ -1888,14 +1888,6 @@ impl ManagedVm {
             .map(Some)
     }
 
-    pub(crate) fn finalize_kflux_staged_wake_on_core(
-        &self,
-        command: KfluxCommand,
-        context: &str,
-    ) -> hyperflux_vmm::Result<()> {
-        self.wait_for_kflux_grant_complete(command, context)
-    }
-
     /// Pin a thread to a physical core via `sched_setaffinity`.
     fn pin_tid_to_core(tid: i32, core_id: usize) -> bool {
         if let Err(error) = set_thread_affinity_to_cores(tid as libc::pid_t, &[core_id]) {
@@ -1971,7 +1963,7 @@ impl ManagedVm {
             }
             if forced_preemption.take_stop(vcpu_id) {
                 let observed_seq = control.wake_completion_seq(vcpu_id);
-                if control.stop_parking_vcpu(vcpu_id) {
+                if control.stop_vcpu(vcpu_id) {
                     forced_preemption.clear(vcpu_id);
                     vcpu.request_interrupt_window(false);
                     wait_for_wake(observed_seq);

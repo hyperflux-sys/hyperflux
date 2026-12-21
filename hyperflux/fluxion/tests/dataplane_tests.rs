@@ -1184,7 +1184,7 @@ fn test_kflux_handoff_defers_before_harvest_when_recipient_waiter_not_ready() {
     }));
 
     dataplane.vms[1].test_set_kflux_waiter_ready(0, false);
-    dataplane.actuate(&successful_transfer_decision());
+    dataplane.test_actuate_and_wait(&successful_transfer_decision());
 
     assert_eq!(dataplane.vms[0].control.vcpu_state(0), VcpuState::Active(1));
     assert_eq!(dataplane.vms[1].control.vcpu_state(0), VcpuState::Dormant);
@@ -1384,7 +1384,7 @@ fn test_actuate_live_affinity_transfer_completes_guest_work() {
     assert_eq!(decision.recipient_vm, 1);
     assert_eq!(decision.recipient_vcpu, 1);
 
-    dataplane.actuate(&decision);
+    dataplane.test_actuate_and_wait(&decision);
 
     assert!(
         wait_until(Duration::from_secs(5), || {
@@ -1499,7 +1499,7 @@ fn test_actuate_live_kflux_transfer_completes_guest_work() {
     assert_eq!(decision.recipient_vcpu, 1);
 
     let slot_before = kflux.snapshot(decision.core_id);
-    dataplane.actuate(&decision);
+    dataplane.test_actuate_and_wait(&decision);
     assert_real_kflux_transfer(&dataplane, &kflux, decision.core_id, slot_before.generation);
 
     assert!(
@@ -2813,7 +2813,7 @@ fn test_actuate_live_affinity_transfer_reclaims_loaded_donor_with_parked_drain()
     };
     let reclaim_deadline = Instant::now() + Duration::from_secs(15);
     loop {
-        dataplane.actuate(&decision);
+        dataplane.test_actuate_and_wait(&decision);
         if dataplane.vms[0].control.vcpu_state(1) == VcpuState::Parked
             && dataplane.vms[1].control.vcpu_state(1) == VcpuState::Active(cores[1])
         {
@@ -2955,7 +2955,7 @@ fn test_actuate_live_kflux_transfer_reclaims_loaded_donor_with_parked_drain() {
     let slot_before = kflux.snapshot(decision.core_id);
     let reclaim_deadline = Instant::now() + Duration::from_secs(15);
     loop {
-        dataplane.actuate(&decision);
+        dataplane.test_actuate_and_wait(&decision);
         if dataplane.vms[0].control.vcpu_state(1) == VcpuState::Parked
             && dataplane.vms[1].control.vcpu_state(1) == VcpuState::Active(cores[1])
         {
@@ -3112,7 +3112,7 @@ fn check_host_stops_a_guest_that_never_parks(
     // Nothing happens until the recipient thread waits in kFlux, so retry.
     assert!(
         wait_until(Duration::from_secs(5), || {
-            dataplane.actuate(&ReallocationDecision::harvest(0, 0, 1, 0, cores[0]));
+            dataplane.test_actuate_and_wait(&ReallocationDecision::harvest(0, 0, 1, 0, cores[0]));
             dataplane.vms[0].control.vcpu_state(0) == VcpuState::Stopped
         }),
         "the host did not stop the donor: state={:?}",
@@ -3734,7 +3734,7 @@ fn test_actuate_live_affinity_transfer_reclaims_dependency_gated_donor_with_park
     };
     let reclaim_deadline = Instant::now() + Duration::from_secs(15);
     loop {
-        dataplane.actuate(&decision);
+        dataplane.test_actuate_and_wait(&decision);
         if dataplane.vms[0].control.vcpu_state(1) == VcpuState::Parked
             && dataplane.vms[1].control.vcpu_state(1) == VcpuState::Active(cores[1])
         {
@@ -3862,7 +3862,7 @@ fn test_actuate_live_kflux_transfer_reclaims_dependency_gated_donor_with_parked_
     let slot_before = kflux.snapshot(decision.core_id);
     let reclaim_deadline = Instant::now() + Duration::from_secs(15);
     loop {
-        dataplane.actuate(&decision);
+        dataplane.test_actuate_and_wait(&decision);
         if dataplane.vms[0].control.vcpu_state(1) == VcpuState::Parked
             && dataplane.vms[1].control.vcpu_state(1) == VcpuState::Active(cores[1])
         {
@@ -3934,7 +3934,7 @@ fn test_actuate_success_matches_final_states_for_affinity_and_kflux() {
             dataplane.test_hooks.core_affinity = Some(Arc::new(|_, _| true));
         }
 
-        dataplane.actuate(&successful_transfer_decision());
+        dataplane.test_actuate_and_wait(&successful_transfer_decision());
 
         assert_eq!(
             dataplane.vms[0].control.vcpu_state(0),
@@ -3973,7 +3973,7 @@ fn test_actuate_retries_yielded_donor_before_parking_for_affinity() {
     dataplane.test_hooks.pool_affinity = Some(Arc::new(|_, _| true));
     dataplane.test_hooks.core_affinity = Some(Arc::new(|_, _| true));
 
-    dataplane.actuate(&successful_transfer_decision());
+    dataplane.test_actuate_and_wait(&successful_transfer_decision());
 
     assert_eq!(
         dataplane.vms[0].control.vcpu_state(0),
@@ -4016,7 +4016,7 @@ fn test_actuate_kflux_uses_yielded_donor_as_handoff_boundary() {
         true
     }));
 
-    dataplane.actuate(&successful_transfer_decision());
+    dataplane.test_actuate_and_wait(&successful_transfer_decision());
 
     assert_eq!(
         dataplane.vms[0].control.vcpu_state(0),
@@ -4032,97 +4032,6 @@ fn test_actuate_kflux_uses_yielded_donor_as_handoff_boundary() {
         *kflux_activations.lock().unwrap(),
         vec![(202, 1)],
         "yielded donor rollback/self-reactivation should not be used on the success path"
-    );
-}
-
-#[test]
-fn test_actuate_kflux_rejects_stale_owner_while_donor_is_not_quiescent() {
-    let donor = test_vm(0, 101);
-    let recipient = test_vm(1, 202);
-    donor
-        .vm
-        .control
-        .publish_wake_on_core(0, 1)
-        .expect("activate donor");
-    publish_test_running(&donor.vm, 0);
-
-    let mut dataplane = test_dataplane(vec![1, 2], vec![donor.vm, recipient.vm]);
-    dataplane.test_hooks.force_kflux = true;
-    dataplane.test_hooks.park_wait_result = Some(true);
-    let kflux_activations = Arc::new(Mutex::new(Vec::new()));
-    let observed_activations = Arc::clone(&kflux_activations);
-    dataplane.test_hooks.kflux_activate = Some(Arc::new(move |tid, core| {
-        observed_activations.lock().unwrap().push((tid, core));
-        true
-    }));
-    let interrupt_tids = Arc::new(Mutex::new(Vec::new()));
-    let observed_tids = Arc::clone(&interrupt_tids);
-    dataplane.test_hooks.kflux_owner_interrupt = Some(Arc::new(move |core, tid, _| {
-        assert_eq!(core, 1);
-        let mut tids = observed_tids.lock().unwrap();
-        tids.push(tid);
-        if tids.len() == 1 {
-            Err(libc::ESTALE)
-        } else {
-            Ok(())
-        }
-    }));
-
-    dataplane.actuate(&successful_transfer_decision());
-
-    assert_eq!(dataplane.vms[0].control.vcpu_state(0), VcpuState::Active(1));
-    assert_eq!(dataplane.vms[1].control.vcpu_state(0), VcpuState::Dormant);
-    assert_eq!(
-        *interrupt_tids.lock().unwrap(),
-        vec![101],
-        "stale donor notification must not be retried or retargeted"
-    );
-    assert_eq!(
-        *kflux_activations.lock().unwrap(),
-        vec![(202, 1), (101, 1)],
-        "an unquiesced stale donor must roll back the staged recipient"
-    );
-}
-
-#[test]
-fn test_actuate_kflux_completes_a_transfer_the_recipient_already_has() {
-    let donor = test_vm(0, 101);
-    let recipient = test_vm(1, 202);
-    donor
-        .vm
-        .control
-        .publish_wake_on_core(0, 1)
-        .expect("activate donor");
-    publish_test_running(&donor.vm, 0);
-
-    let mut dataplane = test_dataplane(vec![1, 2], vec![donor.vm, recipient.vm]);
-    dataplane.test_hooks.force_kflux = true;
-    let kflux_activations = Arc::new(Mutex::new(Vec::new()));
-    let observed_activations = Arc::clone(&kflux_activations);
-    dataplane.test_hooks.kflux_activate = Some(Arc::new(move |tid, core| {
-        observed_activations.lock().unwrap().push((tid, core));
-        true
-    }));
-    dataplane.test_hooks.kflux_owner_interrupt = Some(Arc::new(|_, tid, _| {
-        if tid == 101 {
-            Err(libc::ESTALE)
-        } else {
-            Ok(())
-        }
-    }));
-    dataplane.test_hooks.kflux_grant_state = Some(Arc::new(|_| KfluxGrantState::Complete));
-
-    dataplane.actuate(&successful_transfer_decision());
-
-    assert_eq!(
-        dataplane.vms[1].control.vcpu_state(0),
-        VcpuState::Active(1),
-        "a recipient that has the core must not be rolled back"
-    );
-    assert_eq!(
-        *kflux_activations.lock().unwrap(),
-        vec![(202, 1), (101, 1)],
-        "the donor's wake-up must be the last command staged"
     );
 }
 
@@ -4162,7 +4071,7 @@ fn test_actuate_kflux_accepts_stale_owner_after_donor_park_ack() {
         }
     }));
 
-    dataplane.actuate(&successful_transfer_decision());
+    dataplane.test_actuate_and_wait(&successful_transfer_decision());
 
     assert_eq!(dataplane.vms[0].control.vcpu_state(0), VcpuState::Parked);
     assert_eq!(dataplane.vms[1].control.vcpu_state(0), VcpuState::Active(1));
@@ -4207,7 +4116,7 @@ fn test_actuate_kflux_supersedes_cancelled_donor_activate() {
         true
     }));
 
-    dataplane.actuate(&successful_transfer_decision());
+    dataplane.test_actuate_and_wait(&successful_transfer_decision());
 
     assert_eq!(
         dataplane.vms[0].control.vcpu_state(0),
@@ -4227,7 +4136,7 @@ fn test_actuate_kflux_supersedes_cancelled_donor_activate() {
 }
 
 #[test]
-fn test_actuate_kflux_timeout_rolls_back_recipient_and_restores_donor() {
+fn test_kflux_handoff_stays_pending_until_the_donor_leaves() {
     let donor = test_vm(0, 101);
     let recipient = test_vm(1, 202);
     donor
@@ -4238,32 +4147,72 @@ fn test_actuate_kflux_timeout_rolls_back_recipient_and_restores_donor() {
     publish_test_running(&donor.vm, 0);
     let mut dataplane = test_dataplane(vec![1, 2], vec![donor.vm, recipient.vm]);
     dataplane.test_hooks.force_kflux = true;
+    dataplane.test_hooks.park_wait_timeout = Some(Duration::ZERO);
     let kflux_activations = Arc::new(Mutex::new(Vec::new()));
     let observed_activations = Arc::clone(&kflux_activations);
     dataplane.test_hooks.kflux_activate = Some(Arc::new(move |tid, core| {
         observed_activations.lock().unwrap().push((tid, core));
         true
     }));
-    dataplane.test_hooks.park_wait_result = Some(false);
 
-    dataplane.actuate(&successful_transfer_decision());
+    // A second decision for the core must not start over.
+    for _ in 0..2 {
+        dataplane.actuate(&successful_transfer_decision());
+        dataplane.test_poll_pending_kflux_grants();
+        assert_eq!(
+            dataplane.vms[0].control.vcpu_state(0),
+            VcpuState::Parking(1)
+        );
+        assert_eq!(
+            dataplane.vms[1].control.vcpu_state(0),
+            VcpuState::Activating(1)
+        );
+        assert_eq!(dataplane.pending_kflux_grants.len(), 1);
+    }
 
-    assert_eq!(dataplane.vms[0].control.vcpu_state(0), VcpuState::Active(1));
-    assert_eq!(dataplane.vms[1].control.vcpu_state(0), VcpuState::Dormant);
-    let donor_preempt = dataplane.vms[0].info().forced_preemption[0];
-    assert!(
-        donor_preempt.requests >= 1,
-        "timeout path should have requested donor forced preempt"
-    );
-    assert!(
-        donor_preempt.clears >= 1,
-        "timeout rollback must clear stale donor forced-preempt requests"
-    );
+    // What the donor's own thread does once it sees the stop request.
+    assert!(dataplane.vms[0].control.stop_vcpu(0));
+    dataplane.test_poll_pending_kflux_grants();
+
+    assert!(dataplane.pending_kflux_grants.is_empty());
+    assert_eq!(dataplane.vms[0].control.vcpu_state(0), VcpuState::Stopped);
+    assert_eq!(dataplane.forced_vcpu_stops, 1);
+    assert_eq!(dataplane.vms[1].control.vcpu_state(0), VcpuState::Active(1));
     assert_eq!(
         *kflux_activations.lock().unwrap(),
-        vec![(202, 1), (101, 1)],
-        "timeout rollback must overwrite the staged recipient wake with a donor self-activate"
+        vec![(202, 1)],
+        "nothing is undone, so the donor never gets its core back"
     );
+}
+
+#[test]
+fn test_kflux_handoff_asks_again_when_the_donor_resumes_on_its_core() {
+    let donor = test_vm(0, 101);
+    let recipient = test_vm(1, 202);
+    donor
+        .vm
+        .control
+        .publish_wake_on_core(0, 1)
+        .expect("activate donor");
+    publish_test_running(&donor.vm, 0);
+    let mut dataplane = test_dataplane(vec![1, 2], vec![donor.vm, recipient.vm]);
+    dataplane.test_hooks.force_kflux = true;
+    dataplane.test_hooks.kflux_activate = Some(Arc::new(|_, _| true));
+    dataplane.test_hooks.kflux_grant_state = Some(Arc::new(|_| KfluxGrantState::Pending));
+
+    dataplane.actuate(&successful_transfer_decision());
+    let control = Arc::clone(&dataplane.vms[0].control);
+    control
+        .handle_guest_status(0, ControlStatus::ParkAck)
+        .expect("donor parks");
+    control
+        .publish_wake_on_core(0, 1)
+        .expect("donor resumes on the same core");
+    publish_test_running(&dataplane.vms[0], 0);
+    dataplane.test_poll_pending_kflux_grants();
+
+    assert_eq!(control.vcpu_state(0), VcpuState::Parking(1));
+    assert_eq!(control.check_command(0), ControlCommand::ParkRequest);
 }
 
 #[test]
@@ -4476,7 +4425,7 @@ fn test_actuate_restores_donor_when_affinity_unpin_fails() {
     dataplane.test_hooks.pool_affinity = Some(Arc::new(|_, _| false));
     dataplane.test_hooks.core_affinity = Some(Arc::new(|_, _| true));
 
-    dataplane.actuate(&ReallocationDecision {
+    dataplane.test_actuate_and_wait(&ReallocationDecision {
         donor_vm: 0,
         donor_vcpu: 0,
         recipient_vm: 1,
@@ -4504,7 +4453,7 @@ fn test_actuate_queues_pending_restore_when_affinity_unpin_failure_cannot_restor
     dataplane.test_hooks.pool_affinity = Some(Arc::new(|_, _| false));
     dataplane.test_hooks.core_affinity = Some(Arc::new(|_, _| false));
 
-    dataplane.actuate(&successful_transfer_decision());
+    dataplane.test_actuate_and_wait(&successful_transfer_decision());
 
     assert_eq!(dataplane.vms[0].control.vcpu_state(0), VcpuState::Parked);
     assert_eq!(dataplane.vms[1].control.vcpu_state(0), VcpuState::Dormant);
@@ -4537,7 +4486,7 @@ fn test_actuate_rolls_back_recipient_and_restores_donor_on_pin_failure() {
     dataplane.test_hooks.pool_affinity = Some(Arc::new(|_, _| true));
     dataplane.test_hooks.core_affinity = Some(Arc::new(|tid, _| tid != 202));
 
-    dataplane.actuate(&ReallocationDecision {
+    dataplane.test_actuate_and_wait(&ReallocationDecision {
         donor_vm: 0,
         donor_vcpu: 0,
         recipient_vm: 1,
@@ -4565,7 +4514,7 @@ fn test_actuate_faults_vm_when_recipient_pin_failure_cannot_restore_donor() {
     dataplane.test_hooks.pool_affinity = Some(Arc::new(|_, _| true));
     dataplane.test_hooks.core_affinity = Some(Arc::new(|_, _| false));
 
-    dataplane.actuate(&successful_transfer_decision());
+    dataplane.test_actuate_and_wait(&successful_transfer_decision());
 
     assert_eq!(dataplane.pending_donor_restores.len(), 1);
     for _ in 0..MAX_PENDING_DONOR_RESTORE_RETRIES {
@@ -4767,6 +4716,7 @@ fn stage_test_kflux_activation(
             deadline,
             kicked: false,
         },
+        handoff: None,
     });
 }
 
@@ -5463,6 +5413,7 @@ fn test_kflux_unaccepted_current_cancel_extends_without_abandoning_wake() {
             deadline: now - Duration::from_millis(1),
             kicked: true,
         },
+        handoff: None,
     });
 
     let before_poll = Instant::now();
@@ -5531,6 +5482,7 @@ fn test_kflux_cancel_timeout_faults_vm_and_quarantines_core() {
             deadline: now - Duration::from_millis(1),
             kicked: true,
         },
+        handoff: None,
     });
 
     dataplane.test_poll_pending_kflux_grants();
@@ -6147,7 +6099,7 @@ fn test_scheduler_owned_admission_prioritizes_lc_pressure_over_be_stranded_wake(
     assert_eq!(decisions[0].recipient_vm, 0);
     assert_eq!(decisions[0].recipient_vcpu, 1);
 
-    dataplane.actuate(&decisions[0]);
+    dataplane.test_actuate_and_wait(&decisions[0]);
     assert_eq!(dataplane.vms[0].control.vcpu_state(1), VcpuState::Active(7));
     assert_eq!(dataplane.vms[1].control.vcpu_state(0), VcpuState::Dormant);
 }
@@ -6180,7 +6132,7 @@ fn test_scheduler_owned_admission_still_wakes_be_when_no_lc_pressure() {
     assert!(decisions[0].from_pool);
     assert_eq!(decisions[0].recipient_vm, 1);
 
-    dataplane.actuate(&decisions[0]);
+    dataplane.test_actuate_and_wait(&decisions[0]);
     assert_eq!(dataplane.vms[0].control.vcpu_state(0), VcpuState::Active(7));
 }
 
@@ -6262,7 +6214,7 @@ fn test_pending_network_wake_waits_for_scheduler_owned_admission() {
     assert_eq!(decisions.len(), 1);
     assert_eq!(decisions[0].recipient_vm, 0);
 
-    dataplane.actuate(&decisions[0]);
+    dataplane.test_actuate_and_wait(&decisions[0]);
     assert_eq!(dataplane.vms[0].control.vcpu_state(1), VcpuState::Active(7));
     assert_eq!(dataplane.vms[1].control.vcpu_state(0), VcpuState::Dormant);
     assert!(
@@ -7442,7 +7394,7 @@ fn test_plan_reallocation_rescues_zero_core_parked_vm_without_free_core() {
         "zero-core recipient should still get a donor core"
     );
 
-    dataplane.actuate(&decisions[0]);
+    dataplane.test_actuate_and_wait(&decisions[0]);
 
     assert_eq!(dataplane.vms[0].control.vcpu_state(0), VcpuState::Parked);
     assert_eq!(dataplane.vms[1].control.vcpu_state(0), VcpuState::Active(7));
@@ -7830,7 +7782,7 @@ fn run_n_successful_harvests_with_sink(log_path: &Path, n: usize) {
             core_id: 1,
             from_pool: false,
         };
-        dataplane.actuate(&decision);
+        dataplane.test_actuate_and_wait(&decision);
     }
 }
 
@@ -8050,7 +8002,7 @@ fn test_zero_core_pool_admission_does_not_emit_harvest_event() {
     let decisions = dataplane.orchestrator.plan_reallocations(&[metrics]);
     assert_eq!(decisions.len(), 1);
     assert!(decisions[0].from_pool);
-    dataplane.actuate(&decisions[0]);
+    dataplane.test_actuate_and_wait(&decisions[0]);
 
     let lines = parse_telemetry_jsonl(&log_path);
     let stranded_events: Vec<&String> = lines
@@ -8138,7 +8090,7 @@ fn test_harvest_event_recovery_queue_retry_success_shares_harvest_id() {
         .expect("open JsonlSink for recovery-queue regression");
     dataplane.set_harvest_sink(Arc::new(sink));
 
-    dataplane.actuate(&successful_transfer_decision());
+    dataplane.test_actuate_and_wait(&successful_transfer_decision());
 
     // Confirm the donor entered the recovery queue.
     assert_eq!(
@@ -8232,7 +8184,7 @@ fn test_harvest_event_recovery_queue_retry_exhaustion_then_fault_shares_harvest_
         .expect("open JsonlSink for recovery-queue fault regression");
     dataplane.set_harvest_sink(Arc::new(sink));
 
-    dataplane.actuate(&successful_transfer_decision());
+    dataplane.test_actuate_and_wait(&successful_transfer_decision());
     assert_eq!(dataplane.pending_donor_restores.len(), 1);
 
     for _ in 0..MAX_PENDING_DONOR_RESTORE_RETRIES {
@@ -8374,7 +8326,7 @@ fn run_adversarial_donor_mocked(
     // Bounded guard: if any production-side change regresses the `cooperative-only` gate
     // and the call starts blocking, fail loudly rather than hanging CI.
     let actuate_started = Instant::now();
-    dataplane.actuate(&decision);
+    dataplane.test_actuate_and_wait(&decision);
     assert!(
         actuate_started.elapsed() <= Duration::from_millis(500),
         "adversarial-donor actuate() exceeded 500ms bound — cooperative-only \
@@ -8691,7 +8643,7 @@ fn runtime_transfer_concurrent_lanes_reject_stale_evidence_and_retain_shutdown()
     dp.test_hooks.pool_affinity = Some(Arc::new(|_, _| true));
     dp.test_hooks.core_affinity = Some(Arc::new(|_, _| true));
     for lane in 0..3 {
-        dp.actuate(&ReallocationDecision {
+        dp.test_actuate_and_wait(&ReallocationDecision {
             donor_vm: 0,
             donor_vcpu: lane,
             recipient_vm: 1,
@@ -8756,7 +8708,7 @@ fn runtime_transfer_failure_is_not_repaired_by_donor_restoration() {
     dp.test_hooks.park_wait_result = Some(true);
     dp.test_hooks.pool_affinity = Some(Arc::new(|_, _| false));
     dp.test_hooks.core_affinity = Some(Arc::new(|_, _| true));
-    dp.actuate(&successful_transfer_decision());
+    dp.test_actuate_and_wait(&successful_transfer_decision());
     assert_eq!(dp.vms[1].vm.runtime_transfer(0).capture(), 0);
     dp.retry_pending_donor_restores();
     dp.test_drain_runtime_transfers();
@@ -8792,7 +8744,7 @@ fn runtime_transfer_reactivation_vm_reuse_timeout_and_default_off() {
         dp.test_hooks.park_wait_result = Some(true);
         dp.test_hooks.pool_affinity = Some(Arc::new(|_, _| true));
         dp.test_hooks.core_affinity = Some(Arc::new(|_, _| true));
-        dp.actuate(&successful_transfer_decision());
+        dp.test_actuate_and_wait(&successful_transfer_decision());
         let token = dp.vms[1].vm.runtime_transfer(0).capture();
         match outcome {
             "superseded" => {
