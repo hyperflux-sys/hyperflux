@@ -104,7 +104,7 @@ def analyze(p):
             if event.get('kind')=='harvest_event' and w[0]<=event.get('harvest_start_tsc',0)<end:harvest.append(event)
     info_start=load(p/'info-start.json');info_end=load(p/'info-end.json')
     decisions=info_end['core_policy']['lc_harvest_grants']-info_start['core_policy']['lc_harvest_grants']
-    base.update(trial_lc_harvest_grant_decisions=decisions,trial_donor_restore_faults=info_end['donor_restore_fault_total']-info_start['donor_restore_fault_total'],
+    base.update(trial_lc_harvest_grant_decisions=decisions,trial_forced_vcpu_stops=info_end['forced_vcpu_stops']-info_start['forced_vcpu_stops'],
         core_transfers=sum(e['cores_transferred'] for e in harvest) if (p/'allocation.jsonl').exists() else None,
         transfer_zero_events=sum(e['cores_transferred']==0 for e in harvest) if (p/'allocation.jsonl').exists() else None,transfer_failures=None,
         correctness_checked=True,hp_errors=0,hp_completed=len(inside),hp_started=len(rows),hp_crossing=len(rows)-len(inside),seconds=cfg['seconds'],

@@ -435,21 +435,6 @@ fn park_ack_timeout_error(
     }
 }
 
-/// Reason label stamped on the emitted [`HarvestEvent`] when `wait_for_park_ack`
-/// times out on a given path. Under `cooperative-only`, the failure is
-/// attributed to forced-preempt being disabled — see
-/// `docs/reference/cooperative-only-ablation.md` §3.
-#[inline]
-fn park_ack_failure_reason(err: &TransitionError, default_reason: &'static str) -> &'static str {
-    match err {
-        TransitionError::ForcedPreemptDisabled => "cooperative_only_forced_preempt_disabled",
-        _ => default_reason,
-    }
-}
-
-/// Maximum number of retry attempts for a pending donor restore before quarantine.
-#[doc(hidden)]
-pub const MAX_PENDING_DONOR_RESTORE_RETRIES: u32 = 3;
 const DONOR_YIELDED_PARK_RETRY_ATTEMPTS: usize = 32;
 const ALLOCATION_SNAPSHOT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
 const KFLUX_ASYNC_GRANT_DEADLINE: std::time::Duration = std::time::Duration::from_millis(10);
@@ -501,27 +486,11 @@ pub struct DataplaneTestHooks {
     pub kflux_owner_interrupt: Option<KfluxOwnerInterruptHook>,
 }
 
-#[derive(Debug, Clone)]
-#[doc(hidden)]
-pub struct PendingDonorRestore {
-    pub vm_id: VmId,
-    pub vcpu_id: usize,
-    pub preferred_core: usize,
-    pub attempts: u32,
-    pub last_error: String,
-    /// Recovery-queue emission: the original
-    /// `HarvestContext` of the failed `actuate()` whose donor we are now
-    /// trying to restore. Threaded so retry success / retry failure / fault
-    /// emissions share the same `harvest_id` / `donor_vm_id` /
-    /// `recipient_vm_id` as the initial actuate-site failure event. `None`
-    /// for entries enqueued by paths that do not have a harvest context
-    /// (none today; reserved for future callers).
-    pub harvest_ctx: Option<HarvestContext>,
-}
-
 #[derive(Debug, Clone, Copy)]
 #[doc(hidden)]
-pub enum PendingKfluxGrantStage {
+pub enum PendingGrantStage {
+    /// Affinity backend: the recipient can be pinned once the donor has left.
+    AwaitingDonor,
     Activating {
         command: KfluxCommand,
         submitted_at: std::time::Instant,
@@ -538,9 +507,10 @@ pub enum PendingKfluxGrantStage {
     },
 }
 
-impl PendingKfluxGrantStage {
+impl PendingGrantStage {
     fn command_generation(self) -> u32 {
         match self {
+            Self::AwaitingDonor => 0,
             Self::Activating { command, .. } => command.generation,
             Self::Cancelling {
                 activate_command, ..
@@ -551,12 +521,12 @@ impl PendingKfluxGrantStage {
 
 #[derive(Debug, Clone, Copy)]
 #[doc(hidden)]
-pub struct PendingKfluxGrant {
+pub struct PendingGrant {
     pub vm_id: VmId,
     pub vcpu_id: usize,
     pub core_id: usize,
     pub previous_state: VcpuState,
-    pub stage: PendingKfluxGrantStage,
+    pub stage: PendingGrantStage,
     /// Set when the core comes from a running donor instead of the free pool.
     pub handoff: Option<PendingHandoff>,
 }
@@ -576,14 +546,6 @@ pub struct PendingHandoff {
     /// Stop the donor now instead of giving its guest time to park.
     stop_now: bool,
     failure_reported: bool,
-}
-
-#[derive(Default)]
-#[doc(hidden)]
-pub struct DonorRestoreStats {
-    pub retry_total: u64,
-    pub recovered_total: u64,
-    pub fault_total: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -647,19 +609,16 @@ pub struct Dataplane {
     #[doc(hidden)]
     pub assigned_core_scratch: FixedBitSet,
     #[doc(hidden)]
-    pub reserved_restore_core_scratch: FixedBitSet,
     #[doc(hidden)]
-    pub pending_kflux_core_scratch: FixedBitSet,
+    pub pending_grant_core_scratch: FixedBitSet,
     #[doc(hidden)]
     pub free_core_scratch: FixedBitSet,
     /// Dedicated parent thread for cold vCPU birth.
     pub vcpu_spawner: VcpuThreadSpawner,
     /// TSC frequency calibrated once at startup (kHz).
     pub host_tsc_khz: HostTscKHz,
-    /// Host-owned recovery queue for donors that failed immediate restore.
-    pub pending_donor_restores: Vec<PendingDonorRestore>,
     /// Accepted kFlux grants whose target vCPU has not completed activation yet.
-    pub pending_kflux_grants: Vec<PendingKfluxGrant>,
+    pub pending_grants: Vec<PendingGrant>,
     /// kFlux cores that recently failed to consume an async activation grant.
     ///
     /// The free-core pool is rebuilt from VM state every tick. Without a short
@@ -683,8 +642,6 @@ pub struct Dataplane {
     pub kflux_unaccepted_command_deferrals: u64,
     /// Candidate core skips caused by [`Self::kflux_core_backoff_until`].
     pub kflux_core_backoff_blocks: u64,
-    /// Aggregate observability for donor restore recovery/fault outcomes.
-    pub donor_restore_stats: DonorRestoreStats,
     /// Channel to receive commands from the control thread.
     pub cmd_rx: mpsc::Receiver<InternalCommand>,
     /// Maximum vCPUs any single VM can request, derived from
@@ -868,7 +825,7 @@ pub struct Dataplane {
 /// heap allocation is required on the harvest hot path.
 ///
 /// Public (with `#[doc(hidden)]`) so it can appear inside
-/// [`PendingDonorRestore`], which is itself `pub` for testing access.
+/// [`PendingGrant`], which is itself `pub` for testing access.
 #[doc(hidden)]
 #[derive(Debug, Clone, Copy)]
 pub struct HarvestContext {
@@ -1145,14 +1102,12 @@ impl Dataplane {
             next_vm_id: 0,
             vm_cores: config.vm_cores,
             assigned_core_scratch: FixedBitSet::with_capacity(core_bit_capacity),
-            reserved_restore_core_scratch: FixedBitSet::with_capacity(core_bit_capacity),
-            pending_kflux_core_scratch: FixedBitSet::with_capacity(core_bit_capacity),
+            pending_grant_core_scratch: FixedBitSet::with_capacity(core_bit_capacity),
             free_core_scratch: FixedBitSet::with_capacity(core_bit_capacity),
             vcpu_spawner,
             max_vcpus_per_vm,
             host_tsc_khz,
-            pending_donor_restores: Vec::new(),
-            pending_kflux_grants: Vec::new(),
+            pending_grants: Vec::new(),
             kflux_core_backoff_until: FastHashMap::default(),
             kflux_async_grant_timeouts: 0,
             kflux_cancel_timeouts: 0,
@@ -1162,7 +1117,6 @@ impl Dataplane {
             kflux_waiter_not_ready_deferrals: 0,
             kflux_unaccepted_command_deferrals: 0,
             kflux_core_backoff_blocks: 0,
-            donor_restore_stats: DonorRestoreStats::default(),
             cmd_rx,
             dp_core,
             ctrl_core,
@@ -1488,7 +1442,7 @@ impl Dataplane {
                 needs_cores,
                 runtime_source_mask = metric.runtime_congestion.source_mask,
                 runtime_grant_ns = metric.runtime_congestion.max_grant_delay_ns,
-                pending_kflux_grants = self.pending_kflux_grants.len(),
+                pending_grants = self.pending_grants.len(),
                 yields = metric.total_yield_count,
                 steals = metric.total_steal_count,
                 vcpus = %vcpu_summary,
@@ -1666,7 +1620,7 @@ impl Dataplane {
             // Complete or roll back asynchronous kFlux grants. Deadline grain
             // is `KFLUX_ASYNC_GRANT_DEADLINE = 10 ms`, so fast-pass placement
             // is comfortable.
-            self.poll_pending_kflux_grants();
+            self.poll_pending_grants();
             self.poll_runtime_transfers();
             mark_fast_pass_section!(kflux_grant_cycles);
 
@@ -1714,7 +1668,6 @@ impl Dataplane {
 
                 // Housekeeping that does not need every-iter cadence.
                 self.cleanup_stopped_vms();
-                self.retry_pending_donor_restores();
                 self.record_startup_admission_checkpoint(StartupAdmissionCheckpoint::AfterCleanup);
 
                 // Collect guest-published queue-delay and runtime metrics.
@@ -2893,7 +2846,7 @@ impl Dataplane {
     pub fn find_n_free_cores(&mut self, count: usize) -> Vec<usize> {
         self.prune_kflux_core_backoff();
         let now = std::time::Instant::now();
-        let reserved = self.reserved_restore_cores();
+        let reserved = self.pending_grant_cores();
         let assigned: HashSet<usize> = self
             .vms
             .iter()
@@ -4753,7 +4706,7 @@ impl Dataplane {
             "unaccepted_command_deferrals": self.kflux_unaccepted_command_deferrals,
             "core_backoff_blocks": self.kflux_core_backoff_blocks,
             "active_core_backoffs": active_kflux_core_backoffs,
-            "pending_async_grants": self.pending_kflux_grants.len(),
+            "pending_async_grants": self.pending_grants.len(),
         });
 
         ApiResponse::ok_with_data(
@@ -4785,10 +4738,6 @@ impl Dataplane {
                 "running_vms": self.vms.iter().filter(|vm| vm.status == VmStatus::Running).count(),
                 "boot_pending_vms": self.vms.iter().filter(|vm| vm.status == VmStatus::BootPending).count(),
                 "faulted_vms": self.vms.iter().filter(|vm| vm.status == VmStatus::Faulted).count(),
-                "pending_donor_restores": self.pending_donor_restores.len(),
-                "donor_restore_retry_total": self.donor_restore_stats.retry_total,
-                "donor_restore_recovered_total": self.donor_restore_stats.recovered_total,
-                "donor_restore_fault_total": self.donor_restore_stats.fault_total,
                 "packet_service": packet_service,
                 "core_policy": core_policy,
                 "kflux": kflux,
@@ -4962,7 +4911,7 @@ impl Dataplane {
             std::time::Duration::from_millis(self.orchestrator.config().needer_warmup_grace_ms);
         for vm_idx in 0..self.vms.len() {
             let vm_id = self.vms[vm_idx].id;
-            if self.vms[vm_idx].is_schedulable() && !self.vm_has_pending_restore(vm_id) {
+            if self.vms[vm_idx].is_schedulable() {
                 // `unwrap_or(true)` safely treats a VM without a
                 // running_since timestamp as still warming up.
                 let startup_pending = self.vms[vm_idx].status == VmStatus::BootPending;
@@ -4997,9 +4946,7 @@ impl Dataplane {
     }
 
     fn can_skip_fixed_capacity_policy(&self, metrics: &[VmMetrics]) -> bool {
-        self.pending_donor_restores.is_empty()
-            && self.pending_kflux_grants.is_empty()
-            && Self::metrics_are_fixed_full_capacity(metrics)
+        self.pending_grants.is_empty() && Self::metrics_are_fixed_full_capacity(metrics)
     }
 
     fn metrics_are_fixed_full_capacity(metrics: &[VmMetrics]) -> bool {
@@ -6037,11 +5984,7 @@ impl Dataplane {
         if !self.vms[vm_idx].allows_core(core_id)
             || self.kflux_quarantined_cores.contains(&core_id)
             || self
-                .pending_donor_restores
-                .iter()
-                .any(|pending| pending.preferred_core == core_id)
-            || self
-                .pending_kflux_grants
+                .pending_grants
                 .iter()
                 .any(|grant| grant.core_id == core_id)
             || self.core_in_kflux_backoff_at(core_id, now)
@@ -6286,7 +6229,6 @@ impl Dataplane {
         };
 
         if self.vms[vm_idx].status == VmStatus::Faulted
-            || self.vm_has_pending_restore(vm_id)
             || recent.vcpu_id >= self.vms[vm_idx].control.num_vcpus()
             || !self.vms[vm_idx]
                 .control
@@ -6363,7 +6305,6 @@ impl Dataplane {
                     .saturating_add(1);
 
                 if self.vms[vm_idx].status == VmStatus::Faulted
-                    || self.vm_has_pending_restore(metric.vm_id)
                     || !self.vms[vm_idx]
                         .control
                         .vcpu_state(lane)
@@ -6470,7 +6411,6 @@ impl Dataplane {
                     .saturating_add(1);
 
                 if self.vms[vm_idx].status == VmStatus::Faulted
-                    || self.vm_has_pending_restore(metric.vm_id)
                     || recent.vcpu_id >= self.vms[vm_idx].control.num_vcpus()
                     || !self.vms[vm_idx]
                         .control
@@ -6581,24 +6521,26 @@ impl Dataplane {
         let mut last_kick = Instant::now();
         self.stop_handoff_donors(None);
         loop {
-            for pending in &self.pending_kflux_grants {
+            for pending in &self.pending_grants {
                 commands.insert(
                     pending.core_id,
                     match pending.stage {
-                        PendingKfluxGrantStage::Activating { command, .. } => command.generation,
-                        PendingKfluxGrantStage::Cancelling { cancel_command, .. } => {
+                        PendingGrantStage::AwaitingDonor => continue,
+                        PendingGrantStage::Activating { command, .. } => command.generation,
+                        PendingGrantStage::Cancelling { cancel_command, .. } => {
                             cancel_command.generation
                         }
                     },
                 );
             }
-            self.poll_pending_kflux_grants();
-            for pending in &self.pending_kflux_grants {
+            self.poll_pending_grants();
+            for pending in &self.pending_grants {
                 commands.insert(
                     pending.core_id,
                     match pending.stage {
-                        PendingKfluxGrantStage::Activating { command, .. } => command.generation,
-                        PendingKfluxGrantStage::Cancelling { cancel_command, .. } => {
+                        PendingGrantStage::AwaitingDonor => continue,
+                        PendingGrantStage::Activating { command, .. } => command.generation,
+                        PendingGrantStage::Cancelling { cancel_command, .. } => {
                             cancel_command.generation
                         }
                     },
@@ -6642,12 +6584,12 @@ impl Dataplane {
                     incomplete.push(core_id);
                 }
             }
-            if self.pending_kflux_grants.is_empty() && incomplete.is_empty() {
+            if self.pending_grants.is_empty() && incomplete.is_empty() {
                 return true;
             }
             if Instant::now() >= deadline {
                 error!(
-                    pending = self.pending_kflux_grants.len(),
+                    pending = self.pending_grants.len(),
                     ?incomplete,
                     "legacy grants did not retire before teardown deadline"
                 );
@@ -6655,9 +6597,7 @@ impl Dataplane {
             }
             // Polling normally owns the kicks. If it removed an entry without
             // terminal evidence, keep its exact publication live until retired.
-            if self.pending_kflux_grants.is_empty()
-                && last_kick.elapsed() >= Duration::from_millis(1)
-            {
+            if self.pending_grants.is_empty() && last_kick.elapsed() >= Duration::from_millis(1) {
                 if let Err(error) = self.interrupt_kflux_cores(&incomplete) {
                     error!(%error, "failed to kick legacy teardown commands");
                     return false;
@@ -6676,7 +6616,7 @@ impl Dataplane {
 
     fn shutdown_all_vms_for_teardown(&mut self) -> bool {
         // Published commands must retire before their target threads exit.
-        if !self.pending_kflux_grants.is_empty() && !self.drain_legacy_grants_for_teardown() {
+        if !self.pending_grants.is_empty() && !self.drain_legacy_grants_for_teardown() {
             return false;
         }
         self.drain_runtime_transfers();
@@ -6726,9 +6666,7 @@ impl Dataplane {
             None => return,
         };
 
-        if self.vms[recipient_idx].status == VmStatus::Faulted
-            || self.vm_has_pending_restore(decision.recipient_vm)
-        {
+        if self.vms[recipient_idx].status == VmStatus::Faulted {
             return;
         }
         if !self.vms[recipient_idx].allows_core(decision.core_id) {
@@ -6893,7 +6831,7 @@ impl Dataplane {
             return;
         }
 
-        if self.kflux_core_has_pending_grant(decision.core_id) {
+        if self.core_has_pending_grant(decision.core_id) {
             return;
         }
 
@@ -6901,126 +6839,15 @@ impl Dataplane {
         // return must emit a failure event so every harvest attempt is recorded.
         let harvest_ctx = self.begin_harvest(decision);
 
-        if self.uses_kflux_path() {
-            self.start_kflux_handoff(donor_idx, recipient_idx, decision, harvest_ctx);
-            return;
-        }
-
-        // ── Affinity fallback: no shm to pre-stage ──
-        //
-        // Original ordering: request park → wait ACK → activate.
-
-        if !self.request_forced_park_with_yield_retry(
-            donor_idx,
-            decision.donor_vcpu,
-            decision.core_id,
-        ) {
-            // Affinity path: donor park request rejected.
-            self.emit_harvest_failure(&harvest_ctx, "affinity_park_request_rejected");
-            return;
-        }
-
-        let park_ack_result = self.wait_for_park_ack(donor_idx, decision.donor_vcpu);
-
-        if let Err(park_err) = park_ack_result {
-            warn!(
-                donor_vm = decision.donor_vm,
-                donor_vcpu = decision.donor_vcpu,
-                ?park_err,
-                "Park ACK timeout, skipping reallocation"
-            );
-            self.interrupt_vcpu_on_core(donor_idx, decision.donor_vcpu, decision.core_id);
-            // Affinity path: park-ACK timeout. Under
-            // `cooperative-only`, `park_ack_failure_reason` remaps this
-            // to `cooperative_only_forced_preempt_disabled` so
-            // analysis can bucket ablation failures distinctly.
-            self.emit_harvest_failure(
-                &harvest_ctx,
-                park_ack_failure_reason(&park_err, "affinity_park_ack_timeout"),
-            );
-            return;
-        }
-
-        if !self.unpin_vcpu_from_vm_pool(donor_idx, decision.donor_vcpu) {
-            // Affinity path: sched_setaffinity unpin failed. Emit the
-            // initial actuate-site failure FIRST so timeline ordering is
-            // preserved if `recover_affinity_donor_or_fault` emits a
-            // downstream fault keyed by the same harvest_id.
-            self.emit_harvest_failure(&harvest_ctx, "affinity_unpin_failed");
-            self.recover_affinity_donor_or_fault(
-                donor_idx,
-                decision.donor_vcpu,
-                decision.core_id,
-                "unpin failure",
-                Some(harvest_ctx),
-            );
-            return;
-        }
-
-        let staged_previous =
-            match self.stage_wake(recipient_idx, decision.recipient_vcpu, decision.core_id) {
-                Some(previous) => previous,
-                None => {
-                    // Affinity: recipient staging rejected after donor unpin.
-                    // Emit the initial failure first; recovery emissions follow
-                    // (see `PendingDonorRestore::harvest_ctx`).
-                    self.emit_harvest_failure(&harvest_ctx, "affinity_stage_wake_rejected");
-                    self.recover_affinity_donor_or_fault(
-                        donor_idx,
-                        decision.donor_vcpu,
-                        decision.core_id,
-                        "recipient wake staging failure",
-                        Some(harvest_ctx),
-                    );
-                    return;
-                }
-            };
-
-        if !self.actuate_staged_wake(
-            recipient_idx,
-            decision.recipient_vcpu,
-            decision.core_id,
-            staged_previous,
-        ) {
-            self.rollback_staged_wake(
-                recipient_idx,
-                decision.recipient_vcpu,
-                decision.core_id,
-                staged_previous,
-            );
-            // Affinity: recipient pin (sched_setaffinity) failed. Emit
-            // initial failure first; recovery emissions (if any) follow.
-            self.emit_harvest_failure(&harvest_ctx, "affinity_actuate_staged_wake_failed");
-            self.recover_affinity_donor_or_fault(
-                donor_idx,
-                decision.donor_vcpu,
-                decision.core_id,
-                "recipient wake actuation failure",
-                Some(harvest_ctx),
-            );
-            return;
-        }
-
-        self.vms[recipient_idx]
-            .control
-            .complete_wake(decision.recipient_vcpu);
-        self.interrupt_vcpu_on_core(recipient_idx, decision.recipient_vcpu, decision.core_id);
-
-        self.finish_transfer(
-            decision.recipient_vm,
-            decision.recipient_vcpu,
-            decision.core_id,
-            &harvest_ctx,
-            started.elapsed(),
-        );
+        self.start_handoff(donor_idx, recipient_idx, decision, harvest_ctx);
     }
 
     /// Start moving a core from a running donor to the recipient, and return
-    /// without waiting for either. `poll_pending_kflux_grants` finishes it.
+    /// without waiting for either. `poll_pending_grants` finishes it.
     ///
-    /// The recipient's activation is staged first. The donor's thread finds it
-    /// when it enters `kflux_park()` and hands the core over directly.
-    fn start_kflux_handoff(
+    /// Under kFlux the recipient's activation is staged first. The donor's thread
+    /// finds it when it enters `kflux_park()` and hands the core over directly.
+    fn start_handoff(
         &mut self,
         donor_idx: usize,
         recipient_idx: usize,
@@ -7051,22 +6878,21 @@ impl Dataplane {
                     }
                 }
             }
-            // The no-device kFlux path exists only for deterministic unit
-            // tests. Production uses a real kFlux handle.
             None => None,
         };
 
         let Some(previous_state) =
             self.stage_wake(recipient_idx, decision.recipient_vcpu, decision.core_id)
         else {
-            self.emit_harvest_failure(&harvest_ctx, "kflux_stage_wake_rejected");
+            self.emit_harvest_failure(&harvest_ctx, "stage_wake_rejected");
             return;
         };
-        let Some(command) = self.prestage_kflux_handoff_wake(
+        let command = self.prestage_kflux_handoff_wake(
             recipient_idx,
             decision.recipient_vcpu,
             decision.core_id,
-        ) else {
+        );
+        if self.uses_kflux_path() && command.is_none() {
             self.rollback_staged_wake(
                 recipient_idx,
                 decision.recipient_vcpu,
@@ -7075,7 +6901,7 @@ impl Dataplane {
             );
             self.emit_harvest_failure(&harvest_ctx, "kflux_actuate_staged_wake_failed");
             return;
-        };
+        }
         let mut handoff = PendingHandoff {
             donor_vm: decision.donor_vm,
             donor_vcpu: decision.donor_vcpu,
@@ -7088,7 +6914,7 @@ impl Dataplane {
             failure_reported: false,
         };
         self.drive_donor(decision.core_id, &mut handoff);
-        self.push_pending_kflux_grant(
+        self.push_pending_grant(
             recipient_idx,
             decision.recipient_vcpu,
             decision.core_id,
@@ -7172,7 +6998,7 @@ impl Dataplane {
     /// Stop the donors of pending handoffs that involve a VM about to go away,
     /// or of all of them. The transfers then complete without their guests.
     fn stop_handoff_donors(&mut self, vm_id: Option<VmId>) {
-        for pending in &mut self.pending_kflux_grants {
+        for pending in &mut self.pending_grants {
             if let Some(handoff) = pending.handoff.as_mut()
                 && vm_id.is_none_or(|id| id == pending.vm_id || id == handoff.donor_vm)
             {
@@ -7207,33 +7033,45 @@ impl Dataplane {
         }
     }
 
-    /// Account for a core that has reached its recipient.
-    fn finish_transfer(
-        &mut self,
-        vm_id: VmId,
-        vcpu_id: usize,
-        core_id: usize,
-        harvest_ctx: &HarvestContext,
-        elapsed: std::time::Duration,
-    ) {
+    /// Account for a handed-over core that has reached its recipient.
+    fn finish_handoff(&mut self, pending: &PendingGrant) {
+        let &PendingGrant {
+            vm_id,
+            vcpu_id,
+            core_id,
+            handoff: Some(handoff),
+            ..
+        } = pending
+        else {
+            return;
+        };
+        if handoff.failure_reported {
+            return;
+        }
         // Record allocation for hysteresis tracking.
         self.orchestrator.record_allocation(vm_id, vcpu_id, core_id);
         self.clear_pending_network_wakes_for_vm(vm_id);
         if vcpu_id < 64 {
             self.clear_packet_lane_residency(vm_id, vcpu_id);
         }
-        self.maybe_warn_on_slow_reallocation(vm_id, vcpu_id, core_id, harvest_ctx, elapsed);
+        self.maybe_warn_on_slow_reallocation(
+            vm_id,
+            vcpu_id,
+            core_id,
+            &handoff.harvest_ctx,
+            handoff.started.elapsed(),
+        );
 
         // Emit the completed harvest event. One core per
         // `actuate()` call today; the byte in the schema reserves room for
         // future batched transfers.
-        self.runtime_transfer_host_complete(harvest_ctx.harvest_id);
-        self.emit_harvest_success(harvest_ctx, 1);
+        self.runtime_transfer_host_complete(handoff.harvest_ctx.harvest_id);
+        self.emit_harvest_success(&handoff.harvest_ctx, 1);
     }
 
     /// Report that a pending handoff gave its recipient nothing. The donor has
     /// left by now, so the core goes back to the free pool by itself.
-    fn report_failed_handoff(&mut self, pending: &PendingKfluxGrant, reason: &'static str) {
+    fn report_failed_handoff(&mut self, pending: &PendingGrant, reason: &'static str) {
         if let Some(handoff) = pending.handoff
             && !handoff.failure_reported
         {
@@ -7299,9 +7137,7 @@ impl Dataplane {
 
             // Directly activate without going through plan_reallocations
             if let Some(vm_idx) = self.vms.iter().position(|vm| vm.id == vm_metrics.vm_id) {
-                if self.vms[vm_idx].status == VmStatus::Faulted
-                    || self.vm_has_pending_restore(vm_metrics.vm_id)
-                {
+                if self.vms[vm_idx].status == VmStatus::Faulted {
                     continue;
                 }
                 // Find a free core from the VM core pool that satisfies this
@@ -7349,8 +7185,7 @@ impl Dataplane {
         self.prune_packet_lane_leases();
         let now = std::time::Instant::now();
         self.assigned_core_scratch.clear();
-        self.reserved_restore_core_scratch.clear();
-        self.pending_kflux_core_scratch.clear();
+        self.pending_grant_core_scratch.clear();
         self.free_core_scratch.clear();
 
         for vm in self.vms.iter().filter(|vm| vm.retains_assigned_cores()) {
@@ -7360,12 +7195,8 @@ impl Dataplane {
                 }
             }
         }
-        for pending in &self.pending_donor_restores {
-            self.reserved_restore_core_scratch
-                .grow_and_insert(pending.preferred_core);
-        }
-        for grant in &self.pending_kflux_grants {
-            self.pending_kflux_core_scratch
+        for grant in &self.pending_grants {
+            self.pending_grant_core_scratch
                 .grow_and_insert(grant.core_id);
         }
 
@@ -7374,8 +7205,7 @@ impl Dataplane {
         for core_idx in 0..self.vm_cores.len() {
             let core = self.vm_cores[core_idx];
             let base_assignable = !self.assigned_core_scratch.contains(core)
-                && !self.reserved_restore_core_scratch.contains(core)
-                && !self.pending_kflux_core_scratch.contains(core)
+                && !self.pending_grant_core_scratch.contains(core)
                 && !self.kflux_quarantined_cores.contains(&core)
                 && self.kflux_core_slot_is_idle(core);
             if !base_assignable {
@@ -7403,15 +7233,15 @@ impl Dataplane {
             .set_free_pool(self.free_core_scratch.ones());
     }
 
-    fn pending_kflux_cores(&self) -> HashSet<usize> {
-        self.pending_kflux_grants
+    fn pending_grant_cores(&self) -> HashSet<usize> {
+        self.pending_grants
             .iter()
             .map(|grant| grant.core_id)
             .collect()
     }
 
-    fn kflux_core_has_pending_grant(&self, core_id: usize) -> bool {
-        self.pending_kflux_grants
+    fn core_has_pending_grant(&self, core_id: usize) -> bool {
+        self.pending_grants
             .iter()
             .any(|grant| grant.core_id == core_id)
     }
@@ -7465,8 +7295,7 @@ impl Dataplane {
         self.prune_kflux_core_backoff();
         self.prune_packet_lane_leases();
         let now = std::time::Instant::now();
-        let reserved = self.reserved_restore_cores();
-        let pending_kflux_cores = self.pending_kflux_cores();
+        let pending_grant_cores = self.pending_grant_cores();
         let assigned: HashSet<usize> = self
             .vms
             .iter()
@@ -7487,8 +7316,7 @@ impl Dataplane {
                 continue;
             }
             if assigned.contains(&core)
-                || reserved.contains(&core)
-                || pending_kflux_cores.contains(&core)
+                || pending_grant_cores.contains(&core)
                 || self.kflux_quarantined_cores.contains(&core)
                 || self.packet_core_reserved_by_lease(core, now)
                 || !self.kflux_core_slot_is_idle(core)
@@ -7535,10 +7363,8 @@ impl Dataplane {
                 "Core {core_id} is outside VM {vm_id}'s allowed_cores constraint"
             ));
         }
-        if self.reserved_restore_cores().contains(&core_id) {
-            return ApiResponse::error(format!(
-                "Core {core_id} is reserved for pending donor restore"
-            ));
+        if self.pending_grant_cores().contains(&core_id) {
+            return ApiResponse::error(format!("Core {core_id} has a pending grant"));
         }
 
         if self.wake_vcpu(vm_idx, vcpu_id, core_id) {
@@ -7581,12 +7407,10 @@ impl Dataplane {
                 "Core {core_id} is outside VM {vm_id}'s allowed_cores constraint"
             ));
         }
-        if self.reserved_restore_cores().contains(&core_id) {
-            return ApiResponse::error(format!(
-                "Core {core_id} is reserved for pending donor restore"
-            ));
+        if self.pending_grant_cores().contains(&core_id) {
+            return ApiResponse::error(format!("Core {core_id} has a pending grant"));
         }
-        if self.kflux.is_some() && self.kflux_core_has_pending_grant(core_id) {
+        if self.core_has_pending_grant(core_id) {
             return ApiResponse::error(format!("Core {core_id} already has a pending kFlux grant"));
         }
 
@@ -7876,12 +7700,12 @@ impl Dataplane {
     }
 
     /// Drive the handoffs a control command depends on to their end.
-    fn wait_for_handoffs(&mut self, involved: impl Fn(&PendingKfluxGrant) -> bool) {
+    fn wait_for_handoffs(&mut self, involved: impl Fn(&PendingGrant) -> bool) {
         let deadline = std::time::Instant::now() + HANDOFF_COMMAND_TIMEOUT;
         loop {
-            self.poll_pending_kflux_grants();
+            self.poll_pending_grants();
             let pending = self
-                .pending_kflux_grants
+                .pending_grants
                 .iter()
                 .any(|grant| grant.handoff.is_some() && involved(grant));
             if !pending || std::time::Instant::now() >= deadline {
@@ -8074,7 +7898,7 @@ impl Dataplane {
             }
 
             if self.kflux.is_some() {
-                self.poll_pending_kflux_grants();
+                self.poll_pending_grants();
             }
 
             if std::time::Instant::now() >= deadline {
@@ -8228,12 +8052,10 @@ impl Dataplane {
             }
         }
 
-        if self.kflux.is_some() && self.kflux_core_has_pending_grant(core_id) {
+        if self.core_has_pending_grant(core_id) {
             debug!(
                 vm_id = self.vms[vm_idx].id,
-                vcpu_id,
-                core_id,
-                "kFlux wake rejected because target core already has a pending grant"
+                vcpu_id, core_id, "wake rejected because target core already has a pending grant"
             );
             return false;
         }
@@ -8315,35 +8137,6 @@ impl Dataplane {
         }
     }
 
-    fn recover_affinity_donor_or_fault(
-        &mut self,
-        vm_idx: usize,
-        vcpu_id: usize,
-        core_id: usize,
-        reason: &str,
-        harvest_ctx: Option<HarvestContext>,
-    ) {
-        if self.wake_vcpu(vm_idx, vcpu_id, core_id) {
-            // Inline-recovery success: the donor was successfully
-            // restored without entering the pending-restore queue. The caller
-            // (actuate()) already emitted a failure record for the original
-            // harvest, so we do NOT emit a separate event here — the donor
-            // restore is internal recovery, not a new harvest. The
-            // initial-failure record already accounts for the failed
-            // reallocation; emitting again would count one harvest twice.
-            return;
-        }
-
-        if self.can_retry_affinity_restore(vm_idx, vcpu_id) {
-            self.enqueue_pending_donor_restore(vm_idx, vcpu_id, core_id, reason, harvest_ctx);
-            return;
-        }
-
-        // Cannot retry, fault immediately. Emission lives in
-        // `fault_vm_for_restore_failure`.
-        self.fault_vm_for_restore_failure(vm_idx, vcpu_id, core_id, reason, 0, harvest_ctx);
-    }
-
     fn actuate_staged_wake(
         &mut self,
         vm_idx: usize,
@@ -8358,8 +8151,13 @@ impl Dataplane {
         if self.kflux.is_some() {
             match self.vms[vm_idx].stage_kflux_activation(vcpu_id, core_id, "kFlux staged wake") {
                 Ok(command) => {
-                    self.push_pending_kflux_grant(
-                        vm_idx, vcpu_id, core_id, previous, command, None,
+                    self.push_pending_grant(
+                        vm_idx,
+                        vcpu_id,
+                        core_id,
+                        previous,
+                        Some(command),
+                        None,
                     );
                     return true;
                 }
@@ -8615,74 +8413,17 @@ impl Dataplane {
         true
     }
 
-    fn can_retry_affinity_restore(&self, vm_idx: usize, vcpu_id: usize) -> bool {
-        let Some(&tid) = self.vms[vm_idx].vcpu_tids.get(vcpu_id) else {
-            return false;
-        };
-        if tid <= 0 {
-            return false;
-        }
-
-        let control = &self.vms[vm_idx].control;
-        control.vcpu_state(vcpu_id) == hyperflux_vmm::control::VcpuState::Dormant
-            || control.needs_explicit_wake(vcpu_id)
-    }
-
-    fn enqueue_pending_donor_restore(
-        &mut self,
-        vm_idx: usize,
-        vcpu_id: usize,
-        core_id: usize,
-        reason: &str,
-        harvest_ctx: Option<HarvestContext>,
-    ) {
-        let vm_id = self.vms[vm_idx].id;
-        if let Some(existing) = self
-            .pending_donor_restores
-            .iter_mut()
-            .find(|pending| pending.vm_id == vm_id && pending.vcpu_id == vcpu_id)
-        {
-            existing.preferred_core = core_id;
-            existing.last_error = reason.to_string();
-            // Re-failed attempts re-use the original harvest_ctx (set on first
-            // enqueue); never overwrite it so the harvest_id stays stable for
-            // the retry-success / retry-fail / fault emissions downstream.
-            return;
-        }
-
-        self.donor_restore_stats.retry_total += 1;
-        warn!(
-            vm_id,
-            vcpu_id,
-            preferred_core = core_id,
-            reason,
-            "Queued bounded donor restore retry"
-        );
-        // Enqueue is an INTERMEDIATE state. The actuate-site
-        // failure event has already been emitted by the caller, so we do not
-        // emit here — the eventual outcome (retry success / retry fail / fault)
-        // owns the next emission, keyed by the same harvest_id we store.
-        self.pending_donor_restores.push(PendingDonorRestore {
-            vm_id,
-            vcpu_id,
-            preferred_core: core_id,
-            attempts: 0,
-            last_error: reason.to_string(),
-            harvest_ctx,
-        });
-    }
-
-    fn push_pending_kflux_grant(
+    fn push_pending_grant(
         &mut self,
         vm_idx: usize,
         vcpu_id: usize,
         core_id: usize,
         previous_state: VcpuState,
-        command: KfluxCommand,
+        command: Option<KfluxCommand>,
         handoff: Option<PendingHandoff>,
     ) {
         let vm_id = self.vms[vm_idx].id;
-        self.pending_kflux_grants
+        self.pending_grants
             .retain(|grant| !(grant.vm_id == vm_id && grant.vcpu_id == vcpu_id));
         let submitted_at = std::time::Instant::now();
         if self.tpch_wake_profile_enabled {
@@ -8694,20 +8435,23 @@ impl Dataplane {
                 vcpu_id,
                 core_id,
                 previous_state = ?previous_state,
-                generation = command.generation,
+                generation = command.map_or(0, |command| command.generation),
                 "HF_TPCH_KFLUX_GRANT_SUBMIT"
             );
         }
-        self.pending_kflux_grants.push(PendingKfluxGrant {
+        self.pending_grants.push(PendingGrant {
             vm_id,
             vcpu_id,
             core_id,
             previous_state,
-            stage: PendingKfluxGrantStage::Activating {
-                command,
-                submitted_at,
-                deadline: submitted_at + KFLUX_ASYNC_GRANT_DEADLINE,
-                kicked: false,
+            stage: match command {
+                Some(command) => PendingGrantStage::Activating {
+                    command,
+                    submitted_at,
+                    deadline: submitted_at + KFLUX_ASYNC_GRANT_DEADLINE,
+                    kicked: false,
+                },
+                None => PendingGrantStage::AwaitingDonor,
             },
             handoff,
         });
@@ -8811,9 +8555,10 @@ impl Dataplane {
             );
         }
 
-        match &mut self.pending_kflux_grants[idx].stage {
-            PendingKfluxGrantStage::Activating { kicked, .. }
-            | PendingKfluxGrantStage::Cancelling { kicked, .. } => {
+        match &mut self.pending_grants[idx].stage {
+            PendingGrantStage::AwaitingDonor => {}
+            PendingGrantStage::Activating { kicked, .. }
+            | PendingGrantStage::Cancelling { kicked, .. } => {
                 *kicked = true;
             }
         }
@@ -8823,7 +8568,7 @@ impl Dataplane {
     fn complete_pending_kflux_activation(
         &mut self,
         vm_idx: usize,
-        pending: PendingKfluxGrant,
+        pending: PendingGrant,
         late_after_cancel: bool,
     ) {
         if late_after_cancel {
@@ -8898,20 +8643,10 @@ impl Dataplane {
                 return;
             }
         }
-        if let Some(handoff) = pending.handoff
-            && !handoff.failure_reported
-        {
-            self.finish_transfer(
-                pending.vm_id,
-                pending.vcpu_id,
-                pending.core_id,
-                &handoff.harvest_ctx,
-                handoff.started.elapsed(),
-            );
-        }
+        self.finish_handoff(&pending);
     }
 
-    fn rollback_pending_kflux_wake(&mut self, vm_idx: usize, pending: PendingKfluxGrant) {
+    fn rollback_pending_kflux_wake(&mut self, vm_idx: usize, pending: PendingGrant) {
         self.report_failed_handoff(&pending, "kflux_grant_failed");
         self.rollback_staged_wake(
             vm_idx,
@@ -8924,7 +8659,7 @@ impl Dataplane {
     fn fault_kflux_backend_transaction(
         &mut self,
         vm_idx: usize,
-        pending: PendingKfluxGrant,
+        pending: PendingGrant,
         reason: &'static str,
     ) {
         self.report_failed_handoff(&pending, "kflux_backend_fault");
@@ -8958,7 +8693,7 @@ impl Dataplane {
         &mut self,
         idx: usize,
         vm_idx: usize,
-        pending: PendingKfluxGrant,
+        pending: PendingGrant,
         activate_command: KfluxCommand,
         activate_accepted_at_cancel: bool,
         now: std::time::Instant,
@@ -8968,7 +8703,7 @@ impl Dataplane {
         {
             Ok(Some(cancel_command)) => {
                 self.backoff_kflux_core(pending.core_id, now);
-                self.pending_kflux_grants[idx].stage = PendingKfluxGrantStage::Cancelling {
+                self.pending_grants[idx].stage = PendingGrantStage::Cancelling {
                     activate_command,
                     cancel_command,
                     activate_accepted_at_cancel,
@@ -8991,7 +8726,7 @@ impl Dataplane {
                     pending,
                     "kFlux cancel command was not published",
                 );
-                self.pending_kflux_grants.remove(idx);
+                self.pending_grants.remove(idx);
                 false
             }
             Err(error) => {
@@ -9008,24 +8743,24 @@ impl Dataplane {
                     pending,
                     "kFlux cancel command publish failed",
                 );
-                self.pending_kflux_grants.remove(idx);
+                self.pending_grants.remove(idx);
                 false
             }
         }
     }
 
-    fn poll_pending_kflux_grants(&mut self) {
+    fn poll_pending_grants(&mut self) {
         let now = std::time::Instant::now();
         let mut idx = 0;
-        while idx < self.pending_kflux_grants.len() {
-            let mut pending = self.pending_kflux_grants[idx];
+        while idx < self.pending_grants.len() {
+            let mut pending = self.pending_grants[idx];
             // The core cannot arrive before the donor has left it, so the
             // grant's own deadline starts then.
             if let Some(handoff) = pending.handoff.as_mut() {
                 let donor_left = self.drive_donor(pending.core_id, handoff);
                 if donor_left && !handoff.donor_left {
                     self.count_forced_stop(handoff.donor_vm, handoff.donor_vcpu, handoff.started);
-                    if let PendingKfluxGrantStage::Activating {
+                    if let PendingGrantStage::Activating {
                         submitted_at,
                         deadline,
                         ..
@@ -9036,7 +8771,7 @@ impl Dataplane {
                     }
                 }
                 handoff.donor_left = donor_left;
-                self.pending_kflux_grants[idx] = pending;
+                self.pending_grants[idx] = pending;
                 if !donor_left {
                     idx += 1;
                     continue;
@@ -9044,12 +8779,16 @@ impl Dataplane {
             }
             let Some(vm_idx) = self.vms.iter().position(|vm| vm.id == pending.vm_id) else {
                 self.report_failed_handoff(&pending, "recipient_vm_gone");
-                self.pending_kflux_grants.remove(idx);
+                self.pending_grants.remove(idx);
                 continue;
             };
 
             match pending.stage {
-                PendingKfluxGrantStage::Activating {
+                PendingGrantStage::AwaitingDonor => {
+                    self.pending_grants.remove(idx);
+                    self.complete_affinity_handoff(vm_idx, pending);
+                }
+                PendingGrantStage::Activating {
                     command,
                     submitted_at,
                     deadline,
@@ -9057,7 +8796,7 @@ impl Dataplane {
                 } => match self.kflux_grant_state_for(vm_idx, command) {
                     KfluxGrantState::Complete => {
                         self.complete_pending_kflux_activation(vm_idx, pending, false);
-                        self.pending_kflux_grants.remove(idx);
+                        self.pending_grants.remove(idx);
                     }
                     KfluxGrantState::Pending if now < deadline => {
                         if !kicked {
@@ -9087,13 +8826,12 @@ impl Dataplane {
                                 slot = ?slot_snapshot,
                                 "kFlux pending-waiter activation still waiting for target vCPU park"
                             );
-                            self.pending_kflux_grants[idx].stage =
-                                PendingKfluxGrantStage::Activating {
-                                    command,
-                                    submitted_at: now,
-                                    deadline: now + KFLUX_ASYNC_GRANT_DEADLINE,
-                                    kicked: false,
-                                };
+                            self.pending_grants[idx].stage = PendingGrantStage::Activating {
+                                command,
+                                submitted_at: now,
+                                deadline: now + KFLUX_ASYNC_GRANT_DEADLINE,
+                                kicked: false,
+                            };
                             idx += 1;
                             continue;
                         } else if slot_snapshot.is_some_and(|snapshot| {
@@ -9124,13 +8862,12 @@ impl Dataplane {
                                 slot = ?slot_snapshot,
                                 "kFlux activation generation is still current but unconsumed; extending instead of cancelling"
                             );
-                            self.pending_kflux_grants[idx].stage =
-                                PendingKfluxGrantStage::Activating {
-                                    command,
-                                    submitted_at: now,
-                                    deadline: now + KFLUX_ASYNC_GRANT_DEADLINE,
-                                    kicked,
-                                };
+                            self.pending_grants[idx].stage = PendingGrantStage::Activating {
+                                command,
+                                submitted_at: now,
+                                deadline: now + KFLUX_ASYNC_GRANT_DEADLINE,
+                                kicked,
+                            };
                             idx += 1;
                             continue;
                         } else {
@@ -9171,10 +8908,10 @@ impl Dataplane {
                             "kFlux grant failed; rolling back staged wake"
                         );
                         self.rollback_pending_kflux_wake(vm_idx, pending);
-                        self.pending_kflux_grants.remove(idx);
+                        self.pending_grants.remove(idx);
                     }
                 },
-                PendingKfluxGrantStage::Cancelling {
+                PendingGrantStage::Cancelling {
                     activate_command,
                     cancel_command,
                     activate_accepted_at_cancel,
@@ -9185,12 +8922,12 @@ impl Dataplane {
                     match self.kflux_grant_state_for(vm_idx, activate_command) {
                         KfluxGrantState::Complete => {
                             self.complete_pending_kflux_activation(vm_idx, pending, true);
-                            self.pending_kflux_grants.remove(idx);
+                            self.pending_grants.remove(idx);
                             continue;
                         }
                         KfluxGrantState::Failed(_) => {
                             self.rollback_pending_kflux_wake(vm_idx, pending);
-                            self.pending_kflux_grants.remove(idx);
+                            self.pending_grants.remove(idx);
                             continue;
                         }
                         KfluxGrantState::Cancelled | KfluxGrantState::Pending => {}
@@ -9199,11 +8936,11 @@ impl Dataplane {
                     match self.kflux_grant_state_for(vm_idx, cancel_command) {
                         KfluxGrantState::Complete => {
                             self.complete_pending_kflux_activation(vm_idx, pending, true);
-                            self.pending_kflux_grants.remove(idx);
+                            self.pending_grants.remove(idx);
                         }
                         KfluxGrantState::Cancelled | KfluxGrantState::Failed(_) => {
                             self.rollback_pending_kflux_wake(vm_idx, pending);
-                            self.pending_kflux_grants.remove(idx);
+                            self.pending_grants.remove(idx);
                         }
                         KfluxGrantState::Pending if now < deadline => {
                             if !kicked {
@@ -9249,15 +8986,14 @@ impl Dataplane {
                                     slot = ?cancel_slot_snapshot,
                                     "kFlux cancel generation is still current but unconsumed; extending instead of abandoning"
                                 );
-                                self.pending_kflux_grants[idx].stage =
-                                    PendingKfluxGrantStage::Cancelling {
-                                        activate_command,
-                                        cancel_command,
-                                        activate_accepted_at_cancel,
-                                        submitted_at: now,
-                                        deadline: now + KFLUX_CANCEL_GRANT_DEADLINE,
-                                        kicked,
-                                    };
+                                self.pending_grants[idx].stage = PendingGrantStage::Cancelling {
+                                    activate_command,
+                                    cancel_command,
+                                    activate_accepted_at_cancel,
+                                    submitted_at: now,
+                                    deadline: now + KFLUX_CANCEL_GRANT_DEADLINE,
+                                    kicked,
+                                };
                                 idx += 1;
                                 continue;
                             }
@@ -9285,7 +9021,7 @@ impl Dataplane {
                                 );
                                 self.rollback_pending_kflux_wake(vm_idx, pending);
                             }
-                            self.pending_kflux_grants.remove(idx);
+                            self.pending_grants.remove(idx);
                         }
                     }
                 }
@@ -9293,151 +9029,52 @@ impl Dataplane {
         }
     }
 
+    /// Run the recipient on the core its donor has left. If that fails, the core
+    /// goes to the free pool and the donor waits for a wake like any other vCPU.
+    fn complete_affinity_handoff(&mut self, vm_idx: usize, pending: PendingGrant) {
+        let Some(handoff) = pending.handoff else {
+            return;
+        };
+        if let Some(donor_idx) = self.vms.iter().position(|vm| vm.id == handoff.donor_vm)
+            && !self.unpin_vcpu_from_vm_pool(donor_idx, handoff.donor_vcpu)
+        {
+            // Its thread sleeps, and the next wake pins it again.
+            debug!(
+                donor_vm = handoff.donor_vm,
+                donor_vcpu = handoff.donor_vcpu,
+                "could not widen the affinity of a parked donor"
+            );
+        }
+        if !self.actuate_staged_wake(
+            vm_idx,
+            pending.vcpu_id,
+            pending.core_id,
+            pending.previous_state,
+        ) {
+            self.rollback_staged_wake(
+                vm_idx,
+                pending.vcpu_id,
+                pending.core_id,
+                pending.previous_state,
+            );
+            self.report_failed_handoff(&pending, "affinity_actuate_staged_wake_failed");
+            return;
+        }
+        self.vms[vm_idx].control.complete_wake(pending.vcpu_id);
+        self.nudge_vcpu_after_wake(
+            vm_idx,
+            pending.vcpu_id,
+            pending.core_id,
+            pending.previous_state,
+        );
+        self.vms[vm_idx].mark_scheduler_admitted();
+        self.finish_handoff(&pending);
+    }
+
     #[cfg(any(test, feature = "testing"))]
     #[doc(hidden)]
-    pub fn test_poll_pending_kflux_grants(&mut self) {
-        self.poll_pending_kflux_grants();
-    }
-
-    #[doc(hidden)]
-    pub fn retry_pending_donor_restores(&mut self) {
-        let mut idx = 0;
-        while idx < self.pending_donor_restores.len() {
-            let pending = self.pending_donor_restores[idx].clone();
-            let Some(vm_idx) = self.vms.iter().position(|vm| vm.id == pending.vm_id) else {
-                self.pending_donor_restores.remove(idx);
-                continue;
-            };
-
-            if self.vms[vm_idx].status == VmStatus::Faulted {
-                self.pending_donor_restores.remove(idx);
-                continue;
-            }
-
-            let restore_core = if self.vms[vm_idx].allows_core(pending.preferred_core) {
-                Some(pending.preferred_core)
-            } else {
-                self.find_free_core_for_vm(vm_idx)
-            };
-
-            let Some(restore_core) = restore_core else {
-                self.pending_donor_restores[idx].attempts += 1;
-                idx += 1;
-                continue;
-            };
-
-            if self.wake_vcpu(vm_idx, pending.vcpu_id, restore_core) {
-                self.donor_restore_stats.recovered_total += 1;
-                info!(
-                    vm_id = pending.vm_id,
-                    vcpu_id = pending.vcpu_id,
-                    core_id = restore_core,
-                    attempts = pending.attempts + 1,
-                    "Pending donor restore recovered"
-                );
-                // Retry success: the donor's original harvest is
-                // now considered repaired. Emit a success event keyed by the
-                // SAME harvest_id as the initial actuate-site failure so the
-                // two records stay linked to one harvest. cores_transferred=1 mirrors the
-                // single-core actuate transfer; the recipient never received
-                // the core, but the harvest record's cores_transferred byte
-                // here represents the retry outcome (donor restored).
-                if let Some(ctx) = pending.harvest_ctx {
-                    self.emit_harvest_success(&ctx, 1);
-                }
-                self.pending_donor_restores.remove(idx);
-                continue;
-            }
-
-            self.pending_donor_restores[idx].attempts += 1;
-            let attempts = self.pending_donor_restores[idx].attempts;
-            if !self.can_retry_affinity_restore(vm_idx, pending.vcpu_id)
-                || attempts >= MAX_PENDING_DONOR_RESTORE_RETRIES
-            {
-                let pending = self.pending_donor_restores.remove(idx);
-                // Retries exhausted, route to fault path.
-                // Emission lives in `fault_vm_for_restore_failure`.
-                self.fault_vm_for_restore_failure(
-                    vm_idx,
-                    pending.vcpu_id,
-                    pending.preferred_core,
-                    &pending.last_error,
-                    pending.attempts,
-                    pending.harvest_ctx,
-                );
-                continue;
-            }
-
-            warn!(
-                vm_id = pending.vm_id,
-                vcpu_id = pending.vcpu_id,
-                core_id = pending.preferred_core,
-                attempts,
-                "Pending donor restore retry failed"
-            );
-            // Retry failed, still retryable: emit a failure record
-            // keyed by the SAME harvest_id as the initial actuate-site
-            // failure. Each tick that re-fails is its own observable event
-            // for recovery-latency analysis.
-            if let Some(ctx) = self.pending_donor_restores[idx].harvest_ctx {
-                self.emit_harvest_failure(&ctx, "affinity_restore_retry_failed");
-            }
-            idx += 1;
-        }
-    }
-
-    fn fault_vm_for_restore_failure(
-        &mut self,
-        vm_idx: usize,
-        vcpu_id: usize,
-        core_id: usize,
-        reason: &str,
-        retry_count: u32,
-        harvest_ctx: Option<HarvestContext>,
-    ) {
-        let vm_id = self.vms[vm_idx].id;
-        self.pending_donor_restores
-            .retain(|pending| !(pending.vm_id == vm_id && pending.vcpu_id == vcpu_id));
-        self.donor_restore_stats.fault_total += 1;
-
-        error!(
-            vm_id,
-            vcpu_id, core_id, retry_count, reason, "Faulting VM after donor restore failure"
-        );
-
-        let vm = &mut self.vms[vm_idx];
-        vm.mark_faulted(VmFaultInfo {
-            kind: "donor_restore_failed",
-            message: format!(
-                "failed to restore donor vCPU {} on core {} after {} (reason: {})",
-                vcpu_id, core_id, retry_count, reason
-            ),
-            vcpu_id,
-            preferred_core: core_id,
-            retry_count,
-        });
-        vm.quarantine();
-
-        // Final fault: emit a terminal failure event keyed by the
-        // SAME harvest_id as the initial actuate-site failure. This closes
-        // the record chain for harvests that travelled the recovery queue and
-        // exhausted retries.
-        if let Some(ctx) = harvest_ctx {
-            self.emit_harvest_failure(&ctx, "affinity_restore_faulted");
-        }
-    }
-
-    fn vm_has_pending_restore(&self, vm_id: VmId) -> bool {
-        self.pending_donor_restores
-            .iter()
-            .any(|pending| pending.vm_id == vm_id)
-    }
-
-    fn reserved_restore_cores(&self) -> HashSet<usize> {
-        self.pending_donor_restores
-            .iter()
-            .map(|pending| pending.preferred_core)
-            .collect()
+    pub fn test_poll_pending_grants(&mut self) {
+        self.poll_pending_grants();
     }
 
     fn core_in_kflux_backoff_at(&self, core_id: usize, now: std::time::Instant) -> bool {

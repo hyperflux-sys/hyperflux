@@ -20,7 +20,7 @@ def diagnostics(snapshot):
     out={'num_vm_cores':after.get('num_vm_cores',''), 'vm_cores':json.dumps(after.get('vm_cores',[])),
          'host_tsc_freq_hz':after.get('host_tsc_freq_hz',''), 'timing_enabled':after.get('fast_pass_timing',{}).get('enabled','')}
     for key in ['slow_pass_executions','policy_plan_executions','policy_plan_decisions',
-                'donor_restore_retry_total','donor_restore_recovered_total','donor_restore_fault_total']:
+                'forced_vcpu_stops']:
         out[key]=delta(before,after,key)
     for key in ['async_grant_timeouts','cancel_timeouts','backend_faults','late_activate_after_cancel']:
         out['kflux_'+key]=delta(before.get('kflux',{}),after.get('kflux',{}),key)

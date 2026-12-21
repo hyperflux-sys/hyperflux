@@ -10,9 +10,8 @@ use std::time::{Duration, Instant};
 
 use fixedbitset::FixedBitSet;
 use fluxion::dataplane::{
-    Dataplane, DataplaneTestHooks, DonorRestoreStats, FastPassTimingStats,
-    MAX_PENDING_DONOR_RESTORE_RETRIES, PacketCoreLease, PendingDonorRestore, PendingKfluxGrant,
-    PendingKfluxGrantStage, RecentYield, RuntimeCongestionStats,
+    Dataplane, DataplaneTestHooks, FastPassTimingStats, PacketCoreLease, PendingGrant,
+    PendingGrantStage, RecentYield, RuntimeCongestionStats,
 };
 use fluxion::managed_vm::{
     ExplicitWakeOutcome, ManagedVm, PacketSameCoreResumeEvent, RESERVED_CORES_CAPACITY,
@@ -337,12 +336,10 @@ fn test_dataplane_with_optional_kflux(
         max_vcpus_per_vm,
         vm_cores,
         assigned_core_scratch: FixedBitSet::with_capacity(core_bit_capacity),
-        reserved_restore_core_scratch: FixedBitSet::with_capacity(core_bit_capacity),
-        pending_kflux_core_scratch: FixedBitSet::with_capacity(core_bit_capacity),
+        pending_grant_core_scratch: FixedBitSet::with_capacity(core_bit_capacity),
         free_core_scratch: FixedBitSet::with_capacity(core_bit_capacity),
         vcpu_spawner,
-        pending_donor_restores: Vec::new(),
-        pending_kflux_grants: Vec::new(),
+        pending_grants: Vec::new(),
         kflux_core_backoff_until: Default::default(),
         kflux_async_grant_timeouts: 0,
         kflux_cancel_timeouts: 0,
@@ -352,7 +349,6 @@ fn test_dataplane_with_optional_kflux(
         kflux_waiter_not_ready_deferrals: 0,
         kflux_unaccepted_command_deferrals: 0,
         kflux_core_backoff_blocks: 0,
-        donor_restore_stats: DonorRestoreStats::default(),
         cmd_rx: rx,
         dp_core: 0,
         ctrl_core: 1,
@@ -952,11 +948,11 @@ fn admit_initial_vcpus(dataplane: &mut Dataplane, vm_idx: usize, active_vcpus: &
     if dataplane.kflux.is_some() {
         assert!(
             wait_until(Duration::from_secs(10), || {
-                dataplane.test_poll_pending_kflux_grants();
+                dataplane.test_poll_pending_grants();
 
                 for &(vcpu_id, core_id) in active_vcpus {
                     let state = dataplane.vms[vm_idx].control.vcpu_state(vcpu_id);
-                    let grant_pending = dataplane.pending_kflux_grants.iter().any(|grant| {
+                    let grant_pending = dataplane.pending_grants.iter().any(|grant| {
                         grant.vm_id == dataplane.vms[vm_idx].id && grant.vcpu_id == vcpu_id
                     });
                     if !grant_pending && state == VcpuState::Dormant {
@@ -970,7 +966,7 @@ fn admit_initial_vcpus(dataplane: &mut Dataplane, vm_idx: usize, active_vcpus: &
 
                 active_vcpus.iter().all(|&(vcpu_id, _)| {
                     let state = dataplane.vms[vm_idx].control.vcpu_state(vcpu_id);
-                    let grant_pending = dataplane.pending_kflux_grants.iter().any(|grant| {
+                    let grant_pending = dataplane.pending_grants.iter().any(|grant| {
                         grant.vm_id == dataplane.vms[vm_idx].id && grant.vcpu_id == vcpu_id
                     });
                     !grant_pending
@@ -983,7 +979,7 @@ fn admit_initial_vcpus(dataplane: &mut Dataplane, vm_idx: usize, active_vcpus: &
                 .iter()
                 .map(|&(vcpu_id, _)| dataplane.vms[vm_idx].control.vcpu_state(vcpu_id))
                 .collect::<Vec<_>>(),
-            dataplane.pending_kflux_grants,
+            dataplane.pending_grants,
             serial_text(&dataplane.vms[vm_idx])
         );
     }
@@ -3141,7 +3137,7 @@ fn check_host_stops_a_guest_that_never_parks(
     );
     assert!(
         wait_until(Duration::from_secs(5), || {
-            dataplane.test_poll_pending_kflux_grants();
+            dataplane.test_poll_pending_grants();
             serial_text(&dataplane.vms[0]).len() > stopped_at
         }),
         "the frozen thread did not continue after the wake: state={:?}",
@@ -3950,7 +3946,7 @@ fn test_actuate_success_matches_final_states_for_affinity_and_kflux() {
 }
 
 #[test]
-fn test_actuate_retries_yielded_donor_before_parking_for_affinity() {
+fn test_actuate_affinity_uses_yielded_donor_as_handoff_boundary() {
     let donor = test_vm(0, 101);
     let recipient = test_vm(1, 202);
     donor
@@ -3977,13 +3973,13 @@ fn test_actuate_retries_yielded_donor_before_parking_for_affinity() {
 
     assert_eq!(
         dataplane.vms[0].control.vcpu_state(0),
-        VcpuState::Parked,
-        "affinity fallback must re-run a yielded donor to obtain a ParkAck"
+        VcpuState::Yielded,
+        "a yielded donor has already left its core"
     );
     assert_eq!(
         dataplane.vms[1].control.vcpu_state(0),
         VcpuState::Active(1),
-        "recipient should receive the transferred core after yielded donor retry"
+        "recipient should receive the core the donor left"
     );
 }
 
@@ -4158,7 +4154,7 @@ fn test_kflux_handoff_stays_pending_until_the_donor_leaves() {
     // A second decision for the core must not start over.
     for _ in 0..2 {
         dataplane.actuate(&successful_transfer_decision());
-        dataplane.test_poll_pending_kflux_grants();
+        dataplane.test_poll_pending_grants();
         assert_eq!(
             dataplane.vms[0].control.vcpu_state(0),
             VcpuState::Parking(1)
@@ -4167,14 +4163,14 @@ fn test_kflux_handoff_stays_pending_until_the_donor_leaves() {
             dataplane.vms[1].control.vcpu_state(0),
             VcpuState::Activating(1)
         );
-        assert_eq!(dataplane.pending_kflux_grants.len(), 1);
+        assert_eq!(dataplane.pending_grants.len(), 1);
     }
 
     // What the donor's own thread does once it sees the stop request.
     assert!(dataplane.vms[0].control.stop_vcpu(0));
-    dataplane.test_poll_pending_kflux_grants();
+    dataplane.test_poll_pending_grants();
 
-    assert!(dataplane.pending_kflux_grants.is_empty());
+    assert!(dataplane.pending_grants.is_empty());
     assert_eq!(dataplane.vms[0].control.vcpu_state(0), VcpuState::Stopped);
     assert_eq!(dataplane.forced_vcpu_stops, 1);
     assert_eq!(dataplane.vms[1].control.vcpu_state(0), VcpuState::Active(1));
@@ -4209,7 +4205,7 @@ fn test_kflux_handoff_asks_again_when_the_donor_resumes_on_its_core() {
         .publish_wake_on_core(0, 1)
         .expect("donor resumes on the same core");
     publish_test_running(&dataplane.vms[0], 0);
-    dataplane.test_poll_pending_kflux_grants();
+    dataplane.test_poll_pending_grants();
 
     assert_eq!(control.vcpu_state(0), VcpuState::Parking(1));
     assert_eq!(control.check_command(0), ControlCommand::ParkRequest);
@@ -4411,7 +4407,7 @@ fn test_cmd_wake_resumes_dormant_persistent_vcpu() {
 }
 
 #[test]
-fn test_actuate_restores_donor_when_affinity_unpin_fails() {
+fn test_affinity_handoff_frees_the_core_when_the_recipient_cannot_be_pinned() {
     let donor = test_vm(0, 101);
     let recipient = test_vm(1, 202);
     donor
@@ -4420,138 +4416,62 @@ fn test_actuate_restores_donor_when_affinity_unpin_fails() {
         .publish_wake_on_core(0, 1)
         .expect("activate donor");
     publish_test_running(&donor.vm, 0);
-    let mut dataplane = test_dataplane(vec![1, 2], vec![donor.vm, recipient.vm]);
+    let mut dataplane = test_dataplane(vec![1], vec![donor.vm, recipient.vm]);
     dataplane.test_hooks.park_wait_result = Some(true);
-    dataplane.test_hooks.pool_affinity = Some(Arc::new(|_, _| false));
-    dataplane.test_hooks.core_affinity = Some(Arc::new(|_, _| true));
-
-    dataplane.test_actuate_and_wait(&ReallocationDecision {
-        donor_vm: 0,
-        donor_vcpu: 0,
-        recipient_vm: 1,
-        recipient_vcpu: 0,
-        core_id: 1,
-        from_pool: false,
-    });
-
-    assert_eq!(dataplane.vms[0].control.vcpu_state(0), VcpuState::Active(1));
-    assert_eq!(dataplane.vms[1].control.vcpu_state(0), VcpuState::Dormant);
-}
-
-#[test]
-fn test_actuate_queues_pending_restore_when_affinity_unpin_failure_cannot_restore_donor() {
-    let donor = test_vm(0, 101);
-    let recipient = test_vm(1, 202);
-    donor
-        .vm
-        .control
-        .publish_wake_on_core(0, 1)
-        .expect("activate donor");
-    publish_test_running(&donor.vm, 0);
-    let mut dataplane = test_dataplane(vec![1, 2], vec![donor.vm, recipient.vm]);
-    dataplane.test_hooks.park_wait_result = Some(true);
-    dataplane.test_hooks.pool_affinity = Some(Arc::new(|_, _| false));
-    dataplane.test_hooks.core_affinity = Some(Arc::new(|_, _| false));
+    dataplane.test_hooks.pool_affinity = Some(Arc::new(|_, _| true));
+    dataplane.test_hooks.core_affinity = Some(Arc::new(|tid, _| tid != 202));
 
     dataplane.test_actuate_and_wait(&successful_transfer_decision());
 
     assert_eq!(dataplane.vms[0].control.vcpu_state(0), VcpuState::Parked);
     assert_eq!(dataplane.vms[1].control.vcpu_state(0), VcpuState::Dormant);
-    assert_eq!(dataplane.pending_donor_restores.len(), 1);
-    assert_eq!(dataplane.pending_donor_restores[0].vm_id, 0);
-    assert_eq!(dataplane.pending_donor_restores[0].preferred_core, 1);
     assert_eq!(dataplane.vms[0].status, VmStatus::Running);
-
-    dataplane.test_hooks.core_affinity = Some(Arc::new(|_, _| true));
-    dataplane.retry_pending_donor_restores();
-
-    assert!(dataplane.pending_donor_restores.is_empty());
-    assert_eq!(dataplane.vms[0].control.vcpu_state(0), VcpuState::Active(1));
-    assert_eq!(dataplane.vms[0].status, VmStatus::Running);
-    assert_eq!(dataplane.donor_restore_stats.recovered_total, 1);
-}
-
-#[test]
-fn test_actuate_rolls_back_recipient_and_restores_donor_on_pin_failure() {
-    let donor = test_vm(0, 101);
-    let recipient = test_vm(1, 202);
-    donor
-        .vm
-        .control
-        .publish_wake_on_core(0, 1)
-        .expect("activate donor");
-    publish_test_running(&donor.vm, 0);
-    let mut dataplane = test_dataplane(vec![1, 2], vec![donor.vm, recipient.vm]);
-    dataplane.test_hooks.park_wait_result = Some(true);
-    dataplane.test_hooks.pool_affinity = Some(Arc::new(|_, _| true));
-    dataplane.test_hooks.core_affinity = Some(Arc::new(|tid, _| tid != 202));
-
-    dataplane.test_actuate_and_wait(&ReallocationDecision {
-        donor_vm: 0,
-        donor_vcpu: 0,
-        recipient_vm: 1,
-        recipient_vcpu: 0,
-        core_id: 1,
-        from_pool: false,
-    });
-
-    assert_eq!(dataplane.vms[0].control.vcpu_state(0), VcpuState::Active(1));
-    assert_eq!(dataplane.vms[1].control.vcpu_state(0), VcpuState::Dormant);
-}
-
-#[test]
-fn test_actuate_faults_vm_when_recipient_pin_failure_cannot_restore_donor() {
-    let donor = test_vm(0, 101);
-    let recipient = test_vm(1, 202);
-    donor
-        .vm
-        .control
-        .publish_wake_on_core(0, 1)
-        .expect("activate donor");
-    publish_test_running(&donor.vm, 0);
-    let mut dataplane = test_dataplane(vec![1, 2], vec![donor.vm, recipient.vm]);
-    dataplane.test_hooks.park_wait_result = Some(true);
-    dataplane.test_hooks.pool_affinity = Some(Arc::new(|_, _| true));
-    dataplane.test_hooks.core_affinity = Some(Arc::new(|_, _| false));
-
-    dataplane.test_actuate_and_wait(&successful_transfer_decision());
-
-    assert_eq!(dataplane.pending_donor_restores.len(), 1);
-    for _ in 0..MAX_PENDING_DONOR_RESTORE_RETRIES {
-        dataplane.retry_pending_donor_restores();
-    }
-
-    assert!(dataplane.pending_donor_restores.is_empty());
-    assert_eq!(dataplane.vms[0].status, VmStatus::Faulted);
-    assert_eq!(dataplane.donor_restore_stats.fault_total, 1);
-    let fault = dataplane.vms[0]
-        .fault
-        .clone()
-        .expect("fault info should be recorded");
-    assert_eq!(fault.kind, "donor_restore_failed");
-    assert_eq!(fault.vcpu_id, 0);
-    assert_eq!(fault.preferred_core, 1);
-    assert_eq!(fault.retry_count, MAX_PENDING_DONOR_RESTORE_RETRIES);
-
-    let listed = dataplane.cmd_list();
-    let listed_data = listed.data.expect("list payload");
-    let listed_vms = listed_data.as_array().expect("vm list");
-    assert_eq!(listed_vms[0]["status"], "faulted");
-    assert_eq!(listed_vms[0]["fault"]["kind"], "donor_restore_failed");
-
-    let info = dataplane.cmd_info();
-    let info_data = info.data.expect("info payload");
-    assert_eq!(info_data["faulted_vms"], 1);
-    assert_eq!(info_data["donor_restore_fault_total"], 1);
-    assert_eq!(info_data["warm_pool_enabled"], false);
-    assert_eq!(info_data["host_tsc_khz"], TEST_TSC_KHZ);
-    assert_eq!(info_data["host_tsc_freq_hz"], TEST_TSC_KHZ * 1_000);
-
-    let metrics = dataplane.cmd_metrics(Some(0));
+    assert_eq!(dataplane.find_free_core(), Some(1));
     assert!(
-        !metrics.success,
-        "faulted VMs should fail closed for metrics"
+        dataplane.wake_vcpu(0, 0, 1),
+        "the donor wakes like any other"
     );
+}
+
+#[test]
+fn test_affinity_handoff_reserves_the_core_until_the_donor_leaves() {
+    let donor = test_vm(0, 101);
+    let recipient = test_vm(1, 202);
+    let other = test_vm(2, 303);
+    donor
+        .vm
+        .control
+        .publish_wake_on_core(0, 1)
+        .expect("activate donor");
+    publish_test_running(&donor.vm, 0);
+    let mut dataplane = test_dataplane(vec![1], vec![donor.vm, recipient.vm, other.vm]);
+    dataplane.test_hooks.pool_affinity = Some(Arc::new(|_, _| true));
+    dataplane.test_hooks.core_affinity = Some(Arc::new(|_, _| true));
+
+    dataplane.actuate(&successful_transfer_decision());
+    dataplane.test_poll_pending_grants();
+    assert_eq!(
+        dataplane.vms[0].control.vcpu_state(0),
+        VcpuState::Parking(1)
+    );
+    assert_eq!(
+        dataplane.vms[1].control.vcpu_state(0),
+        VcpuState::Activating(1)
+    );
+
+    dataplane.vms[0]
+        .control
+        .confirm_park(0)
+        .expect("donor parks");
+    assert_eq!(dataplane.find_free_core(), None);
+    assert!(
+        !dataplane.cmd_wake(2, 0, 1).success,
+        "another VM must not get the core first"
+    );
+
+    dataplane.test_poll_pending_grants();
+    assert!(dataplane.pending_grants.is_empty());
+    assert_eq!(dataplane.vms[1].control.vcpu_state(0), VcpuState::Active(1));
 }
 
 #[test]
@@ -4619,31 +4539,6 @@ fn test_cmd_info_reports_resolved_packet_jumbo_policy() {
 }
 
 #[test]
-fn test_find_free_core_reserves_pending_restore_core() {
-    let donor = test_vm(0, 101);
-    donor
-        .vm
-        .control
-        .publish_wake_on_core(0, 1)
-        .expect("activate donor");
-    let mut dataplane = test_dataplane(vec![1, 2], vec![donor.vm]);
-    dataplane.pending_donor_restores.push(PendingDonorRestore {
-        vm_id: 0,
-        vcpu_id: 0,
-        preferred_core: 2,
-        attempts: 0,
-        last_error: "test".to_string(),
-        harvest_ctx: None,
-    });
-
-    assert_eq!(
-        dataplane.find_free_core(),
-        None,
-        "pending donor restore should reserve its preferred core"
-    );
-}
-
-#[test]
 fn test_find_free_core_skips_active_kflux_backoff_core() {
     let mut dataplane = test_dataplane(vec![1, 2, 3], Vec::new());
     dataplane
@@ -4705,12 +4600,12 @@ fn stage_test_kflux_activation(
     } else {
         (now, now + Duration::from_secs(1))
     };
-    dataplane.pending_kflux_grants.push(PendingKfluxGrant {
+    dataplane.pending_grants.push(PendingGrant {
         vm_id: dataplane.vms[0].id,
         vcpu_id: 0,
         core_id,
         previous_state: previous,
-        stage: PendingKfluxGrantStage::Activating {
+        stage: PendingGrantStage::Activating {
             command,
             submitted_at,
             deadline,
@@ -4744,16 +4639,16 @@ fn test_kflux_activate_timeout_tracks_cancel_before_rollback() {
         true,
     );
 
-    dataplane.test_poll_pending_kflux_grants();
+    dataplane.test_poll_pending_grants();
 
     assert_eq!(dataplane.kflux_async_grant_timeouts, 1);
-    assert_eq!(dataplane.pending_kflux_grants.len(), 1);
+    assert_eq!(dataplane.pending_grants.len(), 1);
     assert_eq!(
         dataplane.vms[0].control.vcpu_state(0),
         VcpuState::Activating(3)
     );
-    match dataplane.pending_kflux_grants[0].stage {
-        PendingKfluxGrantStage::Cancelling {
+    match dataplane.pending_grants[0].stage {
+        PendingGrantStage::Cancelling {
             activate_command,
             cancel_command,
             activate_accepted_at_cancel,
@@ -4767,9 +4662,9 @@ fn test_kflux_activate_timeout_tracks_cancel_before_rollback() {
     }
 
     states.lock().unwrap().insert(2, KfluxGrantState::Cancelled);
-    dataplane.test_poll_pending_kflux_grants();
+    dataplane.test_poll_pending_grants();
 
-    assert!(dataplane.pending_kflux_grants.is_empty());
+    assert!(dataplane.pending_grants.is_empty());
     assert_eq!(dataplane.vms[0].control.vcpu_state(0), VcpuState::Dormant);
 }
 
@@ -4795,12 +4690,12 @@ fn test_kflux_late_activation_during_cancel_is_reconciled() {
         },
         true,
     );
-    dataplane.test_poll_pending_kflux_grants();
+    dataplane.test_poll_pending_grants();
 
     states.lock().unwrap().insert(1, KfluxGrantState::Complete);
-    dataplane.test_poll_pending_kflux_grants();
+    dataplane.test_poll_pending_grants();
 
-    assert!(dataplane.pending_kflux_grants.is_empty());
+    assert!(dataplane.pending_grants.is_empty());
     assert_eq!(dataplane.vms[0].control.vcpu_state(0), VcpuState::Active(3));
     assert_eq!(dataplane.kflux_late_activate_after_cancel, 1);
 }
@@ -4839,9 +4734,9 @@ fn test_kflux_completed_explicit_wake_does_not_request_forced_preempt() {
     );
 
     let forced_requests_before = dataplane.vms[0].info().forced_preemption[0].requests;
-    dataplane.test_poll_pending_kflux_grants();
+    dataplane.test_poll_pending_grants();
 
-    assert!(dataplane.pending_kflux_grants.is_empty());
+    assert!(dataplane.pending_grants.is_empty());
     assert_eq!(dataplane.vms[0].control.vcpu_state(0), VcpuState::Active(3));
     assert_eq!(
         dataplane.vms[0].info().forced_preemption[0].requests,
@@ -4872,12 +4767,12 @@ fn test_kflux_cancel_ok_means_activation_already_running() {
         },
         true,
     );
-    dataplane.test_poll_pending_kflux_grants();
+    dataplane.test_poll_pending_grants();
 
     states.lock().unwrap().insert(2, KfluxGrantState::Complete);
-    dataplane.test_poll_pending_kflux_grants();
+    dataplane.test_poll_pending_grants();
 
-    assert!(dataplane.pending_kflux_grants.is_empty());
+    assert!(dataplane.pending_grants.is_empty());
     assert_eq!(dataplane.vms[0].control.vcpu_state(0), VcpuState::Active(3));
     assert_eq!(dataplane.kflux_late_activate_after_cancel, 1);
 }
@@ -4910,7 +4805,7 @@ fn test_kflux_unaccepted_cancel_timeout_rolls_back_without_fault() {
         },
         true,
     );
-    dataplane.test_poll_pending_kflux_grants();
+    dataplane.test_poll_pending_grants();
 
     *snapshot.lock().unwrap() = Some(KfluxCoreSnapshot {
         generation: 1,
@@ -4925,8 +4820,8 @@ fn test_kflux_unaccepted_cancel_timeout_rolls_back_without_fault() {
     });
 
     let now = Instant::now();
-    match &mut dataplane.pending_kflux_grants[0].stage {
-        PendingKfluxGrantStage::Cancelling {
+    match &mut dataplane.pending_grants[0].stage {
+        PendingGrantStage::Cancelling {
             activate_accepted_at_cancel,
             submitted_at,
             deadline,
@@ -4939,9 +4834,9 @@ fn test_kflux_unaccepted_cancel_timeout_rolls_back_without_fault() {
         other => panic!("expected cancel-pending kFlux transaction, got {other:?}"),
     }
 
-    dataplane.test_poll_pending_kflux_grants();
+    dataplane.test_poll_pending_grants();
 
-    assert!(dataplane.pending_kflux_grants.is_empty());
+    assert!(dataplane.pending_grants.is_empty());
     assert_eq!(dataplane.kflux_cancel_timeouts, 1);
     assert_eq!(dataplane.kflux_backend_faults, 0);
     assert!(!dataplane.kflux_quarantined_cores.contains(&3));
@@ -4988,11 +4883,11 @@ fn test_kflux_pending_waiter_timeout_stays_activating_without_cancel() {
         true,
     );
     let before_poll = Instant::now();
-    dataplane.test_poll_pending_kflux_grants();
+    dataplane.test_poll_pending_grants();
 
-    assert_eq!(dataplane.pending_kflux_grants.len(), 1);
-    match dataplane.pending_kflux_grants[0].stage {
-        PendingKfluxGrantStage::Activating {
+    assert_eq!(dataplane.pending_grants.len(), 1);
+    match dataplane.pending_grants[0].stage {
+        PendingGrantStage::Activating {
             command,
             submitted_at,
             deadline,
@@ -5089,7 +4984,7 @@ fn test_legacy_shutdown_retires_unconsumed_activation_before_teardown() {
 
     assert!(consumed.load(Ordering::SeqCst));
     assert!(query_count.load(Ordering::SeqCst) >= 2);
-    assert!(dataplane.pending_kflux_grants.is_empty());
+    assert!(dataplane.pending_grants.is_empty());
     assert!(dataplane.vms.is_empty());
     assert_eq!(dataplane.kflux_unaccepted_command_deferrals, 1);
     assert_eq!(dataplane.kflux_backend_faults, 0);
@@ -5140,7 +5035,7 @@ fn test_legacy_shutdown_failed_query_does_not_hide_nonterminal_slot() {
     );
 
     assert!(!dataplane.test_shutdown_all_vms_for_teardown());
-    assert!(dataplane.pending_kflux_grants.is_empty());
+    assert!(dataplane.pending_grants.is_empty());
     assert!(
         kicked.load(Ordering::SeqCst),
         "nonterminal exact slot must be serviced"
@@ -5182,7 +5077,7 @@ fn test_legacy_shutdown_rejects_different_completed_generation() {
     );
 
     assert!(!dataplane.test_shutdown_all_vms_for_teardown());
-    assert!(dataplane.pending_kflux_grants.is_empty());
+    assert!(dataplane.pending_grants.is_empty());
     assert_eq!(dataplane.vms.len(), 1);
     assert_eq!(dataplane.vms[0].status, VmStatus::Running);
 }
@@ -5219,7 +5114,7 @@ fn test_shutdown_retires_latest_cancellation_generation() {
     );
 
     dataplane.test_hooks.kflux_grant_state = Some(Arc::new(|_| KfluxGrantState::Cancelled));
-    dataplane.pending_kflux_grants[0].stage = PendingKfluxGrantStage::Cancelling {
+    dataplane.pending_grants[0].stage = PendingGrantStage::Cancelling {
         activate_command: KfluxCommand {
             core_id: 3,
             generation: 1,
@@ -5234,7 +5129,7 @@ fn test_shutdown_retires_latest_cancellation_generation() {
         kicked: false,
     };
     assert!(dataplane.test_shutdown_all_vms_for_teardown());
-    assert!(dataplane.pending_kflux_grants.is_empty());
+    assert!(dataplane.pending_grants.is_empty());
     assert!(dataplane.vms.is_empty());
 }
 
@@ -5273,7 +5168,7 @@ fn test_shutdown_reports_failure_without_joining_unretired_targets() {
     let control = dataplane.vms[0].control.clone();
     dataplane.shutdown_requested = true;
     assert!(!dataplane.run());
-    assert!(dataplane.pending_kflux_grants.is_empty());
+    assert!(dataplane.pending_grants.is_empty());
     assert!(dataplane.vms.is_empty());
     assert_eq!(control.vcpu_state(0), VcpuState::Dormant);
     assert!(
@@ -5328,11 +5223,11 @@ fn test_kflux_unaccepted_current_activation_extends_without_cancel() {
         true,
     );
     let before_poll = Instant::now();
-    dataplane.test_poll_pending_kflux_grants();
+    dataplane.test_poll_pending_grants();
 
-    assert_eq!(dataplane.pending_kflux_grants.len(), 1);
-    match dataplane.pending_kflux_grants[0].stage {
-        PendingKfluxGrantStage::Activating {
+    assert_eq!(dataplane.pending_grants.len(), 1);
+    match dataplane.pending_grants[0].stage {
+        PendingGrantStage::Activating {
             command,
             submitted_at,
             deadline,
@@ -5394,12 +5289,12 @@ fn test_kflux_unaccepted_current_cancel_extends_without_abandoning_wake() {
         .wake_on_core(0, 3)
         .expect("stage wake");
     let now = Instant::now();
-    dataplane.pending_kflux_grants.push(PendingKfluxGrant {
+    dataplane.pending_grants.push(PendingGrant {
         vm_id: dataplane.vms[0].id,
         vcpu_id: 0,
         core_id: 3,
         previous_state: previous,
-        stage: PendingKfluxGrantStage::Cancelling {
+        stage: PendingGrantStage::Cancelling {
             activate_command: KfluxCommand {
                 core_id: 3,
                 generation: 1,
@@ -5417,11 +5312,11 @@ fn test_kflux_unaccepted_current_cancel_extends_without_abandoning_wake() {
     });
 
     let before_poll = Instant::now();
-    dataplane.test_poll_pending_kflux_grants();
+    dataplane.test_poll_pending_grants();
 
-    assert_eq!(dataplane.pending_kflux_grants.len(), 1);
-    match dataplane.pending_kflux_grants[0].stage {
-        PendingKfluxGrantStage::Cancelling {
+    assert_eq!(dataplane.pending_grants.len(), 1);
+    match dataplane.pending_grants[0].stage {
+        PendingGrantStage::Cancelling {
             activate_command,
             cancel_command,
             submitted_at,
@@ -5463,12 +5358,12 @@ fn test_kflux_cancel_timeout_faults_vm_and_quarantines_core() {
         .wake_on_core(0, 3)
         .expect("stage wake");
     let now = Instant::now();
-    dataplane.pending_kflux_grants.push(PendingKfluxGrant {
+    dataplane.pending_grants.push(PendingGrant {
         vm_id: dataplane.vms[0].id,
         vcpu_id: 0,
         core_id: 3,
         previous_state: previous,
-        stage: PendingKfluxGrantStage::Cancelling {
+        stage: PendingGrantStage::Cancelling {
             activate_command: KfluxCommand {
                 core_id: 3,
                 generation: 1,
@@ -5485,33 +5380,14 @@ fn test_kflux_cancel_timeout_faults_vm_and_quarantines_core() {
         handoff: None,
     });
 
-    dataplane.test_poll_pending_kflux_grants();
+    dataplane.test_poll_pending_grants();
 
-    assert!(dataplane.pending_kflux_grants.is_empty());
+    assert!(dataplane.pending_grants.is_empty());
     assert_eq!(dataplane.kflux_cancel_timeouts, 1);
     assert_eq!(dataplane.kflux_backend_faults, 1);
     assert!(dataplane.kflux_quarantined_cores.contains(&3));
     assert_eq!(dataplane.vms[0].status, VmStatus::Faulted);
     assert_eq!(dataplane.find_free_core(), None);
-}
-
-#[test]
-fn test_cmd_wake_rejects_reserved_restore_core() {
-    let fixture = test_vm(0, 101);
-    let mut dataplane = test_dataplane(vec![1, 2], vec![fixture.vm]);
-    dataplane.pending_donor_restores.push(PendingDonorRestore {
-        vm_id: 99,
-        vcpu_id: 0,
-        preferred_core: 2,
-        attempts: 0,
-        last_error: "test".to_string(),
-        harvest_ctx: None,
-    });
-
-    let response = dataplane.cmd_wake(0, 0, 2);
-
-    assert!(!response.success);
-    assert_eq!(dataplane.vms[0].control.vcpu_state(0), VcpuState::Dormant);
 }
 
 #[test]
@@ -5527,7 +5403,7 @@ fn test_faulted_vm_retains_assigned_core_until_reaped() {
     let handle = std::thread::spawn(|| std::thread::sleep(Duration::from_millis(20)));
     dataplane.vms[0].test_push_vcpu_handle(handle);
     dataplane.vms[0].mark_faulted(VmFaultInfo {
-        kind: "donor_restore_failed",
+        kind: "test",
         message: "test".to_string(),
         vcpu_id: 0,
         preferred_core: 1,
@@ -7725,12 +7601,7 @@ fn test_cmd_create_rejects_vcpus_exceeding_layout_limit() {
 //       `mechanism: u8` byte at offset 89).
 //   (d) Running the same test twice back-to-back yields the same shape.
 //
-// Scope note: this regression covers the success-path emission site. The
-// recovery-queue sites are covered by the dedicated
-// `test_harvest_event_recovery_queue_*` tests further below — they thread
-// the same `harvest_id` through `PendingDonorRestore` so retry success /
-// retry failure / fault emissions all share the original actuate-site
-// harvest_id.
+// Scope note: this regression covers the success-path emission site.
 // =============================================================================
 
 fn harvest_event_coverage_temp_log_path(tag: &str) -> PathBuf {
@@ -7783,6 +7654,8 @@ fn run_n_successful_harvests_with_sink(log_path: &Path, n: usize) {
             from_pool: false,
         };
         dataplane.test_actuate_and_wait(&decision);
+        // The guest takes its wake; it can be asked to park only after that.
+        publish_test_running(&dataplane.vms[recipient], 0);
     }
 }
 
@@ -8021,225 +7894,6 @@ fn test_zero_core_pool_admission_does_not_emit_harvest_event() {
         1
     );
 
-    let _ = std::fs::remove_file(&log_path);
-    if let Some(parent) = log_path.parent() {
-        let _ = std::fs::remove_dir(parent);
-    }
-}
-
-// =============================================================================
-// Recovery-queue emission regressions.
-//
-// The original coverage regression covers the 13 inline emission sites in
-// `actuate()`. The 2 remaining sites — retry success and retry/fault outcome
-// from the pending-donor-restore queue — went uncovered until this change
-// threaded `HarvestContext` through `PendingDonorRestore`, allowing the
-// retry/fault emissions to share the same `harvest_id` as the original
-// actuate-site failure, so every harvest maps to exactly one record chain.
-//
-// Two scenarios anchor the bijection:
-//   (1) inline-fail → enqueued → retry SUCCEEDS → success record. Total
-//       records: 2 (initial failure + retry success), same harvest_id.
-//   (2) inline-fail → enqueued → retry FAILS k times until MAX → fault.
-//       Total records: 1 (initial failure) + (MAX-1) retry failures + 1
-//       fault = MAX + 1 records, all with the same harvest_id.
-// =============================================================================
-
-/// Extract the `harvest_id` integer from a single JSONL line. Hand-rolled
-/// (no serde_json) to mirror the rest of this test file.
-fn extract_harvest_id(line: &str) -> u64 {
-    let key = "\"harvest_id\":";
-    let start = line.find(key).expect("line has harvest_id field") + key.len();
-    let tail = &line[start..];
-    let end = tail
-        .find(|c: char| !c.is_ascii_digit())
-        .unwrap_or(tail.len());
-    tail[..end].parse().expect("harvest_id parses as u64")
-}
-
-#[test]
-fn test_harvest_event_recovery_queue_retry_success_shares_harvest_id() {
-    // Scenario: actuate() succeeds at park but the affinity unpin fails AND
-    // the inline wake_vcpu also fails (`pool_affinity` and `core_affinity`
-    // both return false), so the donor enters the pending-restore queue. On
-    // the next `retry_pending_donor_restores()` tick, `core_affinity` flips
-    // true so wake_vcpu succeeds → retry-success emission.
-    //
-    // Expected emission shape (2 records, same harvest_id):
-    //   [0] initial actuate-site failure: cores_transferred=0
-    //   [1] retry-success:                cores_transferred=1
-    let log_path = harvest_event_coverage_temp_log_path("recovery-retry-success");
-    let _ = std::fs::remove_file(&log_path);
-
-    let donor = test_vm(0, 101);
-    let recipient = test_vm(1, 202);
-    donor
-        .vm
-        .control
-        .publish_wake_on_core(0, 1)
-        .expect("activate donor");
-    publish_test_running(&donor.vm, 0);
-    let mut dataplane = test_dataplane(vec![1, 2], vec![donor.vm, recipient.vm]);
-    dataplane.test_hooks.park_wait_result = Some(true);
-    // Force the affinity-unpin failure path; recovery's inline wake_vcpu
-    // also fails because core_affinity is false on the first tick.
-    dataplane.test_hooks.pool_affinity = Some(Arc::new(|_, _| false));
-    dataplane.test_hooks.core_affinity = Some(Arc::new(|_, _| false));
-
-    let sink = hyperflux_common::telemetry::JsonlSink::open(&log_path)
-        .expect("open JsonlSink for recovery-queue regression");
-    dataplane.set_harvest_sink(Arc::new(sink));
-
-    dataplane.test_actuate_and_wait(&successful_transfer_decision());
-
-    // Confirm the donor entered the recovery queue.
-    assert_eq!(
-        dataplane.pending_donor_restores.len(),
-        1,
-        "expected donor to enter the recovery queue after inline recover failed",
-    );
-
-    // Now flip core_affinity true so the retry succeeds.
-    dataplane.test_hooks.core_affinity = Some(Arc::new(|_, _| true));
-    dataplane.retry_pending_donor_restores();
-
-    assert!(
-        dataplane.pending_donor_restores.is_empty(),
-        "retry should drain the queue on success",
-    );
-    assert_eq!(dataplane.donor_restore_stats.recovered_total, 1);
-
-    let lines = parse_telemetry_jsonl(&log_path);
-    let harvest_events: Vec<&String> = lines
-        .iter()
-        .filter(|line| line.contains("\"kind\":\"harvest_event\""))
-        .collect();
-    assert_eq!(
-        harvest_events.len(),
-        2,
-        "expected exactly 2 harvest events (initial failure + retry success); got {}. \
-         Lines:\n{}",
-        harvest_events.len(),
-        lines.join("\n"),
-    );
-
-    // Same harvest_id across both records.
-    let id_initial = extract_harvest_id(harvest_events[0]);
-    let id_retry = extract_harvest_id(harvest_events[1]);
-    assert_eq!(
-        id_initial, id_retry,
-        "retry-success record must share harvest_id with the initial actuate failure: \
-         initial={}, retry={}",
-        id_initial, id_retry,
-    );
-
-    // Initial = failure (cores_transferred:0).
-    assert!(
-        harvest_events[0].contains("\"cores_transferred\":0"),
-        "initial record must report cores_transferred:0. Got: {}",
-        harvest_events[0],
-    );
-    // Retry = success (cores_transferred:1).
-    assert!(
-        harvest_events[1].contains("\"cores_transferred\":1"),
-        "retry-success record must report cores_transferred:1. Got: {}",
-        harvest_events[1],
-    );
-
-    // Cleanup.
-    let _ = std::fs::remove_file(&log_path);
-    if let Some(parent) = log_path.parent() {
-        let _ = std::fs::remove_dir(parent);
-    }
-}
-
-#[test]
-fn test_harvest_event_recovery_queue_retry_exhaustion_then_fault_shares_harvest_id() {
-    // Scenario: same setup as the retry-success test, but core_affinity stays
-    // false across all retries → MAX_PENDING_DONOR_RESTORE_RETRIES retries
-    // exhaust → fault path fires → fault emission.
-    //
-    // Expected record count (with MAX = `MAX_PENDING_DONOR_RESTORE_RETRIES`):
-    //   [0]                  initial actuate-site failure  (cores_transferred:0)
-    //   [1..=MAX-1]          per-tick retry-failed records (cores_transferred:0)
-    //   [MAX]                terminal fault record         (cores_transferred:0)
-    // Total = MAX + 1 records, all sharing the same harvest_id.
-    let log_path = harvest_event_coverage_temp_log_path("recovery-retry-exhaust-fault");
-    let _ = std::fs::remove_file(&log_path);
-
-    let donor = test_vm(0, 101);
-    let recipient = test_vm(1, 202);
-    donor
-        .vm
-        .control
-        .publish_wake_on_core(0, 1)
-        .expect("activate donor");
-    publish_test_running(&donor.vm, 0);
-    let mut dataplane = test_dataplane(vec![1, 2], vec![donor.vm, recipient.vm]);
-    dataplane.test_hooks.park_wait_result = Some(true);
-    dataplane.test_hooks.pool_affinity = Some(Arc::new(|_, _| true));
-    dataplane.test_hooks.core_affinity = Some(Arc::new(|_, _| false));
-
-    let sink = hyperflux_common::telemetry::JsonlSink::open(&log_path)
-        .expect("open JsonlSink for recovery-queue fault regression");
-    dataplane.set_harvest_sink(Arc::new(sink));
-
-    dataplane.test_actuate_and_wait(&successful_transfer_decision());
-    assert_eq!(dataplane.pending_donor_restores.len(), 1);
-
-    for _ in 0..MAX_PENDING_DONOR_RESTORE_RETRIES {
-        dataplane.retry_pending_donor_restores();
-    }
-
-    assert!(dataplane.pending_donor_restores.is_empty());
-    assert_eq!(dataplane.vms[0].status, VmStatus::Faulted);
-    assert_eq!(dataplane.donor_restore_stats.fault_total, 1);
-
-    let lines = parse_telemetry_jsonl(&log_path);
-    let harvest_events: Vec<&String> = lines
-        .iter()
-        .filter(|line| line.contains("\"kind\":\"harvest_event\""))
-        .collect();
-
-    // 1 initial failure + (MAX-1) retry-failed records + 1 fault = MAX + 1.
-    let expected = (MAX_PENDING_DONOR_RESTORE_RETRIES as usize) + 1;
-    assert_eq!(
-        harvest_events.len(),
-        expected,
-        "expected exactly {} harvest events (1 initial + {} retry-failed + 1 fault); \
-         got {}. Lines:\n{}",
-        expected,
-        MAX_PENDING_DONOR_RESTORE_RETRIES - 1,
-        harvest_events.len(),
-        lines.join("\n"),
-    );
-
-    // Every record must share the same harvest_id (one harvest, one chain).
-    let id_initial = extract_harvest_id(harvest_events[0]);
-    for (i, line) in harvest_events.iter().enumerate() {
-        let id = extract_harvest_id(line);
-        assert_eq!(
-            id, id_initial,
-            "record [{}] harvest_id={} must match initial id={}; line: {}",
-            i, id, id_initial, line,
-        );
-        // All records here are failures (cores_transferred:0).
-        assert!(
-            line.contains("\"cores_transferred\":0"),
-            "all recovery-path records must report cores_transferred:0; line[{}]: {}",
-            i,
-            line,
-        );
-        // Pending sentinel for recovery_point_tsc on every failure record.
-        assert!(
-            line.contains("\"recovery_point_tsc\":18446744073709551615"),
-            "failure records must carry HARVEST_RECOVERY_PENDING sentinel; line[{}]: {}",
-            i,
-            line,
-        );
-    }
-
-    // Cleanup.
     let _ = std::fs::remove_file(&log_path);
     if let Some(parent) = log_path.parent() {
         let _ = std::fs::remove_dir(parent);
@@ -8694,7 +8348,7 @@ fn runtime_transfer_concurrent_lanes_reject_stale_evidence_and_retain_shutdown()
 }
 
 #[test]
-fn runtime_transfer_failure_is_not_repaired_by_donor_restoration() {
+fn runtime_transfer_failure_is_reported_once() {
     let donor = test_vm(0, 101);
     let mut recipient = test_vm(1, 202);
     donor.vm.control.publish_wake_on_core(0, 1).unwrap();
@@ -8706,11 +8360,10 @@ fn runtime_transfer_failure_is_not_repaired_by_donor_restoration() {
     sink.enable_runtime_transfers();
     dp.set_harvest_sink(sink);
     dp.test_hooks.park_wait_result = Some(true);
-    dp.test_hooks.pool_affinity = Some(Arc::new(|_, _| false));
-    dp.test_hooks.core_affinity = Some(Arc::new(|_, _| true));
+    dp.test_hooks.pool_affinity = Some(Arc::new(|_, _| true));
+    dp.test_hooks.core_affinity = Some(Arc::new(|_, _| false));
     dp.test_actuate_and_wait(&successful_transfer_decision());
     assert_eq!(dp.vms[1].vm.runtime_transfer(0).capture(), 0);
-    dp.retry_pending_donor_restores();
     dp.test_drain_runtime_transfers();
     let rows: Vec<serde_json::Value> = std::fs::read_to_string(path)
         .unwrap()
@@ -8722,7 +8375,10 @@ fn runtime_transfer_failure_is_not_repaired_by_donor_restoration() {
         .filter(|r| r["kind"] == "runtime_transfer" && r["outcome"] != "started")
         .collect();
     assert_eq!(terminal.len(), 1);
-    assert_eq!(terminal[0]["outcome"], "affinity_unpin_failed");
+    assert_eq!(
+        terminal[0]["outcome"],
+        "affinity_actuate_staged_wake_failed"
+    );
 }
 
 #[test]

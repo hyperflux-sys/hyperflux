@@ -30,8 +30,8 @@ also enter scheduler-owned wake handling.
   preemption, capture the donor's processed generation and TID before publishing
   a recipient. Signal that exact owner and never retarget after `ESTALE`.
   Affinity fallback uses TID signals.
-- A kFlux handoff is pending until it completes: `actuate()` stages the recipient
-  and returns, and `poll_pending_kflux_grants()` keeps asking the donor for the
+- A handoff is pending until it completes: `actuate()` stages the recipient
+  and returns, and `poll_pending_grants()` keeps asking the donor for the
   core, then stops its vCPU after `PARK_DEADLINE`. Never hand the core back to the
   donor. A command that must report the outcome polls with `wait_for_handoffs()`.
 - `guaranteed_cores` reserves a floor; `max_cores` is VM width; `spinning_vcpus`
@@ -51,8 +51,7 @@ The policy pass forwards packets between its stages: after metrics collection
 and before each actuated decision. Frames otherwise wait for the whole pass,
 and LC latency follows the time this thread does not forward. The forwarding
 helper runs no wake rule and no policy, so the metrics snapshot a plan reads
-stays valid across it. An affinity take also forwards while it waits for the
-donor's ParkAck; a kFlux take does not wait.
+stays valid across it. A take does not wait for the donor.
 
 Resolve the calibrated host TSC through `hyperflux-vmm::host_tsc`, pass it to the
 warm pool and VMs, and fail startup on calibration failure. Keep startup markers
