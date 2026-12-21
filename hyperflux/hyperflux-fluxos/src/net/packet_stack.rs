@@ -2934,7 +2934,8 @@ impl FluxTcpStack {
     ) -> RxPayload {
         if !PacketBufPayload::try_retain(packet_buf.lane_id) {
             let copied = self.copy_rx_payload(&payload[skip..skip + len]);
-            let _ = super::release_packet_rx_buffer_for_lane(packet_buf.lane_id, packet_buf.buf_idx);
+            let _ =
+                super::release_packet_rx_buffer_for_lane(packet_buf.lane_id, packet_buf.buf_idx);
             return copied;
         }
         RxPayload::PacketBuf(PacketBufPayload {
@@ -4085,14 +4086,16 @@ mod tests {
         frame[tcp_start + 16] ^= 0xff;
 
         assert!(parse_tcp_packet(&frame).is_none());
-        assert!(parse_tcp_packet_with_checksum(
-            &frame,
-            RxChecksumState {
-                ip_unnecessary: true,
-                tcp_unnecessary: true,
-            },
-        )
-        .is_some());
+        assert!(
+            parse_tcp_packet_with_checksum(
+                &frame,
+                RxChecksumState {
+                    ip_unnecessary: true,
+                    tcp_unnecessary: true,
+                },
+            )
+            .is_some()
+        );
     }
 
     fn arp_reply() -> Vec<u8> {

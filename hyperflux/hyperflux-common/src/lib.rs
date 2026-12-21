@@ -8,10 +8,10 @@ pub mod control;
 pub mod layout;
 pub mod metrics;
 pub mod net;
+pub mod runtime_transfer;
 pub mod tcache;
 pub mod telemetry;
 pub mod transfer_probe;
-pub mod runtime_transfer;
 pub mod vmem;
 
 pub use attached_dir::*;

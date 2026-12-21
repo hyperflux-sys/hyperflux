@@ -58,7 +58,7 @@ impl TransferProbe {
     pub fn arm(&self) -> Option<u64> {
         self.workload()?;
         self.request
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |old| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |old| {
                 old.checked_add(1)
             })
             .ok()

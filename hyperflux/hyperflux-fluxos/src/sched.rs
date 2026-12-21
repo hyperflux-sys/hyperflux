@@ -1548,7 +1548,7 @@ impl Scheduler {
         let trampoline_rsp = (stack_top as u64) - 16;
         let ret_addr_ptr = trampoline_rsp as *mut u64;
         unsafe {
-            ptr::write(ret_addr_ptr, scheduler_trampoline as usize as u64);
+            ptr::write(ret_addr_ptr, scheduler_trampoline as *const () as u64);
         }
 
         self.runtime_stack_base = stack_base;
@@ -1561,7 +1561,7 @@ impl Scheduler {
             r13: 0,
             r14: 0,
             r15: 0,
-            rip: scheduler_entry_wrapper as usize as u64,
+            rip: scheduler_entry_wrapper as *const () as u64,
         };
     }
 
@@ -4196,7 +4196,7 @@ unsafe fn prepare_thread_context(
     bound_vcpu: usize,
 ) {
     let stack_top = unsafe { (*thread).stack_base.add((*thread).stack_size) };
-    let trampoline_addr = thread_trampoline as usize as u64;
+    let trampoline_addr = thread_trampoline as *const () as u64;
 
     let rsp = (stack_top as u64) - 16;
     let ret_addr_ptr = rsp as *mut u64;
@@ -4262,7 +4262,7 @@ fn spawn_thread_with_placement(
         prepare_thread_context(
             thread,
             entry as usize as u64,
-            thread_entry_wrapper as usize as u64,
+            thread_entry_wrapper as *const () as u64,
             placement,
             vcpu_id,
         );
@@ -4370,7 +4370,7 @@ fn spawn_closure_with_placement(
         prepare_thread_context(
             thread,
             closure_ptr,
-            closure_entry_wrapper as usize as u64,
+            closure_entry_wrapper as *const () as u64,
             placement,
             vcpu_id,
         );

@@ -18,20 +18,21 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::arch::asm;
 use core::ptr;
-use core::sync::atomic::{self, AtomicPtr, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use core::sync::atomic::{self, AtomicPtr, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
 use hyperflux_common::{
-    packet_buf_size_for_mtu, packet_default_lane_count, packet_progress_owner_for_logical_lane,
-    packet_vcpu_owns_logical_lane, NetCmdKind, NetCommand, NetCompletion, NetCompletionStatus,
-    NetConnEntry, NetDesc, NetDeviceConfig, NetDeviceProfile, NetDeviceState, NetDeviceStatus,
-    NetError, NetMode, NetPacketDesc, NetPacketLane, NetPacketRxReleaseBitmap, NetPacketTxActivity,
-    NetPacketTxReleaseBitmap, NetQueueHeader, NetRegionHeader, NetWakeInterest, NET_ABI_VERSION,
-    NET_CTRL_PORT, NET_CTRL_RING_LEN, NET_DEFAULT_MTU, NET_DESC_RING_LEN, NET_DEVICE_CONFIG_OFFSET,
-    NET_DEVICE_PROFILE_OFFSET, NET_DEVICE_STATUS_OFFSET, NET_DOORBELL_PORT, NET_MAX_CONNS,
-    NET_PACKET_MAX_LANES, NET_PACKET_RX_DECOUPLED_BUFFER_RELEASE, NET_REGION_HEADER_OFFSET,
-    NET_TX_ACTIVITY_OFFSET, NET_WAKE_INTEREST_OFFSET, NET_WAKE_INTEREST_RX, NET_WAKE_INTEREST_TX,
-    PACKET_RUNTIME_MAX_LANES, RUNTIME_PROGRESS_LANE_COUNT, RUNTIME_PROGRESS_SOURCE_PACKET_RX,
-    RUNTIME_PROGRESS_SOURCE_PACKET_TIMER, RUNTIME_PROGRESS_SOURCE_PACKET_TX_SPACE,
+    NET_ABI_VERSION, NET_CTRL_PORT, NET_CTRL_RING_LEN, NET_DEFAULT_MTU, NET_DESC_RING_LEN,
+    NET_DEVICE_CONFIG_OFFSET, NET_DEVICE_PROFILE_OFFSET, NET_DEVICE_STATUS_OFFSET,
+    NET_DOORBELL_PORT, NET_MAX_CONNS, NET_PACKET_MAX_LANES, NET_PACKET_RX_DECOUPLED_BUFFER_RELEASE,
+    NET_REGION_HEADER_OFFSET, NET_TX_ACTIVITY_OFFSET, NET_WAKE_INTEREST_OFFSET,
+    NET_WAKE_INTEREST_RX, NET_WAKE_INTEREST_TX, NetCmdKind, NetCommand, NetCompletion,
+    NetCompletionStatus, NetConnEntry, NetDesc, NetDeviceConfig, NetDeviceProfile, NetDeviceState,
+    NetDeviceStatus, NetError, NetMode, NetPacketDesc, NetPacketLane, NetPacketRxReleaseBitmap,
+    NetPacketTxActivity, NetPacketTxReleaseBitmap, NetQueueHeader, NetRegionHeader,
+    NetWakeInterest, PACKET_RUNTIME_MAX_LANES, RUNTIME_PROGRESS_LANE_COUNT,
+    RUNTIME_PROGRESS_SOURCE_PACKET_RX, RUNTIME_PROGRESS_SOURCE_PACKET_TIMER,
+    RUNTIME_PROGRESS_SOURCE_PACKET_TX_SPACE, packet_buf_size_for_mtu, packet_default_lane_count,
+    packet_progress_owner_for_logical_lane, packet_vcpu_owns_logical_lane,
 };
 
 use crate::sync::{Mutex, SpinLock};
@@ -39,10 +40,10 @@ use crate::sync::{Mutex, SpinLock};
 mod packet_stack;
 
 use packet_stack::{
-    hash_flow_key, packet_ipv4_dst_hint, tcp_flow_key, tcp_frame_flow_hash,
     ArpRoute as PacketArpRoute, FlowKey as PacketFlowKey, FluxTcpStack, PacketRxBuffer,
     PacketTxPayloadSlot, PacketTxPreparedRetainedFrame, ReadyState as StackReadyState, StackConfig,
-    TcpConnHandle, TcpProgress, TxFrameEmit, TxFramePublisher,
+    TcpConnHandle, TcpProgress, TxFrameEmit, TxFramePublisher, hash_flow_key, packet_ipv4_dst_hint,
+    tcp_flow_key, tcp_frame_flow_hash,
 };
 
 /// Dynamic net region base address, set once during `init_net`.
@@ -666,11 +667,7 @@ const fn packet_per_shard_listen_backlog(backlog: usize, shard_count: usize) -> 
         backlog
     };
     let per_shard = capped.div_ceil(shard_count);
-    if per_shard == 0 {
-        1
-    } else {
-        per_shard
-    }
+    if per_shard == 0 { 1 } else { per_shard }
 }
 
 const _: () = assert!(packet_per_shard_listen_backlog(4096, 8) == 512);
@@ -3371,10 +3368,10 @@ fn pop_packet_rx_frame(lane_id: usize) -> PacketRxPoll {
 
     let mut data = Vec::with_capacity(len);
     unsafe {
-        data.set_len(len);
         if len != 0 {
             ptr::copy_nonoverlapping(packet_buf_ptr(desc.buf_idx), data.as_mut_ptr(), len);
         }
+        data.set_len(len);
     }
     profile_packet_rx_slot_copy(len);
     let next_tail = (tail + 1) & (size - 1);

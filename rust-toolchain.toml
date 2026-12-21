@@ -1,0 +1,8 @@
+# One compiler, rustfmt and clippy for every checkout, so builds, formatting
+# and lints do not depend on the machine. Bump the version in its own PR and
+# fix the new lints and formatting there.
+[toolchain]
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]
+targets = ["x86_64-unknown-none"]
+profile = "minimal"

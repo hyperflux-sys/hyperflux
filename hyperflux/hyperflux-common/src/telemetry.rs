@@ -67,11 +67,12 @@ pub const HARVEST_RECOVERY_PENDING: u64 = u64::MAX;
 /// [`HarvestEvent::mechanism`]. Adding a variant is a schema-breaking change
 /// and requires a [`TELEMETRY_SCHEMA_VERSION`] bump.
 #[repr(u8)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum HarvestMechanism {
     /// Cooperative donation pathway (legacy / ablation).
     Donation = 0,
     /// Forced-preempt pathway (default).
+    #[default]
     Preemption = 1,
 }
 
@@ -84,12 +85,6 @@ impl HarvestMechanism {
             HarvestMechanism::Donation => "donation",
             HarvestMechanism::Preemption => "preemption",
         }
-    }
-}
-
-impl Default for HarvestMechanism {
-    fn default() -> Self {
-        Self::Preemption
     }
 }
 

@@ -194,8 +194,7 @@ fn assert_tcache_state_for(prep: PrepKind, kind: SpawnKind) -> bool {
                 && state.thread_rounds > 0
                 && state.stack_has_loaded
                 && state.stack_rounds > 0
-                && (kind == SpawnKind::Detached
-                    || (state.join_has_loaded && state.join_rounds > 0))
+                && (kind == SpawnKind::Detached || (state.join_has_loaded && state.join_rounds > 0))
         }
     }
 }
