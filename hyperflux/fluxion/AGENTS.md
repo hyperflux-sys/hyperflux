@@ -67,6 +67,12 @@ or owned retry storage. RX progress is per lane on empty-to-nonempty transitions
 A valid zero TX activity mask can skip the backend mutex; hints never authorize
 source-set pruning or skipping descriptor validation.
 
+A guest thread blocked on packet readiness (an RX or TX waiter) is wake interest,
+not work: the packet service wakes the VM when a frame or TX space arrives. Only
+queued RX frames, due timers, and pending external wakes ask for a core; a TX
+waiter behind queued frames only protects its VM's cores. Counting waiters as work
+kept idle servers waking up with nothing to do.
+
 A busy RX lane whose progress owner is running asks for no vCPU of its own: the
 owner drains it, and queued-frame age requests more cores like any other work.
 Only a VM with no running vCPU flags its busy lanes for a wake; waking one vCPU

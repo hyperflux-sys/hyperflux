@@ -378,8 +378,24 @@ fn wait_for_zero_active_vcpus(
     }
 }
 
+/// A parked listener has nothing to do until traffic arrives, so nothing may
+/// give it a core. If something did, the first frame would find it running and
+/// no test could tell whether traffic wakes a parked VM.
+fn assert_listener_stays_parked(daemon: &FluxionDaemonHandle, vm_id: usize) {
+    let yields = |metrics: &serde_json::Value| metric_u64(metrics, "total_yield_count");
+    let before = vm_metrics(daemon, vm_id).expect("listener metrics");
+    thread::sleep(Duration::from_millis(300));
+    let after = vm_metrics(daemon, vm_id).expect("listener metrics");
+    assert!(
+        metric_u64(&after, "active_core_count") == 0 && yields(&after) <= yields(&before) + 1,
+        "parked Packet listener VM {vm_id} ran without traffic: {} yields in 300 ms; metrics={after:#}",
+        yields(&after) - yields(&before),
+    );
+}
+
 fn ensure_zero_core_listener(daemon: &FluxionDaemonHandle, vm_id: usize) {
     if wait_for_zero_active_vcpus(daemon, vm_id, Duration::from_secs(2)) {
+        assert_listener_stays_parked(daemon, vm_id);
         return;
     }
 
@@ -400,6 +416,7 @@ fn ensure_zero_core_listener(daemon: &FluxionDaemonHandle, vm_id: usize) {
         vm_metrics(daemon, vm_id),
         serial_output(daemon, vm_id)
     );
+    assert_listener_stays_parked(daemon, vm_id);
 }
 
 fn assert_stress_stats(
@@ -476,7 +493,8 @@ fn run_stress_pair(daemon: &FluxionDaemonHandle, require_zero_core_listener: boo
         Duration::from_secs(60),
     );
 
-    assert_stress_stats(daemon, wake_callbacks_before, true);
+    // Traffic must wake the listener only if the test parked it first.
+    assert_stress_stats(daemon, wake_callbacks_before, require_zero_core_listener);
     destroy_vm(daemon, client_vm);
     destroy_vm(daemon, server_vm);
 }
@@ -592,6 +610,7 @@ fn packet_blocked_accept_does_not_publish_guest_queue_pressure() {
     );
     let metrics = wait_for_no_guest_queue_pressure(&daemon, server_vm, Duration::from_secs(5));
     assert_eq!(metric_u64(&metrics, "total_runqueue_depth"), 0);
+    assert_listener_stays_parked(&daemon, server_vm);
 
     let wake_callbacks_before = packet_stat(&packet_stats(&daemon), "wake_callbacks");
     let client_vm = create_packet_vm(
