@@ -4020,6 +4020,9 @@ fn test_actuate_kflux_uses_yielded_donor_as_handoff_boundary() {
     );
 }
 
+// The donor acknowledges from inside the host's interrupt, which a
+// `cooperative-only` build never sends.
+#[cfg(not(feature = "cooperative-only"))]
 #[test]
 fn test_actuate_kflux_accepts_stale_owner_after_donor_park_ack() {
     let donor = test_vm(0, 101);
@@ -6802,11 +6805,18 @@ fn test_packet_vm_app_runqueue_requests_timeshare_preempt() {
             .runtime_timeshare_preempt_requests,
         2
     );
+    // A `cooperative-only` build still asks the guest to yield, but sends no
+    // interrupt.
+    let sent = if cfg!(feature = "cooperative-only") {
+        0
+    } else {
+        2
+    };
     assert_eq!(
         dataplane
             .runtime_congestion_stats
             .runtime_timeshare_preempt_sent,
-        2
+        sent
     );
     assert_eq!(
         dataplane.vms[0]

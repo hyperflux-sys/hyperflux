@@ -76,7 +76,14 @@ fn cross_vm_benchmark_both_workloads_affinity() {
         assert!(Instant::now() < deadline, "Fluxion socket timeout");
         std::thread::sleep(Duration::from_millis(10));
     }
-    for workload in ["yielding", "non-yielding"] {
+    // A `cooperative-only` build cannot take a core from a guest that never
+    // yields.
+    let workloads: &[&str] = if cfg!(feature = "cooperative-only") {
+        &["yielding"]
+    } else {
+        &["yielding", "non-yielding"]
+    };
+    for &workload in workloads {
         let out = temp.path().join(workload);
         let result = Command::new("python3")
             .arg(root.join("bench/core-realloc/scripts/hyperflux-cross-vm-client.py"))
