@@ -2370,6 +2370,53 @@ fn test_live_kflux_owner_interrupt_does_not_dispatch_prepublished_recipient() {
     recipient.shutdown();
 }
 
+/// Undoing a handoff relies on this: one command both withdraws the staged
+/// recipient and wakes the donor.
+#[test]
+fn test_live_kflux_donor_wake_replaces_the_staged_recipient() {
+    install_sigusr1_handler();
+
+    let Some(context) = live_kflux_context(1) else {
+        return;
+    };
+    let core = context.cores[0];
+    let kflux = context.kflux.clone();
+    let donor = InterruptWaiter::spawn(kflux.clone());
+    let recipient = InterruptWaiter::spawn(kflux.clone());
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            kflux.tid_waiter_ready(donor.tid) && kflux.tid_waiter_ready(recipient.tid)
+        }),
+        "raw kFlux waiters never published readiness"
+    );
+    kflux.activate(donor.tid, core).expect("grant the donor");
+    kflux
+        .interrupt_cores(&[core])
+        .expect("nudge the donor grant");
+    donor.expect_grant(core, "donor did not receive its grant");
+    donor.busy();
+
+    let recipient_grant = kflux
+        .stage_activate(recipient.tid, core)
+        .expect("stage the recipient");
+    kflux.activate(donor.tid, core).expect("restore the donor");
+    donor.stop_serving();
+    donor.send(InterruptWaiterCommand::Park);
+
+    donor.expect_grant(core, "donor slept through its own wake-up");
+    assert_eq!(
+        kflux.grant_state(recipient_grant),
+        KfluxGrantState::Cancelled
+    );
+    assert!(
+        kflux.tid_waiter_ready(recipient.tid),
+        "the withdrawn recipient left its waiter"
+    );
+
+    recipient.shutdown();
+    donor.shutdown();
+}
+
 #[test]
 fn test_live_kflux_core_interrupt_is_cancelled_by_a_newer_dispatch() {
     install_sigusr1_handler();
@@ -3923,6 +3970,48 @@ fn test_actuate_kflux_rejects_stale_owner_while_donor_is_not_quiescent() {
 }
 
 #[test]
+fn test_actuate_kflux_completes_a_transfer_the_recipient_already_has() {
+    let donor = test_vm(0, 101);
+    let recipient = test_vm(1, 202);
+    donor
+        .vm
+        .control
+        .publish_wake_on_core(0, 1)
+        .expect("activate donor");
+    publish_test_running(&donor.vm, 0);
+
+    let mut dataplane = test_dataplane(vec![1, 2], vec![donor.vm, recipient.vm]);
+    dataplane.test_hooks.force_kflux = true;
+    let kflux_activations = Arc::new(Mutex::new(Vec::new()));
+    let observed_activations = Arc::clone(&kflux_activations);
+    dataplane.test_hooks.kflux_activate = Some(Arc::new(move |tid, core| {
+        observed_activations.lock().unwrap().push((tid, core));
+        true
+    }));
+    dataplane.test_hooks.kflux_owner_interrupt = Some(Arc::new(|_, tid, _| {
+        if tid == 101 {
+            Err(libc::ESTALE)
+        } else {
+            Ok(())
+        }
+    }));
+    dataplane.test_hooks.kflux_grant_state = Some(Arc::new(|_| KfluxGrantState::Complete));
+
+    dataplane.actuate(&successful_transfer_decision());
+
+    assert_eq!(
+        dataplane.vms[1].control.vcpu_state(0),
+        VcpuState::Active(1),
+        "a recipient that has the core must not be rolled back"
+    );
+    assert_eq!(
+        *kflux_activations.lock().unwrap(),
+        vec![(202, 1), (101, 1)],
+        "the donor's wake-up must be the last command staged"
+    );
+}
+
+#[test]
 fn test_actuate_kflux_accepts_stale_owner_after_donor_park_ack() {
     let donor = test_vm(0, 101);
     let recipient = test_vm(1, 202);
@@ -5122,7 +5211,10 @@ fn test_shutdown_reports_failure_without_joining_unretired_targets() {
     assert!(dataplane.pending_kflux_grants.is_empty());
     assert!(dataplane.vms.is_empty());
     assert_eq!(control.vcpu_state(0), VcpuState::Dormant);
-    assert!(Arc::strong_count(&control) > 1, "VM resources must remain alive");
+    assert!(
+        Arc::strong_count(&control) > 1,
+        "VM resources must remain alive"
+    );
 }
 
 #[test]
@@ -6410,7 +6502,9 @@ fn lease_yielded_lane(dataplane: &mut Dataplane, vm_id: VmId, lane: usize, core_
             observed_at: Instant::now(),
         },
     );
-    dataplane.packet_lane_leases.insert((vm_id, lane), expires_at);
+    dataplane
+        .packet_lane_leases
+        .insert((vm_id, lane), expires_at);
     dataplane.packet_core_leases.insert(
         (vm_id, lane),
         PacketCoreLease {

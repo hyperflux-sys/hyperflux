@@ -923,6 +923,7 @@ fn pick_donor_vcpu_for_recipient(
     excluded: &HashSet<usize>,
     allowed_by_vm: &HashMap<usize, &FixedBitSet>,
     recipient_vm_id: usize,
+    backed_off: impl Fn(usize) -> bool,
 ) -> Option<(usize, usize)> {
     donor
         .vcpus
@@ -931,6 +932,7 @@ fn pick_donor_vcpu_for_recipient(
         .filter(|v| !excluded.contains(&v.vcpu_id))
         .filter_map(|v| v.core_id.map(|core_id| (v, core_id)))
         .filter(|(_, core_id)| core_allowed_for_vm(allowed_by_vm, recipient_vm_id, *core_id))
+        .filter(|(_, core_id)| !backed_off(*core_id))
         .min_by_key(|(v, _)| v.runqueue_depth)
         .map(|(v, core_id)| (v.vcpu_id, core_id))
 }
@@ -1080,6 +1082,11 @@ pub(crate) struct CoreAllocation {
     assigned_at: Instant,
 }
 
+/// Consecutive failed transfers of a core before the policy stops picking it.
+const FAILED_TRANSFER_LIMIT: u32 = 3;
+/// How long the policy then leaves that core with its donor.
+const FAILED_TRANSFER_BACKOFF: Duration = Duration::from_millis(50);
+
 /// The core reallocation orchestrator.
 ///
 /// This operates on a single VM's vCPUs (vertical scaling).
@@ -1088,6 +1095,9 @@ pub struct Orchestrator {
     config: OrchestratorConfig,
     /// Track when each core was last assigned (for hysteresis)
     core_allocations: Vec<CoreAllocation>,
+    /// Consecutive failed transfers per core, and when the last one failed.
+    /// A successful transfer removes the entry.
+    failed_transfers: HashMap<usize, (u32, Instant)>,
     /// Pair-level cooldown map. Keyed by (donor_vm_id, recipient_vm_id);
     /// value is the `Instant` at which the most recent transfer for that
     /// directed pair was recorded. Entries are pruned opportunistically in
@@ -1149,6 +1159,7 @@ impl Orchestrator {
         Self {
             config,
             core_allocations: Vec::new(),
+            failed_transfers: HashMap::new(),
             pair_cooldowns: RefCell::new(HashMap::new()),
             // Start with a zero-width bitmap; grows on first insert via
             // `FixedBitSet::grow_and_insert` in `return_core_to_pool` /
@@ -1270,6 +1281,28 @@ impl Orchestrator {
             alloc.core_id == core_id
                 && now.duration_since(alloc.assigned_at) < self.config.min_hold_time
         })
+    }
+
+    /// Record that `core_id` could not be taken from its donor.
+    ///
+    /// Without this the policy sees the same state on its next pass and picks
+    /// the same vCPU again, even when another donor would work.
+    pub fn record_failed_transfer(&mut self, core_id: usize) {
+        let (failures, failed_at) = self
+            .failed_transfers
+            .entry(core_id)
+            .or_insert((0, Instant::now()));
+        *failures = failures.saturating_add(1);
+        *failed_at = Instant::now();
+    }
+
+    fn core_transfer_backed_off(&self, core_id: usize, now: Instant) -> bool {
+        self.failed_transfers
+            .get(&core_id)
+            .is_some_and(|&(failures, failed_at)| {
+                failures >= FAILED_TRANSFER_LIMIT
+                    && now.saturating_duration_since(failed_at) < FAILED_TRANSFER_BACKOFF
+            })
     }
 
     /// Return cumulative policy counters for Fluxion Info and telemetry.
@@ -1988,6 +2021,7 @@ impl Orchestrator {
                     &empty_taken,
                     allowed_by_vm,
                     needer.vm_id,
+                    |core| self.core_transfer_backed_off(core, now),
                 ) {
                     Some(pick) => pick,
                     None => {
@@ -2168,6 +2202,7 @@ impl Orchestrator {
                             taken,
                             allowed_by_vm,
                             needer.vm_id,
+                            |core| self.core_transfer_backed_off(core, now),
                         ) else {
                             continue;
                         };
@@ -2234,6 +2269,7 @@ impl Orchestrator {
     /// Also prunes expired entries to prevent unbounded growth.
     pub fn record_allocation(&mut self, vm_id: usize, vcpu_id: usize, core_id: usize) {
         let now = Instant::now();
+        self.failed_transfers.remove(&core_id);
 
         // Remove previous allocation for this core or vCPU, then prune expired
         // entries. A vCPU can be rehomed by a late kFlux grant; retaining the
@@ -2356,7 +2392,10 @@ mod tests {
         assert!(metrics.has_stranded_work());
         assert!(metrics.needs_cores(10_000, QueueDelaySignal::OldestReadyMax));
         assert_eq!(metrics.inactive_runnable_pressure_ns(), 40_000);
-        assert_eq!(metrics.grant_pressure_ns(QueueDelaySignal::OldestReadyMax), u64::MAX - 1);
+        assert_eq!(
+            metrics.grant_pressure_ns(QueueDelaySignal::OldestReadyMax),
+            u64::MAX - 1
+        );
 
         let zero = VmMetrics::from_vcpus(1, vec![make_yielded_vcpu(0, 0, 0)]);
         assert_eq!(zero.max_inactive_queue_delay_ns, Some(0));
@@ -2595,6 +2634,43 @@ mod tests {
         assert_eq!(decisions.len(), 1);
         assert!(decisions[0].from_pool);
         assert_eq!(decisions[0].core_id, 11);
+    }
+
+    #[test]
+    fn repeated_failed_transfers_make_the_policy_pick_another_core() {
+        let mut orch = Orchestrator::new(OrchestratorConfig {
+            cooldown_ms: 0,
+            ..Default::default()
+        });
+        let picked_core = |orch: &Orchestrator| {
+            let donor = VmMetrics::from_vcpus(
+                0,
+                vec![
+                    make_active_vcpu(0, 10, 100, 0),
+                    make_active_vcpu(1, 11, 200, 5),
+                ],
+            );
+            let needer = VmMetrics::from_vcpus(
+                1,
+                vec![make_active_vcpu(0, 1, 50_000, 10), make_dormant_vcpu(1)],
+            );
+            let decisions = orch.plan_reallocations(&[donor, needer]);
+            assert_eq!(decisions.len(), 1);
+            decisions[0].core_id
+        };
+
+        for _ in 0..FAILED_TRANSFER_LIMIT {
+            assert_eq!(picked_core(&orch), 10);
+            orch.record_failed_transfer(10);
+        }
+        assert_eq!(picked_core(&orch), 11, "core 10 should be left alone");
+
+        std::thread::sleep(FAILED_TRANSFER_BACKOFF);
+        assert_eq!(picked_core(&orch), 10, "the back-off should end");
+        orch.record_failed_transfer(10);
+        assert_eq!(picked_core(&orch), 11, "one more failure restarts it");
+        orch.record_allocation(1, 1, 10);
+        assert!(!orch.core_transfer_backed_off(10, Instant::now()));
     }
 
     #[test]

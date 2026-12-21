@@ -242,9 +242,12 @@ const _: () = assert!(core::mem::offset_of!(HarvestEvent, reserved) == 90);
 /// — the outer common field and the struct's inner field
 /// collapse to one value, which must always equal
 /// [`TELEMETRY_SCHEMA_VERSION`].
+///
+/// `failure_reason` is present only on records of failed transfers.
 pub fn serialize_harvest_event_jsonl(
     event: &HarvestEvent,
     rdtsc_at_emit: u64,
+    failure_reason: Option<&str>,
     out: &mut alloc::string::String,
 ) {
     use core::fmt::Write as _;
@@ -284,10 +287,14 @@ pub fn serialize_harvest_event_jsonl(
     };
     let _ = write!(
         out,
-        "],\"cores_transferred\":{ct},\"mechanism\":\"{mech}\"}}",
+        "],\"cores_transferred\":{ct},\"mechanism\":\"{mech}\"",
         ct = event.cores_transferred,
         mech = mechanism_str,
     );
+    if let Some(reason) = failure_reason {
+        let _ = write!(out, ",\"failure_reason\":\"{reason}\"");
+    }
+    out.push('}');
     // Intentionally NOT emitting `event.reserved` ([u8; 38]): that field is
     // cache-line padding (see `HarvestEvent` doc comment §Layout) and would
     // otherwise leak 38 zero bytes into every record. Format doc §3.1 and §7
@@ -319,6 +326,18 @@ pub trait HarvestSink: Send + Sync {
     /// Append one harvest event to the sink. `rdtsc_at_emit` is the host TSC
     /// sampled at the moment the caller decided to emit.
     fn emit(&self, rdtsc_at_emit: u64, event: &HarvestEvent) -> std::io::Result<()>;
+
+    /// Append the event of a failed transfer. `reason` is a fixed identifier.
+    /// The default drops it for sinks that only look at the event.
+    fn emit_failure(
+        &self,
+        rdtsc_at_emit: u64,
+        event: &HarvestEvent,
+        reason: &'static str,
+    ) -> std::io::Result<()> {
+        let _ = reason;
+        self.emit(rdtsc_at_emit, event)
+    }
 
     /// Append one periodic allocation-residency snapshot. The default is a
     /// no-op so test sinks that only care about harvest events do not need to
@@ -423,6 +442,27 @@ impl JsonlSink {
             .expect("telemetry JsonlSink mutex poisoned");
         guard.flush()
     }
+
+    fn write_harvest_event(
+        &self,
+        rdtsc_at_emit: u64,
+        event: &HarvestEvent,
+        failure_reason: Option<&str>,
+    ) -> std::io::Result<()> {
+        use std::io::Write as _;
+        let mut line = alloc::string::String::with_capacity(512);
+        serialize_harvest_event_jsonl(event, rdtsc_at_emit, failure_reason, &mut line);
+        line.push('\n');
+        let mut guard = self
+            .inner
+            .lock()
+            .expect("telemetry JsonlSink mutex poisoned");
+        guard.write_all(line.as_bytes())?;
+        if self.flush_harvest_events {
+            guard.flush()?;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(feature = "std")]
@@ -440,19 +480,16 @@ impl HarvestSink for JsonlSink {
     }
 
     fn emit(&self, rdtsc_at_emit: u64, event: &HarvestEvent) -> std::io::Result<()> {
-        use std::io::Write as _;
-        let mut line = alloc::string::String::with_capacity(512);
-        serialize_harvest_event_jsonl(event, rdtsc_at_emit, &mut line);
-        line.push('\n');
-        let mut guard = self
-            .inner
-            .lock()
-            .expect("telemetry JsonlSink mutex poisoned");
-        guard.write_all(line.as_bytes())?;
-        if self.flush_harvest_events {
-            guard.flush()?;
-        }
-        Ok(())
+        self.write_harvest_event(rdtsc_at_emit, event, None)
+    }
+
+    fn emit_failure(
+        &self,
+        rdtsc_at_emit: u64,
+        event: &HarvestEvent,
+        reason: &'static str,
+    ) -> std::io::Result<()> {
+        self.write_harvest_event(rdtsc_at_emit, event, Some(reason))
     }
 
     fn emit_allocation_snapshot(
@@ -584,7 +621,9 @@ pub fn serialize_allocation_snapshot_jsonl(
         max_qd = snapshot.max_queue_delay_ns,
     );
     match snapshot.max_inactive_queue_delay_ns {
-        Some(delay) => { let _ = write!(out, "{delay}"); }
+        Some(delay) => {
+            let _ = write!(out, "{delay}");
+        }
         None => out.push_str("null"),
     }
     out.push('}');
@@ -939,11 +978,22 @@ mod emitter_tests {
     fn harvest_event_serializes_recovery_pending_sentinel() {
         let event = HarvestEvent::new(); // recovery_point_tsc = HARVEST_RECOVERY_PENDING
         let mut out = String::new();
-        serialize_harvest_event_jsonl(&event, 0, &mut out);
+        serialize_harvest_event_jsonl(&event, 0, None, &mut out);
         assert!(
             out.contains("\"recovery_point_tsc\":18446744073709551615"),
             "expected u64::MAX sentinel in: {}",
             out
+        );
+        assert!(!out.contains("failure_reason"), "unexpected reason: {out}");
+    }
+
+    #[test]
+    fn failed_harvest_event_carries_its_reason() {
+        let mut out = String::new();
+        serialize_harvest_event_jsonl(&HarvestEvent::new(), 0, Some("kflux_x"), &mut out);
+        assert!(
+            out.ends_with(",\"failure_reason\":\"kflux_x\"}"),
+            "reason missing: {out}"
         );
     }
 
