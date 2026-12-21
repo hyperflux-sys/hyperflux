@@ -242,7 +242,7 @@ mod tests {
         let telemetry_path = root.join("raw").join("telemetry.jsonl");
         let paths = SnapshotPaths {
             root: root.clone(),
-            sink: Arc::new(hyperflux_common::telemetry::FileSink::new(&telemetry_path).unwrap()),
+            sink: Arc::new(hyperflux_common::telemetry::JsonlSink::open(&telemetry_path).unwrap()),
             telemetry_path,
         };
         let config = ServerClockConfig {
