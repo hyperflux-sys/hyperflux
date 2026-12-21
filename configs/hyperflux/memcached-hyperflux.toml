@@ -1,8 +1,8 @@
 # HyperFlux-native memcached VM configuration.
 #
 # Build first:
-#   cargo build --manifest-path hyperflux/apps/memcached_hyperflux/Cargo.toml \
-#     -p memcached-hyperflux --release --target x86_64-unknown-none
+#   (cd hyperflux/apps/memcached_hyperflux && \
+#     cargo build -p memcached-hyperflux --release --target x86_64-unknown-none)
 #
 # Launch through a running Fluxion daemon:
 #   hyperflux/target/release/hf-ctl --socket /tmp/fluxion.sock run \
