@@ -19,6 +19,7 @@ use alloc::vec::Vec;
 use core::arch::asm;
 use core::ptr;
 use core::sync::atomic::{self, AtomicPtr, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use hyperflux_common::cache::CachePadded;
 
 use hyperflux_common::{
     NET_ABI_VERSION, NET_CTRL_PORT, NET_CTRL_RING_LEN, NET_DEFAULT_MTU, NET_DESC_RING_LEN,
@@ -104,53 +105,73 @@ static PACKET_RUNTIME_PTR: AtomicPtr<PacketRuntime> = AtomicPtr::new(ptr::null_m
 /// Single-owner guard for the shared RX dispatcher.
 static PACKET_RX_DISPATCH_OWNER: AtomicU8 = AtomicU8::new(0);
 
-/// Last per-logical-lane host-published progress sequences observed by FluxOS.
-static PACKET_PROGRESS_LANE_RX_SEQ_SEEN: [AtomicU64; RUNTIME_PROGRESS_LANE_COUNT] =
-    [const { AtomicU64::new(0) }; RUNTIME_PROGRESS_LANE_COUNT];
-static PACKET_PROGRESS_LANE_TX_SPACE_SEQ_SEEN: [AtomicU64; RUNTIME_PROGRESS_LANE_COUNT] =
-    [const { AtomicU64::new(0) }; RUNTIME_PROGRESS_LANE_COUNT];
-static PACKET_PROGRESS_LANE_TIMER_SEQ_SEEN: [AtomicU64; RUNTIME_PROGRESS_LANE_COUNT] =
-    [const { AtomicU64::new(0) }; RUNTIME_PROGRESS_LANE_COUNT];
 static PACKET_SOFTIRQ_ACTIVE_LANES: AtomicU64 = AtomicU64::new(0);
-static PACKET_SHARD_TIMER_DEADLINES: [AtomicU64; PACKET_MAX_SHARDS] =
-    [const { AtomicU64::new(0) }; PACKET_MAX_SHARDS];
-static PACKET_SHARD_RECENT_PROGRESS_TSC: [AtomicU64; PACKET_MAX_SHARDS] =
-    [const { AtomicU64::new(0) }; PACKET_MAX_SHARDS];
-static PACKET_SHARD_INGRESS_QUEUED: [AtomicU64; PACKET_MAX_SHARDS] =
-    [const { AtomicU64::new(0) }; PACKET_MAX_SHARDS];
-static PACKET_SHARD_TX_FULL: [AtomicU8; PACKET_MAX_SHARDS] =
-    [const { AtomicU8::new(0) }; PACKET_MAX_SHARDS];
-/// Guest-local Packet TX slots retained as TCP unacked payload backing.
-static PACKET_SHARD_TX_RETAINED: [[AtomicU64;
-    hyperflux_common::NET_PACKET_LANE_TX_SLOT_BITMAP_WORDS];
-    PACKET_MAX_SHARDS] = [const {
-    [const { AtomicU64::new(0) }; hyperflux_common::NET_PACKET_LANE_TX_SLOT_BITMAP_WORDS]
-}; PACKET_MAX_SHARDS];
-static PACKET_SHARD_TX_RETAINED_CURSOR: [AtomicU64; PACKET_MAX_SHARDS] =
-    [const { AtomicU64::new(0) }; PACKET_MAX_SHARDS];
 
-/// Per-lane Packet softirq workers. State values: 0 absent, 1 spawning,
-/// 2 registered. Workers are pinned to their owning vCPU and park when no
-/// Packet RX/TX/timer work remains.
-static PACKET_SOFTIRQ_WORKER_STATE: [AtomicU8; PACKET_MAX_SHARDS] =
-    [const { AtomicU8::new(0) }; PACKET_MAX_SHARDS];
-static PACKET_SOFTIRQ_THREAD_PTRS: [AtomicPtr<crate::thread::Thread>; PACKET_MAX_SHARDS] =
-    [const { AtomicPtr::new(ptr::null_mut()) }; PACKET_MAX_SHARDS];
-/// Per-runtime-vCPU softirq ownership. This coalesces wakeups for one runnable
-/// Packet worker without serializing unrelated logical TCP lanes across
-/// active-mask remaps.
-static PACKET_SOFTIRQ_BUSY: [AtomicU8; PACKET_MAX_SHARDS] =
-    [const { AtomicU8::new(0) }; PACKET_MAX_SHARDS];
-static PACKET_SOFTIRQ_PARKED: [AtomicU8; PACKET_MAX_SHARDS] =
-    [const { AtomicU8::new(0) }; PACKET_MAX_SHARDS];
-static PACKET_SOFTIRQ_PENDING_SOURCE_MASK: [AtomicU64; PACKET_MAX_SHARDS] =
-    [const { AtomicU64::new(0) }; PACKET_MAX_SHARDS];
-static PACKET_SOFTIRQ_LAST_READY_TSC: [AtomicU64; PACKET_MAX_SHARDS] =
-    [const { AtomicU64::new(0) }; PACKET_MAX_SHARDS];
-static PACKET_SOFTIRQ_LAST_RUN_TSC: [AtomicU64; PACKET_MAX_SHARDS] =
-    [const { AtomicU64::new(0) }; PACKET_MAX_SHARDS];
-static PACKET_SOFTIRQ_LAST_PROGRESS_TSC: [AtomicU64; PACKET_MAX_SHARDS] =
-    [const { AtomicU64::new(0) }; PACKET_MAX_SHARDS];
+/// Packet state of one runtime lane.
+///
+/// The vCPU that runs a lane's softirq worker writes these fields, and so do
+/// the vCPUs that queue work for it or wake it. `PACKET_LANES` gives each lane
+/// its own cache lines, so lanes never contend through false sharing wherever
+/// the linker places the array.
+struct PacketLaneState {
+    /// Last host-published progress sequences observed by FluxOS. These are
+    /// indexed by host progress lane, the other fields by runtime lane.
+    progress_rx_seq_seen: AtomicU64,
+    progress_tx_space_seq_seen: AtomicU64,
+    progress_timer_seq_seen: AtomicU64,
+    timer_deadline: AtomicU64,
+    recent_progress_tsc: AtomicU64,
+    ingress_queued: AtomicU64,
+    tx_full: AtomicU8,
+    /// Guest-local Packet TX slots retained as TCP unacked payload backing.
+    tx_retained: [AtomicU64; hyperflux_common::NET_PACKET_LANE_TX_SLOT_BITMAP_WORDS],
+    tx_retained_cursor: AtomicU64,
+    /// Softirq worker state: 0 absent, 1 spawning, 2 registered. Workers are
+    /// pinned to their owning vCPU and park when no Packet RX/TX/timer work
+    /// remains.
+    softirq_worker_state: AtomicU8,
+    softirq_thread: AtomicPtr<crate::thread::Thread>,
+    /// Per-runtime-vCPU softirq ownership. This coalesces wakeups for one
+    /// runnable Packet worker without serializing unrelated logical TCP lanes
+    /// across active-mask remaps.
+    softirq_busy: AtomicU8,
+    softirq_parked: AtomicU8,
+    softirq_pending_source_mask: AtomicU64,
+    softirq_last_ready_tsc: AtomicU64,
+    softirq_last_run_tsc: AtomicU64,
+    softirq_last_progress_tsc: AtomicU64,
+}
+
+impl PacketLaneState {
+    const fn new() -> Self {
+        Self {
+            progress_rx_seq_seen: AtomicU64::new(0),
+            progress_tx_space_seq_seen: AtomicU64::new(0),
+            progress_timer_seq_seen: AtomicU64::new(0),
+            timer_deadline: AtomicU64::new(0),
+            recent_progress_tsc: AtomicU64::new(0),
+            ingress_queued: AtomicU64::new(0),
+            tx_full: AtomicU8::new(0),
+            tx_retained: [const { AtomicU64::new(0) };
+                hyperflux_common::NET_PACKET_LANE_TX_SLOT_BITMAP_WORDS],
+            tx_retained_cursor: AtomicU64::new(0),
+            softirq_worker_state: AtomicU8::new(0),
+            softirq_thread: AtomicPtr::new(ptr::null_mut()),
+            softirq_busy: AtomicU8::new(0),
+            softirq_parked: AtomicU8::new(0),
+            softirq_pending_source_mask: AtomicU64::new(0),
+            softirq_last_ready_tsc: AtomicU64::new(0),
+            softirq_last_run_tsc: AtomicU64::new(0),
+            softirq_last_progress_tsc: AtomicU64::new(0),
+        }
+    }
+}
+
+// One slot serves a progress lane and a runtime lane of the same index.
+const _: () = assert!(RUNTIME_PROGRESS_LANE_COUNT == PACKET_MAX_SHARDS);
+
+static PACKET_LANES: [CachePadded<PacketLaneState>; PACKET_MAX_SHARDS] =
+    [const { CachePadded::new(PacketLaneState::new()) }; PACKET_MAX_SHARDS];
 
 const PACKET_SOFTIRQ_WORKER_ABSENT: u8 = 0;
 const PACKET_SOFTIRQ_WORKER_SPAWNING: u8 = 1;
@@ -762,8 +783,10 @@ impl PacketTxLanePublisher<'_> {
         let next_head = (state.next_slot + 1) & (state.size - 1);
         if next_head == state.tail {
             if lane_id < PACKET_MAX_SHARDS {
-                PACKET_SHARD_TX_FULL[lane_id].store(1, Ordering::Release);
-                PACKET_SHARD_TIMER_DEADLINES[lane_id].store(0, Ordering::Release);
+                PACKET_LANES[lane_id].tx_full.store(1, Ordering::Release);
+                PACKET_LANES[lane_id]
+                    .timer_deadline
+                    .store(0, Ordering::Release);
             }
             profile_inc!(tx_token_ring_full);
             profile_max!(tx_ring_high_water_guest, state.size as u64 - 1);
@@ -992,8 +1015,10 @@ impl TxFramePublisher for PacketTxLanePublisher<'_> {
             let next_head = (state.next_slot + 1) & (state.size - 1);
             if next_head == state.tail {
                 if lane_id < PACKET_MAX_SHARDS {
-                    PACKET_SHARD_TX_FULL[lane_id].store(1, Ordering::Release);
-                    PACKET_SHARD_TIMER_DEADLINES[lane_id].store(0, Ordering::Release);
+                    PACKET_LANES[lane_id].tx_full.store(1, Ordering::Release);
+                    PACKET_LANES[lane_id]
+                        .timer_deadline
+                        .store(0, Ordering::Release);
                 }
                 profile_inc!(tx_token_ring_full);
                 profile_max!(tx_ring_high_water_guest, state.size as u64 - 1);
@@ -1143,7 +1168,8 @@ impl SharedMemDevice {
     fn pop_queued_rx_frame(&mut self) -> PacketRxPoll {
         if let Some(data) = self.ingress.pop_front() {
             if self.shard_id < PACKET_MAX_SHARDS {
-                PACKET_SHARD_INGRESS_QUEUED[self.shard_id]
+                PACKET_LANES[self.shard_id]
+                    .ingress_queued
                     .store(self.ingress.len() as u64, Ordering::Release);
             }
             return PacketRxPoll::Frame(PacketRxFrame { data, flags: 0 });
@@ -1157,7 +1183,8 @@ impl SharedMemDevice {
         }
         self.ingress.push_back(frame);
         if self.shard_id < PACKET_MAX_SHARDS {
-            PACKET_SHARD_INGRESS_QUEUED[self.shard_id]
+            PACKET_LANES[self.shard_id]
+                .ingress_queued
                 .store(self.ingress.len() as u64, Ordering::Release);
         }
         true
@@ -1881,7 +1908,9 @@ impl PacketShard {
             self.runtime_poll_deadline_tsc().unwrap_or(0)
         };
         if self.shard_id < PACKET_MAX_SHARDS {
-            PACKET_SHARD_TIMER_DEADLINES[self.shard_id].store(deadline, Ordering::Release);
+            PACKET_LANES[self.shard_id]
+                .timer_deadline
+                .store(deadline, Ordering::Release);
         }
     }
 
@@ -2318,9 +2347,9 @@ impl PacketRuntime {
     }
 
     fn has_pending_ingress(&self, shard_id: usize) -> bool {
-        PACKET_SHARD_INGRESS_QUEUED
+        PACKET_LANES
             .get(shard_id)
-            .is_some_and(|pending| pending.load(Ordering::Acquire) != 0)
+            .is_some_and(|lane| lane.ingress_queued.load(Ordering::Acquire) != 0)
     }
 
     fn dispatch_rx(&self) -> bool {
@@ -2783,22 +2812,22 @@ fn packet_shard_timer_due(shard_id: usize) -> bool {
     if packet_shard_tx_full(shard_id) {
         return false;
     }
-    let Some(deadline) = PACKET_SHARD_TIMER_DEADLINES.get(shard_id) else {
+    let Some(lane) = PACKET_LANES.get(shard_id) else {
         return false;
     };
-    let deadline = deadline.load(Ordering::Acquire);
+    let deadline = lane.timer_deadline.load(Ordering::Acquire);
     deadline != 0 && deadline <= crate::metrics::read_tsc_serialized()
 }
 
 fn packet_shard_tx_full(shard_id: usize) -> bool {
-    PACKET_SHARD_TX_FULL
+    PACKET_LANES
         .get(shard_id)
-        .is_some_and(|full| full.load(Ordering::Acquire) != 0)
+        .is_some_and(|lane| lane.tx_full.load(Ordering::Acquire) != 0)
 }
 
 fn publish_packet_timer_deadline_from_shards(shard_count: usize) {
     let mut min_deadline = u64::MAX;
-    for (shard_id, deadline) in PACKET_SHARD_TIMER_DEADLINES
+    for (shard_id, lane) in PACKET_LANES
         .iter()
         .enumerate()
         .take(shard_count.min(PACKET_MAX_SHARDS))
@@ -2806,7 +2835,7 @@ fn publish_packet_timer_deadline_from_shards(shard_count: usize) {
         if packet_shard_tx_full(shard_id) {
             continue;
         }
-        let deadline = deadline.load(Ordering::Acquire);
+        let deadline = lane.timer_deadline.load(Ordering::Acquire);
         if deadline != 0 {
             min_deadline = min_deadline.min(deadline);
         }
@@ -3227,7 +3256,7 @@ fn packet_tx_retained_word_and_mask(slot: u32) -> Option<(usize, u64)> {
 
 #[cfg(test)]
 fn packet_tx_slot_retained(lane_id: usize, slot: u32) -> bool {
-    let Some(words) = PACKET_SHARD_TX_RETAINED.get(lane_id) else {
+    let Some(words) = PACKET_LANES.get(lane_id).map(|lane| &lane.tx_retained) else {
         return true;
     };
     let Some((word, mask)) = packet_tx_retained_word_and_mask(slot) else {
@@ -3237,7 +3266,7 @@ fn packet_tx_slot_retained(lane_id: usize, slot: u32) -> bool {
 }
 
 fn retain_packet_tx_slot(lane_id: usize, slot: u32) -> bool {
-    let Some(words) = PACKET_SHARD_TX_RETAINED.get(lane_id) else {
+    let Some(words) = PACKET_LANES.get(lane_id).map(|lane| &lane.tx_retained) else {
         return false;
     };
     let Some((word, mask)) = packet_tx_retained_word_and_mask(slot) else {
@@ -3250,7 +3279,7 @@ fn drain_packet_tx_retained_releases_for_lane(lane_id: usize, meta: NetPacketLan
     if meta.tx_release_ring_len == 0 {
         return;
     }
-    let Some(words) = PACKET_SHARD_TX_RETAINED.get(lane_id) else {
+    let Some(words) = PACKET_LANES.get(lane_id).map(|lane| &lane.tx_retained) else {
         return;
     };
     let bitmap = packet_lane_tx_release_bitmap(meta);
@@ -3285,9 +3314,9 @@ fn alloc_packet_tx_retained_slot(lane_id: usize, meta: NetPacketLane) -> Option<
     }
     profile_packet_tx_retained_alloc_attempt();
     let count = end - start;
-    let cursor = PACKET_SHARD_TX_RETAINED_CURSOR
+    let cursor = PACKET_LANES
         .get(lane_id)
-        .map(|cursor| cursor.fetch_add(1, Ordering::Relaxed) as usize)
+        .map(|lane| lane.tx_retained_cursor.fetch_add(1, Ordering::Relaxed) as usize)
         .unwrap_or(0);
     if cursor % count == 0 {
         profile_packet_tx_retained_release_scan();
@@ -3314,7 +3343,7 @@ fn alloc_packet_tx_retained_slot(lane_id: usize, meta: NetPacketLane) -> Option<
 }
 
 pub(crate) fn release_packet_tx_retained_slot(lane_id: usize, slot: u32) -> bool {
-    let Some(words) = PACKET_SHARD_TX_RETAINED.get(lane_id) else {
+    let Some(words) = PACKET_LANES.get(lane_id).map(|lane| &lane.tx_retained) else {
         return false;
     };
     let Some((word, mask)) = packet_tx_retained_word_and_mask(slot) else {
@@ -3472,15 +3501,17 @@ fn reserve_packet_tx_token(queue_id: usize) -> Option<SharedMemTxToken> {
     let next_head = (head + 1) & (size - 1);
     if next_head == tail {
         if lane_id < PACKET_MAX_SHARDS {
-            PACKET_SHARD_TX_FULL[lane_id].store(1, Ordering::Release);
-            PACKET_SHARD_TIMER_DEADLINES[lane_id].store(0, Ordering::Release);
+            PACKET_LANES[lane_id].tx_full.store(1, Ordering::Release);
+            PACKET_LANES[lane_id]
+                .timer_deadline
+                .store(0, Ordering::Release);
         }
         profile_inc!(tx_token_ring_full);
         profile_max!(tx_ring_high_water_guest, size as u64 - 1);
         return None;
     }
     if lane_id < PACKET_MAX_SHARDS {
-        PACKET_SHARD_TX_FULL[lane_id].store(0, Ordering::Release);
+        PACKET_LANES[lane_id].tx_full.store(0, Ordering::Release);
     }
     let occupancy = head.wrapping_sub(tail) & (size - 1);
     profile_max!(tx_ring_high_water_guest, occupancy as u64);
@@ -3515,15 +3546,17 @@ fn begin_packet_tx_commit_batch(queue_id: usize) -> Option<PacketTxCommitBatchSt
     let next_head = (head + 1) & (size - 1);
     if next_head == tail {
         if lane_id < PACKET_MAX_SHARDS {
-            PACKET_SHARD_TX_FULL[lane_id].store(1, Ordering::Release);
-            PACKET_SHARD_TIMER_DEADLINES[lane_id].store(0, Ordering::Release);
+            PACKET_LANES[lane_id].tx_full.store(1, Ordering::Release);
+            PACKET_LANES[lane_id]
+                .timer_deadline
+                .store(0, Ordering::Release);
         }
         profile_inc!(tx_token_ring_full);
         profile_max!(tx_ring_high_water_guest, size as u64 - 1);
         return None;
     }
     if lane_id < PACKET_MAX_SHARDS {
-        PACKET_SHARD_TX_FULL[lane_id].store(0, Ordering::Release);
+        PACKET_LANES[lane_id].tx_full.store(0, Ordering::Release);
     }
     let occupancy = head.wrapping_sub(tail) & (size - 1);
     profile_max!(tx_ring_high_water_guest, occupancy as u64);
@@ -4761,25 +4794,34 @@ fn observe_packet_progress_assigned(assigned: u64) -> u64 {
                 continue;
             };
             if snapshot.packet_rx_seq
-                != PACKET_PROGRESS_LANE_RX_SEQ_SEEN[logical_lane].load(Ordering::Acquire)
+                != PACKET_LANES[logical_lane]
+                    .progress_rx_seq_seen
+                    .load(Ordering::Acquire)
             {
-                PACKET_PROGRESS_LANE_RX_SEQ_SEEN[logical_lane]
+                PACKET_LANES[logical_lane]
+                    .progress_rx_seq_seen
                     .store(snapshot.packet_rx_seq, Ordering::Release);
                 observed_mask |= RUNTIME_PROGRESS_SOURCE_PACKET_RX;
             }
             if snapshot.packet_tx_space_seq
-                != PACKET_PROGRESS_LANE_TX_SPACE_SEQ_SEEN[logical_lane].load(Ordering::Acquire)
+                != PACKET_LANES[logical_lane]
+                    .progress_tx_space_seq_seen
+                    .load(Ordering::Acquire)
             {
-                PACKET_PROGRESS_LANE_TX_SPACE_SEQ_SEEN[logical_lane]
+                PACKET_LANES[logical_lane]
+                    .progress_tx_space_seq_seen
                     .store(snapshot.packet_tx_space_seq, Ordering::Release);
                 if packet_shard_tx_full(logical_lane) {
                     observed_mask |= RUNTIME_PROGRESS_SOURCE_PACKET_TX_SPACE;
                 }
             }
             if snapshot.packet_timer_seq
-                != PACKET_PROGRESS_LANE_TIMER_SEQ_SEEN[logical_lane].load(Ordering::Acquire)
+                != PACKET_LANES[logical_lane]
+                    .progress_timer_seq_seen
+                    .load(Ordering::Acquire)
             {
-                PACKET_PROGRESS_LANE_TIMER_SEQ_SEEN[logical_lane]
+                PACKET_LANES[logical_lane]
+                    .progress_timer_seq_seen
                     .store(snapshot.packet_timer_seq, Ordering::Release);
                 observed_mask |= RUNTIME_PROGRESS_SOURCE_PACKET_TIMER;
             }
@@ -4816,7 +4858,9 @@ fn record_packet_recent_progress(assigned_lane_mask: u64, observed_mask: u64) {
     let now = crate::metrics::read_tsc_serialized();
     for logical_lane in 0..PACKET_MAX_SHARDS {
         if assigned_lane_mask & (1u64 << logical_lane) != 0 {
-            PACKET_SHARD_RECENT_PROGRESS_TSC[logical_lane].store(now, Ordering::Release);
+            PACKET_LANES[logical_lane]
+                .recent_progress_tsc
+                .store(now, Ordering::Release);
         }
     }
 }
@@ -4844,22 +4888,29 @@ fn assigned_packet_progress_source_mask_changed_assigned(assigned: u64) -> u64 {
             continue;
         };
         if snapshot.packet_rx_seq
-            != PACKET_PROGRESS_LANE_RX_SEQ_SEEN[logical_lane].load(Ordering::Acquire)
+            != PACKET_LANES[logical_lane]
+                .progress_rx_seq_seen
+                .load(Ordering::Acquire)
         {
             mask |= RUNTIME_PROGRESS_SOURCE_PACKET_RX;
         }
         if snapshot.packet_tx_space_seq
-            != PACKET_PROGRESS_LANE_TX_SPACE_SEQ_SEEN[logical_lane].load(Ordering::Acquire)
+            != PACKET_LANES[logical_lane]
+                .progress_tx_space_seq_seen
+                .load(Ordering::Acquire)
         {
             if packet_shard_tx_full(logical_lane) {
                 mask |= RUNTIME_PROGRESS_SOURCE_PACKET_TX_SPACE;
             } else {
-                PACKET_PROGRESS_LANE_TX_SPACE_SEQ_SEEN[logical_lane]
+                PACKET_LANES[logical_lane]
+                    .progress_tx_space_seq_seen
                     .store(snapshot.packet_tx_space_seq, Ordering::Release);
             }
         }
         if snapshot.packet_timer_seq
-            != PACKET_PROGRESS_LANE_TIMER_SEQ_SEEN[logical_lane].load(Ordering::Acquire)
+            != PACKET_LANES[logical_lane]
+                .progress_timer_seq_seen
+                .load(Ordering::Acquire)
         {
             mask |= RUNTIME_PROGRESS_SOURCE_PACKET_TIMER;
         }
@@ -4890,7 +4941,8 @@ fn packet_softirq_due_for_lane(vcpu_id: usize) -> bool {
     };
     let source_due = packet_softirq_source_mask_for_assigned(runtime, assigned) != 0;
     if packet_softirq_workers_enabled() {
-        if vcpu_id < PACKET_MAX_SHARDS && PACKET_SOFTIRQ_BUSY[vcpu_id].load(Ordering::Acquire) != 0
+        if vcpu_id < PACKET_MAX_SHARDS
+            && PACKET_LANES[vcpu_id].softirq_busy.load(Ordering::Acquire) != 0
         {
             return false;
         }
@@ -4938,7 +4990,8 @@ fn profile_packet_softirq_schedule_sources(source_mask: u64) {
 
 fn packet_softirq_take_external_wake(vcpu_id: usize) -> bool {
     vcpu_id < PACKET_MAX_SHARDS
-        && PACKET_SOFTIRQ_PENDING_SOURCE_MASK[vcpu_id]
+        && PACKET_LANES[vcpu_id]
+            .softirq_pending_source_mask
             .fetch_and(!PACKET_SOFTIRQ_SOURCE_EXTERNAL_WAKE, Ordering::AcqRel)
             & PACKET_SOFTIRQ_SOURCE_EXTERNAL_WAKE
             != 0
@@ -4948,15 +5001,15 @@ fn packet_softirq_publish_recomputed_sources(vcpu_id: usize, source_mask: u64) -
     if vcpu_id >= PACKET_MAX_SHARDS {
         return 0;
     }
-    let mut observed = PACKET_SOFTIRQ_PENDING_SOURCE_MASK[vcpu_id].load(Ordering::Acquire);
+    let mut observed = PACKET_LANES[vcpu_id]
+        .softirq_pending_source_mask
+        .load(Ordering::Acquire);
     loop {
         let next = (observed & PACKET_SOFTIRQ_SOURCE_EXTERNAL_WAKE) | source_mask;
-        match PACKET_SOFTIRQ_PENDING_SOURCE_MASK[vcpu_id].compare_exchange_weak(
-            observed,
-            next,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
+        match PACKET_LANES[vcpu_id]
+            .softirq_pending_source_mask
+            .compare_exchange_weak(observed, next, Ordering::AcqRel, Ordering::Acquire)
+        {
             Ok(_) => return next,
             Err(current) => observed = current,
         }
@@ -4973,11 +5026,15 @@ pub(crate) fn packet_softirq_ensure_lane_worker(vcpu_id: usize) {
     if !packet_softirq_worker_lane_is_valid(vcpu_id) {
         return;
     }
-    if PACKET_SOFTIRQ_WORKER_STATE[vcpu_id].load(Ordering::Acquire) != PACKET_SOFTIRQ_WORKER_ABSENT
+    if PACKET_LANES[vcpu_id]
+        .softirq_worker_state
+        .load(Ordering::Acquire)
+        != PACKET_SOFTIRQ_WORKER_ABSENT
     {
         return;
     }
-    if PACKET_SOFTIRQ_WORKER_STATE[vcpu_id]
+    if PACKET_LANES[vcpu_id]
+        .softirq_worker_state
         .compare_exchange(
             PACKET_SOFTIRQ_WORKER_ABSENT,
             PACKET_SOFTIRQ_WORKER_SPAWNING,
@@ -4990,7 +5047,9 @@ pub(crate) fn packet_softirq_ensure_lane_worker(vcpu_id: usize) {
     }
 
     if crate::sched::spawn_pinned_detached(packet_softirq_worker_entry).is_err() {
-        PACKET_SOFTIRQ_WORKER_STATE[vcpu_id].store(PACKET_SOFTIRQ_WORKER_ABSENT, Ordering::Release);
+        PACKET_LANES[vcpu_id]
+            .softirq_worker_state
+            .store(PACKET_SOFTIRQ_WORKER_ABSENT, Ordering::Release);
     }
 }
 
@@ -5011,18 +5070,23 @@ pub(crate) fn packet_softirq_schedule_if_pending(
     if source_mask == 0 {
         return false;
     }
-    PACKET_SOFTIRQ_PENDING_SOURCE_MASK[vcpu_id].fetch_or(source_mask, Ordering::AcqRel);
+    PACKET_LANES[vcpu_id]
+        .softirq_pending_source_mask
+        .fetch_or(source_mask, Ordering::AcqRel);
     profile_packet_softirq_schedule_sources(source_mask);
 
-    let thread = PACKET_SOFTIRQ_THREAD_PTRS[vcpu_id].load(Ordering::Acquire);
+    let thread = PACKET_LANES[vcpu_id].softirq_thread.load(Ordering::Acquire);
     if thread.is_null()
-        || PACKET_SOFTIRQ_WORKER_STATE[vcpu_id].load(Ordering::Acquire)
+        || PACKET_LANES[vcpu_id]
+            .softirq_worker_state
+            .load(Ordering::Acquire)
             != PACKET_SOFTIRQ_WORKER_REGISTERED
     {
         return run_packet_softirq(reason, vcpu_id);
     }
 
-    if PACKET_SOFTIRQ_BUSY[vcpu_id]
+    if PACKET_LANES[vcpu_id]
+        .softirq_busy
         .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
     {
@@ -5030,7 +5094,8 @@ pub(crate) fn packet_softirq_schedule_if_pending(
         return false;
     }
 
-    PACKET_SOFTIRQ_LAST_READY_TSC[vcpu_id]
+    PACKET_LANES[vcpu_id]
+        .softirq_last_ready_tsc
         .store(crate::metrics::read_tsc_serialized(), Ordering::Release);
     if crate::sched::unpark_thread_front(thread) {
         profile_inc!(softirq_ready_head_enqueues);
@@ -5158,21 +5223,25 @@ fn packet_softirq_kick_lane_worker(vcpu_id: usize) -> bool {
     }
 
     packet_softirq_ensure_lane_worker(vcpu_id);
-    let previous = PACKET_SOFTIRQ_PENDING_SOURCE_MASK[vcpu_id]
+    let previous = PACKET_LANES[vcpu_id]
+        .softirq_pending_source_mask
         .fetch_or(PACKET_SOFTIRQ_SOURCE_EXTERNAL_WAKE, Ordering::AcqRel);
     if previous & PACKET_SOFTIRQ_SOURCE_EXTERNAL_WAKE == 0 {
         profile_packet_softirq_schedule_sources(PACKET_SOFTIRQ_SOURCE_EXTERNAL_WAKE);
     }
 
-    let thread = PACKET_SOFTIRQ_THREAD_PTRS[vcpu_id].load(Ordering::Acquire);
+    let thread = PACKET_LANES[vcpu_id].softirq_thread.load(Ordering::Acquire);
     if thread.is_null()
-        || PACKET_SOFTIRQ_WORKER_STATE[vcpu_id].load(Ordering::Acquire)
+        || PACKET_LANES[vcpu_id]
+            .softirq_worker_state
+            .load(Ordering::Acquire)
             != PACKET_SOFTIRQ_WORKER_REGISTERED
     {
         return false;
     }
 
-    if PACKET_SOFTIRQ_BUSY[vcpu_id]
+    if PACKET_LANES[vcpu_id]
+        .softirq_busy
         .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
     {
@@ -5180,7 +5249,8 @@ fn packet_softirq_kick_lane_worker(vcpu_id: usize) -> bool {
         return true;
     }
 
-    PACKET_SOFTIRQ_LAST_READY_TSC[vcpu_id]
+    PACKET_LANES[vcpu_id]
+        .softirq_last_ready_tsc
         .store(crate::metrics::read_tsc_serialized(), Ordering::Release);
     if crate::sched::unpark_thread_front(thread) {
         profile_inc!(softirq_ready_head_enqueues);
@@ -5197,22 +5267,32 @@ fn packet_softirq_worker_entry() {
     if thread.is_null() {
         return;
     }
-    PACKET_SOFTIRQ_THREAD_PTRS[vcpu_id].store(thread, Ordering::Release);
-    PACKET_SOFTIRQ_WORKER_STATE[vcpu_id].store(PACKET_SOFTIRQ_WORKER_REGISTERED, Ordering::Release);
+    PACKET_LANES[vcpu_id]
+        .softirq_thread
+        .store(thread, Ordering::Release);
+    PACKET_LANES[vcpu_id]
+        .softirq_worker_state
+        .store(PACKET_SOFTIRQ_WORKER_REGISTERED, Ordering::Release);
     profile_inc!(softirq_workers_created);
 
     loop {
-        PACKET_SOFTIRQ_PARKED[vcpu_id].store(1, Ordering::Release);
+        PACKET_LANES[vcpu_id]
+            .softirq_parked
+            .store(1, Ordering::Release);
         profile_inc!(softirq_worker_parks);
         let _ = crate::sched::park_current_external_io(None);
-        PACKET_SOFTIRQ_PARKED[vcpu_id].store(0, Ordering::Release);
+        PACKET_LANES[vcpu_id]
+            .softirq_parked
+            .store(0, Ordering::Release);
 
         loop {
-            PACKET_SOFTIRQ_LAST_RUN_TSC[vcpu_id]
+            PACKET_LANES[vcpu_id]
+                .softirq_last_run_tsc
                 .store(crate::metrics::read_tsc_serialized(), Ordering::Release);
             let made_progress = run_packet_softirq(PacketSoftirqReason::Worker, vcpu_id);
             if made_progress {
-                PACKET_SOFTIRQ_LAST_PROGRESS_TSC[vcpu_id]
+                PACKET_LANES[vcpu_id]
+                    .softirq_last_progress_tsc
                     .store(crate::metrics::read_tsc_serialized(), Ordering::Release);
                 profile_inc!(softirq_worker_progress_runs);
             } else {
@@ -5230,9 +5310,13 @@ fn packet_softirq_worker_entry() {
             if made_progress && source_mask != 0 {
                 continue;
             }
-            PACKET_SOFTIRQ_BUSY[vcpu_id].store(0, Ordering::Release);
+            PACKET_LANES[vcpu_id]
+                .softirq_busy
+                .store(0, Ordering::Release);
             let rescan_mask = packet_softirq_source_mask_for_lane(vcpu_id)
-                | PACKET_SOFTIRQ_PENDING_SOURCE_MASK[vcpu_id].load(Ordering::Acquire);
+                | PACKET_LANES[vcpu_id]
+                    .softirq_pending_source_mask
+                    .load(Ordering::Acquire);
             if packet_softirq_reacquire_after_busy_clear(vcpu_id, rescan_mask) {
                 packet_softirq_publish_recomputed_sources(vcpu_id, rescan_mask);
                 continue;
@@ -5246,7 +5330,8 @@ fn packet_softirq_reacquire_after_busy_clear(vcpu_id: usize, rescan_mask: u64) -
     if vcpu_id >= PACKET_MAX_SHARDS || rescan_mask == 0 {
         return false;
     }
-    PACKET_SOFTIRQ_BUSY[vcpu_id]
+    PACKET_LANES[vcpu_id]
+        .softirq_busy
         .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
         .is_ok()
 }
@@ -5258,7 +5343,9 @@ pub(crate) fn run_packet_softirq(reason: PacketSoftirqReason, vcpu_id: usize) ->
     let external_kick = packet_softirq_take_external_wake(vcpu_id);
     if assigned_lane_mask == 0 {
         if external_kick && vcpu_id < PACKET_MAX_SHARDS {
-            PACKET_SOFTIRQ_PENDING_SOURCE_MASK[vcpu_id].store(0, Ordering::Release);
+            PACKET_LANES[vcpu_id]
+                .softirq_pending_source_mask
+                .store(0, Ordering::Release);
         }
         profile_inc!(softirq_not_targeted_skips);
         return false;
@@ -5389,8 +5476,11 @@ pub(crate) fn packet_resident_hold_before_yield(vcpu_id: usize, tsc_khz: u64) ->
 
     let mut last_progress = 0u64;
     for logical_lane in 0..PACKET_MAX_SHARDS {
-        last_progress = last_progress
-            .max(PACKET_SHARD_RECENT_PROGRESS_TSC[logical_lane].load(Ordering::Acquire));
+        last_progress = last_progress.max(
+            PACKET_LANES[logical_lane]
+                .recent_progress_tsc
+                .load(Ordering::Acquire),
+        );
     }
     if last_progress == 0 {
         return false;
@@ -5748,27 +5838,17 @@ pub fn init_net(base: u64, size: u64, host_initialized: bool) {
     PACKET_RUNTIME_PTR.store(packet_ptr, Ordering::Release);
     PACKET_SOFTIRQ_ACTIVE_LANES.store(0, Ordering::Release);
     PACKET_RX_DISPATCH_OWNER.store(0, Ordering::Release);
-    for deadline in PACKET_SHARD_TIMER_DEADLINES.iter() {
-        deadline.store(0, Ordering::Release);
-    }
-    for pending in PACKET_SHARD_INGRESS_QUEUED.iter() {
-        pending.store(0, Ordering::Release);
-    }
-    for full in PACKET_SHARD_TX_FULL.iter() {
-        full.store(0, Ordering::Release);
-    }
-    for words in PACKET_SHARD_TX_RETAINED.iter() {
-        for word in words {
+    for lane in PACKET_LANES.iter() {
+        lane.timer_deadline.store(0, Ordering::Release);
+        lane.ingress_queued.store(0, Ordering::Release);
+        lane.tx_full.store(0, Ordering::Release);
+        for word in &lane.tx_retained {
             word.store(0, Ordering::Release);
         }
-    }
-    for cursor in PACKET_SHARD_TX_RETAINED_CURSOR.iter() {
-        cursor.store(0, Ordering::Release);
-    }
-    for lane in 0..RUNTIME_PROGRESS_LANE_COUNT {
-        PACKET_PROGRESS_LANE_RX_SEQ_SEEN[lane].store(0, Ordering::Release);
-        PACKET_PROGRESS_LANE_TX_SPACE_SEQ_SEEN[lane].store(0, Ordering::Release);
-        PACKET_PROGRESS_LANE_TIMER_SEQ_SEEN[lane].store(0, Ordering::Release);
+        lane.tx_retained_cursor.store(0, Ordering::Release);
+        lane.progress_rx_seq_seen.store(0, Ordering::Release);
+        lane.progress_tx_space_seq_seen.store(0, Ordering::Release);
+        lane.progress_timer_seq_seen.store(0, Ordering::Release);
     }
     if !packet_mode_active() {
         crate::runtime_deadline::clear_packet_tcp_deadline();
@@ -5806,25 +5886,25 @@ mod tests {
     fn packet_softirq_worker_reacquires_late_pending_source() {
         let _guard = lock_net_test_region();
         let lane = 0;
-        PACKET_SOFTIRQ_BUSY[lane].store(0, Ordering::Release);
+        PACKET_LANES[lane].softirq_busy.store(0, Ordering::Release);
 
         assert!(packet_softirq_reacquire_after_busy_clear(
             lane,
             RUNTIME_PROGRESS_SOURCE_PACKET_RX
         ));
-        assert_eq!(PACKET_SOFTIRQ_BUSY[lane].load(Ordering::Acquire), 1);
+        assert_eq!(PACKET_LANES[lane].softirq_busy.load(Ordering::Acquire), 1);
 
-        PACKET_SOFTIRQ_BUSY[lane].store(0, Ordering::Release);
+        PACKET_LANES[lane].softirq_busy.store(0, Ordering::Release);
         assert!(!packet_softirq_reacquire_after_busy_clear(lane, 0));
-        assert_eq!(PACKET_SOFTIRQ_BUSY[lane].load(Ordering::Acquire), 0);
+        assert_eq!(PACKET_LANES[lane].softirq_busy.load(Ordering::Acquire), 0);
 
-        PACKET_SOFTIRQ_BUSY[lane].store(1, Ordering::Release);
+        PACKET_LANES[lane].softirq_busy.store(1, Ordering::Release);
         assert!(!packet_softirq_reacquire_after_busy_clear(
             lane,
             RUNTIME_PROGRESS_SOURCE_PACKET_RX
         ));
-        assert_eq!(PACKET_SOFTIRQ_BUSY[lane].load(Ordering::Acquire), 1);
-        PACKET_SOFTIRQ_BUSY[lane].store(0, Ordering::Release);
+        assert_eq!(PACKET_LANES[lane].softirq_busy.load(Ordering::Acquire), 1);
+        PACKET_LANES[lane].softirq_busy.store(0, Ordering::Release);
     }
 
     #[derive(Clone, Copy)]
