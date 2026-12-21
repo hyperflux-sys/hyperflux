@@ -26,7 +26,18 @@ SECTIONS
         *(.rodata .rodata.*)
     }
 
+    /*
+     * FluxOS statics that are set once and then read on hot paths, marked
+     * #[unsafe(link_section = ".data.fluxos_read_mostly")]. They fill whole
+     * 128-byte blocks of their own, so a frequently written static, FluxOS's
+     * or the application's, never shares their cache lines.
+     */
     .data : {
+        . = ALIGN(128);
+        __fluxos_read_mostly_start = .;
+        *(.data.fluxos_read_mostly)
+        . = ALIGN(128);
+        __fluxos_read_mostly_end = .;
         . += @FLUXOS_LAYOUT_DATA_PAD@;
         *(.data .data.*)
     }

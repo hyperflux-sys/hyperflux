@@ -48,29 +48,38 @@ use packet_stack::{
 };
 
 /// Dynamic net region base address, set once during `init_net`.
+#[unsafe(link_section = ".data.fluxos_read_mostly")]
 static NET_BASE: AtomicU64 = AtomicU64::new(0);
+#[unsafe(link_section = ".data.fluxos_read_mostly")]
 static NET_SIZE: AtomicU64 = AtomicU64::new(0);
 
 /// Active networking mode, written by `init_net`.
+#[unsafe(link_section = ".data.fluxos_read_mostly")]
 static NET_MODE: AtomicU8 = AtomicU8::new(NetMode::Disabled as u8);
 
 /// Packet profiling is opt-in because these counters sit on hot RX/TX paths.
+#[unsafe(link_section = ".data.fluxos_read_mostly")]
 static PACKET_PROFILE_ENABLED: AtomicU8 = AtomicU8::new(0);
+#[unsafe(link_section = ".data.fluxos_read_mostly")]
 static PACKET_RETRANSMIT_TRACE_LIMIT: AtomicU64 = AtomicU64::new(0);
 static PACKET_RETRANSMIT_TRACE_COUNT: AtomicU64 = AtomicU64::new(0);
 
 /// Parked Packet softirq worker path. This is the canonical Packet progress
 /// mechanism for benchmarks; `HYPERFLUX_PACKET_SOFTIRQ_WORKERS=0` is a legacy
 /// diagnostic fallback to inline scheduler polling.
+#[unsafe(link_section = ".data.fluxos_read_mostly")]
 static PACKET_SOFTIRQ_WORKERS_ENABLED: AtomicU8 = AtomicU8::new(0);
 /// Legacy app-miss worker kick gate. Keep disabled for benchmark runs: host
 /// RX/timer progress plus scheduler-owned softirq workers are the canonical
 /// path, while app-miss kicks add redundant wake traffic.
+#[unsafe(link_section = ".data.fluxos_read_mostly")]
 static PACKET_APP_MISS_KICKS_ENABLED: AtomicU8 = AtomicU8::new(0);
 /// Runtime-configured Packet idle-poll window before external-I/O yield.
+#[unsafe(link_section = ".data.fluxos_read_mostly")]
 static PACKET_IDLE_POLL_US_CONFIG: AtomicU64 = AtomicU64::new(PACKET_IDLE_POLL_US);
 
 /// Runtime-configured Packet resident-hold window before external-I/O yield.
+#[unsafe(link_section = ".data.fluxos_read_mostly")]
 static PACKET_RESIDENT_HOLD_US_CONFIG: AtomicU64 = AtomicU64::new(PACKET_RESIDENT_HOLD_US);
 
 /// Temporary VM-local Packet resident owner. This keeps one runtime vCPU
@@ -110,6 +119,7 @@ static NET_STATE: Mutex<Option<NetState>> = Mutex::new(None);
 /// initialization anchor; hot Packet paths load `PACKET_RUNTIME_PTR` and lock
 /// individual shard/listener structures.
 static PACKET_RUNTIME: Mutex<Option<PacketRuntime>> = Mutex::new(None);
+#[unsafe(link_section = ".data.fluxos_read_mostly")]
 static PACKET_RUNTIME_PTR: AtomicPtr<PacketRuntime> = AtomicPtr::new(ptr::null_mut());
 
 // Every vCPU writes these two on the Packet fast path. Each gets its own

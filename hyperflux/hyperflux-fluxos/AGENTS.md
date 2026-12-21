@@ -57,7 +57,10 @@ linker places things; never set them for normal builds.
 State that several vCPUs write must not share a cache line with unrelated data,
 or performance depends on what the linker puts next to it. Wrap such a static in
 `hyperflux_common::cache::CachePadded`, and keep per-lane or per-vCPU state in
-one padded struct per index rather than in parallel arrays.
+one padded struct per index rather than in parallel arrays. Mark a static that is
+set once and then read on hot paths with
+`#[unsafe(link_section = ".data.fluxos_read_mostly")]`; `fluxos.ld` gives those
+cache lines of their own.
 
 The stack pool grows from the aligned binary end to `stack_pd_boundary`; heap
 allocation ends at the dynamic `BootInfo.net_region_base`. Preserve stack guards.

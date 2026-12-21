@@ -20,6 +20,7 @@ use crate::tcache::{
 pub const THREAD_STACK_SIZE: usize = 256 * 1024;
 const CAPACITY_WAIT_POLL_INTERVAL: Duration = Duration::from_micros(50);
 
+#[unsafe(link_section = ".data.fluxos_read_mostly")]
 static RUNTIME_CONFIGURED_VCPUS: AtomicUsize = AtomicUsize::new(0);
 
 pub fn set_runtime_configured_vcpus(n: usize) {
