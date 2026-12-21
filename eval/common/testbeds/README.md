@@ -256,8 +256,9 @@ Once per lease, as `cc`. *Both* means on each node.
      "linux-tools-$(uname -r)" rdma-core libibverbs-dev ibverbs-providers ethtool jq rsync
    ```
 
-   On the server, also install Rust with `rustup` and the `x86_64-unknown-none`
-   target, `just` (`cargo install --locked just`; Ubuntu's is too old), and, for
+   On the server, also install `rustup` (`just bootstrap-install` then adds
+   the toolchain and `x86_64-unknown-none` target pinned in
+   `rust-toolchain.toml`), `just` (`cargo install --locked just`; Ubuntu's is too old), and, for
    the baselines, `bench/fc-memcached/install-deps.sh --install`.
 2. Names and firewall (*both*). The `sharednet1` addresses are on `eno1np0` and
    change with every lease:

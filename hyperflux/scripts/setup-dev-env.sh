@@ -28,12 +28,14 @@ Usage: setup-dev-env.sh [--check] [--install] [--verify-build] [--help]
 
 Checks or installs the baseline dependencies required to build HyperFlux on a
 fresh machine. The main goal is to make the "new server" bring-up path
-repeatable, especially the Rust guest target used by FluxOS and guest apps.
+repeatable, especially the pinned Rust toolchain and the guest target used by
+FluxOS and guest apps.
 
 Options:
   --check         Only inspect the current machine (default)
   --install       Install missing baseline packages on Debian/Ubuntu systems
-                  when possible, then add the Rust target
+                  when possible, then install the Rust toolchain pinned
+                  in rust-toolchain.toml
   --verify-build  After checks/install, run:
                     cargo test -p hyperflux-vmm --no-run -- --test-threads=1
   --help          Show this message
@@ -122,23 +124,40 @@ ensure_rustup() {
   source "${HOME}/.cargo/env"
 }
 
-ensure_rust_target() {
+TOOLCHAIN_FILE="${REPO_ROOT}/rust-toolchain.toml"
+PINNED_TOOLCHAIN="$(sed -n 's/^channel *= *"\(.*\)"/\1/p' "${TOOLCHAIN_FILE}")"
+[[ -n "${PINNED_TOOLCHAIN}" ]] || die "Cannot read the toolchain channel from ${TOOLCHAIN_FILE}"
+
+pinned_toolchain_ready() {
+  rustup toolchain list | grep "^${PINNED_TOOLCHAIN}-" >/dev/null &&
+    rustup target list --installed --toolchain "${PINNED_TOOLCHAIN}" | grep -x "${TARGET_TRIPLE}" >/dev/null &&
+    rustup component list --installed --toolchain "${PINNED_TOOLCHAIN}" | grep '^rustfmt' >/dev/null &&
+    rustup component list --installed --toolchain "${PINNED_TOOLCHAIN}" | grep '^clippy' >/dev/null
+}
+
+# rust-toolchain.toml pins the compiler, rustfmt, clippy and the guest target.
+ensure_rust_toolchain() {
   if ! command -v rustup >/dev/null 2>&1; then
-    warn "Cannot check ${TARGET_TRIPLE} without rustup"
+    warn "Cannot check Rust ${PINNED_TOOLCHAIN} without rustup"
     return 1
   fi
 
-  if rustup target list --installed | grep -qx "${TARGET_TRIPLE}"; then
+  # RUSTUP_TOOLCHAIN and `rustup override` take precedence over the file.
+  if [[ -n "${RUSTUP_TOOLCHAIN:-}" && "${RUSTUP_TOOLCHAIN}" != "${PINNED_TOOLCHAIN}"* ]]; then
+    warn "RUSTUP_TOOLCHAIN=${RUSTUP_TOOLCHAIN} overrides rust-toolchain.toml (${PINNED_TOOLCHAIN}); unset it for this repository"
+  fi
+
+  if pinned_toolchain_ready; then
     return 0
   fi
 
   if [[ "${MODE}" != "install" ]]; then
-    warn "Rust target ${TARGET_TRIPLE} is missing"
+    warn "Rust ${PINNED_TOOLCHAIN} with rustfmt, clippy and ${TARGET_TRIPLE} is missing"
     return 1
   fi
 
-  log "Adding Rust target ${TARGET_TRIPLE}"
-  rustup target add "${TARGET_TRIPLE}"
+  log "Installing Rust ${PINNED_TOOLCHAIN} from rust-toolchain.toml"
+  (cd "${REPO_ROOT}" && env -u RUSTUP_TOOLCHAIN rustup toolchain install)
 }
 
 check_cmd() {
@@ -222,7 +241,7 @@ if [[ -f "${HOME}/.cargo/env" ]]; then
   source "${HOME}/.cargo/env"
 fi
 
-ensure_rust_target || true
+ensure_rust_toolchain || true
 
 if [[ "${MODE}" == "check" ]]; then
   check_rdtsc_passthrough || true
@@ -249,9 +268,9 @@ else
   warn "/dev/kvm is not present; KVM-backed execution will not work on this host"
 fi
 
-target_state="missing"
-if command -v rustup >/dev/null 2>&1 && rustup target list --installed | grep -qx "${TARGET_TRIPLE}"; then
-  target_state="ok"
+toolchain_state="missing"
+if command -v rustup >/dev/null 2>&1 && pinned_toolchain_ready; then
+  toolchain_state="ok"
 fi
 
 dpdk_submodule_state="missing"
@@ -278,7 +297,7 @@ printf '%-24s %s\n' "pkg-config" "$(check_cmd pkg-config)"
 printf '%-24s %s\n' "meson" "$(check_cmd meson)"
 printf '%-24s %s\n' "ninja" "$(check_cmd ninja)"
 printf '%-24s %s\n' "python3" "$(check_cmd python3)"
-printf '%-24s %s\n' "${TARGET_TRIPLE}" "${target_state}"
+printf '%-24s %s\n' "rust ${PINNED_TOOLCHAIN}" "${toolchain_state}"
 printf '%-24s %s\n' "kernel headers" "${kernel_headers_state}"
 printf '%-24s %s\n' "/dev/kvm" "${kvm_state}"
 printf '%-24s %s\n' "kvm access" "${kvm_access_state}"
