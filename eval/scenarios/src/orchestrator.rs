@@ -3,7 +3,7 @@
 //! The [`Orchestrator`] walks this sequence:
 //!
 //! 1. Parse scenario (performed upstream by [`Scenario::load`]).
-//! 2. Create snapshot dir + seed manifest + open shared [`FileSink`].
+//! 2. Create snapshot dir + seed manifest + open shared [`JsonlSink`].
 //! 3. Spawn Fluxion daemon via
 //!    [`fluxion::testing::FluxionDaemonHandle::spawn_with_harvest_sink`],
 //!    wiring the shared sink as the dataplane's `HarvestSink`.

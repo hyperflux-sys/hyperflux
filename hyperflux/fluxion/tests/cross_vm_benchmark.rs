@@ -123,6 +123,18 @@ fn cross_vm_benchmark_both_workloads_affinity() {
             );
         }
     }
+    // The telemetry writer must not inherit the dataplane core from the thread
+    // that starts it. Linux truncates the library's thread name to 15 bytes.
+    let writer_affinity: Vec<String> = std::fs::read_dir(format!("/proc/{}/task", daemon.0.id()))
+        .unwrap()
+        .filter_map(|task| {
+            let status = std::fs::read_to_string(task.ok()?.path().join("status")).ok()?;
+            let field = |name| status.lines().find_map(|line| line.strip_prefix(name));
+            (field("Name:")?.trim() == "tracing-appende")
+                .then(|| field("Cpus_allowed_list:").unwrap().trim().to_string())
+        })
+        .collect();
+    assert_eq!(writer_affinity, [cores[0].to_string()]);
     {
         use std::io::{BufRead, BufReader, Write};
         let mut stream = std::os::unix::net::UnixStream::connect(&socket).unwrap();

@@ -215,7 +215,7 @@ const _: () = assert!(core::mem::offset_of!(HarvestEvent, reserved) == 90);
 // ---------------------------------------------------------------------------
 // Unified-log emission.
 //
-// The `HarvestSink` trait + `FileSink` impl serialize `HarvestEvent` to the
+// The `HarvestSink` trait + `JsonlSink` impl serialize `HarvestEvent` to the
 // per-run JSON-Lines log documented in `docs/reference/telemetry-format.md`.
 //
 // Writers are hand-rolled (no serde_json) to keep `hyperflux-common` free of
@@ -351,61 +351,67 @@ pub trait HarvestSink: Send + Sync {
     }
 }
 
-/// Append-only JSON-Lines file sink.
-///
-/// Creates parent directories on construction. [`FileSink::new`] flushes
-/// every record, so a mid-run crash keeps each published record on disk.
-/// [`FileSink::batched`] is for a caller that emits harvest events on a
-/// latency-critical thread: those stay in the buffer until it fills or the
-/// next periodic record flushes it.
+/// Open (or create) a telemetry log in append mode, creating any missing
+/// parent directories.
 #[cfg(feature = "std")]
-pub struct FileSink {
+pub fn open_log<P: AsRef<std::path::Path>>(path: P) -> std::io::Result<std::fs::File> {
+    let p = path.as_ref();
+    if let Some(parent) = p.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(p)
+}
+
+/// Encodes telemetry records as JSON Lines and writes them to a writer.
+///
+/// [`JsonlSink::open`] writes to a log file and flushes every record, so a
+/// mid-run crash keeps each published record on disk. [`JsonlSink::batched`]
+/// is for a caller that emits harvest events on a latency-critical thread:
+/// those stay in the buffer until it fills or the next periodic record
+/// flushes it.
+#[cfg(feature = "std")]
+pub struct JsonlSink {
     runtime_transfer_enabled: std::sync::atomic::AtomicBool,
-    inner: std::sync::Mutex<std::io::BufWriter<std::fs::File>>,
+    inner: std::sync::Mutex<std::io::BufWriter<Box<dyn std::io::Write + Send>>>,
     flush_harvest_events: bool,
 }
 
 #[cfg(feature = "std")]
-impl FileSink {
+impl JsonlSink {
     pub fn enable_runtime_transfers(&self) {
         self.runtime_transfer_enabled
             .store(true, core::sync::atomic::Ordering::Relaxed);
     }
 
-    /// Open (or create) the telemetry log at `path` in append mode. Creates
-    /// any missing parent directories.
-    pub fn new<P: AsRef<std::path::Path>>(path: P) -> std::io::Result<Self> {
-        Self::open(path, true)
+    /// Open (or create) the telemetry log at `path` with [`open_log`]. Every
+    /// record is flushed as soon as it is written.
+    pub fn open<P: AsRef<std::path::Path>>(path: P) -> std::io::Result<Self> {
+        Ok(Self::with_writer(open_log(path)?, true))
     }
 
-    /// As [`FileSink::new`], but a harvest event is written out with the next
-    /// allocation or policy snapshot, when the buffer fills, on
-    /// [`FileSink::flush`] or on drop. Fluxion moves thousands of cores a
-    /// second on its dataplane thread, where a write per event stalls packet
-    /// forwarding for the length of a system call.
-    pub fn batched<P: AsRef<std::path::Path>>(path: P) -> std::io::Result<Self> {
-        Self::open(path, false)
+    /// A sink over any writer, which receives whole records. A harvest event
+    /// is written out with the next allocation or policy snapshot, when the
+    /// buffer fills, on [`JsonlSink::flush`] or on drop. Fluxion moves thousands
+    /// of cores a second on its dataplane thread, where handing over each
+    /// event separately is too expensive.
+    pub fn batched(writer: impl std::io::Write + Send + 'static) -> Self {
+        Self::with_writer(writer, false)
     }
 
-    fn open<P: AsRef<std::path::Path>>(
-        path: P,
+    fn with_writer(
+        writer: impl std::io::Write + Send + 'static,
         flush_harvest_events: bool,
-    ) -> std::io::Result<Self> {
-        let p = path.as_ref();
-        if let Some(parent) = p.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent)?;
-        }
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(p)?;
-        Ok(Self {
+    ) -> Self {
+        Self {
             runtime_transfer_enabled: std::sync::atomic::AtomicBool::new(false),
-            inner: std::sync::Mutex::new(std::io::BufWriter::new(file)),
+            inner: std::sync::Mutex::new(std::io::BufWriter::new(Box::new(writer))),
             flush_harvest_events,
-        })
+        }
     }
 
     /// Write out everything buffered.
@@ -414,13 +420,13 @@ impl FileSink {
         let mut guard = self
             .inner
             .lock()
-            .expect("telemetry FileSink mutex poisoned");
+            .expect("telemetry JsonlSink mutex poisoned");
         guard.flush()
     }
 }
 
 #[cfg(feature = "std")]
-impl HarvestSink for FileSink {
+impl HarvestSink for JsonlSink {
     fn runtime_transfer_enabled(&self) -> bool {
         self.runtime_transfer_enabled
             .load(core::sync::atomic::Ordering::Relaxed)
@@ -441,7 +447,7 @@ impl HarvestSink for FileSink {
         let mut guard = self
             .inner
             .lock()
-            .expect("telemetry FileSink mutex poisoned");
+            .expect("telemetry JsonlSink mutex poisoned");
         guard.write_all(line.as_bytes())?;
         if self.flush_harvest_events {
             guard.flush()?;
@@ -461,7 +467,7 @@ impl HarvestSink for FileSink {
         let mut guard = self
             .inner
             .lock()
-            .expect("telemetry FileSink mutex poisoned");
+            .expect("telemetry JsonlSink mutex poisoned");
         guard.write_all(line.as_bytes())?;
         guard.flush()
     }
@@ -478,13 +484,13 @@ impl HarvestSink for FileSink {
         let mut guard = self
             .inner
             .lock()
-            .expect("telemetry FileSink mutex poisoned");
+            .expect("telemetry JsonlSink mutex poisoned");
         guard.write_all(line.as_bytes())?;
         guard.flush()
     }
 
     fn flush(&self) -> std::io::Result<()> {
-        FileSink::flush(self)
+        JsonlSink::flush(self)
     }
 }
 
@@ -745,13 +751,13 @@ pub trait WorkloadMetricSink: Send + Sync {
     fn emit_metric(&self, rdtsc_at_emit: u64, metric: &WorkloadMetric) -> std::io::Result<()>;
 }
 
-/// [`WorkloadMetricSink`] impl for [`FileSink`]: appends `workload_metric`
+/// [`WorkloadMetricSink`] impl for [`JsonlSink`]: appends `workload_metric`
 /// NDJSON records to the same append-only log file used by [`HarvestSink`].
 ///
 /// Records from both event types coexist in the log; the `kind` field routes
 /// each line to its consumer.
 #[cfg(feature = "std")]
-impl WorkloadMetricSink for FileSink {
+impl WorkloadMetricSink for JsonlSink {
     fn emit_metric(&self, rdtsc_at_emit: u64, metric: &WorkloadMetric) -> std::io::Result<()> {
         use std::io::Write as _;
         let mut line = alloc::string::String::with_capacity(256);
@@ -760,7 +766,7 @@ impl WorkloadMetricSink for FileSink {
         let mut guard = self
             .inner
             .lock()
-            .expect("telemetry FileSink mutex poisoned");
+            .expect("telemetry JsonlSink mutex poisoned");
         guard.write_all(line.as_bytes())?;
         guard.flush()
     }
@@ -820,7 +826,7 @@ mod emitter_tests {
     /// A batched sink keeps a harvest event off the disk until something
     /// flushes it; the per-record sink writes it at once.
     #[test]
-    fn batched_file_sink_holds_harvest_events_until_flushed() {
+    fn batched_sink_holds_harvest_events_until_flushed() {
         let tmp_dir = std::env::temp_dir().join(format!(
             "hyperflux-telemetry-batched-{}",
             std::process::id()
@@ -831,11 +837,10 @@ mod emitter_tests {
             let log_path = tmp_dir.join(name);
             let _ = std::fs::remove_file(&log_path);
             let sink = if batched {
-                FileSink::batched(&log_path)
+                JsonlSink::batched(open_log(&log_path).unwrap())
             } else {
-                FileSink::new(&log_path)
-            }
-            .unwrap();
+                JsonlSink::open(&log_path).unwrap()
+            };
             sink.emit(1, &event).unwrap();
             let written = std::fs::read_to_string(&log_path).unwrap();
             assert_eq!(written.is_empty(), batched, "{name} after emit");
@@ -858,7 +863,7 @@ mod emitter_tests {
     /// parse as JSON (by inspection — this crate has no serde_json dep) →
     /// verify the key fields landed with the right values.
     #[test]
-    fn file_sink_round_trip_one_harvest_event() {
+    fn jsonl_sink_round_trip_one_harvest_event() {
         let tmp_dir =
             std::env::temp_dir().join(format!("hyperflux-telemetry-test-{}", std::process::id()));
         std::fs::create_dir_all(&tmp_dir).unwrap();
@@ -866,7 +871,7 @@ mod emitter_tests {
         // Remove any stale file from prior test runs.
         let _ = std::fs::remove_file(&log_path);
 
-        let sink = FileSink::new(&log_path).expect("FileSink::new");
+        let sink = JsonlSink::open(&log_path).expect("JsonlSink::open");
 
         let mut event = HarvestEvent::new();
         event.harvest_id = 42;
@@ -942,10 +947,10 @@ mod emitter_tests {
         );
     }
 
-    /// Round-trip: emit one WorkloadMetric via FileSink → read file back →
+    /// Round-trip: emit one WorkloadMetric via JsonlSink → read file back →
     /// verify all fields are present and correctly formatted.
     #[test]
-    fn file_sink_round_trip_workload_metric() {
+    fn jsonl_sink_round_trip_workload_metric() {
         use std::io::{BufRead, BufReader};
 
         let tmp_dir =
@@ -954,7 +959,7 @@ mod emitter_tests {
         let log_path = tmp_dir.join("workload_metrics.jsonl");
         let _ = std::fs::remove_file(&log_path);
 
-        let sink = FileSink::new(&log_path).expect("FileSink::new");
+        let sink = JsonlSink::open(&log_path).expect("JsonlSink::open");
 
         let metric = WorkloadMetric {
             target: String::from("q1"),
@@ -1006,14 +1011,14 @@ mod emitter_tests {
     /// object. This guards the additive observability path used by Fluxion's
     /// dataplane without changing harvest-event semantics.
     #[test]
-    fn file_sink_round_trip_allocation_snapshot() {
+    fn jsonl_sink_round_trip_allocation_snapshot() {
         let tmp_dir =
             std::env::temp_dir().join(format!("hyperflux-allocation-test-{}", std::process::id()));
         std::fs::create_dir_all(&tmp_dir).unwrap();
         let log_path = tmp_dir.join("allocation.jsonl");
         let _ = std::fs::remove_file(&log_path);
 
-        let sink = FileSink::new(&log_path).expect("FileSink::new");
+        let sink = JsonlSink::open(&log_path).expect("JsonlSink::open");
         let active_core_ids = [4usize, 7usize];
         let mut snapshot = AllocationSnapshot {
             vm_id: 2,
@@ -1079,14 +1084,14 @@ mod emitter_tests {
     }
 
     #[test]
-    fn file_sink_round_trip_policy_snapshot() {
+    fn jsonl_sink_round_trip_policy_snapshot() {
         let tmp_dir =
             std::env::temp_dir().join(format!("hyperflux-policy-test-{}", std::process::id()));
         std::fs::create_dir_all(&tmp_dir).unwrap();
         let log_path = tmp_dir.join("policy.jsonl");
         let _ = std::fs::remove_file(&log_path);
 
-        let sink = FileSink::new(&log_path).expect("FileSink::new");
+        let sink = JsonlSink::open(&log_path).expect("JsonlSink::open");
         let snapshot = PolicySnapshot {
             plan_calls: 10,
             lc_congested_ticks: 8,
@@ -1147,7 +1152,7 @@ mod emitter_tests {
         let log_path = tmp_dir.join("mixed.jsonl");
         let _ = std::fs::remove_file(&log_path);
 
-        let sink = FileSink::new(&log_path).expect("FileSink::new");
+        let sink = JsonlSink::open(&log_path).expect("JsonlSink::open");
 
         // Emit a HarvestEvent first.
         let mut harvest = HarvestEvent::new();

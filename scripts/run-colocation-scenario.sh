@@ -1238,7 +1238,7 @@ run_one() {
       || runner_rc=$?
   fi
 
-  # Stop fluxion BEFORE the merge so its FileSink flushes + closes
+  # Stop fluxion BEFORE the merge so its JsonlSink flushes + closes
   # and no stray emit interleaves with our append. stop_fluxion sends
   # a graceful shutdown command before falling back to SIGTERM/SIGKILL.
   stop_fluxion

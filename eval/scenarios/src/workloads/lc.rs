@@ -688,7 +688,7 @@ impl Workload for LcWorkload {
         let mut partitions = partition_request_schedule(&schedule, n_drivers);
 
         // Use the orchestrator's shared sink rather than opening a
-        // per-adapter FileSink. `None` when the scenario disables
+        // per-adapter JsonlSink. `None` when the scenario disables
         // workload-metric emission.
         let sink = ctx.telemetry_sink.as_ref();
         let target_host = ctx.network_target_host.clone();
