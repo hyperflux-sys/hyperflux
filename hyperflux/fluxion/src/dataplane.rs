@@ -5677,7 +5677,11 @@ impl Dataplane {
             ..RuntimeCongestionSignal::default()
         };
 
-        if pressure.rx_occupancy > 0 || rx_waiters > 0 {
+        // A waiter is a guest thread blocked on packet readiness. It tells the
+        // packet service to wake the VM when a frame or TX space arrives, and is
+        // not work by itself: an idle server always has one, so counting it
+        // kept re-waking a VM that had nothing to do.
+        if pressure.rx_occupancy > 0 {
             signal.add_executor_source(
                 RUNTIME_CONGESTION_SOURCE_PACKET_RX,
                 signal.packet_rx_delay_ns,
@@ -5689,8 +5693,10 @@ impl Dataplane {
                 signal.packet_tx_delay_ns,
             );
         }
-        if tx_waiters > 0 {
-            signal.add_executor_source(
+        // The host drains TX on its own, so a thread waiting behind queued frames
+        // needs no core; it only protects the cores its VM has.
+        if tx_waiters > 0 && pressure.tx_occupancy > 0 {
+            signal.add_donor_protection_source(
                 RUNTIME_CONGESTION_SOURCE_PACKET_TX_WAITER,
                 signal.packet_tx_delay_ns,
             );
@@ -5921,6 +5927,29 @@ impl Dataplane {
             false,
             active_lane_mask,
             pending_lane_mask,
+            None,
+            host_now_tsc,
+        )
+    }
+
+    #[doc(hidden)]
+    pub fn test_congestion_from_packet_waiters(
+        &mut self,
+        vm_idx: usize,
+        pressure: PacketQueuePressureSnapshot,
+        rx_waiters: u32,
+        tx_waiters: u32,
+        host_now_tsc: u64,
+    ) -> RuntimeCongestionSignal {
+        self.congestion_from_packet_snapshot(
+            vm_idx,
+            pressure,
+            rx_waiters,
+            tx_waiters,
+            0,
+            false,
+            0,
+            0,
             None,
             host_now_tsc,
         )

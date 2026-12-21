@@ -6597,6 +6597,83 @@ fn test_packet_congestion_leaves_a_busy_lane_to_its_running_owner() {
     );
 }
 
+// A thread blocked in `accept` or `recv` only asks to be woken when a frame
+// arrives. Counted as work, it kept a parked server waking up with nothing to do.
+#[test]
+fn test_packet_waiters_without_queued_frames_are_not_work() {
+    let packet = test_packet_vm_with_vcpus(1, 202, 2);
+    let mut dataplane = test_dataplane(vec![7, 8], vec![packet.vm]);
+
+    let signal = dataplane.test_congestion_from_packet_waiters(
+        0,
+        PacketQueuePressureSnapshot {
+            lane_count: 2,
+            ..PacketQueuePressureSnapshot::default()
+        },
+        2,
+        1,
+        1_000_000,
+    );
+
+    assert_eq!(signal.source_mask, 0);
+    assert!(!signal.has_executor_work);
+    assert!(!signal.has_donor_protection_work);
+    assert_eq!(signal.packet_rx_waiters, 2);
+    assert_eq!(signal.packet_tx_waiters, 1);
+}
+
+#[test]
+fn test_packet_rx_waiter_with_queued_frames_is_work() {
+    let packet = test_packet_vm_with_vcpus(1, 202, 2);
+    let mut dataplane = test_dataplane(vec![7, 8], vec![packet.vm]);
+
+    let signal = dataplane.test_congestion_from_packet_waiters(
+        0,
+        PacketQueuePressureSnapshot {
+            lane_count: 2,
+            rx_occupancy: 1,
+            rx_busy_lanes: 1,
+            rx_busy_lane_mask: 0b1,
+            rx_oldest_busy_since_tsc: Some(1),
+            ..PacketQueuePressureSnapshot::default()
+        },
+        1,
+        0,
+        1_000_000,
+    );
+
+    assert_ne!(signal.source_mask & RUNTIME_CONGESTION_SOURCE_PACKET_RX, 0);
+    assert!(signal.has_executor_work);
+}
+
+// The host drains TX by itself, so a sender waiting behind queued frames needs
+// no core, only protection for the cores its VM has.
+#[test]
+fn test_packet_tx_waiter_behind_queued_frames_only_protects_cores() {
+    let packet = test_packet_vm_with_vcpus(1, 202, 2);
+    let mut dataplane = test_dataplane(vec![7, 8], vec![packet.vm]);
+
+    let signal = dataplane.test_congestion_from_packet_waiters(
+        0,
+        PacketQueuePressureSnapshot {
+            lane_count: 2,
+            tx_occupancy: 1,
+            tx_busy_lanes: 1,
+            tx_busy_lane_mask: 0b1,
+            tx_oldest_busy_since_tsc: Some(1),
+            ..PacketQueuePressureSnapshot::default()
+        },
+        0,
+        1,
+        1_000_000,
+    );
+
+    let tx_waiter = signal.source_mask & RUNTIME_CONGESTION_SOURCE_PACKET_TX_WAITER;
+    assert_ne!(tx_waiter, 0);
+    assert!(signal.has_donor_protection_work);
+    assert!(!signal.has_executor_work);
+}
+
 #[test]
 fn test_active_packet_rx_without_app_runqueue_does_not_request_app_timeshare_preempt() {
     let packet = test_packet_vm_with_vcpus(1, 202, 2);
