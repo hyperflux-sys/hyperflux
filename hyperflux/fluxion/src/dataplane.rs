@@ -18,9 +18,7 @@ use hyperflux_common::{
     RUNTIME_PROGRESS_SOURCE_PACKET_TIMER, RUNTIME_PROGRESS_SOURCE_PACKET_TX_SPACE,
     packet_default_lane_count, packet_progress_owner_for_logical_lane,
 };
-use hyperflux_vmm::control::{
-    BackendGrantCompletion, LifecycleOp, SupersedeParkResult, TransitionError, VcpuState,
-};
+use hyperflux_vmm::control::{BackendGrantCompletion, LifecycleOp, TransitionError, VcpuState};
 use hyperflux_vmm::host_tsc::{calibrated_host_tsc_khz, host_tsc_now, host_tsc_now_fence};
 use hyperflux_vmm::kflux::{
     KFLUX_STATUS_BUSY, KFLUX_STATUS_CANCELLED, KFLUX_STATUS_OK, KFLUX_STATUS_PENDING_WAITER,
@@ -408,34 +406,6 @@ const HARVEST_MECHANISM: HarvestMechanism = HarvestMechanism::Donation;
 #[cfg(not(feature = "harvest-mechanism-donation"))]
 const HARVEST_MECHANISM: HarvestMechanism = HarvestMechanism::Preemption;
 
-/// Construct the discriminated `TransitionError` representing a park-ack
-/// timeout. Under the `cooperative-only` ablation build (surface
-/// #2), timeouts are attributed explicitly to forced-preempt being disabled
-/// so the harvest-event emitter can stamp the failure with
-/// `"cooperative_only_forced_preempt_disabled"`. Under the default build, the
-/// discriminator is an `IllegalTransition` with `LifecycleOp::ConfirmPark`,
-/// which preserves the existing "timeout → emit park_ack_timeout" routing.
-/// See `docs/reference/cooperative-only-ablation.md` §3.
-#[inline]
-fn park_ack_timeout_error(
-    control: &hyperflux_vmm::control::ControlPlane,
-    vcpu_id: usize,
-) -> TransitionError {
-    #[cfg(feature = "cooperative-only")]
-    {
-        let _ = (control, vcpu_id);
-        TransitionError::ForcedPreemptDisabled
-    }
-    #[cfg(not(feature = "cooperative-only"))]
-    {
-        TransitionError::IllegalTransition {
-            from: control.vcpu_state(vcpu_id),
-            op: LifecycleOp::ConfirmPark,
-        }
-    }
-}
-
-const DONOR_YIELDED_PARK_RETRY_ATTEMPTS: usize = 32;
 const ALLOCATION_SNAPSHOT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
 const KFLUX_ASYNC_GRANT_DEADLINE: std::time::Duration = std::time::Duration::from_millis(10);
 const KFLUX_ASYNC_GRANT_KICK_AFTER: std::time::Duration = std::time::Duration::from_millis(2);
@@ -445,8 +415,7 @@ const KFLUX_GRANT_TIMEOUT_CORE_BACKOFF: std::time::Duration = std::time::Duratio
 // How long a guest gets to park by itself. It normally takes tens of
 // microseconds; a guest that keeps interrupts off can take longer.
 const PARK_DEADLINE: std::time::Duration = std::time::Duration::from_millis(10);
-// How long the host gets to take a vCPU out of the guest after that.
-const STOP_DEADLINE: std::time::Duration = std::time::Duration::from_millis(10);
+// How long a control command waits for a vCPU to leave its core.
 const HANDOFF_COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(50);
 const STOP_INTERRUPT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(1);
 #[cfg(not(any(test, feature = "testing")))]
@@ -531,21 +500,44 @@ pub struct PendingGrant {
     pub handoff: Option<PendingHandoff>,
 }
 
-/// The donor side of a pending transfer. The host keeps asking the donor for
-/// the core until it has left; the request is never undone.
+/// The donor side of a pending transfer.
 #[derive(Debug, Clone, Copy)]
 #[doc(hidden)]
 pub struct PendingHandoff {
-    donor_vm: VmId,
-    donor_vcpu: usize,
-    donor_owner: Option<KfluxCoreOwner>,
+    donor: CoreRelease,
     harvest_ctx: HarvestContext,
+    donor_left: bool,
+    failure_reported: bool,
+}
+
+/// A request that a vCPU leave its core. The host repeats it until the vCPU has
+/// left; it is never undone.
+#[derive(Debug, Clone, Copy)]
+struct CoreRelease {
+    vm_id: VmId,
+    vcpu_id: usize,
+    core_id: usize,
+    /// Names this stay on the core, so a late interrupt cannot hit the next
+    /// owner. `None` checks only the thread.
+    owner: Option<KfluxCoreOwner>,
     started: std::time::Instant,
     last_interrupt: Option<std::time::Instant>,
-    donor_left: bool,
-    /// Stop the donor now instead of giving its guest time to park.
+    /// Stop the vCPU now instead of giving its guest time to park.
     stop_now: bool,
-    failure_reported: bool,
+}
+
+impl CoreRelease {
+    fn new(vm_id: VmId, vcpu_id: usize, core_id: usize, owner: Option<KfluxCoreOwner>) -> Self {
+        Self {
+            vm_id,
+            vcpu_id,
+            core_id,
+            owner,
+            started: std::time::Instant::now(),
+            last_interrupt: None,
+            stop_now: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -804,8 +796,6 @@ pub struct Dataplane {
     pub policy_timing: PolicyTiming,
     /// Forwarding passes run between the stages of a policy pass.
     pub policy_stage_packet_passes: u64,
-    /// Forwarding passes run while waiting for a donor's ParkAck.
-    pub park_ack_wait_packet_passes: u64,
     /// vCPUs the host took out of the guest because they did not park in time.
     pub forced_vcpu_stops: u64,
     /// Slow-pass policy ticks that skipped the elastic allocator because every
@@ -1194,7 +1184,6 @@ impl Dataplane {
                 ..FastPassTimingStats::default()
             },
             policy_stage_packet_passes: 0,
-            park_ack_wait_packet_passes: 0,
             forced_vcpu_stops: 0,
             fixed_capacity_policy_skips: 0,
             policy_plan_executions: 0,
@@ -2656,22 +2645,12 @@ impl Dataplane {
 
         let mut parked = Vec::new();
         for (vcpu_id, core_id) in active_off_set {
-            if !self.request_forced_park_with_yield_retry(vm_idx, vcpu_id, core_id) {
+            if self.release_core_and_wait(vm_idx, vcpu_id, core_id) {
+                parked.push(vcpu_id);
+            } else {
                 warnings.push(format!(
-                    "failed to request park for VM {vm_id} vCPU {vcpu_id} on disallowed core \
-                     {core_id}"
+                    "timed out parking VM {vm_id} vCPU {vcpu_id} off disallowed core {core_id}"
                 ));
-                continue;
-            }
-            match self.wait_for_park_ack(vm_idx, vcpu_id) {
-                Ok(()) => parked.push(vcpu_id),
-                Err(error) => {
-                    self.interrupt_vcpu_on_core(vm_idx, vcpu_id, core_id);
-                    warnings.push(format!(
-                        "timed out parking VM {vm_id} vCPU {vcpu_id} off disallowed core \
-                         {core_id}: {error:?}"
-                    ));
-                }
             }
         }
 
@@ -3181,7 +3160,7 @@ impl Dataplane {
         // Commands naming this VM's threads must retire before they exit.
         self.stop_handoff_donors(Some(vm_id));
         self.wait_for_handoffs(|grant| {
-            grant.vm_id == vm_id || grant.handoff.is_some_and(|h| h.donor_vm == vm_id)
+            grant.vm_id == vm_id || grant.handoff.is_some_and(|h| h.donor.vm_id == vm_id)
         });
         self.poll_runtime_transfers();
         for vcpu in 0..self.vms[pos].control.num_vcpus() {
@@ -4727,7 +4706,6 @@ impl Dataplane {
                 "fast_pass_timing": fast_pass_timing,
                 "policy_timing": self.policy_timing,
                 "policy_stage_packet_passes": self.policy_stage_packet_passes,
-                "park_ack_wait_packet_passes": self.park_ack_wait_packet_passes,
                 "forced_vcpu_stops": self.forced_vcpu_stops,
                 "fixed_capacity_policy_skips": self.fixed_capacity_policy_skips,
                 "policy_plan_executions": self.policy_plan_executions,
@@ -4781,16 +4759,12 @@ impl Dataplane {
         };
         match request {
             Ok(()) => {
-                if self.kflux.is_some()
-                    && !core_id.is_some_and(|core_id| {
-                        self.deliver_kflux_forced_preempt(vm_idx, vcpu_id, core_id)
-                    })
+                // The guest also polls for the request, so a missed interrupt
+                // only delays it.
+                if let Some(core_id) = core_id
+                    && self.kflux.is_some()
                 {
-                    self.vms[vm_idx].clear_forced_preempt(vcpu_id);
-                    let _ = self.vms[vm_idx].control.cancel_park(vcpu_id);
-                    return ApiResponse::error(format!(
-                        "Cannot notify the kFlux core for VM {vm_id} vCPU {vcpu_id}"
-                    ));
+                    self.deliver_kflux_forced_preempt(vm_idx, vcpu_id, core_id);
                 }
                 ApiResponse::ok(format!("Park requested for VM {vm_id} vCPU {vcpu_id}"))
             }
@@ -4823,53 +4797,25 @@ impl Dataplane {
             ));
         }
 
-        let kflux_release_core = if self.kflux.is_some() {
-            match self.vms[vm_idx].control.core_assignment(vcpu_id) {
-                Some(core_id) => Some(core_id),
-                None => {
-                    return ApiResponse::error(format!(
-                        "Cannot deschedule VM {vm_id} vCPU {vcpu_id} without an assigned core"
-                    ));
-                }
-            }
-        } else {
-            None
+        let (VcpuState::Active(core_id) | VcpuState::Parking(core_id)) =
+            self.vms[vm_idx].control.vcpu_state(vcpu_id)
+        else {
+            return ApiResponse::error(format!(
+                "Cannot deschedule VM {vm_id} vCPU {vcpu_id} from {:?}",
+                self.vms[vm_idx].control.vcpu_state(vcpu_id)
+            ));
         };
 
         let started_tsc = host_tsc_now_fence();
-        let park_request = if self.kflux.is_some() {
-            self.vms[vm_idx].publish_forced_park(vcpu_id)
-        } else {
-            self.vms[vm_idx].request_forced_park(vcpu_id)
-        };
-        if let Err(e) = park_request {
+        if !self.release_core_and_wait(vm_idx, vcpu_id, core_id) {
             return ApiResponse::error(format!(
-                "Cannot deschedule VM {vm_id} vCPU {vcpu_id} from {:?}: {e:?}",
-                self.vms[vm_idx].control.vcpu_state(vcpu_id)
-            ));
-        }
-        if let Some(core_id) = kflux_release_core
-            && !self.deliver_kflux_forced_preempt(vm_idx, vcpu_id, core_id)
-        {
-            self.vms[vm_idx].clear_forced_preempt(vcpu_id);
-            let _ = self.vms[vm_idx].control.cancel_park(vcpu_id);
-            return ApiResponse::error(format!(
-                "Cannot notify the kFlux core while descheduling VM {vm_id} vCPU {vcpu_id}"
-            ));
-        }
-
-        if let Err(park_err) = self.wait_for_park_ack(vm_idx, vcpu_id) {
-            return ApiResponse::error(format!(
-                "Timed out descheduling VM {vm_id} vCPU {vcpu_id}: {park_err:?}; state={:?}",
+                "Timed out descheduling VM {vm_id} vCPU {vcpu_id}; state={:?}",
                 self.vms[vm_idx].control.vcpu_state(vcpu_id)
             ));
         }
 
         let release_ok = if self.kflux.is_some() {
-            self.wait_for_kflux_core_released(
-                kflux_release_core.expect("kFlux release core captured above"),
-                hyperflux_vmm::DEFAULT_PARK_ACK_TIMEOUT,
-            )
+            self.wait_for_kflux_core_released(core_id, hyperflux_vmm::DEFAULT_PARK_ACK_TIMEOUT)
         } else {
             self.unpin_vcpu_from_vm_pool(vm_idx, vcpu_id)
         };
@@ -4878,7 +4824,7 @@ impl Dataplane {
         let elapsed_ns = self.host_tsc_delta_ns(finished_tsc, started_tsc);
         if !release_ok {
             return ApiResponse::error(format!(
-                "VM {vm_id} vCPU {vcpu_id} reached ParkAck but did not release its host core"
+                "VM {vm_id} vCPU {vcpu_id} left the guest but did not release its host core"
             ));
         }
 
@@ -6902,18 +6848,19 @@ impl Dataplane {
             self.emit_harvest_failure(&harvest_ctx, "kflux_actuate_staged_wake_failed");
             return;
         }
-        let mut handoff = PendingHandoff {
-            donor_vm: decision.donor_vm,
-            donor_vcpu: decision.donor_vcpu,
+        let mut donor = CoreRelease::new(
+            decision.donor_vm,
+            decision.donor_vcpu,
+            decision.core_id,
             donor_owner,
+        );
+        self.drive_release(&mut donor);
+        let handoff = PendingHandoff {
+            donor,
             harvest_ctx,
-            started: std::time::Instant::now(),
-            last_interrupt: None,
             donor_left: false,
-            stop_now: false,
             failure_reported: false,
         };
-        self.drive_donor(decision.core_id, &mut handoff);
         self.push_pending_grant(
             recipient_idx,
             decision.recipient_vcpu,
@@ -6924,21 +6871,25 @@ impl Dataplane {
         );
     }
 
-    /// Get a pending handoff's donor one step closer to leaving its core, and
-    /// return whether it has left.
+    /// Get a vCPU one step closer to leaving its core, and return whether it has.
     ///
     /// Called on every fast pass. It asks the guest to park and repeats the
     /// interrupt, because FluxOS drops one that lands in a scheduler window.
     /// After the deadline it also stops the vCPU from the host side.
-    fn drive_donor(&mut self, core_id: usize, handoff: &mut PendingHandoff) -> bool {
+    fn drive_release(&mut self, release: &mut CoreRelease) -> bool {
+        let &mut CoreRelease {
+            vm_id,
+            vcpu_id,
+            core_id,
+            ..
+        } = release;
         let Some(vm_idx) = self
             .vms
             .iter()
-            .position(|vm| vm.id == handoff.donor_vm && vm.retains_assigned_cores())
+            .position(|vm| vm.id == vm_id && vm.retains_assigned_cores())
         else {
             return true;
         };
-        let vcpu_id = handoff.donor_vcpu;
         let on_core = |dataplane: &Self| {
             matches!(
                 dataplane.vms[vm_idx].control.vcpu_state(vcpu_id),
@@ -6949,8 +6900,8 @@ impl Dataplane {
             return true;
         }
 
-        // Also covers a donor that yielded and then resumed on the same core.
-        // The request waits while the guest has not taken its last wake yet.
+        // Also covers a vCPU that left and then resumed on the same core. The
+        // request waits while the guest has not taken its last wake yet.
         let asked_now = matches!(
             self.vms[vm_idx].control.vcpu_state(vcpu_id),
             VcpuState::Active(_)
@@ -6966,33 +6917,60 @@ impl Dataplane {
             let _ = self.vms[vm_idx].control.confirm_park(vcpu_id);
         }
 
-        let repeat_due = handoff
+        // A `cooperative-only` build measures the system without the power to
+        // preempt or stop a guest. It only does so for a VM that goes away.
+        let may_interrupt = cfg!(not(feature = "cooperative-only")) || release.stop_now;
+        let repeat_due = release
             .last_interrupt
             .is_none_or(|at| at.elapsed() >= STOP_INTERRUPT_INTERVAL);
-        if on_core(self) && (asked_now || repeat_due) {
-            let late = handoff.stop_now || handoff.started.elapsed() >= self.park_deadline();
-            if cfg!(feature = "cooperative-only") && !handoff.stop_now {
-                // This build measures the system without the power to preempt
-                // or stop a guest. Record the failure and keep waiting.
-                if late && !handoff.failure_reported {
-                    handoff.failure_reported = true;
-                    self.emit_harvest_failure(
-                        &handoff.harvest_ctx,
-                        "cooperative_only_forced_preempt_disabled",
-                    );
-                }
+        if may_interrupt && on_core(self) && (asked_now || repeat_due) {
+            if release.stop_now || self.release_is_late(release) {
+                self.vms[vm_idx].request_stop(vcpu_id);
             } else {
-                if late {
-                    self.vms[vm_idx].request_stop(vcpu_id);
-                } else {
-                    self.vms[vm_idx].queue_forced_preempt(vcpu_id);
-                }
-                handoff.last_interrupt = Some(std::time::Instant::now());
-                self.interrupt_vcpu_on_core_exact(vm_idx, vcpu_id, core_id, handoff.donor_owner);
+                self.vms[vm_idx].queue_forced_preempt(vcpu_id);
             }
+            release.last_interrupt = Some(std::time::Instant::now());
+            self.interrupt_vcpu_on_core_exact(vm_idx, vcpu_id, core_id, release.owner);
         }
 
         !on_core(self)
+    }
+
+    /// Call once when a vCPU has left its core after a request.
+    fn count_forced_stop(&mut self, release: &CoreRelease) {
+        let stopped = self.vms.iter().any(|vm| {
+            vm.id == release.vm_id && vm.control.vcpu_state(release.vcpu_id) == VcpuState::Stopped
+        });
+        if stopped {
+            self.forced_vcpu_stops = self.forced_vcpu_stops.saturating_add(1);
+            warn!(
+                vm_id = release.vm_id,
+                vcpu_id = release.vcpu_id,
+                waited_us = release.started.elapsed().as_micros() as u64,
+                "guest did not park in time; stopped its vCPU"
+            );
+        }
+    }
+
+    fn release_is_late(&self, release: &CoreRelease) -> bool {
+        let deadline = PARK_DEADLINE;
+        #[cfg(any(test, feature = "testing"))]
+        let deadline = self.test_hooks.park_wait_timeout.unwrap_or(deadline);
+        release.started.elapsed() >= deadline
+    }
+
+    /// Take a vCPU off its core for a control command that reports the result.
+    /// On `false` the request is still pending in the guest.
+    fn release_core_and_wait(&mut self, vm_idx: usize, vcpu_id: usize, core_id: usize) -> bool {
+        let mut release = CoreRelease::new(self.vms[vm_idx].id, vcpu_id, core_id, None);
+        while !self.drive_release(&mut release) {
+            if release.started.elapsed() >= HANDOFF_COMMAND_TIMEOUT {
+                return false;
+            }
+            self.forward_packets();
+        }
+        self.count_forced_stop(&release);
+        true
     }
 
     /// Stop the donors of pending handoffs that involve a VM about to go away,
@@ -7000,36 +6978,11 @@ impl Dataplane {
     fn stop_handoff_donors(&mut self, vm_id: Option<VmId>) {
         for pending in &mut self.pending_grants {
             if let Some(handoff) = pending.handoff.as_mut()
-                && vm_id.is_none_or(|id| id == pending.vm_id || id == handoff.donor_vm)
+                && vm_id.is_none_or(|id| id == pending.vm_id || id == handoff.donor.vm_id)
             {
-                handoff.stop_now = true;
-                handoff.last_interrupt = None;
+                handoff.donor.stop_now = true;
+                handoff.donor.last_interrupt = None;
             }
-        }
-    }
-
-    fn park_deadline(&self) -> std::time::Duration {
-        #[cfg(any(test, feature = "testing"))]
-        if let Some(deadline) = self.test_hooks.park_wait_timeout {
-            return deadline;
-        }
-        PARK_DEADLINE
-    }
-
-    /// Call once when a vCPU has left its core after a request.
-    fn count_forced_stop(&mut self, vm_id: VmId, vcpu_id: usize, asked_at: std::time::Instant) {
-        let stopped = self
-            .vms
-            .iter()
-            .any(|vm| vm.id == vm_id && vm.control.vcpu_state(vcpu_id) == VcpuState::Stopped);
-        if stopped {
-            self.forced_vcpu_stops = self.forced_vcpu_stops.saturating_add(1);
-            warn!(
-                vm_id,
-                vcpu_id,
-                waited_us = asked_at.elapsed().as_micros() as u64,
-                "guest did not park in time; stopped its vCPU"
-            );
         }
     }
 
@@ -7059,7 +7012,7 @@ impl Dataplane {
             vcpu_id,
             core_id,
             &handoff.harvest_ctx,
-            handoff.started.elapsed(),
+            handoff.donor.started.elapsed(),
         );
 
         // Emit the completed harvest event. One core per
@@ -7787,70 +7740,6 @@ impl Dataplane {
             .rollback_wake(vcpu_id, previous, core_id)
     }
 
-    /// Wait until a vCPU that was asked to park has stopped.
-    ///
-    /// A guest that does not acknowledge in time is taken out of `KVM_RUN` by
-    /// the host, so the request is never withdrawn. The `cooperative-only`
-    /// build measures the system without that power: it withdraws the request
-    /// and returns `ForcedPreemptDisabled` (see
-    /// `docs/reference/cooperative-only-ablation.md` §3.2).
-    fn wait_for_park_ack(
-        &mut self,
-        vm_idx: usize,
-        vcpu_id: usize,
-    ) -> std::result::Result<(), TransitionError> {
-        #[cfg(any(test, feature = "testing"))]
-        if let Some(result) = self.test_hooks.park_wait_result {
-            if result {
-                let _ = self.vms[vm_idx].control.confirm_park(vcpu_id);
-                return Ok(());
-            }
-            let _ = self.vms[vm_idx].control.cancel_park(vcpu_id);
-            self.vms[vm_idx].clear_forced_preempt(vcpu_id);
-            return Err(park_ack_timeout_error(&self.vms[vm_idx].control, vcpu_id));
-        }
-
-        let park_deadline = self.park_deadline();
-
-        // The donor saves its current thread before it acknowledges. Forward
-        // packets meanwhile: several takes in one policy pass otherwise add up
-        // to long stretches in which nothing is delivered or sent.
-        let control = Arc::clone(&self.vms[vm_idx].control);
-        let started = std::time::Instant::now();
-        let mut last_interrupt = None;
-        while let VcpuState::Parking(core_id) = control.vcpu_state(vcpu_id) {
-            if control.poll_park_status(vcpu_id) {
-                let _ = control.confirm_park(vcpu_id);
-                continue;
-            }
-
-            let waited = started.elapsed();
-            if waited >= park_deadline {
-                if cfg!(feature = "cooperative-only") || waited >= park_deadline + STOP_DEADLINE {
-                    self.vms[vm_idx].clear_stop(vcpu_id);
-                    self.vms[vm_idx].clear_forced_preempt(vcpu_id);
-                    if control.cancel_park(vcpu_id).is_err() {
-                        continue;
-                    }
-                    return Err(park_ack_timeout_error(&control, vcpu_id));
-                }
-                if last_interrupt
-                    .is_none_or(|at: std::time::Instant| at.elapsed() >= STOP_INTERRUPT_INTERVAL)
-                {
-                    last_interrupt = Some(std::time::Instant::now());
-                    self.vms[vm_idx].request_stop(vcpu_id);
-                    self.interrupt_vcpu_on_core(vm_idx, vcpu_id, core_id);
-                }
-            }
-
-            self.forward_packets();
-            self.park_ack_wait_packet_passes = self.park_ack_wait_packet_passes.wrapping_add(1);
-        }
-
-        self.count_forced_stop(self.vms[vm_idx].id, vcpu_id, started);
-        Ok(())
-    }
-
     fn wait_for_kflux_core_released(&self, core_id: usize, timeout: std::time::Duration) -> bool {
         let Some(kflux) = self.kflux.as_ref() else {
             return true;
@@ -7911,98 +7800,6 @@ impl Dataplane {
             }
             spins = spins.saturating_add(1);
         }
-    }
-
-    fn request_forced_park_with_yield_retry(
-        &mut self,
-        vm_idx: usize,
-        vcpu_id: usize,
-        core_id: usize,
-    ) -> bool {
-        for attempt in 0..DONOR_YIELDED_PARK_RETRY_ATTEMPTS {
-            let request = if self.kflux.is_some() {
-                self.vms[vm_idx].publish_forced_park(vcpu_id)
-            } else {
-                self.vms[vm_idx].request_forced_park(vcpu_id)
-            };
-            match request {
-                Ok(()) => {
-                    if self.kflux.is_some()
-                        && !self.deliver_kflux_forced_preempt(vm_idx, vcpu_id, core_id)
-                    {
-                        self.vms[vm_idx].clear_forced_preempt(vcpu_id);
-                        let _ = self.vms[vm_idx].control.cancel_park(vcpu_id);
-                        return false;
-                    }
-                    return true;
-                }
-                Err(TransitionError::IllegalTransition {
-                    from,
-                    op: LifecycleOp::RequestPark,
-                }) if from.is_voluntary_idle() => {
-                    if !self.wake_vcpu(vm_idx, vcpu_id, core_id) {
-                        warn!(
-                            vm_id = self.vms[vm_idx].id,
-                            vcpu_id,
-                            core_id,
-                            attempt,
-                            "failed to reactivate yielded donor for immediate park retry"
-                        );
-                        return false;
-                    }
-                    std::thread::yield_now();
-                }
-                Err(TransitionError::IllegalTransition {
-                    from: VcpuState::Active(_),
-                    op: LifecycleOp::RequestPark,
-                }) if self.vms[vm_idx].control.check_command(vcpu_id)
-                    == ControlCommand::Activate =>
-                {
-                    let supersede = if self.kflux.is_some() {
-                        self.vms[vm_idx].publish_forced_park_superseding_activate(vcpu_id)
-                    } else {
-                        self.vms[vm_idx].request_forced_park_superseding_activate(vcpu_id)
-                    };
-                    if let Ok(result) = supersede {
-                        if result == SupersedeParkResult::ParkRequestArmed
-                            && self.kflux.is_some()
-                            && !self.deliver_kflux_forced_preempt(vm_idx, vcpu_id, core_id)
-                        {
-                            self.vms[vm_idx].clear_forced_preempt(vcpu_id);
-                            let _ = self.vms[vm_idx].control.cancel_park(vcpu_id);
-                            return false;
-                        }
-                        debug!(
-                            vm_id = self.vms[vm_idx].id,
-                            vcpu_id,
-                            core_id,
-                            "donor ParkRequest superseded pending Activate from cancelled park"
-                        );
-                        return true;
-                    }
-                    std::thread::yield_now();
-                }
-                Err(error) => {
-                    warn!(
-                        vm_id = self.vms[vm_idx].id,
-                        vcpu_id,
-                        core_id,
-                        ?error,
-                        "donor park request rejected"
-                    );
-                    return false;
-                }
-            }
-        }
-
-        warn!(
-            vm_id = self.vms[vm_idx].id,
-            vcpu_id,
-            core_id,
-            attempts = DONOR_YIELDED_PARK_RETRY_ATTEMPTS,
-            "donor stayed yielded across repeated park retries"
-        );
-        false
     }
 
     fn deliver_kflux_forced_preempt(&self, vm_idx: usize, vcpu_id: usize, core_id: usize) -> bool {
@@ -8757,9 +8554,20 @@ impl Dataplane {
             // The core cannot arrive before the donor has left it, so the
             // grant's own deadline starts then.
             if let Some(handoff) = pending.handoff.as_mut() {
-                let donor_left = self.drive_donor(pending.core_id, handoff);
+                let donor_left = self.drive_release(&mut handoff.donor);
+                if cfg!(feature = "cooperative-only")
+                    && !donor_left
+                    && !handoff.failure_reported
+                    && self.release_is_late(&handoff.donor)
+                {
+                    handoff.failure_reported = true;
+                    self.emit_harvest_failure(
+                        &handoff.harvest_ctx,
+                        "cooperative_only_forced_preempt_disabled",
+                    );
+                }
                 if donor_left && !handoff.donor_left {
-                    self.count_forced_stop(handoff.donor_vm, handoff.donor_vcpu, handoff.started);
+                    self.count_forced_stop(&handoff.donor);
                     if let PendingGrantStage::Activating {
                         submitted_at,
                         deadline,
@@ -9035,13 +8843,13 @@ impl Dataplane {
         let Some(handoff) = pending.handoff else {
             return;
         };
-        if let Some(donor_idx) = self.vms.iter().position(|vm| vm.id == handoff.donor_vm)
-            && !self.unpin_vcpu_from_vm_pool(donor_idx, handoff.donor_vcpu)
+        if let Some(donor_idx) = self.vms.iter().position(|vm| vm.id == handoff.donor.vm_id)
+            && !self.unpin_vcpu_from_vm_pool(donor_idx, handoff.donor.vcpu_id)
         {
             // Its thread sleeps, and the next wake pins it again.
             debug!(
-                donor_vm = handoff.donor_vm,
-                donor_vcpu = handoff.donor_vcpu,
+                donor_vm = handoff.donor.vm_id,
+                donor_vcpu = handoff.donor.vcpu_id,
                 "could not widen the affinity of a parked donor"
             );
         }

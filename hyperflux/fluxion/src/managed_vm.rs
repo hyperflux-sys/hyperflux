@@ -2566,9 +2566,7 @@ impl ManagedVm {
         self.control.try_request_park(vcpu_id)?;
         // Cooperative-only ablation: skip queueing
         // the forced-preempt IPI so the guest only receives the cooperative
-        // `ParkRequest` command. An adversarial donor that never reaches a
-        // cooperative yield point will cause `wait_for_park_ack` to time out,
-        // surfacing `TransitionError::ForcedPreemptDisabled` in the dataplane.
+        // `ParkRequest` command.
         // See `docs/reference/cooperative-only-ablation.md` §3.1.
         #[cfg(not(feature = "cooperative-only"))]
         self.forced_preemption.request(vcpu_id);
@@ -2587,20 +2585,6 @@ impl ManagedVm {
         #[cfg(not(feature = "cooperative-only"))]
         self.forced_preemption.request(vcpu_id);
         Ok(())
-    }
-
-    pub fn request_forced_park_superseding_activate(
-        &self,
-        vcpu_id: usize,
-    ) -> std::result::Result<SupersedeParkResult, TransitionError> {
-        let result = self.control.supersede_pending_activate_with_park(vcpu_id)?;
-        if result == SupersedeParkResult::LateParkAckAccepted {
-            return Ok(result);
-        }
-        #[cfg(not(feature = "cooperative-only"))]
-        self.forced_preemption.request(vcpu_id);
-        self.signal_vcpu_thread(vcpu_id);
-        Ok(result)
     }
 
     pub(crate) fn publish_forced_park_superseding_activate(
@@ -3226,21 +3210,10 @@ mod tests {
             0
         ));
 
-        fixture.control.cancel_park(0).expect("cancel park");
-        assert_eq!(fixture.control.check_command(0), ControlCommand::Activate);
-        assert!(
-            !ManagedVm::forced_preempt_delivery_is_coherent(&fixture.control, 0),
-            "a timed-out park rollback must not allow stale forced-preempt delivery"
-        );
-
         fixture
             .control
-            .handle_guest_status(0, ControlStatus::Running)
-            .expect("guest consumes cancel Activate");
-        fixture
-            .control
-            .handle_guest_status(0, ControlStatus::Yield)
-            .expect("guest yields");
+            .handle_guest_status(0, ControlStatus::ParkAck)
+            .expect("guest parks");
         assert!(
             !ManagedVm::forced_preempt_delivery_is_coherent(&fixture.control, 0),
             "explicit wake boundaries are not forced-preempt injection points"

@@ -375,8 +375,8 @@ fn test_bounded_wait_park_ack_timeout_zero() {
         "Should timeout when no guest is running to send ParkAck"
     );
 
-    // Timeout should roll the donor back to Active on the same core.
-    assert_eq!(vm.vcpu_state(0), VcpuState::Active(1));
+    // The request stays pending.
+    assert_eq!(vm.vcpu_state(0), VcpuState::Parking(1));
     assert_eq!(vm.core_assignment(0), Some(1));
 }
 
@@ -410,7 +410,7 @@ fn test_bounded_wait_park_ack_short_timeout() {
         "Timeout should not take too long, but elapsed: {:?}",
         elapsed
     );
-    assert_eq!(vm.vcpu_state(0), VcpuState::Active(0));
+    assert_eq!(vm.vcpu_state(0), VcpuState::Parking(0));
     assert_eq!(vm.core_assignment(0), Some(0));
 }
 

@@ -24,9 +24,8 @@
 //! **Reclaim expectations:**
 //!   - Default mode: Fluxion's IPI-driven forced-preempt interrupts the hot
 //!     loop at any point; donor is reclaimed cleanly.
-//!   - cooperative-only mode: the park-request returns
-//!     `Err(TransitionError::ForcedPreemptDisabled)`; harvest-event emission
-//!     records the failure with reason
+//!   - cooperative-only mode: the park request stays pending; harvest-event
+//!     emission records a failure at the park deadline with reason
 //!     `"cooperative_only_forced_preempt_disabled"` — this is the ablation
 //!     evidence.
 

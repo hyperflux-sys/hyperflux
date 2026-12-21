@@ -235,8 +235,6 @@ impl Default for OrchestratorConfig {
             queue_delay_reclaim_threshold_ns: 1_000, // 1μs
             min_hold_time: Duration::from_micros(100),
             min_cores_per_vm: 0, // Protocol-based safety, no floor needed.
-            // Actuation uses bounded_wait_park_ack + cancel_park
-            // to ensure safe preemption (S3).
             // Host-side auto-wake detects stranded 0-core VMs.
             active_core_limit: 16,
             needer_warmup_grace_ms: 2000,
