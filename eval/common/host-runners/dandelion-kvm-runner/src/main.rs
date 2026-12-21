@@ -102,7 +102,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Mode::Warm => {
             let work_queue = WorkQueue::init(4096);
             let engine_queue = EngineQueue::init(work_queue.clone(), engine_type);
-            driver.start_engine(ComputeResource::CPU(cfg.core), Box::new(engine_queue.clone()))?;
+            driver.start_engine(
+                ComputeResource::CPU(cfg.core),
+                Box::new(engine_queue.clone()),
+            )?;
             let loaded_function = Some(Arc::new(driver.parse_function(guest.clone(), &domain)?));
 
             for _ in 0..cfg.prime {
@@ -319,19 +322,41 @@ fn parse_args() -> Result<Config, Box<dyn std::error::Error>> {
                 mode = Some(match raw.as_str() {
                     "cold" => Mode::Cold,
                     "warm" => Mode::Warm,
-                    _ => return Err(format!("unsupported --mode {raw}; expected cold or warm").into()),
+                    _ => {
+                        return Err(
+                            format!("unsupported --mode {raw}; expected cold or warm").into()
+                        )
+                    }
                 });
             }
             "--guest" => guest = Some(PathBuf::from(args.next().ok_or("--guest requires a path")?)),
-            "--iterations" => iterations = args.next().ok_or("--iterations requires a value")?.parse()?,
+            "--iterations" => {
+                iterations = args
+                    .next()
+                    .ok_or("--iterations requires a value")?
+                    .parse()?
+            }
             "--warmup" => warmup = args.next().ok_or("--warmup requires a value")?.parse()?,
             "--prime" => prime = args.next().ok_or("--prime requires a value")?.parse()?,
-            "--context-size" => context_size = args.next().ok_or("--context-size requires a value")?.parse()?,
+            "--context-size" => {
+                context_size = args
+                    .next()
+                    .ok_or("--context-size requires a value")?
+                    .parse()?
+            }
             "--domain-pool-size" => {
-                domain_pool_size = args.next().ok_or("--domain-pool-size requires a value")?.parse()?
+                domain_pool_size = args
+                    .next()
+                    .ok_or("--domain-pool-size requires a value")?
+                    .parse()?
             }
             "--core" => core = args.next().ok_or("--core requires a value")?.parse()?,
-            "--cooldown-us" => cooldown_us = args.next().ok_or("--cooldown-us requires a value")?.parse()?,
+            "--cooldown-us" => {
+                cooldown_us = args
+                    .next()
+                    .ok_or("--cooldown-us requires a value")?
+                    .parse()?
+            }
             "--hold-after-ready" => hold_after_ready = true,
             "--help" | "-h" => {
                 print_help();

@@ -2356,7 +2356,10 @@ mod tests {
         assert!(metrics.has_stranded_work());
         assert!(metrics.needs_cores(10_000, QueueDelaySignal::OldestReadyMax));
         assert_eq!(metrics.inactive_runnable_pressure_ns(), 40_000);
-        assert_eq!(metrics.grant_pressure_ns(QueueDelaySignal::OldestReadyMax), u64::MAX - 1);
+        assert_eq!(
+            metrics.grant_pressure_ns(QueueDelaySignal::OldestReadyMax),
+            u64::MAX - 1
+        );
 
         let zero = VmMetrics::from_vcpus(1, vec![make_yielded_vcpu(0, 0, 0)]);
         assert_eq!(zero.max_inactive_queue_delay_ns, Some(0));

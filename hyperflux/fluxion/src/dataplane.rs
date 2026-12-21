@@ -1212,7 +1212,10 @@ impl Dataplane {
             slow_pass_cycles,
             slow_pass_executions: 0,
             fast_pass_executions: 0,
-            policy_timing: PolicyTiming::new(env_bool("FLUXION_POLICY_TIMING", false), poll_interval_us),
+            policy_timing: PolicyTiming::new(
+                env_bool("FLUXION_POLICY_TIMING", false),
+                poll_interval_us,
+            ),
             fast_pass_timing: FastPassTimingStats {
                 enabled: fast_pass_timing_enabled,
                 ..FastPassTimingStats::default()

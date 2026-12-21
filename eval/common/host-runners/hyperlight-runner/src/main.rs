@@ -43,7 +43,9 @@ fn warm_bench(args: &[String]) -> hyperlight_host::Result<()> {
     while i < args.len() {
         match args[i].as_str() {
             "--iterations" if i + 1 < args.len() => {
-                iterations = args[i + 1].parse().expect("--iterations must be an integer");
+                iterations = args[i + 1]
+                    .parse()
+                    .expect("--iterations must be an integer");
                 i += 2;
             }
             "--warmup" if i + 1 < args.len() => {

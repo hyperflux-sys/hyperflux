@@ -584,7 +584,9 @@ pub fn serialize_allocation_snapshot_jsonl(
         max_qd = snapshot.max_queue_delay_ns,
     );
     match snapshot.max_inactive_queue_delay_ns {
-        Some(delay) => { let _ = write!(out, "{delay}"); }
+        Some(delay) => {
+            let _ = write!(out, "{delay}");
+        }
         None => out.push_str("null"),
     }
     out.push('}');

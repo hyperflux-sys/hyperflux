@@ -21,7 +21,9 @@ fn main() {
         core::hint::spin_loop();
         core::hint::spin_loop();
         let b = read_tsc_serialized();
-        unsafe { SAMPLES[i] = b.wrapping_sub(a); }
+        unsafe {
+            SAMPLES[i] = b.wrapping_sub(a);
+        }
     }
 
     let mut i = 1;
@@ -29,10 +31,14 @@ fn main() {
         let key = unsafe { SAMPLES[i] };
         let mut j = i;
         while j > 0 && unsafe { SAMPLES[j - 1] } > key {
-            unsafe { SAMPLES[j] = SAMPLES[j - 1]; }
+            unsafe {
+                SAMPLES[j] = SAMPLES[j - 1];
+            }
             j -= 1;
         }
-        unsafe { SAMPLES[j] = key; }
+        unsafe {
+            SAMPLES[j] = key;
+        }
         i += 1;
     }
 

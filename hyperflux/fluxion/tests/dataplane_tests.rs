@@ -5122,7 +5122,10 @@ fn test_shutdown_reports_failure_without_joining_unretired_targets() {
     assert!(dataplane.pending_kflux_grants.is_empty());
     assert!(dataplane.vms.is_empty());
     assert_eq!(control.vcpu_state(0), VcpuState::Dormant);
-    assert!(Arc::strong_count(&control) > 1, "VM resources must remain alive");
+    assert!(
+        Arc::strong_count(&control) > 1,
+        "VM resources must remain alive"
+    );
 }
 
 #[test]
@@ -6410,7 +6413,9 @@ fn lease_yielded_lane(dataplane: &mut Dataplane, vm_id: VmId, lane: usize, core_
             observed_at: Instant::now(),
         },
     );
-    dataplane.packet_lane_leases.insert((vm_id, lane), expires_at);
+    dataplane
+        .packet_lane_leases
+        .insert((vm_id, lane), expires_at);
     dataplane.packet_core_leases.insert(
         (vm_id, lane),
         PacketCoreLease {
