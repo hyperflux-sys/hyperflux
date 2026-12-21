@@ -255,6 +255,11 @@ impl Default for OrchestratorConfig {
     }
 }
 
+/// Queue delay reported for the thread frozen on a stopped vCPU. Any value well
+/// above the grant thresholds works; this is how long the host waits before it
+/// stops one.
+const STOPPED_VCPU_QUEUE_DELAY_NS: u64 = 10_000_000;
+
 /// Snapshot of a single vCPU's metrics, read from shared memory.
 #[derive(Debug, Clone, Copy, Default, serde::Serialize)]
 pub struct VcpuMetrics {
@@ -276,6 +281,16 @@ pub struct VcpuMetrics {
 }
 
 impl VcpuMetrics {
+    /// A stopped vCPU holds a runnable thread that the guest does not list in
+    /// any run queue. Report it as long-waiting work so the VM gets a core.
+    fn count_frozen_thread(&mut self) {
+        self.runqueue_depth += 1;
+        self.inactive_queue_delay_ns = Some(
+            self.inactive_queue_pressure_ns()
+                .max(STOPPED_VCPU_QUEUE_DELAY_NS),
+        );
+    }
+
     /// Policy hint, not a substitute timing measurement. A missing timing
     /// record must not strand a stopped writer with independently visible work.
     fn inactive_queue_pressure_ns(&self) -> u64 {
@@ -678,11 +693,13 @@ impl VmMetrics {
             .map(|v| v.vcpu_id)
     }
 
-    /// Pick the best inactive vCPU to wake.
+    /// Pick the best inactive vCPU to wake. A stopped one goes first: no other
+    /// vCPU can finish the thread frozen on it.
     pub fn pick_dormant_vcpu(&self) -> Option<usize> {
         self.vcpus
             .iter()
-            .find(|v| v.state == VcpuState::Dormant || v.state.needs_explicit_wake())
+            .filter(|v| v.state == VcpuState::Dormant || v.state.needs_explicit_wake())
+            .min_by_key(|v| v.state != VcpuState::Stopped)
             .map(|v| v.vcpu_id)
     }
 
@@ -913,8 +930,9 @@ fn pick_dormant_vcpu_excluding(vm: &VmMetrics, excluded: &HashSet<usize>) -> Opt
     vm.vcpus
         .iter()
         .filter(|v| v.state == VcpuState::Dormant || v.state.needs_explicit_wake())
+        .filter(|v| !excluded.contains(&v.vcpu_id))
+        .min_by_key(|v| v.state != VcpuState::Stopped)
         .map(|v| v.vcpu_id)
-        .find(|id| !excluded.contains(id))
 }
 
 #[inline]
@@ -1226,7 +1244,7 @@ impl Orchestrator {
                 host_tsc_khz,
             );
 
-            vcpus.push(VcpuMetrics {
+            let mut vcpu = VcpuMetrics {
                 vcpu_id: i,
                 state,
                 core_id,
@@ -1236,7 +1254,11 @@ impl Orchestrator {
                 yield_count,
                 steal_count,
                 queue_delay_ns_oldest,
-            });
+            };
+            if state == VcpuState::Stopped {
+                vcpu.count_frozen_thread();
+            }
+            vcpus.push(vcpu);
         }
 
         let mut metrics = VmMetrics::from_vcpus_with_priority_and_scheduling(
@@ -2355,6 +2377,27 @@ mod tests {
             steal_count: 0,
             queue_delay_ns_oldest: inactive_delay,
         }
+    }
+
+    #[test]
+    fn a_stopped_vcpu_asks_for_a_core_and_is_woken_first() {
+        let mut stopped = make_dormant_vcpu(1);
+        stopped.state = VcpuState::Stopped;
+        stopped.count_frozen_thread();
+        // The guest publishes no queued work: the thread is frozen, not queued.
+        let metrics = VmMetrics::from_vcpus(1, vec![make_dormant_vcpu(0), stopped]);
+
+        assert!(metrics.has_stranded_work());
+        assert!(wants_more(
+            &metrics,
+            10_000,
+            QueueDelaySignal::OldestReadyMax
+        ));
+        assert_eq!(metrics.pick_dormant_vcpu(), Some(1));
+        assert_eq!(
+            pick_dormant_vcpu_excluding(&metrics, &HashSet::new()),
+            Some(1)
+        );
     }
 
     #[test]

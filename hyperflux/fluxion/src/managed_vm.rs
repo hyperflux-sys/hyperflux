@@ -1938,6 +1938,25 @@ impl ManagedVm {
     ) {
         let vcpu_id = vcpu.id();
         let mut packet_resume_cache = PacketYieldResumeProgressCache::default();
+        let mut wait_for_wake = |observed_seq| {
+            Self::wait_for_explicit_wake(
+                vm_id,
+                vcpu_id,
+                observed_seq,
+                &shutdown,
+                &control,
+                kflux.as_ref(),
+                &explicit_wake_trace,
+                &net,
+                &mut packet_resume_cache,
+                &packet_same_core_resume_attempts,
+                &packet_same_core_resume_taken,
+                &packet_same_core_resume_missed,
+                packet_same_core_resume_enabled,
+                packet_same_core_resume_tx.as_ref(),
+                &kflux_waiter_ready,
+            )
+        };
         loop {
             // Test-only deterministic seam for requests delivered after a VM
             // exit but before the owner thread re-enters KVM_RUN.
@@ -1949,6 +1968,15 @@ impl ManagedVm {
             }
             if park_signal.load(Ordering::Acquire) {
                 break;
+            }
+            if forced_preemption.take_stop(vcpu_id) {
+                let observed_seq = control.wake_completion_seq(vcpu_id);
+                if control.stop_parking_vcpu(vcpu_id) {
+                    forced_preemption.clear(vcpu_id);
+                    vcpu.request_interrupt_window(false);
+                    wait_for_wake(observed_seq);
+                    continue;
+                }
             }
             if forced_preemption.is_pending(vcpu_id) {
                 forced_preemption.record_pending_observation(vcpu_id);
@@ -1981,23 +2009,7 @@ impl ManagedVm {
             match vcpu.run() {
                 Ok(VcpuRunResult::Halt) => {
                     if let Some(observed_seq) = Self::handle_halt_shared_yield(&control, vcpu_id)
-                        && Self::wait_for_explicit_wake(
-                            vm_id,
-                            vcpu_id,
-                            observed_seq,
-                            &shutdown,
-                            &control,
-                            kflux.as_ref(),
-                            &explicit_wake_trace,
-                            &net,
-                            &mut packet_resume_cache,
-                            &packet_same_core_resume_attempts,
-                            &packet_same_core_resume_taken,
-                            &packet_same_core_resume_missed,
-                            packet_same_core_resume_enabled,
-                            packet_same_core_resume_tx.as_ref(),
-                            &kflux_waiter_ready,
-                        )
+                        && wait_for_wake(observed_seq)
                     {
                         continue;
                     }
@@ -2010,23 +2022,7 @@ impl ManagedVm {
                         // in separate operations. Carry the wait boundary across
                         // both exits so staged wakes cannot release the vCPU
                         // before the host publishes completion.
-                        if Self::wait_for_explicit_wake(
-                            vm_id,
-                            vcpu_id,
-                            observed_seq,
-                            &shutdown,
-                            &control,
-                            kflux.as_ref(),
-                            &explicit_wake_trace,
-                            &net,
-                            &mut packet_resume_cache,
-                            &packet_same_core_resume_attempts,
-                            &packet_same_core_resume_taken,
-                            &packet_same_core_resume_missed,
-                            packet_same_core_resume_enabled,
-                            packet_same_core_resume_tx.as_ref(),
-                            &kflux_waiter_ready,
-                        ) {
+                        if wait_for_wake(observed_seq) {
                             continue;
                         }
                     }
@@ -2059,23 +2055,7 @@ impl ManagedVm {
                         if guest_vcpu_id == vcpu_id
                             && matches!(action, GuestStatusAction::WaitForWake)
                         {
-                            let _ = Self::wait_for_explicit_wake(
-                                vm_id,
-                                vcpu_id,
-                                observed_seq,
-                                &shutdown,
-                                &control,
-                                kflux.as_ref(),
-                                &explicit_wake_trace,
-                                &net,
-                                &mut packet_resume_cache,
-                                &packet_same_core_resume_attempts,
-                                &packet_same_core_resume_taken,
-                                &packet_same_core_resume_missed,
-                                packet_same_core_resume_enabled,
-                                packet_same_core_resume_tx.as_ref(),
-                                &kflux_waiter_ready,
-                            );
+                            let _ = wait_for_wake(observed_seq);
                         }
                     } else if port == ATTACHED_DIR_PORT {
                         attached_dir.handle_doorbell();
@@ -2237,7 +2217,8 @@ impl ManagedVm {
             VcpuState::Dormant
             | VcpuState::Activating(_)
             | VcpuState::Parked
-            | VcpuState::Yielded => false,
+            | VcpuState::Yielded
+            | VcpuState::Stopped => false,
         }
     }
 
@@ -2679,6 +2660,16 @@ impl ManagedVm {
 
     pub(crate) fn clear_forced_preempt(&self, vcpu_id: usize) {
         self.forced_preemption.clear(vcpu_id);
+    }
+
+    /// Ask the vCPU's thread to leave the guest and wait for a wake. Takes
+    /// effect at its next VM exit, so follow it with an interrupt.
+    pub(crate) fn request_stop(&self, vcpu_id: usize) {
+        self.forced_preemption.request_stop(vcpu_id);
+    }
+
+    pub(crate) fn clear_stop(&self, vcpu_id: usize) {
+        self.forced_preemption.clear_stop(vcpu_id);
     }
 
     /// Request shutdown of all vCPU threads.

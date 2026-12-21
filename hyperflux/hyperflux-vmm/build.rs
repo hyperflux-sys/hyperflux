@@ -32,6 +32,7 @@ const GUEST_APPS_EXAMPLES: &[&str] = &[
     "lc_microservice_pattern_c",
     "adversarial_donor_compute",
     "adversarial_donor_lock_holding",
+    "park_ignoring_guest",
     "many_threads",
     "stack_guard",
     "work_stealing",

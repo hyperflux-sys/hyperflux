@@ -325,6 +325,10 @@ path = "examples/adversarial_donor_compute.rs"
 name = "adversarial_donor_lock_holding"
 path = "examples/adversarial_donor_lock_holding.rs"
 
+[[example]]
+name = "park_ignoring_guest"
+path = "examples/park_ignoring_guest.rs"
+
 [dependencies]
 hyperflux-fluxos = { path = "../hyperflux-fluxos" }
 hyperflux-common = { path = "../hyperflux-common", default-features = false }

@@ -13,6 +13,7 @@ const KVM_INTERRUPT_IOCTL: libc::c_ulong = 0x4004ae86;
 
 pub struct ForcedPreemption {
     pending: Vec<AtomicBool>,
+    stop: Vec<AtomicBool>,
     counters: Vec<ForcedPreemptionCounters>,
 }
 
@@ -73,6 +74,7 @@ impl ForcedPreemption {
     pub fn new(num_vcpus: usize) -> Self {
         Self {
             pending: (0..num_vcpus).map(|_| AtomicBool::new(false)).collect(),
+            stop: (0..num_vcpus).map(|_| AtomicBool::new(false)).collect(),
             counters: (0..num_vcpus)
                 .map(|_| ForcedPreemptionCounters::new())
                 .collect(),
@@ -106,6 +108,21 @@ impl ForcedPreemption {
                 counters.clears.fetch_add(1, Ordering::Relaxed);
             }
         }
+    }
+
+    /// Ask the vCPU's thread to stop running the guest. The thread sees this
+    /// the next time it leaves `KVM_RUN`, so follow it with an interrupt.
+    pub fn request_stop(&self, vcpu_id: usize) {
+        self.stop[vcpu_id].store(true, Ordering::Release);
+    }
+
+    pub fn clear_stop(&self, vcpu_id: usize) {
+        self.stop[vcpu_id].store(false, Ordering::Release);
+    }
+
+    pub fn take_stop(&self, vcpu_id: usize) -> bool {
+        let stop = &self.stop[vcpu_id];
+        stop.load(Ordering::Relaxed) && stop.swap(false, Ordering::AcqRel)
     }
 
     pub fn record_pending_observation(&self, vcpu_id: usize) {
