@@ -54,6 +54,11 @@ depends on FluxOS. `FLUXOS_LAYOUT_TEXT_PAD`, `FLUXOS_LAYOUT_DATA_PAD`, and
 data, and BSS. Use them to check that a change performs the same wherever the
 linker places things; never set them for normal builds.
 
+State that several vCPUs write must not share a cache line with unrelated data,
+or performance depends on what the linker puts next to it. Wrap such a static in
+`hyperflux_common::cache::CachePadded`, and keep per-lane or per-vCPU state in
+one padded struct per index rather than in parallel arrays.
+
 The stack pool grows from the aligned binary end to `stack_pd_boundary`; heap
 allocation ends at the dynamic `BootInfo.net_region_base`. Preserve stack guards.
 The allocator layers are per-vCPU magazines, slab classes, and the page pool;

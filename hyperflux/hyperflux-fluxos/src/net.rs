@@ -75,9 +75,19 @@ static PACKET_RESIDENT_HOLD_US_CONFIG: AtomicU64 = AtomicU64::new(PACKET_RESIDEN
 
 /// Temporary VM-local Packet resident owner. This keeps one runtime vCPU
 /// resident after recent packet progress instead of letting every quiet logical
-/// lane independently retain a core.
-static PACKET_RESIDENT_HOLD_OWNER: AtomicUsize = AtomicUsize::new(usize::MAX);
-static PACKET_RESIDENT_HOLD_OWNER_TSC: AtomicU64 = AtomicU64::new(0);
+/// lane independently retain a core. Every vCPU reads the pair before it
+/// yields and the holder rewrites `owner_tsc`, so the pair has its own cache
+/// lines.
+struct PacketResidentHold {
+    owner: AtomicUsize,
+    owner_tsc: AtomicU64,
+}
+
+static PACKET_RESIDENT_HOLD: CachePadded<PacketResidentHold> =
+    CachePadded::new(PacketResidentHold {
+        owner: AtomicUsize::new(usize::MAX),
+        owner_tsc: AtomicU64::new(0),
+    });
 
 /// Serialize command submission and completion waits.
 static CMD_LOCK: Mutex<()> = Mutex::new(());
@@ -91,7 +101,7 @@ static TX_LOCK: Mutex<()> = Mutex::new(());
 static RX_LOCK: Mutex<()> = Mutex::new(());
 
 /// Serialize guest-owned wake-interest updates observed by Fluxion.
-static PACKET_WAKE_INTEREST_LOCK: Mutex<()> = Mutex::new(());
+static PACKET_WAKE_INTEREST_LOCK: CachePadded<Mutex<()>> = CachePadded::new(Mutex::new(()));
 
 /// Guest-local networking state.
 static NET_STATE: Mutex<Option<NetState>> = Mutex::new(None);
@@ -102,10 +112,14 @@ static NET_STATE: Mutex<Option<NetState>> = Mutex::new(None);
 static PACKET_RUNTIME: Mutex<Option<PacketRuntime>> = Mutex::new(None);
 static PACKET_RUNTIME_PTR: AtomicPtr<PacketRuntime> = AtomicPtr::new(ptr::null_mut());
 
-/// Single-owner guard for the shared RX dispatcher.
-static PACKET_RX_DISPATCH_OWNER: AtomicU8 = AtomicU8::new(0);
+// Every vCPU writes these two on the Packet fast path. Each gets its own
+// cache lines so that it does not share one with the read-mostly
+// configuration above or with whatever the linker places next to it.
 
-static PACKET_SOFTIRQ_ACTIVE_LANES: AtomicU64 = AtomicU64::new(0);
+/// Single-owner guard for the shared RX dispatcher.
+static PACKET_RX_DISPATCH_OWNER: CachePadded<AtomicU8> = CachePadded::new(AtomicU8::new(0));
+
+static PACKET_SOFTIRQ_ACTIVE_LANES: CachePadded<AtomicU64> = CachePadded::new(AtomicU64::new(0));
 
 /// Packet state of one runtime lane.
 ///
@@ -5485,28 +5499,30 @@ pub(crate) fn packet_resident_hold_before_yield(vcpu_id: usize, tsc_khz: u64) ->
     if last_progress == 0 {
         return false;
     }
+    let hold = &PACKET_RESIDENT_HOLD;
     let now = crate::metrics::read_tsc_serialized();
     if now.saturating_sub(last_progress) > hold_cycles {
-        PACKET_RESIDENT_HOLD_OWNER.store(usize::MAX, Ordering::Release);
-        PACKET_RESIDENT_HOLD_OWNER_TSC.store(0, Ordering::Release);
+        hold.owner.store(usize::MAX, Ordering::Release);
+        hold.owner_tsc.store(0, Ordering::Release);
         return false;
     }
 
     loop {
-        let owner = PACKET_RESIDENT_HOLD_OWNER.load(Ordering::Acquire);
-        let owner_tsc = PACKET_RESIDENT_HOLD_OWNER_TSC.load(Ordering::Acquire);
+        let owner = hold.owner.load(Ordering::Acquire);
+        let owner_tsc = hold.owner_tsc.load(Ordering::Acquire);
         if owner == vcpu_id {
-            PACKET_RESIDENT_HOLD_OWNER_TSC.store(now, Ordering::Release);
+            hold.owner_tsc.store(now, Ordering::Release);
             return true;
         }
         if owner != usize::MAX && now.saturating_sub(owner_tsc) <= hold_cycles {
             return false;
         }
-        if PACKET_RESIDENT_HOLD_OWNER
+        if hold
+            .owner
             .compare_exchange(owner, vcpu_id, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
         {
-            PACKET_RESIDENT_HOLD_OWNER_TSC.store(now, Ordering::Release);
+            hold.owner_tsc.store(now, Ordering::Release);
             return true;
         }
     }
@@ -5819,8 +5835,9 @@ pub fn init_net(base: u64, size: u64, host_initialized: bool) {
     PACKET_IDLE_POLL_US_CONFIG.store(packet_idle_poll_us_from_boot_env(), Ordering::Release);
     PACKET_RESIDENT_HOLD_US_CONFIG
         .store(packet_resident_hold_us_from_boot_env(), Ordering::Release);
-    PACKET_RESIDENT_HOLD_OWNER.store(usize::MAX, Ordering::Release);
-    PACKET_RESIDENT_HOLD_OWNER_TSC.store(0, Ordering::Release);
+    let hold = &PACKET_RESIDENT_HOLD;
+    hold.owner.store(usize::MAX, Ordering::Release);
+    hold.owner_tsc.store(0, Ordering::Release);
     NET_MODE.store(mode as u8, Ordering::Release);
 
     if !host_initialized {

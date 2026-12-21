@@ -1,29 +1,35 @@
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
+use hyperflux_common::cache::CachePadded;
 use hyperflux_common::layout::{MAX_HEAP_PAGES, PAGE_SIZE};
 
 /// Maximum bitmap words needed to cover MAX_HEAP_PAGES (1 GB max).
 const MAX_BITMAP_WORDS: usize = MAX_HEAP_PAGES.div_ceil(64);
 
+/// The bounds are read on every allocation and free, and the bitmap is
+/// written by every vCPU. The bounds come first and the bitmap starts on its
+/// own cache line, so the bounds share a line with neither the bitmap nor a
+/// neighbouring static.
+#[repr(C)]
 pub struct PageAllocator {
-    /// Bitmap of allocated pages. Bit = 1 means allocated.
-    /// Only bits 0..total_pages are valid. Bits beyond total_pages are
-    /// undefined (zero-initialized from BSS) and must not be interpreted
-    /// as "free" — all scan loops are bounded by total_pages.
-    bitmap: [AtomicU64; MAX_BITMAP_WORDS],
     /// Actual number of usable heap pages, set once at boot via `init()`.
     /// Before `init()` is called, this is 0 (no allocations possible).
     total_pages: AtomicUsize,
     /// Runtime heap base address, set once at boot via `init()`.
     heap_base: AtomicUsize,
+    /// Bitmap of allocated pages. Bit = 1 means allocated.
+    /// Only bits 0..total_pages are valid. Bits beyond total_pages are
+    /// undefined (zero-initialized from BSS) and must not be interpreted
+    /// as "free" — all scan loops are bounded by total_pages.
+    bitmap: CachePadded<[AtomicU64; MAX_BITMAP_WORDS]>,
 }
 
 impl PageAllocator {
     pub const fn new() -> Self {
         Self {
-            bitmap: [const { AtomicU64::new(0) }; MAX_BITMAP_WORDS],
             total_pages: AtomicUsize::new(0),
             heap_base: AtomicUsize::new(0),
+            bitmap: CachePadded::new([const { AtomicU64::new(0) }; MAX_BITMAP_WORDS]),
         }
     }
 

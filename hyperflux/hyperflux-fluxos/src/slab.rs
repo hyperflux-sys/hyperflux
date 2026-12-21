@@ -2,6 +2,7 @@ use core::ptr;
 use core::sync::atomic::{AtomicPtr, Ordering};
 
 use hyperflux_common::PAGE_SIZE;
+use hyperflux_common::cache::CachePadded;
 
 use crate::sync::SpinLock;
 
@@ -81,16 +82,19 @@ impl SlabClass {
     }
 }
 
+/// Each class has its own lock and free list. Unpadded, two or three classes
+/// share a cache line, and allocations of different sizes on different vCPUs
+/// contend for it.
 pub struct SlabAllocator {
-    classes: [SlabClass; NUM_SIZE_CLASSES],
+    classes: [CachePadded<SlabClass>; NUM_SIZE_CLASSES],
 }
 
-const fn build_slab_classes() -> [SlabClass; NUM_SIZE_CLASSES] {
-    let mut classes = [const { SlabClass::new(0) }; NUM_SIZE_CLASSES];
+const fn build_slab_classes() -> [CachePadded<SlabClass>; NUM_SIZE_CLASSES] {
+    let mut classes = [const { CachePadded::new(SlabClass::new(0)) }; NUM_SIZE_CLASSES];
     let mut idx = 0;
 
     while idx < NUM_SIZE_CLASSES {
-        classes[idx] = SlabClass::new(SIZE_CLASSES[idx]);
+        classes[idx] = CachePadded::new(SlabClass::new(SIZE_CLASSES[idx]));
         idx += 1;
     }
 
