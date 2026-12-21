@@ -63,6 +63,8 @@ Options:
                          HyperFlux BE guaranteed cores [default: 0]
   --hf-be-spinning-vcpus N
                          HyperFlux BE spinning vCPU floor [default: 0]
+  --hf-lc-guest-elf PATH HyperFlux LC guest binary [default: the app's release build]
+  --hf-be-guest-elf PATH HyperFlux BE guest binary [default: the app's release build]
   --webserver-telemetry-interval SEC
                          Split measured webserver phases into SEC-second wrk2 bins.
   --out-root DIR         Output root [default: results/mini-colocation/<timestamp>]
@@ -145,6 +147,8 @@ HF_LC_SPINNING_VCPUS="${HF_LC_SPINNING_VCPUS:-0}"
 HF_BE_MAX_CORES="${HF_BE_MAX_CORES:-8}"
 HF_BE_GUARANTEED_CORES="${HF_BE_GUARANTEED_CORES:-0}"
 HF_BE_SPINNING_VCPUS="${HF_BE_SPINNING_VCPUS:-0}"
+HF_LC_GUEST_ELF="${HF_LC_GUEST_ELF:-}"
+HF_BE_GUEST_ELF="${HF_BE_GUEST_ELF:-}"
 WEBSERVER_TELEMETRY_INTERVAL_S="${WEBSERVER_TELEMETRY_INTERVAL_S:-}"
 OUT_ROOT=""
 DRY_RUN=0
@@ -205,6 +209,10 @@ while [[ "$#" -gt 0 ]]; do
       HF_BE_GUARANTEED_CORES="${2:-}"; shift 2 ;;
     --hf-be-spinning-vcpus)
       HF_BE_SPINNING_VCPUS="${2:-}"; shift 2 ;;
+    --hf-lc-guest-elf)
+      HF_LC_GUEST_ELF="${2:-}"; shift 2 ;;
+    --hf-be-guest-elf)
+      HF_BE_GUEST_ELF="${2:-}"; shift 2 ;;
     --runtime-transfer-telemetry)
       RUNTIME_TRANSFER_TELEMETRY=true
       shift
@@ -1405,7 +1413,7 @@ scenario_lc_json() {
       "memory_mb": 256,
       "guaranteed_cores": $(hf_lc_guaranteed_cores),
       "spinning_vcpus": ${HF_LC_SPINNING_VCPUS},
-      "guest_elf": "hyperflux/apps/memcached_hyperflux/target/x86_64-unknown-none/release/memcached_hyperflux",
+      "guest_elf": "${HF_LC_GUEST_ELF:-hyperflux/apps/memcached_hyperflux/target/x86_64-unknown-none/release/memcached_hyperflux}",
       "attached_dirs": [{ "label": "config", "host_path": "${HYPERFLUX_MEMCACHED_CONFIG_DIR:-configs/memcached/default}" }],
       "workload": "memcached_lc",
       "profile": "${PROFILE:-ycsb-b}",
@@ -1429,7 +1437,7 @@ EOF
       "memory_mb": 256,
       "guaranteed_cores": $(hf_lc_guaranteed_cores),
       "spinning_vcpus": ${HF_LC_SPINNING_VCPUS},
-      "guest_elf": "hyperflux/apps/webserver/target/x86_64-unknown-none/release/webserver_hyperflux",
+      "guest_elf": "${HF_LC_GUEST_ELF:-hyperflux/apps/webserver/target/x86_64-unknown-none/release/webserver_hyperflux}",
       "attached_dirs": [{ "label": "config", "host_path": "configs/webserver/default" }],
       "workload": "webserver_lc",
       "endpoint": "compute",
@@ -1450,7 +1458,7 @@ EOF
       "memory_mb": ${LC_MEMORY_MB:-1024},
       "guaranteed_cores": $(hf_lc_guaranteed_cores),
       "spinning_vcpus": ${HF_LC_SPINNING_VCPUS},
-      "guest_elf": "hyperflux/hyperflux-guest-apps/target/x86_64-unknown-none/release/tpch_q1",
+      "guest_elf": "${HF_LC_GUEST_ELF:-hyperflux/hyperflux-guest-apps/target/x86_64-unknown-none/release/tpch_q1}",
       "workload": "tpch_lc",
       "query": "${TPCH_LC_QUERY:-q1}",
       "sf": ${TPCH_SF:-0.1},
@@ -1537,7 +1545,7 @@ scenario_be_json() {
       "memory_mb": ${BE_MEMORY_MB:-1024},
       "guaranteed_cores": ${HF_BE_GUARANTEED_CORES},
       "spinning_vcpus": ${HF_BE_SPINNING_VCPUS},
-      "guest_elf": "hyperflux/hyperflux-guest-apps/target/x86_64-unknown-none/release/$(tpch_be_bin)",
+      "guest_elf": "${HF_BE_GUEST_ELF:-hyperflux/hyperflux-guest-apps/target/x86_64-unknown-none/release/$(tpch_be_bin)}",
       "workload": "tpch_continuous",
       "mode": "${TPCH_MODE}",
       "queries": ["q1"],
@@ -1555,7 +1563,7 @@ EOF
       "memory_mb": ${BE_MEMORY_MB:-512},
       "guaranteed_cores": ${HF_BE_GUARANTEED_CORES},
       "spinning_vcpus": ${HF_BE_SPINNING_VCPUS},
-      "guest_elf": "hyperflux/apps/x264/target/x86_64-unknown-none/release/x264_hyperflux",
+      "guest_elf": "${HF_BE_GUEST_ELF:-hyperflux/apps/x264/target/x86_64-unknown-none/release/x264_hyperflux}",
       "workload": "x264_be",
       "connections": ${X264_CONNECTIONS:-4},
       "workers": $(x264_workers_for_vcpus "${HF_BE_MAX_CORES}"),

@@ -58,6 +58,7 @@ see the comments in `scripts/perf-prep.sh`.
 | [`thread-spawn/`](thread-spawn/README.md) | Canonical thread-spawn latency suite: pthread, Go, Tokio, and HyperFlux uThread spawn |
 | [`memcached-hyperflux-local-switch/`](memcached-hyperflux-local-switch/README.md) | Two-VM HyperFlux memcached latency with guest loadgen traffic over Packet same-host switching |
 | [`mini-colocation/`](mini-colocation/README.md) | Small one-LC/one-BE wrapper for Firecracker-alone LC runs, HyperFlux LC+TPC-H colocation, and load sweeps |
+| [`layout-sensitivity/`](layout-sensitivity/README.md) | How much memcached + x264 colocation results move when FluxOS guests are linked at different layouts |
 | `webserver-linux/` | Direct Linux baseline for the shared minimal HTTP/1.1 LC workload, driven by host wrk2 |
 | `webserver-hyperflux/` | HyperFlux-native minimal HTTP/1.1 LC workload over Packet AF_PACKET, driven by host wrk2 |
 | `fc-webserver/` | Firecracker VM baseline running the same Linux webserver binary, driven by host wrk2 |

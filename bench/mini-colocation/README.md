@@ -228,6 +228,9 @@ bench/mini-colocation/run-memcached-x264-matrix.sh \
 - `--hf-be-max-cores`, `--hf-be-guaranteed-cores`, and
   `--hf-be-spinning-vcpus` control the HyperFlux BE shape in `hyperflux`
   colocation mode.
+- `--hf-lc-guest-elf <path>` and `--hf-be-guest-elf <path>` run a given guest
+  binary instead of the app's release build, for example one linked at another
+  layout by [layout-sensitivity](../layout-sensitivity/README.md).
 - `--out-root <dir>` to choose the result directory root.
 - `--dry-run` to generate manifests and delegated scenarios without booting
   anything.
