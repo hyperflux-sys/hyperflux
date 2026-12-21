@@ -56,6 +56,8 @@ foldhash = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # Background thread that writes the telemetry file.
 tracing-appender = "0.2"
+# Limits repeats of the same log line. The default features need tokio.
+tracing-throttle = { version = "0.4", default-features = false }
 # Only activated via the `testing` feature; required by
 # `src/testing.rs::FluxionDaemonHandle` which allocates a per-daemon
 # ephemeral Unix-socket directory.
