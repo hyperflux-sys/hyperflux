@@ -2116,14 +2116,9 @@ impl Scheduler {
 
     fn poll_control_plane(&mut self) -> Option<ControlCommand> {
         let block = self.control_block_ptr();
-        let cmd = unsafe { ptr::read_volatile(&(*block).command) };
-        let command = ControlCommand::from(cmd);
-
-        if command != ControlCommand::None {
-            unsafe { ptr::write_volatile(&mut (*block).command, ControlCommand::None as u8) };
-            Some(command)
-        } else {
-            None
+        match unsafe { hyperflux_common::VcpuControlBlock::take_command(block) } {
+            ControlCommand::None => None,
+            command => Some(command),
         }
     }
 
@@ -2452,26 +2447,18 @@ impl Scheduler {
 
         loop {
             let transfer_token = self.runtime_transfer().capture();
-            let block = self.control_block_ptr();
-            let cmd = ControlCommand::from(unsafe { ptr::read_volatile(&(*block).command) });
-            match cmd {
-                ControlCommand::Activate => {
-                    unsafe {
-                        ptr::write_volatile(&mut (*block).command, ControlCommand::None as u8);
-                    }
+            match self.poll_control_plane() {
+                Some(ControlCommand::Activate) => {
                     self.resume_after_activate(transfer_token);
                     return;
                 }
-                ControlCommand::ParkRequest => {
+                Some(ControlCommand::ParkRequest) => {
                     // The host may retry a timed-out park while this vCPU is
                     // already in the park loop. Re-ACK the fresh request so
                     // repeated preemption attempts remain idempotent.
-                    unsafe {
-                        ptr::write_volatile(&mut (*block).command, ControlCommand::None as u8);
-                    }
                     self.write_status_notify(ControlStatus::ParkAck);
                 }
-                ControlCommand::None => {}
+                Some(ControlCommand::None) | None => {}
             }
 
             unsafe { asm!("hlt") };

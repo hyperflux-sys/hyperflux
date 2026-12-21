@@ -7,7 +7,7 @@
 //! status changes.
 //! Format: `(vcpu_id << 8) | status`
 
-use core::sync::atomic::{AtomicU64, Ordering, compiler_fence};
+use core::sync::atomic::{AtomicU8, AtomicU64, Ordering, compiler_fence};
 
 const RUNTIME_SEQLOCK_SNAPSHOT_RETRIES: usize = 64;
 
@@ -1149,6 +1149,33 @@ impl VcpuControlBlock {
         unsafe { core::ptr::write_volatile(ptr, tsc) };
     }
 
+    /// Publish a command to the guest, replacing one it has not taken yet.
+    ///
+    /// # Safety
+    /// `block` must point to a live control block.
+    #[inline(always)]
+    pub unsafe fn publish_command(block: *mut Self, command: ControlCommand) {
+        unsafe { AtomicU8::from_ptr(&raw mut (*block).command) }
+            .store(command as u8, Ordering::Release);
+    }
+
+    /// Take the pending command, leaving `None` in its place.
+    ///
+    /// Reading the command and clearing it is one step. A separate clear would
+    /// erase a newer command that the host published in between.
+    ///
+    /// # Safety
+    /// `block` must point to a live control block.
+    #[inline(always)]
+    pub unsafe fn take_command(block: *mut Self) -> ControlCommand {
+        let command = unsafe { AtomicU8::from_ptr(&raw mut (*block).command) };
+        // Polled on every scheduler pass, so leave the cache line shared when idle.
+        if command.load(Ordering::Relaxed) == ControlCommand::None as u8 {
+            return ControlCommand::None;
+        }
+        ControlCommand::from(command.swap(ControlCommand::None as u8, Ordering::AcqRel))
+    }
+
     /// Get the command as enum
     pub fn command(&self) -> ControlCommand {
         ControlCommand::from(self.command)
@@ -1237,6 +1264,57 @@ pub const fn runtime_yield_block_addr() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core::sync::atomic::AtomicPtr;
+
+    #[test]
+    fn taking_a_command_never_erases_a_newer_one() {
+        const ROUNDS: u64 = 200_000;
+        let mut block = unsafe { core::mem::zeroed::<VcpuControlBlock>() };
+        let block = AtomicPtr::new(&raw mut block);
+        let published = AtomicU64::new(0);
+        let finished = AtomicU64::new(0);
+
+        let erased = std::thread::scope(|scope| {
+            let guest = scope.spawn(|| {
+                let block = block.load(Ordering::Relaxed);
+                let mut erased = 0u64;
+                for round in 1..=ROUNDS {
+                    loop {
+                        // Read before taking: once set, `Activate` is already there.
+                        let activate_published = published.load(Ordering::Acquire) == round;
+                        match unsafe { VcpuControlBlock::take_command(block) } {
+                            ControlCommand::Activate => break,
+                            ControlCommand::None if activate_published => {
+                                erased += 1;
+                                break;
+                            }
+                            _ => core::hint::spin_loop(),
+                        }
+                    }
+                    finished.store(round, Ordering::Release);
+                }
+                erased
+            });
+
+            let block = block.load(Ordering::Relaxed);
+            for round in 1..=ROUNDS {
+                unsafe {
+                    VcpuControlBlock::publish_command(block, ControlCommand::ParkRequest);
+                    for _ in 0..round % 64 {
+                        core::hint::spin_loop();
+                    }
+                    VcpuControlBlock::publish_command(block, ControlCommand::Activate);
+                }
+                published.store(round, Ordering::Release);
+                while finished.load(Ordering::Acquire) != round {
+                    core::hint::spin_loop();
+                }
+            }
+            guest.join().unwrap()
+        });
+
+        assert_eq!(erased, 0, "Activate erased in {erased} of {ROUNDS} rounds");
+    }
 
     #[test]
     fn test_control_block_size() {
