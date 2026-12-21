@@ -68,12 +68,13 @@ pub const NET_PACKET_LANE_TX_RETAINED_SLOTS: u32 = NET_PACKET_LANE_RING_LEN;
 pub const NET_PACKET_TX_RETAINED_MAX_LANES: u32 = NET_PACKET_MAX_LANES / 2;
 
 /// Number of 64-bit words needed to track all slots in one Packet lane ring.
-pub const NET_PACKET_LANE_RING_BITMAP_WORDS: usize = (NET_PACKET_LANE_RING_LEN as usize + 63) / 64;
+pub const NET_PACKET_LANE_RING_BITMAP_WORDS: usize =
+    (NET_PACKET_LANE_RING_LEN as usize).div_ceil(64);
 
 /// Number of 64-bit words needed to track all possible TX slots in one lane,
 /// including the retained-TX pool.
 pub const NET_PACKET_LANE_TX_SLOT_BITMAP_WORDS: usize =
-    ((NET_PACKET_LANE_RING_LEN + NET_PACKET_LANE_TX_RETAINED_SLOTS) as usize + 63) / 64;
+    ((NET_PACKET_LANE_RING_LEN + NET_PACKET_LANE_TX_RETAINED_SLOTS) as usize).div_ceil(64);
 
 /// Whether Packet RX descriptor consumption is decoupled from RX buffer
 /// release through per-lane release bitmaps. This lets FluxOS retain target-VM

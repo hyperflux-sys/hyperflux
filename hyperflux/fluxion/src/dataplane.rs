@@ -8573,18 +8573,14 @@ impl Dataplane {
 
     #[doc(hidden)]
     pub fn uses_kflux_path(&self) -> bool {
-        if self.kflux.is_some() {
-            return true;
-        }
-
         #[cfg(any(test, feature = "testing"))]
         {
-            self.test_hooks.force_kflux
+            self.kflux.is_some() || self.test_hooks.force_kflux
         }
 
         #[cfg(not(any(test, feature = "testing")))]
         {
-            false
+            self.kflux.is_some()
         }
     }
 

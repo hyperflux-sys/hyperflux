@@ -440,9 +440,9 @@ pub fn murmur3_32(data: &[u8], seed: u32) -> u32 {
     let c2: u32 = 0x1b873593;
     let mut h1 = seed;
 
-    let mut chunks = data.chunks_exact(4);
-    for chunk in &mut chunks {
-        let mut k1 = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+    let (chunks, tail) = data.as_chunks::<4>();
+    for chunk in chunks {
+        let mut k1 = u32::from_le_bytes(*chunk);
         k1 = k1.wrapping_mul(c1);
         k1 = k1.rotate_left(15);
         k1 = k1.wrapping_mul(c2);
@@ -452,7 +452,6 @@ pub fn murmur3_32(data: &[u8], seed: u32) -> u32 {
         h1 = h1.wrapping_mul(5).wrapping_add(0xe6546b64);
     }
 
-    let tail = chunks.remainder();
     let mut k1 = 0u32;
     match tail.len() {
         3 => {

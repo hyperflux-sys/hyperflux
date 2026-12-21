@@ -3368,10 +3368,10 @@ fn pop_packet_rx_frame(lane_id: usize) -> PacketRxPoll {
 
     let mut data = Vec::with_capacity(len);
     unsafe {
-        data.set_len(len);
         if len != 0 {
             ptr::copy_nonoverlapping(packet_buf_ptr(desc.buf_idx), data.as_mut_ptr(), len);
         }
+        data.set_len(len);
     }
     profile_packet_rx_slot_copy(len);
     let next_tail = (tail + 1) & (size - 1);

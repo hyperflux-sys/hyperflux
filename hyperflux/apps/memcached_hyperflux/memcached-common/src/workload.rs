@@ -201,13 +201,7 @@ pub fn poisson_interval(rate: f64, rng: &mut XorShift64) -> Duration {
 }
 
 fn clamp_open_unit(value: f64) -> f64 {
-    if value <= 1e-12 {
-        1e-12
-    } else if value >= 1.0 - 1e-12 {
-        1.0 - 1e-12
-    } else {
-        value
-    }
+    value.clamp(1e-12, 1.0 - 1e-12)
 }
 
 #[cfg(test)]

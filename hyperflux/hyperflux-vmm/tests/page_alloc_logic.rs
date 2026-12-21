@@ -57,9 +57,9 @@ impl TestPageAllocator {
         let base = self.heap_base();
         let bitmap_words = total_pages.div_ceil(64);
 
-        for word_idx in 0..bitmap_words {
+        for (word_idx, slot) in self.bitmap.iter().enumerate().take(bitmap_words) {
             loop {
-                let word = self.bitmap[word_idx].load(Ordering::Acquire);
+                let word = slot.load(Ordering::Acquire);
                 if word == !0u64 {
                     break;
                 }
@@ -72,7 +72,7 @@ impl TestPageAllocator {
                     break;
                 }
                 let new_word = word | (1u64 << free_bit);
-                if self.bitmap[word_idx]
+                if slot
                     .compare_exchange(word, new_word, Ordering::AcqRel, Ordering::Acquire)
                     .is_ok()
                 {

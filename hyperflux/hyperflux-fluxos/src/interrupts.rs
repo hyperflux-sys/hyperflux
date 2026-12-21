@@ -104,9 +104,9 @@ pub fn init_interrupts() {
     // IPI is also never injected (see surface #1 in Fluxion), so the inert
     // handler is belt-and-braces.
     #[cfg(not(feature = "cooperative-only"))]
-    let handler_addr = forced_preempt_handler_entry as usize;
+    let handler_addr = forced_preempt_handler_entry as *const () as usize;
     #[cfg(feature = "cooperative-only")]
-    let handler_addr = forced_preempt_handler_inert as usize;
+    let handler_addr = forced_preempt_handler_inert as *const () as usize;
 
     match IDT_INIT.compare_exchange(
         IDT_UNINITIALIZED,

@@ -109,6 +109,9 @@ fn cargo_build(dir: &Path, args: &[&str], label: &str) -> bool {
         .env_remove("CARGO_ENCODED_RUSTFLAGS")
         .env_remove("RUSTC")
         .env_remove("RUSTFLAGS")
+        // `cargo clippy` lints through this wrapper. Guests are linted in
+        // their own workspace; here they are only built.
+        .env_remove("RUSTC_WORKSPACE_WRAPPER")
         .status()
         .unwrap_or_else(|_| panic!("Failed to run cargo build for {}", label));
 
