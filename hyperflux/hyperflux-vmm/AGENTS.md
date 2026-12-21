@@ -10,6 +10,9 @@ execution and integration tests with a host reactor for independent I/O progress
 must not clear a newer `ParkRequest`. `Yielded` needs an explicit wake but is not
 reclaim-safe; only guest `ParkAck` followed by host `Parked` permits donor transfer.
 `Activating(core)` reserves placement until the backend completes the wake.
+The dataplane and the vCPU's own thread both change this state, so every transition
+is a compare-exchange from the state it was decided on. A plain store can erase a
+`Yielded` that the vCPU thread just recorded and leave that thread asleep for good.
 Late ParkAck notifications preserve newer wake state and commands; guest command
 consumption precedes ParkAck, so host acknowledgement must not clear `Activate`.
 Use `needs_explicit_wake`, `is_reclaim_safe_for_transfer`, and `is_voluntary_idle`
