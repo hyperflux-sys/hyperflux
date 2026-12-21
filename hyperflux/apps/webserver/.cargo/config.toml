@@ -4,7 +4,7 @@ target = "x86_64-unknown-none"
 [target.x86_64-unknown-none]
 rustflags = [
     "-C",
-    "link-arg=-Tlink.ld",
+    "link-arg=-Tfluxos.ld",
     "-C",
     "link-arg=-no-pie",
     "-C",

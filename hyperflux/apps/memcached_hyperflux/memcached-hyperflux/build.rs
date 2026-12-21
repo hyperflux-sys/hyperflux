@@ -1,10 +1,10 @@
-use std::path::Path;
-
 fn main() {
-    let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR");
-    let link_script = Path::new(&manifest_dir).join("../link.ld");
+    // Scripts build this guest with --manifest-path from the repository root,
+    // where Cargo does not read this workspace's .cargo/config.toml, so the
+    // linker script is named here and only here. FluxOS's build script puts
+    // fluxos.ld on the linker search path.
     for bin in ["memcached_hyperflux", "memcached_loadgen_hyperflux"] {
-        println!("cargo:rustc-link-arg-bin={bin}=-T{}", link_script.display());
+        println!("cargo:rustc-link-arg-bin={bin}=-Tfluxos.ld");
         println!("cargo:rustc-link-arg-bin={bin}=-no-pie");
     }
 }
