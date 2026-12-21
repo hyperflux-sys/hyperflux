@@ -1424,9 +1424,11 @@ impl ControlPlane {
         if self.complete_backend_grant_on_core(vcpu_id, core_id) {
             return true;
         }
+        // The dataplane can see the grant first, and even ask for the core back
+        // before this thread returns. The guest then runs and takes the request.
         if matches!(
             self.vcpu_state(vcpu_id),
-            VcpuState::Active(active_core_id) if active_core_id == core_id
+            VcpuState::Active(granted) | VcpuState::Parking(granted) if granted == core_id
         ) {
             return true;
         }
@@ -2946,6 +2948,22 @@ mod tests {
         assert!(cp.complete_explicit_backend_grant_on_core(0, 4));
         assert_eq!(cp.wake_completion_seq(0), completed_seq);
         assert_eq!(cp.state(0), VcpuState::Active(4));
+    }
+
+    #[test]
+    fn test_explicit_backend_grant_is_accepted_when_the_core_is_already_asked_back() {
+        let mut memory = AlignedMemory::new(0x100000);
+        let cp = ControlPlane::new(1, memory.as_mut_ptr());
+
+        cp.activate_on_core(0, 4);
+        cp.handle_guest_status(0, ControlStatus::Running)
+            .expect("guest should report running after activation");
+        cp.try_request_park(0).expect("park request");
+
+        assert!(cp.complete_explicit_backend_grant_on_core(0, 4));
+        assert_eq!(cp.state(0), VcpuState::Parking(4));
+        assert_eq!(cp.check_command(0), ControlCommand::ParkRequest);
+        assert!(!cp.complete_explicit_backend_grant_on_core(0, 5));
     }
 
     #[test]
