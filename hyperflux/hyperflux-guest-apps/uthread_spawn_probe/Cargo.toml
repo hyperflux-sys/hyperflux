@@ -14,7 +14,8 @@ uthread_spawn_probe_common = { path = "../uthread_spawn_probe_common" }
 
 [profile.release]
 panic = "abort"
-opt-level = "z"
+opt-level = 3
+codegen-units = 1
 lto = true
 
 [profile.dev]

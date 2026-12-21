@@ -13,5 +13,6 @@ hyperflux-fluxos = { path = "../../../../hyperflux/hyperflux-fluxos" }
 
 [profile.release]
 panic = "abort"
-lto = "thin"
+opt-level = 3
 codegen-units = 1
+lto = true
