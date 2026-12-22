@@ -10,6 +10,7 @@ use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicUsize, Ordering};
 #[cfg(test)]
 use hyperflux_common::NET_PACKET_BUF_SIZE;
+use hyperflux_common::cache::CachePadded;
 use hyperflux_common::{
     NET_PACKET_FLAG_RX_IP_CSUM_UNNECESSARY, NET_PACKET_FLAG_RX_TCP_CSUM_UNNECESSARY,
     NET_PACKET_LANE_RING_LEN, NET_PACKET_MAX_BUF_SIZE, NET_PACKET_MAX_LANES,
@@ -72,8 +73,10 @@ const TCP_RX_PACKETBUF_PAYLOAD_ENABLED: bool = NET_PACKET_RX_DECOUPLED_BUFFER_RE
 const TCP_RX_PACKETBUF_RETAINED_LANE_LIMIT: usize = (NET_PACKET_LANE_RING_LEN as usize) / 2;
 const ARP_RETRY_US: u64 = 200_000;
 
-static TCP_RX_PACKETBUF_RETAINED_BY_LANE: [AtomicUsize; NET_PACKET_MAX_LANES as usize] =
-    [const { AtomicUsize::new(0) }; NET_PACKET_MAX_LANES as usize];
+// Every received segment updates its lane's counter, so each lane gets its own cache lines.
+static TCP_RX_PACKETBUF_RETAINED_BY_LANE: [CachePadded<AtomicUsize>;
+    NET_PACKET_MAX_LANES as usize] =
+    [const { CachePadded::new(AtomicUsize::new(0)) }; NET_PACKET_MAX_LANES as usize];
 
 #[derive(Clone, Copy)]
 pub(crate) struct StackConfig {
