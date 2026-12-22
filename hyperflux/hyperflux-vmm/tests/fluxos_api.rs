@@ -131,3 +131,8 @@ fn test_api_time_plus_interval() {
         "api_time_plus_interval: success",
     );
 }
+
+#[test]
+fn test_api_net_disabled() {
+    run_guest_and_assert_marker("api_net_disabled", 1, "api_net_disabled: success");
+}

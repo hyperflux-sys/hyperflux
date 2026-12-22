@@ -1,3 +1,5 @@
+//! Talks to `api_net_listener` over Packet networking; see there.
+
 #![no_std]
 #![no_main]
 
@@ -6,57 +8,55 @@ use hyperflux_fluxos::serial_println;
 
 hyperflux_fluxos::entry!(main);
 
-const WRAPPER_PORTS: [u16; 4] = [32011, 32021, 32031, 32041];
-const RAW_PORTS: [u16; 4] = [32012, 32022, 32032, 32042];
+const SERVER: Ipv4Addr = Ipv4Addr::new(10, 77, 0, 24);
+const PORT: u16 = 34008;
 
-fn main() {
-    let ip = Ipv4Addr::new(127, 0, 0, 1);
-    assert_eq!(ip.octets(), [127, 0, 0, 1]);
-    assert_eq!(ip.into_u32(), 0x7F00_0001);
-
-    let addr = SocketAddrV4::new(ip, WRAPPER_PORTS[0]);
-    assert_eq!(addr.ip().octets(), [127, 0, 0, 1]);
-    assert_eq!(addr.port(), WRAPPER_PORTS[0]);
-
-    let mut buf = [0u8; 32];
-
-    let mut wrapper = None;
-    for port in WRAPPER_PORTS {
-        if let Ok(stream) = tcp_connect(SocketAddrV4::new(ip, port)) {
-            wrapper = Some(stream);
-            break;
-        }
+fn recv_reply(stream: &TcpStream) -> [u8; 4] {
+    let mut reply = [0u8; 4];
+    let mut received = 0;
+    while received < reply.len() {
+        let n = stream
+            .recv(&mut reply[received..])
+            .expect("recv should succeed");
+        assert!(n > 0, "server closed before its full reply");
+        received += n;
     }
-    let wrapper = wrapper.expect("tcp_connect should succeed");
-    assert!(wrapper.conn_id() > 0);
+    reply
+}
+
+fn assert_no_data(stream: &TcpStream) {
     assert!(
-        wrapper
-            .try_recv(&mut buf)
+        stream
+            .try_recv(&mut [0u8; 4])
             .expect("try_recv should not fail")
             .is_none(),
-        "try_recv should report no data before the host responds"
+        "try_recv should find no data before the server replies"
     );
-    assert_eq!(
-        wrapper.try_send(b"PING").expect("try_send should succeed"),
-        Some(4)
-    );
-    let received = wrapper.recv(&mut buf).expect("recv should succeed");
-    assert_eq!(&buf[..received], b"PONG");
-    wrapper.close();
+}
 
-    let mut raw = None;
-    for port in RAW_PORTS {
-        if let Ok(stream) = TcpStream::connect_raw(0x7F00_0001, port) {
-            raw = Some(stream);
-            break;
-        }
-    }
-    let raw = raw.expect("connect_raw should succeed");
-    assert!(raw.conn_id() > 0);
-    assert_eq!(raw.send(b"RAW").expect("send should succeed"), 3);
-    let received = raw.recv(&mut buf).expect("raw recv should succeed");
-    assert_eq!(&buf[..received], b"ACK");
-    raw.close();
+fn main() {
+    let addr = SocketAddrV4::new(SERVER, PORT);
+    assert_eq!(addr.ip().octets(), [10, 77, 0, 24]);
+    assert_eq!(addr.port(), PORT);
+    assert_eq!(SERVER.into_u32(), 0x0a4d_0018);
 
+    let a = tcp_connect(addr).expect("tcp_connect should succeed");
+    let b = TcpStream::connect_raw(SERVER.into_u32(), PORT).expect("connect_raw should succeed");
+    assert_ne!(a.conn_id(), b.conn_id());
+    assert_no_data(&a);
+
+    assert_eq!(a.try_send(b"A1").expect("try_send should succeed"), Some(2));
+    assert_eq!(b.send(b"B1").expect("send should succeed"), 2);
+
+    // The server answers B first, and A only after a second request on B.
+    assert_eq!(&recv_reply(&b), b"B-OK");
+    assert_no_data(&a);
+    assert_eq!(b.send(b"B2").expect("send should succeed"), 2);
+    assert_eq!(&recv_reply(&a), b"A-OK");
+    assert_no_data(&b);
+    assert_eq!(a.send(b"A2").expect("send should succeed"), 2);
+
+    b.close();
+    a.close();
     serial_println!("api_net_client: success");
 }

@@ -23,6 +23,8 @@ const DUPLICATE_A_IP_U32: u32 = 0x0a4d_000a;
 const DUPLICATE_B_IP_U32: u32 = 0x0a4d_000b;
 const WAIT_PRESSURE_SERVER_IP_U32: u32 = 0x0a4d_0014;
 const WAIT_PRESSURE_CLIENT_IP_U32: u32 = 0x0a4d_0015;
+const NET_API_SERVER_IP_U32: u32 = 0x0a4d_0018;
+const NET_API_CLIENT_IP_U32: u32 = 0x0a4d_0019;
 const STRESS_BULK_LEN: usize = 256 * 1024;
 const STRESS_CONNECTIONS: usize = 4;
 const STRESS_PAYLOAD_FLOOR: u64 = (STRESS_BULK_LEN * STRESS_CONNECTIONS * 2) as u64;
@@ -625,6 +627,44 @@ fn packet_blocked_accept_does_not_publish_guest_queue_pressure() {
         packet_stat(&stats, "wake_callbacks") > wake_callbacks_before,
         "Packet traffic should wake the parked listener VM: {stats:#}"
     );
+
+    destroy_vm(&daemon, client_vm);
+    destroy_vm(&daemon, server_vm);
+    wait_for_vm_count(&daemon, 0, Duration::from_secs(5));
+    daemon.stop();
+}
+
+/// The guests check the results of the TCP calls themselves.
+#[test]
+fn packet_net_api_guest_to_guest() {
+    let Some(daemon) = spawn_packet_daemon(2) else {
+        return;
+    };
+
+    let server_vm = create_packet_vm(
+        &daemon,
+        NET_API_SERVER_IP_U32,
+        [0x02, 0x00, 0x00, 0x00, 0x77, 0x18],
+    );
+    boot_vm(&daemon, server_vm, "api_net_listener");
+    wait_for_serial(
+        &daemon,
+        server_vm,
+        "api_net_listener: listening",
+        Duration::from_secs(20),
+    );
+    let client_vm = create_packet_vm(
+        &daemon,
+        NET_API_CLIENT_IP_U32,
+        [0x02, 0x00, 0x00, 0x00, 0x77, 0x19],
+    );
+    boot_vm(&daemon, client_vm, "api_net_client");
+    for (vm, marker) in [
+        (client_vm, "api_net_client: success"),
+        (server_vm, "api_net_listener: success"),
+    ] {
+        wait_for_serial(&daemon, vm, marker, Duration::from_secs(20));
+    }
 
     destroy_vm(&daemon, client_vm);
     destroy_vm(&daemon, server_vm);
