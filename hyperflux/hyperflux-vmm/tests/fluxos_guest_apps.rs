@@ -13,13 +13,7 @@ use common::{
 fn test_guest_app_print_exit() {
     init_tracing();
 
-    let binary = match load_guest_app_binary("print_exit") {
-        Some(b) => b,
-        None => {
-            info!("print_exit binary not found, skipping test");
-            return;
-        }
-    };
+    let binary = load_guest_app_binary("print_exit");
 
     let output = run_app_all_active(&binary, 1);
     info!(output = %output.serial_output.replace('\n', "\\n"), "print_exit output");
@@ -42,13 +36,7 @@ fn test_guest_app_print_exit() {
 fn test_guest_app_counter() {
     init_tracing();
 
-    let binary = match load_guest_app_binary("counter") {
-        Some(b) => b,
-        None => {
-            info!("counter binary not found, skipping test");
-            return;
-        }
-    };
+    let binary = load_guest_app_binary("counter");
 
     let output = run_app_all_active(&binary, 1);
     info!(output = %output.serial_output.replace('\n', "\\n"), "counter output");
@@ -64,13 +52,7 @@ fn test_guest_app_counter() {
 fn test_guest_app_many_threads() {
     init_tracing();
 
-    let binary = match load_guest_app_binary("many_threads") {
-        Some(b) => b,
-        None => {
-            info!("many_threads binary not found, skipping test");
-            return;
-        }
-    };
+    let binary = load_guest_app_binary("many_threads");
 
     let output = run_app_all_active(&binary, 1);
     info!(output = %output.serial_output.replace('\n', "\\n"), "many_threads output");
@@ -86,13 +68,7 @@ fn test_guest_app_many_threads() {
 
 #[test]
 fn test_work_stealing() {
-    let binary = match load_guest_app_binary("work_stealing") {
-        Some(b) => b,
-        None => {
-            info!("work_stealing binary not found, skipping test");
-            return;
-        }
-    };
+    let binary = load_guest_app_binary("work_stealing");
 
     let mut vcpu_ids = BTreeSet::new();
     let mut last_output = String::new();
@@ -129,13 +105,7 @@ fn test_work_stealing() {
 fn test_parking_recovery_probe_smoke() {
     init_tracing();
 
-    let binary = match load_guest_app_binary("parking_recovery_probe") {
-        Some(b) => b,
-        None => {
-            info!("parking_recovery_probe binary not found, skipping test");
-            return;
-        }
-    };
+    let binary = load_guest_app_binary("parking_recovery_probe");
 
     let output = run_app_all_active(&binary, 1);
     info!(
@@ -156,13 +126,7 @@ fn test_parking_recovery_probe_smoke() {
 fn test_stack_guard_page() {
     init_tracing();
 
-    let binary = match load_guest_app_binary("stack_guard") {
-        Some(b) => b,
-        None => {
-            info!("stack_guard binary not found, skipping test");
-            return;
-        }
-    };
+    let binary = load_guest_app_binary("stack_guard");
 
     let output = run_app_all_active(&binary, 1);
 
@@ -191,13 +155,7 @@ fn test_stack_guard_page() {
 fn test_percpu_identification() {
     init_tracing();
 
-    let binary = match load_guest_app_binary("percpu_test") {
-        Some(b) => b,
-        None => {
-            info!("percpu_test binary not found, skipping test");
-            return;
-        }
-    };
+    let binary = load_guest_app_binary("percpu_test");
 
     let mut ids = BTreeSet::new();
     let mut last_output = String::new();
@@ -228,13 +186,7 @@ fn test_percpu_identification() {
 fn test_guest_app_closure_spawn() {
     init_tracing();
 
-    let binary = match load_guest_app_binary("closure_spawn") {
-        Some(b) => b,
-        None => {
-            info!("closure_spawn binary not found, skipping test");
-            return;
-        }
-    };
+    let binary = load_guest_app_binary("closure_spawn");
 
     let output = run_app_all_active(&binary, 1);
     info!(output = %output.serial_output.replace('\n', "\\n"), "closure_spawn output");
@@ -257,13 +209,7 @@ fn test_guest_app_closure_spawn() {
 fn test_guest_app_notify_coordination() {
     init_tracing();
 
-    let binary = match load_guest_app_binary("notify_coordination") {
-        Some(b) => b,
-        None => {
-            info!("notify_coordination binary not found, skipping test");
-            return;
-        }
-    };
+    let binary = load_guest_app_binary("notify_coordination");
 
     let output = run_app_all_active(&binary, 1);
     info!(
@@ -289,13 +235,7 @@ fn test_guest_app_notify_coordination() {
 fn test_guest_app_condvar_coordination() {
     init_tracing();
 
-    let binary = match load_guest_app_binary("condvar_coordination") {
-        Some(b) => b,
-        None => {
-            info!("condvar_coordination binary not found, skipping test");
-            return;
-        }
-    };
+    let binary = load_guest_app_binary("condvar_coordination");
 
     let output = run_app_all_active(&binary, 1);
     info!(
@@ -331,13 +271,7 @@ fn lc_microservice_calibrate_smoke() {
 
     init_tracing();
 
-    let binary = match load_guest_app_binary("lc_microservice_calibrate") {
-        Some(b) => b,
-        None => {
-            info!("lc_microservice_calibrate binary not found, skipping test");
-            return;
-        }
-    };
+    let binary = load_guest_app_binary("lc_microservice_calibrate");
 
     let output = run_app_all_active(&binary, 1);
     info!(
@@ -519,13 +453,7 @@ fn lc_spawn_cost_smoke() {
 
     init_tracing();
 
-    let binary = match load_guest_app_binary("lc_spawn_cost_probe") {
-        Some(b) => b,
-        None => {
-            info!("lc_spawn_cost_probe binary not found, skipping test");
-            return;
-        }
-    };
+    let binary = load_guest_app_binary("lc_spawn_cost_probe");
 
     let output = run_app_all_active(&binary, 1);
     info!(

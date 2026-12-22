@@ -15,7 +15,6 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use hyperflux_vmm::{VCpu, Vm, VmConfig, VmOutput};
-use tracing::info;
 
 mod common;
 use common::{init_tracing, load_guest_app_binary};
@@ -150,13 +149,7 @@ fn lc_pattern_c_four_persistent_pipelined_smoke() {
     init_tracing();
     normalize_host_affinity();
 
-    let binary = match load_guest_app_binary("lc_microservice_pattern_c") {
-        Some(b) => b,
-        None => {
-            info!("lc_microservice_pattern_c binary not found, skipping test");
-            return;
-        }
-    };
+    let binary = load_guest_app_binary("lc_microservice_pattern_c");
 
     let host_client = spawn_task(move || -> Result<usize, String> {
         thread::sleep(Duration::from_millis(200));

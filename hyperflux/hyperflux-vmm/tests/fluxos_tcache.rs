@@ -7,13 +7,7 @@ use common::{init_tracing, load_guest_app_binary, run_app_all_active};
 fn run_tcache_app(name: &str, vcpus: usize, expected_marker: &str) {
     init_tracing();
 
-    let binary = match load_guest_app_binary(name) {
-        Some(b) => b,
-        Option::None => {
-            info!(name, "{} binary not found, skipping test", name);
-            return;
-        }
-    };
+    let binary = load_guest_app_binary(name);
 
     let output = run_app_all_active(&binary, vcpus);
     info!(output = %output.serial_output.replace('\n', "\\n"), "{} output", name);
@@ -46,13 +40,7 @@ fn cross_vcpu_reuse_test() {
 fn guard_page_reuse() {
     // Guard page test: stack overflow triggers fault → VM shuts down abnormally (not Halted)
     init_tracing();
-    let binary = match load_guest_app_binary("stack_guard") {
-        Some(b) => b,
-        Option::None => {
-            info!("stack_guard binary not found, skipping test");
-            return;
-        }
-    };
+    let binary = load_guest_app_binary("stack_guard");
     let output = run_app_all_active(&binary, 1);
     info!(output = %output.serial_output.replace('\n', "\\n"), "guard_page_reuse output");
     assert!(

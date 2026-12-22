@@ -1,0 +1,33 @@
+//! Paths of the guest programs that `hyperflux-vmm/build.rs` builds.
+//!
+//! A missing program fails the test. Skipping it would report a test that
+//! never ran as passed.
+
+use std::path::PathBuf;
+
+/// Path of an example from `hyperflux-guest-apps/examples`.
+#[allow(dead_code)]
+pub fn guest_app_path(name: &str) -> PathBuf {
+    built_guest(&format!("examples/{name}"))
+}
+
+/// Path of a TPC-H guest, such as `tpch_q1_continuous`.
+#[allow(dead_code)]
+pub fn tpch_guest_path(name: &str) -> PathBuf {
+    built_guest(name)
+}
+
+fn built_guest(program: &str) -> PathBuf {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("crate is in the hyperflux workspace")
+        .join("hyperflux-guest-apps/target/x86_64-unknown-none/release")
+        .join(program);
+    assert!(
+        path.exists(),
+        "guest program {} is missing. The hyperflux-vmm build script builds it; if it was \
+         deleted since, run `touch hyperflux/hyperflux-vmm/build.rs` and build again",
+        path.display()
+    );
+    path
+}

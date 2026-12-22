@@ -16,7 +16,8 @@ use fluxion::testing::FluxionDaemonHandle;
 use hyperflux_vmm::orchestrator::VmPriorityClass;
 use hyperflux_vmm::{AttachedDirSpec, VCpu, VmNetConfig};
 
-use tpch_fixture::{load_tpch_binary, make_smoke_fixture};
+use tpch_fixture::guests::{guest_app_path, tpch_guest_path};
+use tpch_fixture::make_smoke_fixture;
 
 const FIXTURE_ROWS: usize = 100_000;
 const CONFIGURED_VCPUS: usize = 4;
@@ -39,21 +40,6 @@ fn available_cores() -> Vec<usize> {
         .into_iter()
         .filter(|core| *core != 0 && *core != 1)
         .collect()
-}
-
-fn guest_app_path(name: &str) -> std::path::PathBuf {
-    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("fluxion parent dir")
-        .join(format!(
-            "hyperflux-guest-apps/target/x86_64-unknown-none/release/examples/{name}"
-        ));
-    assert!(
-        path.exists(),
-        "guest app {name:?} was not built at {}",
-        path.display()
-    );
-    path
 }
 
 fn serial_output(daemon: &FluxionDaemonHandle, vm_id: usize) -> String {
@@ -137,27 +123,7 @@ fn vm_name_for_id(daemon: &FluxionDaemonHandle, vm_id: usize) -> String {
 
 #[test]
 fn tpch_q1_continuous_query_drains_through_fluxion_daemon() {
-    let binary = match load_tpch_binary("tpch_q1_continuous_query") {
-        Some(_) => "tpch_q1_continuous_query".to_string(),
-        None => {
-            eprintln!(
-                "tpch_daemon_drain: tpch_q1_continuous_query binary not found - skipping.\n\
-                 Build with: cargo build -p tpch_q1 --bin tpch_q1_continuous_query \
-                 --target x86_64-unknown-none --release"
-            );
-            return;
-        }
-    };
-
-    let binary_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("fluxion parent dir")
-        .join("hyperflux-guest-apps")
-        .join("target")
-        .join("x86_64-unknown-none")
-        .join("release")
-        .join(binary);
-
+    let binary_path = tpch_guest_path("tpch_q1_continuous_query");
     let fixture = make_smoke_fixture(FIXTURE_ROWS);
     let cores = available_cores();
     if cores.len() < CONFIGURED_VCPUS {

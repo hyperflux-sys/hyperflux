@@ -88,6 +88,7 @@ const GUEST_APPS_EXAMPLES: &[&str] = &[
     "heap_bootstrap_allocator_path",
     "heap_dealloc_edge_defenses",
 ];
+const TPCH_PACKAGES: &[&str] = &["tpch_q1", "tpch_q6"];
 
 fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
@@ -95,8 +96,17 @@ fn main() {
     let fluxos_dir = workspace_dir.join(FLUXOS_DIR);
     let guest_apps_dir = workspace_dir.join(GUEST_APPS_DIR);
 
+    // Every guest is compiled against these.
+    let common_dir = workspace_dir.join("hyperflux-common");
+    rerun_if_changed(common_dir.join("Cargo.toml"));
+    rerun_if_changed(common_dir.join("src"));
+
     build_fluxos(&fluxos_dir);
     build_guest_apps(&guest_apps_dir);
+}
+
+fn rerun_if_changed(path: PathBuf) {
+    println!("cargo:rerun-if-changed={}", path.display());
 }
 
 fn cargo_build(dir: &Path, args: &[&str], label: &str) -> bool {
@@ -111,6 +121,11 @@ fn cargo_build(dir: &Path, args: &[&str], label: &str) -> bool {
         .env_remove("CARGO_ENCODED_RUSTFLAGS")
         .env_remove("RUSTC")
         .env_remove("RUSTFLAGS")
+        // Tests and scripts boot guests from `<dir>/target`, wherever the host
+        // crates are built.
+        .env_remove("CARGO_TARGET_DIR")
+        .env_remove("CARGO_BUILD_TARGET_DIR")
+        .env_remove("CARGO_BUILD_TARGET")
         // `cargo clippy` lints through this wrapper. Guests are linted in
         // their own workspace; here they are only built.
         .env_remove("RUSTC_WORKSPACE_WRAPPER")
@@ -210,6 +225,30 @@ fn build_guest_apps(guest_apps_dir: &Path) {
         }
         cargo_build(guest_apps_dir, &args, &format!("guest-apps/{}", example));
     }
+
+    build_tpch_guests(guest_apps_dir);
+}
+
+fn build_tpch_guests(guest_apps_dir: &Path) {
+    let eval_dir = guest_apps_dir.parent().unwrap().join("../eval/tpch");
+    for package_dir in TPCH_PACKAGES
+        .iter()
+        .map(|package| guest_apps_dir.join(package))
+        .chain([
+            guest_apps_dir.join("tpch_common"),
+            eval_dir.join("tpch-q1-common"),
+        ])
+    {
+        rerun_if_changed(package_dir.join("Cargo.toml"));
+        rerun_if_changed(package_dir.join("src"));
+    }
+    // Included by path from tpch_q1.
+    rerun_if_changed(eval_dir.join("src/fluxos"));
+
+    println!("cargo:warning=Building TPC-H guests...");
+    let mut args = vec!["build", "--release"];
+    args.extend(TPCH_PACKAGES.iter().flat_map(|package| ["-p", package]));
+    cargo_build(guest_apps_dir, &args, "TPC-H guests");
 }
 
 fn verify_guest_app_manifest_examples(guest_apps_dir: &Path) {

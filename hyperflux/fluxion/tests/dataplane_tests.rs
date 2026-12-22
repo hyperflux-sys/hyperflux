@@ -1,4 +1,7 @@
 #![cfg(feature = "testing")]
+#[path = "../../hyperflux-vmm/tests/common/guests.rs"]
+mod guests;
+
 use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -41,6 +44,8 @@ use hyperflux_vmm::orchestrator::{
 };
 use hyperflux_vmm::vm::{VmConfig, VmNetConfig, VmNetJumboFrame};
 use hyperflux_vmm::{HostTscKHz, HostTscSource, KfluxHandle};
+
+use guests::guest_app_path;
 
 static KFLUX_INTERRUPT_CLEANUP_INIT: Once = Once::new();
 static KFLUX_TEST_MODULE_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -705,18 +710,6 @@ fn successful_transfer_decision() -> ReallocationDecision {
     }
 }
 
-fn guest_app_path(name: &str) -> Option<PathBuf> {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .join(format!(
-            "hyperflux-guest-apps/target/x86_64-unknown-none/release/examples/{}",
-            name
-        ));
-
-    path.exists().then_some(path)
-}
-
 fn available_vm_cores(count: usize) -> Vec<usize> {
     let affinity = VCpu::get_current_affinity().expect("read current affinity");
     let (reserved, vm_cores) = if affinity.len() >= count + 2 {
@@ -1290,12 +1283,8 @@ fn test_wake_transition_rejection_counters_classify_active_and_activating() {
 fn test_actuate_live_affinity_transfer_completes_guest_work() {
     install_sigusr1_handler();
 
-    let Some(donor_path) = guest_app_path("transfer_donor") else {
-        return;
-    };
-    let Some(recipient_path) = guest_app_path("transfer_recipient") else {
-        return;
-    };
+    let donor_path = guest_app_path("transfer_donor");
+    let recipient_path = guest_app_path("transfer_recipient");
 
     let cores = available_vm_cores(4);
     let config = VmConfig {
@@ -1405,12 +1394,8 @@ fn test_actuate_live_kflux_transfer_completes_guest_work() {
     let Some(context) = live_kflux_context(4) else {
         return;
     };
-    let Some(donor_path) = guest_app_path("transfer_donor") else {
-        return;
-    };
-    let Some(recipient_path) = guest_app_path("transfer_recipient") else {
-        return;
-    };
+    let donor_path = guest_app_path("transfer_donor");
+    let recipient_path = guest_app_path("transfer_recipient");
 
     let cores = context.cores.clone();
     let kflux = context.kflux.clone();
@@ -1522,9 +1507,7 @@ fn test_live_kflux_scheduler_admission_bootstraps_selected_vcpu_and_leaves_sibli
     let Some(context) = live_kflux_context(2) else {
         return;
     };
-    let Some(boot_path) = guest_app_path("simple_boot") else {
-        return;
-    };
+    let boot_path = guest_app_path("simple_boot");
 
     let cores = context.cores.clone();
     let kflux = context.kflux.clone();
@@ -1569,9 +1552,7 @@ fn test_live_kflux_cold_boot_loaded_donor_builds_seed_backlog() {
     let Some(context) = live_kflux_context(2) else {
         return;
     };
-    let Some(binary) = guest_app_path("parking_steal_pressure_probe") else {
-        return;
-    };
+    let binary = guest_app_path("parking_steal_pressure_probe");
 
     let cores = context.cores.clone();
     let kflux = context.kflux.clone();
@@ -1614,9 +1595,7 @@ fn test_live_kflux_zero_core_cold_boot_starts_dormant() {
     let Some(context) = live_kflux_context(1) else {
         return;
     };
-    let Some(boot_path) = guest_app_path("simple_boot") else {
-        return;
-    };
+    let boot_path = guest_app_path("simple_boot");
 
     let kflux = context.kflux.clone();
     let config = VmConfig {
@@ -1657,9 +1636,7 @@ fn test_live_kflux_pending_grant_completes_when_waiter_enters_park() {
     let Some(context) = live_kflux_context(2) else {
         return;
     };
-    let Some(binary) = guest_app_path("parking_recovery_probe") else {
-        return;
-    };
+    let binary = guest_app_path("parking_recovery_probe");
 
     let cores = context.cores.clone();
     let kflux = context.kflux.clone();
@@ -2668,9 +2645,7 @@ fn test_live_kflux_shutdown_aborts_never_granted_bootstrap_waiter() {
     let Some(context) = live_kflux_context(1) else {
         return;
     };
-    let Some(boot_path) = guest_app_path("simple_boot") else {
-        return;
-    };
+    let boot_path = guest_app_path("simple_boot");
 
     let kflux = context.kflux.clone();
     let config = VmConfig {
@@ -2708,12 +2683,8 @@ fn test_live_kflux_shutdown_aborts_never_granted_bootstrap_waiter() {
 fn test_actuate_live_affinity_transfer_reclaims_loaded_donor_with_parked_drain() {
     install_sigusr1_handler();
 
-    let Some(donor_path) = guest_app_path("parking_steal_pressure_probe") else {
-        return;
-    };
-    let Some(recipient_path) = guest_app_path("transfer_recipient") else {
-        return;
-    };
+    let donor_path = guest_app_path("parking_steal_pressure_probe");
+    let recipient_path = guest_app_path("transfer_recipient");
 
     let cores = available_vm_cores(4);
     let config = VmConfig {
@@ -2850,12 +2821,8 @@ fn test_actuate_live_kflux_transfer_reclaims_loaded_donor_with_parked_drain() {
     let Some(context) = live_kflux_context(4) else {
         return;
     };
-    let Some(donor_path) = guest_app_path("parking_steal_pressure_probe") else {
-        return;
-    };
-    let Some(recipient_path) = guest_app_path("transfer_recipient") else {
-        return;
-    };
+    let donor_path = guest_app_path("parking_steal_pressure_probe");
+    let recipient_path = guest_app_path("transfer_recipient");
 
     let cores = context.cores.clone();
     let kflux = context.kflux.clone();
@@ -2988,9 +2955,7 @@ fn test_actuate_live_kflux_transfer_reclaims_loaded_donor_with_parked_drain() {
 fn test_wake_stranded_vms_live_releases_zero_core_forced_park_vm() {
     install_sigusr1_handler();
 
-    let Some(binary) = guest_app_path("parking_recovery_probe") else {
-        return;
-    };
+    let binary = guest_app_path("parking_recovery_probe");
 
     let cores = available_vm_cores(1);
     let config = VmConfig {
@@ -3139,12 +3104,8 @@ fn check_host_stops_a_guest_that_never_parks(
 #[test]
 fn test_host_stops_a_guest_that_never_parks() {
     install_sigusr1_handler();
-    let (Some(stubborn), Some(other)) = (
-        guest_app_path("park_ignoring_guest"),
-        guest_app_path("parking_recovery_probe"),
-    ) else {
-        return;
-    };
+    let stubborn = guest_app_path("park_ignoring_guest");
+    let other = guest_app_path("parking_recovery_probe");
     check_host_stops_a_guest_that_never_parks(available_vm_cores(2), None, &stubborn, &other);
 }
 
@@ -3155,12 +3116,8 @@ fn test_live_kflux_host_stops_a_guest_that_never_parks() {
     let Some(context) = live_kflux_context(2) else {
         return;
     };
-    let (Some(stubborn), Some(other)) = (
-        guest_app_path("park_ignoring_guest"),
-        guest_app_path("parking_recovery_probe"),
-    ) else {
-        return;
-    };
+    let stubborn = guest_app_path("park_ignoring_guest");
+    let other = guest_app_path("parking_recovery_probe");
     check_host_stops_a_guest_that_never_parks(
         context.cores.clone(),
         Some(context.kflux.clone()),
@@ -3176,9 +3133,7 @@ fn test_live_kflux_forced_park_requires_explicit_wake_to_resume_progress() {
     let Some(context) = live_kflux_context(1) else {
         return;
     };
-    let Some(binary) = guest_app_path("parking_recovery_probe") else {
-        return;
-    };
+    let binary = guest_app_path("parking_recovery_probe");
 
     let cores = context.cores.clone();
     let kflux = context.kflux.clone();
@@ -3250,9 +3205,7 @@ fn test_live_kflux_forced_park_requested_outside_kvm_run_reaches_park_ack() {
     let Some(context) = live_kflux_context(1) else {
         return;
     };
-    let Some(binary) = guest_app_path("parking_recovery_probe") else {
-        return;
-    };
+    let binary = guest_app_path("parking_recovery_probe");
 
     let cores = context.cores.clone();
     let kflux = context.kflux.clone();
@@ -3322,9 +3275,7 @@ fn test_wake_stranded_vms_live_kflux_releases_zero_core_forced_park_vm() {
     let Some(context) = live_kflux_context(1) else {
         return;
     };
-    let Some(binary) = guest_app_path("parking_recovery_probe") else {
-        return;
-    };
+    let binary = guest_app_path("parking_recovery_probe");
 
     let cores = context.cores.clone();
     let kflux = context.kflux.clone();
@@ -3431,9 +3382,7 @@ fn test_live_kflux_shutdown_releases_active_runner_and_parked_waiter() {
     let Some(context) = live_kflux_context(2) else {
         return;
     };
-    let Some(binary) = guest_app_path("parking_steal_pressure_probe") else {
-        return;
-    };
+    let binary = guest_app_path("parking_steal_pressure_probe");
 
     let cores = context.cores.clone();
     let kflux = context.kflux.clone();
@@ -3495,9 +3444,7 @@ fn test_live_kflux_shutdown_aborts_parked_waiter() {
     let Some(context) = live_kflux_context(1) else {
         return;
     };
-    let Some(binary) = guest_app_path("parking_recovery_probe") else {
-        return;
-    };
+    let binary = guest_app_path("parking_recovery_probe");
 
     let cores = context.cores.clone();
     let kflux = context.kflux.clone();
@@ -3560,9 +3507,7 @@ fn test_live_kflux_shutdown_before_park_short_circuits_waiter_entry() {
     let Some(context) = live_kflux_context(1) else {
         return;
     };
-    let Some(binary) = guest_app_path("parking_recovery_probe") else {
-        return;
-    };
+    let binary = guest_app_path("parking_recovery_probe");
 
     let _gate = PreParkGateGuard::enable();
     let cores = context.cores.clone();
@@ -3641,10 +3586,8 @@ fn test_live_kflux_shutdown_before_park_short_circuits_waiter_entry() {
 fn test_actuate_live_affinity_transfer_reclaims_dependency_gated_donor_with_parked_drain() {
     install_sigusr1_handler();
 
-    let donor_path = guest_app_path("parking_hostile_progress_probe")
-        .expect("parking_hostile_progress_probe should exist for hostile progress regression");
-    let recipient_path =
-        guest_app_path("transfer_recipient").expect("transfer_recipient guest app should exist");
+    let donor_path = guest_app_path("parking_hostile_progress_probe");
+    let recipient_path = guest_app_path("transfer_recipient");
 
     let cores = available_vm_cores(4);
     let config = VmConfig {
@@ -3769,10 +3712,8 @@ fn test_actuate_live_kflux_transfer_reclaims_dependency_gated_donor_with_parked_
     let Some(context) = live_kflux_context(4) else {
         return;
     };
-    let donor_path = guest_app_path("parking_hostile_progress_probe")
-        .expect("parking_hostile_progress_probe should exist for hostile progress regression");
-    let recipient_path =
-        guest_app_path("transfer_recipient").expect("transfer_recipient guest app should exist");
+    let donor_path = guest_app_path("parking_hostile_progress_probe");
+    let recipient_path = guest_app_path("transfer_recipient");
 
     let cores = context.cores.clone();
     let kflux = context.kflux.clone();
@@ -4253,10 +4194,7 @@ fn test_clear_core_set_restores_unconstrained_wake() {
 fn test_cmd_wake_resumes_dormant_persistent_vcpu() {
     install_sigusr1_handler();
 
-    let Some(elf_path) = guest_app_path("parking_recovery_probe") else {
-        eprintln!("skipping warm dormant wake test: parking_recovery_probe guest app missing");
-        return;
-    };
+    let elf_path = guest_app_path("parking_recovery_probe");
 
     let mut dataplane = test_dataplane_with_warm_pool(vec![0, 1], 32 * 1024 * 1024, 2);
 
@@ -7229,10 +7167,7 @@ fn test_plan_reallocation_rescues_zero_core_parked_vm_without_free_core() {
 
 #[test]
 fn test_cmd_boot_zero_guarantee_starts_boot_pending() {
-    let Some(elf_path) = guest_app_path("parking_recovery_probe") else {
-        eprintln!("skipping boot test: parking_recovery_probe guest app not built");
-        return;
-    };
+    let elf_path = guest_app_path("parking_recovery_probe");
 
     let mut dataplane = test_dataplane(vec![7], Vec::new());
     let create = create_test_vm(
@@ -7273,10 +7208,7 @@ fn test_cmd_boot_zero_guarantee_starts_boot_pending() {
 fn test_cmd_boot_waits_for_scheduler_admission() {
     install_sigusr1_handler();
 
-    let Some(elf_path) = guest_app_path("parking_recovery_probe") else {
-        eprintln!("skipping boot test: parking_recovery_probe guest app not built");
-        return;
-    };
+    let elf_path = guest_app_path("parking_recovery_probe");
 
     let mut dataplane = test_dataplane(vec![7], Vec::new());
     dataplane.test_hooks.core_affinity = Some(Arc::new(|_, _| true));
@@ -7333,10 +7265,7 @@ fn test_cmd_boot_waits_for_scheduler_admission() {
 
 #[test]
 fn test_cmd_boot_succeeds_when_capacity_is_unavailable() {
-    let Some(elf_path) = guest_app_path("parking_recovery_probe") else {
-        eprintln!("skipping boot test: parking_recovery_probe guest app not built");
-        return;
-    };
+    let elf_path = guest_app_path("parking_recovery_probe");
 
     let donor = test_vm(0, 101);
     donor
@@ -7420,10 +7349,7 @@ fn test_cmd_create_rejects_vm_when_guarantee_budget_exceeds_managed_cores() {
 
 #[test]
 fn test_cmd_boot_reserved_core_busy_becomes_startup_pending() {
-    let Some(elf_path) = guest_app_path("parking_recovery_probe") else {
-        eprintln!("skipping boot test: parking_recovery_probe guest app not built");
-        return;
-    };
+    let elf_path = guest_app_path("parking_recovery_probe");
 
     let donor = test_vm(0, 101);
     donor

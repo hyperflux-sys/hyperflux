@@ -11,13 +11,7 @@ use common::{init_tracing, load_guest_app_binary, run_app_all_active};
 fn test_heap_size_class_boundaries() {
     init_tracing();
 
-    let binary = match load_guest_app_binary("heap_size_class_boundaries") {
-        Some(b) => b,
-        None => {
-            info!("heap_size_class_boundaries binary not found, skipping test");
-            return;
-        }
-    };
+    let binary = load_guest_app_binary("heap_size_class_boundaries");
 
     let output = run_app_all_active(&binary, 1);
     info!(output = %output.serial_output.replace('\n', "\\n"), "heap_size_class_boundaries output");
@@ -41,13 +35,7 @@ fn test_heap_size_class_boundaries() {
 fn test_heap_allocation_reuse_stability() {
     init_tracing();
 
-    let binary = match load_guest_app_binary("heap_allocation_reuse_stability") {
-        Some(b) => b,
-        None => {
-            info!("heap_allocation_reuse_stability binary not found, skipping test");
-            return;
-        }
-    };
+    let binary = load_guest_app_binary("heap_allocation_reuse_stability");
 
     let output = run_app_all_active(&binary, 1);
     info!(output = %output.serial_output.replace('\n', "\\n"), "heap_allocation_reuse_stability output");
@@ -71,13 +59,7 @@ fn test_heap_allocation_reuse_stability() {
 fn test_heap_alignment_requirements() {
     init_tracing();
 
-    let binary = match load_guest_app_binary("heap_alignment_requirements") {
-        Some(b) => b,
-        None => {
-            info!("heap_alignment_requirements binary not found, skipping test");
-            return;
-        }
-    };
+    let binary = load_guest_app_binary("heap_alignment_requirements");
 
     let output = run_app_all_active(&binary, 1);
     info!(output = %output.serial_output.replace('\n', "\\n"), "heap_alignment_requirements output");
@@ -101,13 +83,7 @@ fn test_heap_alignment_requirements() {
 fn test_heap_small_allocation_oom_signal() {
     init_tracing();
 
-    let binary = match load_guest_app_binary("heap_small_allocation_oom_signal") {
-        Some(b) => b,
-        None => {
-            info!("heap_small_allocation_oom_signal binary not found, skipping test");
-            return;
-        }
-    };
+    let binary = load_guest_app_binary("heap_small_allocation_oom_signal");
 
     let output = run_app_all_active(&binary, 1);
     info!(output = %output.serial_output.replace('\n', "\\n"), "heap_small_allocation_oom_signal output");
@@ -131,13 +107,7 @@ fn test_heap_small_allocation_oom_signal() {
 fn test_heap_large_page_allocation_oom_signal() {
     init_tracing();
 
-    let binary = match load_guest_app_binary("heap_large_page_allocation_oom_signal") {
-        Some(b) => b,
-        None => {
-            info!("heap_large_page_allocation_oom_signal binary not found, skipping test");
-            return;
-        }
-    };
+    let binary = load_guest_app_binary("heap_large_page_allocation_oom_signal");
 
     let output = run_app_all_active(&binary, 1);
     info!(output = %output.serial_output.replace('\n', "\\n"), "heap_large_page_allocation_oom_signal output");
@@ -161,13 +131,7 @@ fn test_heap_large_page_allocation_oom_signal() {
 fn test_heap_multivcpu_allocation_stress() {
     init_tracing();
 
-    let binary = match load_guest_app_binary("heap_multivcpu_allocation_stress") {
-        Some(b) => b,
-        None => {
-            info!("heap_multivcpu_allocation_stress binary not found, skipping test");
-            return;
-        }
-    };
+    let binary = load_guest_app_binary("heap_multivcpu_allocation_stress");
 
     let output = run_app_all_active(&binary, 4);
     info!(output = %output.serial_output.replace('\n', "\\n"), "heap_multivcpu_allocation_stress output");
@@ -191,13 +155,7 @@ fn test_heap_multivcpu_allocation_stress() {
 fn test_heap_cross_vcpu_mixed_pressure() {
     init_tracing();
 
-    let binary = match load_guest_app_binary("heap_cross_vcpu_mixed_pressure") {
-        Some(b) => b,
-        None => {
-            info!("heap_cross_vcpu_mixed_pressure binary not found, skipping test");
-            return;
-        }
-    };
+    let binary = load_guest_app_binary("heap_cross_vcpu_mixed_pressure");
 
     let output = run_app_all_active(&binary, 4);
     info!(output = %output.serial_output.replace('\n', "\\n"), "heap_cross_vcpu_mixed_pressure output");
@@ -221,13 +179,7 @@ fn test_heap_cross_vcpu_mixed_pressure() {
 fn test_heap_slab_live_reuse_integrity() {
     init_tracing();
 
-    let binary = match load_guest_app_binary("heap_slab_live_reuse_integrity") {
-        Some(b) => b,
-        None => {
-            info!("heap_slab_live_reuse_integrity binary not found, skipping test");
-            return;
-        }
-    };
+    let binary = load_guest_app_binary("heap_slab_live_reuse_integrity");
 
     let output = run_app_all_active(&binary, 8);
     info!(output = %output.serial_output.replace('\n', "\\n"), "heap_slab_live_reuse_integrity output");
@@ -251,13 +203,7 @@ fn test_heap_slab_live_reuse_integrity() {
 fn test_heap_fragmentation_resilience() {
     init_tracing();
 
-    let binary = match load_guest_app_binary("heap_fragmentation_resilience") {
-        Some(b) => b,
-        None => {
-            info!("heap_fragmentation_resilience binary not found, skipping test");
-            return;
-        }
-    };
+    let binary = load_guest_app_binary("heap_fragmentation_resilience");
 
     let output = run_app_all_active(&binary, 1);
     info!(output = %output.serial_output.replace('\n', "\\n"), "heap_fragmentation_resilience output");
@@ -281,13 +227,7 @@ fn test_heap_fragmentation_resilience() {
 fn test_heap_bootstrap_allocator_path() {
     init_tracing();
 
-    let binary = match load_guest_app_binary("heap_bootstrap_allocator_path") {
-        Some(b) => b,
-        None => {
-            info!("heap_bootstrap_allocator_path binary not found, skipping test");
-            return;
-        }
-    };
+    let binary = load_guest_app_binary("heap_bootstrap_allocator_path");
 
     let output = run_app_all_active(&binary, 1);
     info!(output = %output.serial_output.replace('\n', "\\n"), "heap_bootstrap_allocator_path output");
@@ -314,13 +254,7 @@ fn test_heap_bootstrap_allocator_path() {
 fn test_heap_dealloc_edge_defenses() {
     init_tracing();
 
-    let binary = match load_guest_app_binary("heap_dealloc_edge_defenses") {
-        Some(b) => b,
-        None => {
-            info!("heap_dealloc_edge_defenses binary not found, skipping test");
-            return;
-        }
-    };
+    let binary = load_guest_app_binary("heap_dealloc_edge_defenses");
 
     let output = run_app_all_active(&binary, 1);
     info!(output = %output.serial_output.replace('\n', "\\n"), "heap_dealloc_edge_defenses output");

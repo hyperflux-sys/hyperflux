@@ -18,6 +18,9 @@ in [`hyperflux-vmm/build.rs`](../hyperflux-vmm/build.rs). That script builds gue
 fixtures during host builds. Add behavior coverage to the appropriate VMM integration
 suite when the fixture introduces a new tested contract. Existing API fixtures
 live under `examples/api/`; workload/probe names and paths are in the manifest.
+Tests find guests through
+[`tests/common/guests.rs`](../hyperflux-vmm/tests/common/guests.rs), which fails when
+a program is missing. Do not skip a test for that: a skipped test counts as passed.
 
 Guests link with FluxOS's [`fluxos.ld`](../hyperflux-fluxos/fluxos.ld), which places
 guest code at `GUEST_CODE_START` and exports BSS bounds; a guest keeps no linker script

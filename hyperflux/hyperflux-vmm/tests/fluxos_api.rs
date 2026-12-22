@@ -7,13 +7,7 @@ use hyperflux_vmm::{Vm, VmConfig};
 fn run_guest_and_assert_marker(name: &str, vcpus: usize, marker: &str) {
     init_tracing();
 
-    let binary = match load_guest_app_binary(name) {
-        Some(b) => b,
-        None => {
-            info!(name, "guest binary not found, skipping test");
-            return;
-        }
-    };
+    let binary = load_guest_app_binary(name);
 
     let output = run_app_all_active(&binary, vcpus);
     info!(
@@ -34,13 +28,7 @@ fn run_guest_and_assert_marker(name: &str, vcpus: usize, marker: &str) {
 fn run_guest_with_config_and_assert_marker(name: &str, config: VmConfig, marker: &str) {
     init_tracing();
 
-    let binary = match load_guest_app_binary(name) {
-        Some(b) => b,
-        None => {
-            info!(name, "guest binary not found, skipping test");
-            return;
-        }
-    };
+    let binary = load_guest_app_binary(name);
 
     let mut vm = Vm::new(config).expect("Failed to create VM");
     let loaded = vm.load_elf(&binary).expect("Failed to load ELF");

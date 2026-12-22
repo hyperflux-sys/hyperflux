@@ -1,6 +1,8 @@
 #![cfg(feature = "testing")]
 
-use std::path::PathBuf;
+#[path = "../../hyperflux-vmm/tests/common/guests.rs"]
+mod guests;
+
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -9,6 +11,8 @@ use fluxion::control::{ApiCommand, ApiResponse};
 use fluxion::testing::FluxionDaemonHandle;
 use hyperflux_vmm::VmNetConfig;
 use hyperflux_vmm::orchestrator::VmPriorityClass;
+
+use guests::guest_app_path;
 
 const NETMASK_U32: u32 = 0xffff_ff00;
 const STRESS_SERVER_IP_U32: u32 = 0x0a4d_0006;
@@ -23,21 +27,6 @@ const STRESS_BULK_LEN: usize = 256 * 1024;
 const STRESS_CONNECTIONS: usize = 4;
 const STRESS_PAYLOAD_FLOOR: u64 = (STRESS_BULK_LEN * STRESS_CONNECTIONS * 2) as u64;
 static VM_NAME_COUNTER: AtomicUsize = AtomicUsize::new(0);
-
-fn guest_app_path(name: &str) -> PathBuf {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .join(format!(
-            "hyperflux-guest-apps/target/x86_64-unknown-none/release/examples/{name}"
-        ));
-    assert!(
-        path.exists(),
-        "guest app {name:?} was not built at {}",
-        path.display()
-    );
-    path
-}
 
 fn available_cores() -> Vec<usize> {
     let affinity = hyperflux_vmm::VCpu::get_current_affinity().unwrap_or_else(|_| vec![0]);

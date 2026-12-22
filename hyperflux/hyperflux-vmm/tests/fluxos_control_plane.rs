@@ -751,13 +751,7 @@ fn test_mmio_write_simulation() {
 fn test_fluxos_voluntary_yield() {
     init_tracing();
 
-    let binary = match load_guest_app_binary("simple_boot") {
-        Some(b) => b,
-        None => {
-            info!("FluxOS binary not found, skipping test");
-            return;
-        }
-    };
+    let binary = load_guest_app_binary("simple_boot");
 
     let (output, vm) = run_app_with_vm_active_vcpus(&binary, 1, &[(0, 0)]);
     info!(
@@ -782,13 +776,7 @@ fn test_fluxos_voluntary_yield() {
 fn test_fluxos_spinning_vcpus_zero_preserves_idle_yield() {
     init_tracing();
 
-    let binary = match load_guest_app_binary("simple_boot") {
-        Some(b) => b,
-        None => {
-            info!("simple_boot binary not found, skipping test");
-            return;
-        }
-    };
+    let binary = load_guest_app_binary("simple_boot");
     let core = available_vm_cores(1)[0];
     let vm = InteractiveVm::boot_with_active_vcpus_and_config(
         &binary,
@@ -819,13 +807,7 @@ fn test_fluxos_spinning_vcpus_zero_preserves_idle_yield() {
 fn test_vm_run_returns_when_polling_vcpus_never_halt() {
     init_tracing();
 
-    let binary = match load_guest_app_binary("print_exit") {
-        Some(b) => b,
-        None => {
-            info!("print_exit binary not found, skipping test");
-            return;
-        }
-    };
+    let binary = load_guest_app_binary("print_exit");
     let cores = available_vm_cores(2);
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
@@ -868,13 +850,7 @@ fn test_vm_run_returns_when_polling_vcpus_never_halt() {
 fn test_fluxos_spinning_vcpus_holds_single_idle_vcpu_resident() {
     init_tracing();
 
-    let binary = match load_guest_app_binary("simple_boot") {
-        Some(b) => b,
-        None => {
-            info!("simple_boot binary not found, skipping test");
-            return;
-        }
-    };
+    let binary = load_guest_app_binary("simple_boot");
     let core = available_vm_cores(1)[0];
     let vm = InteractiveVm::boot_with_active_vcpus_and_config(
         &binary,
@@ -916,13 +892,7 @@ fn test_fluxos_spinning_vcpus_holds_single_idle_vcpu_resident() {
 fn test_fluxos_blocked_idle_yields_without_spin_floor() {
     init_tracing();
 
-    let binary = match load_guest_app_binary("blocked_idle_probe") {
-        Some(b) => b,
-        None => {
-            info!("blocked_idle_probe binary not found, skipping test");
-            return;
-        }
-    };
+    let binary = load_guest_app_binary("blocked_idle_probe");
     let core = available_vm_cores(1)[0];
     let vm = InteractiveVm::boot_with_active_vcpus_and_config(
         &binary,
@@ -954,13 +924,7 @@ fn test_fluxos_blocked_idle_yields_without_spin_floor() {
 fn test_fluxos_spinning_vcpus_vetoes_blocked_idle_active_halt() {
     init_tracing();
 
-    let binary = match load_guest_app_binary("blocked_idle_probe") {
-        Some(b) => b,
-        None => {
-            info!("blocked_idle_probe binary not found, skipping test");
-            return;
-        }
-    };
+    let binary = load_guest_app_binary("blocked_idle_probe");
     let core = available_vm_cores(1)[0];
     let vm = InteractiveVm::boot_with_active_vcpus_and_config(
         &binary,
@@ -1003,13 +967,7 @@ fn test_fluxos_spinning_vcpus_vetoes_blocked_idle_active_halt() {
 fn test_fluxos_spinning_vcpus_allows_idle_yield_above_floor() {
     init_tracing();
 
-    let binary = match load_guest_app_binary("simple_boot") {
-        Some(b) => b,
-        None => {
-            info!("simple_boot binary not found, skipping test");
-            return;
-        }
-    };
+    let binary = load_guest_app_binary("simple_boot");
     let cores = available_vm_cores(2);
     let vm = InteractiveVm::boot_with_active_vcpus_and_config(
         &binary,
@@ -1052,13 +1010,7 @@ fn test_fluxos_spinning_vcpus_allows_idle_yield_above_floor() {
 fn test_fluxos_spinning_vcpus_forced_park_bypasses_floor() {
     init_tracing();
 
-    let binary = match load_guest_app_binary("simple_boot") {
-        Some(b) => b,
-        None => {
-            info!("simple_boot binary not found, skipping test");
-            return;
-        }
-    };
+    let binary = load_guest_app_binary("simple_boot");
     let core = available_vm_cores(1)[0];
     let vm = InteractiveVm::boot_with_active_vcpus_and_config(
         &binary,
@@ -1106,13 +1058,7 @@ fn test_fluxos_spinning_vcpus_forced_park_bypasses_floor() {
 fn test_fluxos_yield_resumed_without_activate_publishes_running() {
     init_tracing();
 
-    let binary = match load_guest_app_binary("simple_boot") {
-        Some(b) => b,
-        None => {
-            info!("simple_boot binary not found, skipping test");
-            return;
-        }
-    };
+    let binary = load_guest_app_binary("simple_boot");
     let cores = available_vm_cores(2);
     let vm = InteractiveVm::boot_with_active_vcpus_and_config(
         &binary,
@@ -1171,13 +1117,7 @@ fn test_fluxos_yield_resumed_without_activate_publishes_running() {
 fn test_fluxos_closure_stack_churn_survives_forced_preempt_cycles() {
     init_tracing();
 
-    let binary = match load_guest_app_binary("closure_stack_churn_preempt_test") {
-        Some(b) => b,
-        None => {
-            info!("closure_stack_churn_preempt_test binary not found, skipping test");
-            return;
-        }
-    };
+    let binary = load_guest_app_binary("closure_stack_churn_preempt_test");
 
     let cores = available_vm_cores(4);
     let active_vcpus = [(0, cores[0]), (1, cores[1]), (2, cores[2]), (3, cores[3])];
@@ -1305,13 +1245,7 @@ fn test_fluxos_closure_stack_churn_survives_forced_preempt_cycles() {
 fn test_fluxos_publishes_live_queue_delay_under_runnable_pressure() {
     init_tracing();
 
-    let binary = match load_guest_app_binary("control_metrics_probe") {
-        Some(b) => b,
-        None => {
-            info!("control_metrics_probe binary not found, skipping test");
-            return;
-        }
-    };
+    let binary = load_guest_app_binary("control_metrics_probe");
 
     let (output, vm) = run_app_with_vm_active_vcpus(&binary, 1, &[(0, 0)]);
     info!(
@@ -1361,13 +1295,7 @@ fn test_fluxos_publishes_live_queue_delay_under_runnable_pressure() {
 fn test_fluxos_queue_delay_resets_to_zero_after_scheduler_drain() {
     init_tracing();
 
-    let binary = match load_guest_app_binary("queue_drain_probe") {
-        Some(b) => b,
-        None => {
-            info!("queue_drain_probe binary not found, skipping test");
-            return;
-        }
-    };
+    let binary = load_guest_app_binary("queue_drain_probe");
 
     let (output, vm) = run_app_with_vm_active_vcpus(&binary, 1, &[(0, 0)]);
     info!(
@@ -1406,13 +1334,7 @@ fn test_fluxos_queue_delay_resets_to_zero_after_scheduler_drain() {
 fn test_fluxos_publishes_guest_local_park_timing() {
     init_tracing();
 
-    let binary = match load_guest_app_binary("park_timing_probe") {
-        Some(b) => b,
-        None => {
-            info!("park_timing_probe binary not found, skipping test");
-            return;
-        }
-    };
+    let binary = load_guest_app_binary("park_timing_probe");
 
     let vm = InteractiveVm::boot_active(&binary, 1, 0);
     assert!(
@@ -1471,13 +1393,7 @@ fn test_fluxos_publishes_guest_local_park_timing() {
 fn test_fluxos_parked_vcpu_resumes_running_after_wake() {
     init_tracing();
 
-    let binary = match load_guest_app_binary("park_timing_probe") {
-        Some(b) => b,
-        None => {
-            info!("park_timing_probe binary not found, skipping test");
-            return;
-        }
-    };
+    let binary = load_guest_app_binary("park_timing_probe");
 
     let vm = InteractiveVm::boot_active(&binary, 1, 0);
     assert!(
@@ -1532,13 +1448,7 @@ fn test_fluxos_parked_vcpu_resumes_running_after_wake() {
 fn test_fluxos_loaded_single_vcpu_donor_requires_explicit_wake_to_resume_progress() {
     init_tracing();
 
-    let binary = match load_guest_app_binary("parking_recovery_probe") {
-        Some(b) => b,
-        None => {
-            info!("parking_recovery_probe binary not found, skipping test");
-            return;
-        }
-    };
+    let binary = load_guest_app_binary("parking_recovery_probe");
 
     let vm = InteractiveVm::boot_active(&binary, 1, 0);
     assert!(
@@ -1606,13 +1516,7 @@ fn test_fluxos_loaded_single_vcpu_donor_requires_explicit_wake_to_resume_progres
 fn test_fluxos_forced_preempt_parks_non_yielding_vcpu() {
     init_tracing();
 
-    let binary = match load_guest_app_binary("forced_preempt_probe") {
-        Some(b) => b,
-        None => {
-            info!("forced_preempt_probe binary not found, skipping test");
-            return;
-        }
-    };
+    let binary = load_guest_app_binary("forced_preempt_probe");
 
     let vm = InteractiveVm::boot_active(&binary, 1, 0);
     assert!(
@@ -1639,13 +1543,7 @@ fn test_fluxos_forced_preempt_parks_non_yielding_vcpu() {
 fn test_fluxos_forced_preempt_supports_repeated_park_wake_cycles() {
     init_tracing();
 
-    let binary = match load_guest_app_binary("forced_preempt_probe") {
-        Some(b) => b,
-        None => {
-            info!("forced_preempt_probe binary not found, skipping test");
-            return;
-        }
-    };
+    let binary = load_guest_app_binary("forced_preempt_probe");
 
     let vm = InteractiveVm::boot_active(&binary, 1, 0);
     assert!(
@@ -1674,13 +1572,7 @@ fn test_fluxos_forced_preempt_supports_repeated_park_wake_cycles() {
 fn test_fluxos_forced_parked_work_drains_on_active_sibling_without_explicit_wake() {
     init_tracing();
 
-    let binary = match load_guest_app_binary("parking_steal_pressure_probe") {
-        Some(b) => b,
-        None => {
-            info!("parking_steal_pressure_probe binary not found, skipping test");
-            return;
-        }
-    };
+    let binary = load_guest_app_binary("parking_steal_pressure_probe");
 
     let vm = InteractiveVm::boot_with_active_vcpus_and_memory(
         &binary,
@@ -1782,13 +1674,7 @@ fn test_fluxos_forced_parked_work_drains_on_active_sibling_without_explicit_wake
 fn test_fluxos_batch_steals_ring_resident_work_after_cold_vcpu_activation() {
     init_tracing();
 
-    let binary = match load_guest_app_binary("work_stealing_batch_probe") {
-        Some(b) => b,
-        None => {
-            info!("work_stealing_batch_probe binary not found, skipping test");
-            return;
-        }
-    };
+    let binary = load_guest_app_binary("work_stealing_batch_probe");
 
     let cores = available_vm_cores(4);
     let vm = InteractiveVm::boot_with_active_vcpus_and_memory(
@@ -1871,13 +1757,7 @@ fn test_fluxos_batch_steals_ring_resident_work_after_cold_vcpu_activation() {
 fn test_fluxos_barrier_waiter_takes_over_work_queued_behind_a_running_thread() {
     init_tracing();
 
-    let binary = match load_guest_app_binary("barrier_waiter_takeover_probe") {
-        Some(b) => b,
-        None => {
-            info!("barrier_waiter_takeover_probe binary not found, skipping test");
-            return;
-        }
-    };
+    let binary = load_guest_app_binary("barrier_waiter_takeover_probe");
 
     let cores = available_vm_cores(2);
     let vm = InteractiveVm::boot_with_active_vcpus(&binary, 2, &[(0, cores[0])]);
@@ -1933,8 +1813,7 @@ fn test_fluxos_barrier_waiter_takes_over_work_queued_behind_a_running_thread() {
 fn test_fluxos_dependency_gated_parked_work_drains_on_active_sibling_without_explicit_wake() {
     init_tracing();
 
-    let binary = load_guest_app_binary("parking_hostile_progress_probe")
-        .expect("parking_hostile_progress_probe binary should exist for regression coverage");
+    let binary = load_guest_app_binary("parking_hostile_progress_probe");
 
     let vm = InteractiveVm::boot_with_active_vcpus_and_memory(
         &binary,
@@ -2044,13 +1923,7 @@ fn test_fluxos_dependency_gated_parked_work_drains_on_active_sibling_without_exp
 fn test_runtime_capacity_wait_observes_host_park_transition() {
     init_tracing();
 
-    let binary = match load_guest_app_binary("runtime_capacity_change_probe") {
-        Some(b) => b,
-        None => {
-            info!("runtime_capacity_change_probe binary not found, skipping test");
-            return;
-        }
-    };
+    let binary = load_guest_app_binary("runtime_capacity_change_probe");
 
     let cores = available_vm_cores(2);
     let parked_core = cores[1];
@@ -2127,13 +2000,7 @@ fn test_runtime_capacity_wait_observes_host_park_transition() {
 fn test_pinned_tasks_stay_local_and_strand_until_explicit_wake() {
     init_tracing();
 
-    let binary = match load_guest_app_binary("pinned_task_probe") {
-        Some(b) => b,
-        None => {
-            info!("pinned_task_probe binary not found, skipping test");
-            return;
-        }
-    };
+    let binary = load_guest_app_binary("pinned_task_probe");
 
     let cores = available_vm_cores(2);
     let pinned_core = cores[0];
@@ -2243,13 +2110,7 @@ fn test_pinned_tasks_stay_local_and_strand_until_explicit_wake() {
 fn test_interactive_yield_requires_explicit_wake_before_progress_resumes() {
     init_tracing();
 
-    let binary = match load_guest_app_binary("yield_gate_probe") {
-        Some(b) => b,
-        None => {
-            info!("yield_gate_probe binary not found, skipping test");
-            return;
-        }
-    };
+    let binary = load_guest_app_binary("yield_gate_probe");
 
     let vm = InteractiveVm::boot_with_active_vcpus_and_memory(
         &binary,
@@ -2316,13 +2177,7 @@ fn test_interactive_yield_requires_explicit_wake_before_progress_resumes() {
 fn test_interactive_affinity_wake_does_not_resume_before_affinity_success_and_publish() {
     init_tracing();
 
-    let binary = match load_guest_app_binary("yield_gate_probe") {
-        Some(b) => b,
-        None => {
-            info!("yield_gate_probe binary not found, skipping test");
-            return;
-        }
-    };
+    let binary = load_guest_app_binary("yield_gate_probe");
 
     let vm = InteractiveVm::boot_with_active_vcpus_and_memory(
         &binary,
@@ -2398,20 +2253,8 @@ fn test_interactive_affinity_wake_does_not_resume_before_affinity_success_and_pu
 fn test_two_vm_transfer_regression_uses_live_metrics_and_completes_guest_work() {
     init_tracing();
 
-    let donor_binary = match load_guest_app_binary("transfer_donor") {
-        Some(b) => b,
-        None => {
-            info!("transfer_donor binary not found, skipping test");
-            return;
-        }
-    };
-    let recipient_binary = match load_guest_app_binary("transfer_recipient") {
-        Some(b) => b,
-        None => {
-            info!("transfer_recipient binary not found, skipping test");
-            return;
-        }
-    };
+    let donor_binary = load_guest_app_binary("transfer_donor");
+    let recipient_binary = load_guest_app_binary("transfer_recipient");
 
     let cores = available_vm_cores(4);
     let donor_core0 = cores[0];
@@ -2533,13 +2376,7 @@ fn test_two_vm_transfer_regression_uses_live_metrics_and_completes_guest_work() 
 fn test_vcpu_id_identification() {
     init_tracing();
 
-    let binary = match load_guest_app_binary("percpu_test") {
-        Some(b) => b,
-        None => {
-            info!("FluxOS binary not found, skipping test");
-            return;
-        }
-    };
+    let binary = load_guest_app_binary("percpu_test");
 
     let output = run_app_all_active(&binary, 4);
     info!(output = %output.serial_output.replace('\n', "\\n"), "vCPU output");

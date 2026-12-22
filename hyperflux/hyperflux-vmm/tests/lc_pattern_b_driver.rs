@@ -531,13 +531,7 @@ fn lc_pattern_b_persistent_gap_smoke() {
     init_tracing();
     normalize_host_affinity();
 
-    let binary = match load_guest_app_binary("lc_microservice_pattern_b") {
-        Some(b) => b,
-        None => {
-            info!("lc_microservice_pattern_b binary not found, skipping test");
-            return;
-        }
-    };
+    let binary = load_guest_app_binary("lc_microservice_pattern_b");
 
     const COUNT: usize = 16;
     const GAP: Duration = Duration::from_millis(75);
@@ -616,13 +610,7 @@ fn lc_pattern_b_poisson_smoke() {
     init_tracing();
     normalize_host_affinity();
 
-    let binary = match load_guest_app_binary("lc_microservice_pattern_b") {
-        Some(b) => b,
-        None => {
-            info!("lc_microservice_pattern_b binary not found, skipping test");
-            return;
-        }
-    };
+    let binary = load_guest_app_binary("lc_microservice_pattern_b");
 
     const COUNT: usize = 200;
     const MEAN_RATE_HZ: f64 = 5000.0; // 200 µs mean inter-arrival
@@ -800,13 +788,7 @@ fn lc_pattern_b_step_function_smoke() {
     init_tracing();
     normalize_host_affinity();
 
-    let binary = match load_guest_app_binary("lc_microservice_pattern_b") {
-        Some(b) => b,
-        None => {
-            info!("lc_microservice_pattern_b binary not found, skipping test");
-            return;
-        }
-    };
+    let binary = load_guest_app_binary("lc_microservice_pattern_b");
 
     const LOW_COUNT: usize = 100;
     const HIGH_COUNT: usize = 100;

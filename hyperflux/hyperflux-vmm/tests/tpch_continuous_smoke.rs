@@ -69,17 +69,7 @@ fn read_continuous_drain_packet(stream: &mut std::net::TcpStream) -> DrainPacket
 
 #[test]
 fn tpch_q1_continuous_drains_with_oversubscribed_workers() {
-    let binary = match load_tpch_binary("tpch_q1_continuous") {
-        Some(b) => b,
-        None => {
-            eprintln!(
-                "tpch_continuous_smoke: tpch_q1_continuous binary not found - skipping.\n\
-                 Build with: cargo build -p tpch_q1 --bin tpch_q1_continuous \
-                 --target x86_64-unknown-none --release"
-            );
-            return;
-        }
-    };
+    let binary = load_tpch_binary("tpch_q1_continuous");
 
     let fixture = make_smoke_fixture(FIXTURE_ROWS);
     let fixture_path = fixture.path().to_path_buf();

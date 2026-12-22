@@ -10,7 +10,9 @@
 //! cargo test -p fluxion --no-default-features --test warm_pool_integration -- --test-threads=1
 //! ```
 
-use std::path::PathBuf;
+#[path = "../../hyperflux-vmm/tests/common/guests.rs"]
+mod guests;
+
 use std::sync::Once;
 #[cfg(feature = "testing")]
 use std::sync::mpsc;
@@ -33,6 +35,8 @@ use hyperflux_vmm::orchestrator::{VmPriorityClass, VmSchedulingConfig};
 use hyperflux_vmm::vm::VmConfig;
 use hyperflux_vmm::{HostTscKHz, HostTscSource};
 
+use guests::guest_app_path;
+
 const MB: u64 = 1024 * 1024;
 const HOST_TSC_KHZ: u64 = 3_200_000;
 const TEST_MEMORY: u64 = 32 * MB;
@@ -47,19 +51,6 @@ fn install_sigusr1_handler() {
     SIGUSR1_INIT.call_once(|| {
         hyperflux_vmm::kflux::install_sigusr1_handler().expect("install SIGUSR1 handler");
     });
-}
-
-/// Returns the path to a guest app binary, if built.
-/// Follows the same pattern as `daemon_e2e.rs`.
-fn guest_app_path(name: &str) -> Option<PathBuf> {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .join(format!(
-            "hyperflux-guest-apps/target/x86_64-unknown-none/release/examples/{}",
-            name
-        ));
-    path.exists().then_some(path)
 }
 
 /// Create a WarmPool with a single pre-warmed shell at the given memory size.
@@ -164,13 +155,7 @@ fn test_prewarm_creates_shell_with_parked_threads() {
 
 #[test]
 fn test_full_lifecycle_acquire_boot_destroy_release() {
-    let elf_path = match guest_app_path("simple_halt") {
-        Some(p) => p,
-        None => {
-            eprintln!("SKIP: simple_halt guest binary not built");
-            return;
-        }
-    };
+    let elf_path = guest_app_path("simple_halt");
 
     let mut pool = pool_with_one_shell(TEST_MEMORY);
     assert_eq!(pool.len(), 1);
@@ -220,13 +205,7 @@ fn test_full_lifecycle_acquire_boot_destroy_release() {
 #[cfg(feature = "testing")]
 #[test]
 fn test_warm_shutdown_retries_a_missed_kvm_exit_nudge() {
-    let elf_path = match guest_app_path("adversarial_donor_compute") {
-        Some(path) => path,
-        None => {
-            eprintln!("SKIP: adversarial_donor_compute guest binary not built");
-            return;
-        }
-    };
+    let elf_path = guest_app_path("adversarial_donor_compute");
 
     let mut pool = pool_with_one_shell(TEST_MEMORY);
     let shell = pool
@@ -297,13 +276,7 @@ fn test_warm_shutdown_retries_a_missed_kvm_exit_nudge() {
 
 #[test]
 fn test_multi_cycle_persistent_threads_survive() {
-    let elf_path = match guest_app_path("simple_halt") {
-        Some(p) => p,
-        None => {
-            eprintln!("SKIP: simple_halt guest binary not built");
-            return;
-        }
-    };
+    let elf_path = guest_app_path("simple_halt");
 
     let mut pool = pool_with_one_shell(TEST_MEMORY);
     let num_cycles = 3;
