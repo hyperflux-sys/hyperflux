@@ -13,6 +13,7 @@ use crate::sync::{CancellationToken, Cancelled};
 use crate::tcache::{
     Tcache, TcacheOps, TcacheShared, tcache_alloc_preempt_disabled, tcache_free_preempt_disabled,
 };
+use crate::time::Instant;
 use crate::wait_list::ThreadRef;
 
 // x264 and Packet-heavy paths can take forced-preempt interrupts while already
@@ -511,60 +512,60 @@ impl JoinHandle {
         }
     }
 
-    pub fn join_timeout(&self, duration: Duration) -> Result<(), JoinTimeoutError> {
+    /// Waits until the thread is done, `timeout` passes or `token` is cancelled.
+    ///
+    /// The thread can finish before the waiter is registered, and an unrelated
+    /// wake can end a park. So this checks for completion after registering and
+    /// after every park.
+    fn wait_done(
+        &self,
+        timeout: Option<Duration>,
+        token: Option<&CancellationToken>,
+    ) -> WaitOutcome {
         let join_state = self.join_state;
-        if join_state.is_null() || unsafe { JoinState::done(join_state) } {
-            return Ok(());
+        if join_state.is_null() || self.is_finished() {
+            return WaitOutcome::Ready;
         }
 
+        let deadline = timeout.and_then(|timeout| Instant::now().checked_add(timeout));
         let waiter = crate::sched::current_thread_ptr();
-        assert!(
-            !waiter.is_null(),
-            "join_timeout() requires a running guest thread"
-        );
+        assert!(!waiter.is_null(), "a join requires a running guest thread");
         assert!(
             unsafe { JoinState::try_register_waiter(join_state, waiter) },
             "concurrent join waiters are not supported"
         );
 
-        let timed_out = crate::sched::park_current(Some(duration));
-        unsafe {
-            JoinState::clear_waiter(join_state, waiter);
+        let mut outcome = WaitOutcome::Ready;
+        while outcome == WaitOutcome::Ready && !self.is_finished() {
+            let remaining =
+                deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
+            outcome = if remaining == Some(Duration::ZERO) {
+                WaitOutcome::TimedOut
+            } else {
+                wait_with_cancel(remaining, token)
+            };
         }
-        if unsafe { JoinState::done(join_state) } || !timed_out {
-            Ok(())
+        unsafe { JoinState::clear_waiter(join_state, waiter) };
+
+        if self.is_finished() {
+            WaitOutcome::Ready
         } else {
-            Err(JoinTimeoutError::TimedOut)
+            outcome
         }
     }
 
+    pub fn join_timeout(&self, duration: Duration) -> Result<(), JoinTimeoutError> {
+        if self.wait_done(Some(duration), None) == WaitOutcome::TimedOut {
+            return Err(JoinTimeoutError::TimedOut);
+        }
+        Ok(())
+    }
+
     pub fn join_cancelable(&self, token: &CancellationToken) -> Result<(), Cancelled> {
-        let join_state = self.join_state;
-        if join_state.is_null() || unsafe { JoinState::done(join_state) } {
-            return Ok(());
+        if self.wait_done(None, Some(token)) == WaitOutcome::Cancelled {
+            return Err(Cancelled);
         }
-
-        let waiter = crate::sched::current_thread_ptr();
-        assert!(
-            !waiter.is_null(),
-            "join_cancelable() requires a running guest thread"
-        );
-        assert!(
-            unsafe { JoinState::try_register_waiter(join_state, waiter) },
-            "concurrent join waiters are not supported"
-        );
-
-        let outcome = wait_with_cancel(None, Some(token));
-        unsafe {
-            JoinState::clear_waiter(join_state, waiter);
-        }
-        if unsafe { JoinState::done(join_state) } {
-            Ok(())
-        } else if matches!(outcome, WaitOutcome::Cancelled) {
-            Err(Cancelled)
-        } else {
-            Ok(())
-        }
+        Ok(())
     }
 
     pub fn join_timeout_cancelable(
@@ -572,33 +573,10 @@ impl JoinHandle {
         duration: Duration,
         token: &CancellationToken,
     ) -> Result<(), JoinWaitError> {
-        let join_state = self.join_state;
-        if join_state.is_null() || unsafe { JoinState::done(join_state) } {
-            return Ok(());
-        }
-
-        let waiter = crate::sched::current_thread_ptr();
-        assert!(
-            !waiter.is_null(),
-            "join_timeout_cancelable() requires a running guest thread"
-        );
-        assert!(
-            unsafe { JoinState::try_register_waiter(join_state, waiter) },
-            "concurrent join waiters are not supported"
-        );
-
-        let outcome = wait_with_cancel(Some(duration), Some(token));
-        unsafe {
-            JoinState::clear_waiter(join_state, waiter);
-        }
-        if unsafe { JoinState::done(join_state) } {
-            Ok(())
-        } else {
-            match outcome {
-                WaitOutcome::Cancelled => Err(JoinWaitError::Cancelled),
-                WaitOutcome::TimedOut => Err(JoinWaitError::TimedOut),
-                WaitOutcome::Ready => Ok(()),
-            }
+        match self.wait_done(Some(duration), Some(token)) {
+            WaitOutcome::Ready => Ok(()),
+            WaitOutcome::TimedOut => Err(JoinWaitError::TimedOut),
+            WaitOutcome::Cancelled => Err(JoinWaitError::Cancelled),
         }
     }
 
@@ -607,37 +585,7 @@ impl JoinHandle {
     }
 
     pub fn join(self) {
-        let join_state = self.join_state;
-        if join_state.is_null() {
-            return;
-        }
-
-        if unsafe { JoinState::done(join_state) } {
-            unsafe { JoinState::release(join_state) };
-            core::mem::forget(self);
-            return;
-        }
-
-        let waiter = crate::sched::current_thread_ptr();
-        assert!(!waiter.is_null(), "join() requires a running guest thread");
-
-        assert!(
-            unsafe { JoinState::try_register_waiter(join_state, waiter) },
-            "concurrent join waiters are not supported"
-        );
-
-        // A retained unpark permit or an unrelated wake may return from park
-        // before this worker completes. Keep the waiter registered and check
-        // completion again before releasing its join state.
-        while !unsafe { JoinState::done(join_state) } {
-            park();
-        }
-
-        unsafe {
-            JoinState::clear_waiter(join_state, waiter);
-            JoinState::release(join_state);
-        }
-        core::mem::forget(self);
+        let _ = self.wait_done(None, None);
     }
 }
 
