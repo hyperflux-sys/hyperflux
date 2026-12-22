@@ -4503,15 +4503,10 @@ extern "C" fn closure_entry_wrapper() {
         let closure_ptr: u64;
         asm!("mov {}, r12", out(reg) closure_ptr);
 
-        // Reconstruct the Box<Box<dyn FnOnce()>> from the raw pointer
-        let double_boxed: Box<Box<dyn FnOnce()>> =
-            Box::from_raw(closure_ptr as *mut Box<dyn FnOnce()>);
-
-        // Call the inner closure
-        (*double_boxed)();
-
-        // Drop happens automatically when double_boxed goes out of scope
-        // (though with bump allocator, this is a no-op)
+        // Move the closure out, which frees the outer box here. It cannot wait
+        // for the end of scope: marking the thread dead never returns.
+        let closure: Box<dyn FnOnce()> = *Box::from_raw(closure_ptr as *mut Box<dyn FnOnce()>);
+        closure();
 
         mark_current_thread_dead();
     }
