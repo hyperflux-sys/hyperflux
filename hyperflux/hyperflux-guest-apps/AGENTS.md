@@ -21,9 +21,10 @@ live under `examples/api/`; workload/probe names and paths are in the manifest.
 
 Guests link with FluxOS's [`fluxos.ld`](../hyperflux-fluxos/fluxos.ld), which places
 guest code at `GUEST_CODE_START` and exports BSS bounds; a guest keeps no linker script
-of its own. Name it exactly once, as `-Tfluxos.ld` in `.cargo/config.toml`, or in
-`build.rs` for a guest that scripts build with `--manifest-path`; a second copy breaks
-the BSS bounds. Keep entry/linker changes consistent with [common memory geometry](../hyperflux-common/AGENTS.md)
+of its own. Name it exactly once, as `-Tfluxos.ld` in `.cargo/config.toml` or in the
+guest's `build.rs`; a second copy breaks the BSS bounds. Build a guest from its workspace
+directory: Cargo reads `.cargo/config.toml` from where it runs, so `--manifest-path` from
+the repository root drops the code-generation flags there. Keep entry/linker changes consistent with [common memory geometry](../hyperflux-common/AGENTS.md)
 and [FluxOS boot](../hyperflux-fluxos/AGENTS.md).
 
 For Packet benchmarks, `net_bench_client` and `net_bench_server` keep RTT payloads

@@ -1047,8 +1047,8 @@ if [[ "$COLOCATION_SKIP_BUILD" == "0" ]]; then
   fi
 
   echo "[colocation-scenario] building HyperFlux-native memcached guest ELF..."
-  cargo build --manifest-path hyperflux/apps/memcached_hyperflux/Cargo.toml \
-    -p memcached-hyperflux --release --target x86_64-unknown-none >/dev/null
+  ( cd hyperflux/apps/memcached_hyperflux && \
+    cargo build -p memcached-hyperflux --release --target x86_64-unknown-none ) >/dev/null
 
   if [[ "$NEEDS_WEBSERVER_GUEST" == "1" ]]; then
     echo "[colocation-scenario] building HyperFlux-native webserver guest ELF + wrk2 driver..."

@@ -220,8 +220,8 @@ setup_packet_links() {
 }
 
 note "building guest, driver, fluxion, and hf-ctl"
-cargo build --manifest-path "${REPO_ROOT}/hyperflux/apps/memcached_hyperflux/Cargo.toml" \
-  -p memcached-hyperflux --release --target x86_64-unknown-none >/dev/null
+(cd "${REPO_ROOT}/hyperflux/apps/memcached_hyperflux" && \
+  cargo build -p memcached-hyperflux --release --target x86_64-unknown-none) >/dev/null
 cargo build --manifest-path "${REPO_ROOT}/eval/memcached/Cargo.toml" --release >/dev/null
 if testbed_is_two_host; then
   PKG_CONFIG_PATH="$(testbed_dpdk_pkg_config_path)"
