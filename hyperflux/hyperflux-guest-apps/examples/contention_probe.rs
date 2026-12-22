@@ -10,6 +10,8 @@
 //!   workers share one depot lock, so this is true sharing.
 //! - `alloc_slab`: batches of 2048, which overflow the depot into the slab
 //!   classes.
+//! - `alloc_slab_same`: batches of 2048 with every worker on the 64-byte class,
+//!   which no per-vCPU cache holds.
 //! - `spawn_join`: each worker spawns a trivial thread on its own vCPU and
 //!   joins it.
 //! - `pingpong`: workers pair up, and a pinned thread on each side of a pair
@@ -148,10 +150,11 @@ struct Phase {
     ops: AtomicU64,
 }
 
-const PHASES: [&str; 5] = [
+const PHASES: [&str; 6] = [
     "alloc_depot",
     "alloc_depot_same",
     "alloc_slab",
+    "alloc_slab_same",
     "spawn_join",
     "pingpong",
 ];
@@ -221,7 +224,8 @@ fn run_worker(
                     SLAB_ROUNDS / scale,
                     slots,
                 ),
-                3 => spawn_rounds(SPAWNS / scale),
+                3 => alloc_rounds(64, SLAB_BATCH, SLAB_ROUNDS / scale, slots),
+                4 => spawn_rounds(SPAWNS / scale),
                 _ if paired => pingpong_rounds(
                     &notifies[worker],
                     &notifies[partner],
@@ -258,7 +262,7 @@ fn report(workers: usize, phases: &[Phase], cycles: &[AtomicU64]) {
     for (index, phase) in phases.iter().enumerate() {
         let ops = phase.ops.load(Ordering::Acquire);
         let span = cycles[index].load(Ordering::Acquire);
-        let per_worker = if index == 4 {
+        let per_worker = if index == 5 {
             (workers / 2).max(1)
         } else {
             workers

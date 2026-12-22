@@ -79,8 +79,8 @@ const fn build_heap_depots() -> [TcacheShared; NUM_SIZE_CLASSES] {
 const MAX_HEAP_MAGAZINE: usize = 64;
 
 /// Items per magazine. A vCPU caches up to two magazines of each class and
-/// takes the depot lock once per magazine, so small items use large ones. That
-/// is at most 32 KiB per class and vCPU for items up to a page.
+/// takes the depot lock once per magazine, so small items use large ones. For
+/// items up to 2 KiB that is at most 32 KiB per class and vCPU.
 #[cfg(feature = "alloc-slab")]
 pub const fn heap_magazine_capacity(class_idx: usize) -> usize {
     match SIZE_CLASSES[class_idx] {
