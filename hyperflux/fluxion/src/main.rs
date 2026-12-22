@@ -30,7 +30,7 @@ use tracing_appender::non_blocking::{NonBlocking, NonBlockingBuilder, WorkerGuar
 use tracing_subscriber::prelude::*;
 use tracing_throttle::{Policy, TracingRateLimitLayer};
 
-use control::ControlServer;
+use control::{ControlServer, SocketAccess};
 use dataplane::{ActuationBackend, Dataplane, DataplaneConfig};
 use hyperflux_common::telemetry::{HarvestSink, JsonlSink, open_log};
 use hyperflux_vmm::orchestrator::OrchestratorConfig;
@@ -69,6 +69,13 @@ struct Cli {
     /// Path to the Unix socket for the control plane.
     #[arg(long, default_value = control::DEFAULT_SOCKET_PATH)]
     socket: PathBuf,
+
+    /// Let the members of this group, by name or number, use the control
+    /// socket. A client can do anything Fluxion can, including reading files
+    /// through a guest, so name a group you trust with Fluxion's account.
+    /// Default: only root and the user who started Fluxion, also under sudo.
+    #[arg(long, value_name = "GROUP", value_parser = control::parse_group)]
+    socket_group: Option<u32>,
 
     /// Path to the telemetry log that the dataplane will
     /// append `harvest_event` NDJSON records to. When set, fluxion opens
@@ -424,8 +431,15 @@ fn main() {
     let (cmd_tx, cmd_rx) = mpsc::channel();
     spawn_stop_signal_thread(stop_signals, cmd_tx.clone());
 
-    // 7. Spawn the control thread
-    let socket_path = cli.socket.clone();
+    // 7. Open the control socket and spawn the control thread
+    let access = SocketAccess::for_starting_user(cli.socket_group);
+    let server = ControlServer::bind(cli.socket.clone(), access, cmd_tx).unwrap_or_else(|error| {
+        eprintln!(
+            "fluxion: cannot open control socket {}: {error}",
+            cli.socket.display()
+        );
+        std::process::exit(6);
+    });
     let _control_handle = thread::Builder::new()
         .name("fluxion-ctrl".to_string())
         .spawn(move || {
@@ -440,10 +454,7 @@ fn main() {
                 info!(core = ctrl_core, "Control thread pinned");
             }
 
-            let server = ControlServer::new(socket_path, cmd_tx);
-            if let Err(e) = server.run() {
-                tracing::error!(error = %e, "Control server failed");
-            }
+            server.run();
         })
         .expect("Failed to spawn control thread");
 

@@ -9,6 +9,9 @@ also enter scheduler-owned wake handling.
 - Keep VM lifecycle and allocation mutations on the dataplane thread. Control
   connections use independent blocking handlers and the command queue, so a
   long-lived client cannot prevent other clients from connecting.
+- A control client can boot any guest and attach any directory Fluxion can read,
+  so the socket admits only root and the user who started Fluxion (`SUDO_UID`
+  under sudo). `--socket-group` adds one group. Never make it world-writable.
 - `cmd_create()` admits the guarantee budget. Boot arms zero-core admission and
   returns `BootPending`; the scheduler grants the first active vCPU. Cold kFlux
   threads attach through `KFLUX_IOC_START`, with initial waiter readiness published

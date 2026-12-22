@@ -30,7 +30,9 @@ MTU to 1500; other modes remain subject to backend admission.
 
 ## Wire and output contract
 
-The default socket is `/var/run/fluxion.sock`, overridable with `--socket`.
+The default socket is `/var/run/fluxion.sock`, overridable with `--socket`. It
+admits root, the user who started Fluxion (also under sudo), and the group given
+to Fluxion with `--socket-group`.
 Send one JSON line, shut down the write side, and read one JSON response under
 the socket timeout. Responses contain `success`, `message`, and optional `data`.
 Preserve machine-readable output; `tsc-freq` prints only calibrated Hz.

@@ -227,12 +227,8 @@ impl FluxionDaemonHandle {
         let control_thread = thread::Builder::new()
             .name("test-ctrl".to_string())
             .spawn(move || {
-                use std::os::unix::fs::PermissionsExt;
-
                 let listener = UnixListener::bind(&ctrl_socket).expect("bind test control socket");
                 listener.set_nonblocking(true).expect("set non-blocking");
-                let _ =
-                    std::fs::set_permissions(&ctrl_socket, std::fs::Permissions::from_mode(0o666));
 
                 while !ctrl_stop.load(Ordering::Relaxed) {
                     match listener.accept() {
