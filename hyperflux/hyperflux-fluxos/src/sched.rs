@@ -1019,8 +1019,10 @@ pub struct Scheduler {
     // Thread that has switched away but must be processed after the scheduler
     // context is live again. Keeps in-flight stacks out of remote wake/steal paths.
     post_switch_current: *mut Thread,
-    movable_run_queue: SpinLock<RunQueue>,
-    pinned_run_queue: SpinLock<RunQueue>,
+    // Other vCPUs lock these to wake or steal threads. Each queue has its own
+    // cache lines, apart from each other and from the owner-only fields.
+    movable_run_queue: CachePadded<SpinLock<RunQueue>>,
+    pinned_run_queue: CachePadded<SpinLock<RunQueue>>,
     sleep_head: *mut Thread,
     blocked_threads: AtomicUsize,
     external_io_blocked_threads: AtomicUsize,
@@ -1056,8 +1058,8 @@ impl Scheduler {
             vcpu_id,
             current: ptr::null_mut(),
             post_switch_current: ptr::null_mut(),
-            movable_run_queue: SpinLock::new(RunQueue::new()),
-            pinned_run_queue: SpinLock::new(RunQueue::new()),
+            movable_run_queue: CachePadded::new(SpinLock::new(RunQueue::new())),
+            pinned_run_queue: CachePadded::new(SpinLock::new(RunQueue::new())),
             sleep_head: ptr::null_mut(),
             blocked_threads: AtomicUsize::new(0),
             external_io_blocked_threads: AtomicUsize::new(0),
@@ -1614,8 +1616,8 @@ impl Scheduler {
         self.diagnose_stack_tcache_local("reentry_after_release", &get_percpu().stack_tcache_local);
         self.current = ptr::null_mut();
         self.post_switch_current = ptr::null_mut();
-        self.movable_run_queue = SpinLock::new(RunQueue::new());
-        self.pinned_run_queue = SpinLock::new(RunQueue::new());
+        self.movable_run_queue = CachePadded::new(SpinLock::new(RunQueue::new()));
+        self.pinned_run_queue = CachePadded::new(SpinLock::new(RunQueue::new()));
         self.sleep_head = ptr::null_mut();
         self.blocked_threads.store(0, Ordering::Release);
         self.external_io_blocked_threads.store(0, Ordering::Release);
