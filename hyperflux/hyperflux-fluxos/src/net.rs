@@ -5088,7 +5088,6 @@ fn packet_config_from_host_region() -> (NetMode, Option<PacketNetConfig>) {
                 }),
             )
         }
-        NetMode::HostSocket => unreachable!("rejected above"),
         NetMode::Disabled => {
             let packet_buf_size = packet_buf_size_for_mtu(NET_DEFAULT_MTU);
             assert_host_net_region_size(1, packet_buf_size);

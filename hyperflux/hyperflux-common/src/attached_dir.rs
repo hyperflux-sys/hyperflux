@@ -41,8 +41,7 @@ pub const ATTACHED_DIR_RESPONSE_SIZE: usize = 2048;
 
 /// PIO port for the attached_dir doorbell (guest → host).
 ///
-/// Sequence: 0x510 `CONTROL_PORT`, 0x520 `SHUTDOWN_PORT`,
-/// 0x521 `NET_CTRL_PORT`, 0x530 `NET_DOORBELL_PORT`, **0x540 here**.
+/// Sequence: 0x510 `CONTROL_PORT`, 0x520 `SHUTDOWN_PORT`, **0x540 here**.
 pub const ATTACHED_DIR_PORT: u16 = 0x540;
 
 /// Shared ABI version for the `attached_dir` wire format.
