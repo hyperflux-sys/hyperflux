@@ -15,6 +15,7 @@ pub const STACK_MAG_SIZE: usize = 8;
 #[repr(C)]
 pub struct StackTcacheNode {
     _next: *mut u8,
+    _next_magazine: *mut u8,
 }
 
 pub static STACK_TCACHE_SHARED: TcacheShared = TcacheShared::new();

@@ -37,7 +37,8 @@ pub struct PerVcpu {
     pub(crate) preempt_handler_active: AtomicBool,
     pub(crate) preempt_owner_state: AtomicU8,
     #[cfg(feature = "alloc-slab")]
-    pub(crate) heap_tcache_locals: [TcacheLocal<usize>; crate::slab::NUM_SIZE_CLASSES],
+    pub(crate) heap_tcache_locals:
+        [TcacheLocal<crate::global_heap::HeapItem>; crate::slab::NUM_SIZE_CLASSES],
     pub(crate) join_state_tcache_local: TcacheLocal<JoinState>,
     pub(crate) stack_tcache_local: TcacheLocal<StackTcacheNode>,
     pub(crate) thread_tcache_local: TcacheLocal<Thread>,

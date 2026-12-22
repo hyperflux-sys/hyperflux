@@ -57,11 +57,30 @@ const fn build_heap_backends() -> [HeapSlabBackend; NUM_SIZE_CLASSES] {
 static HEAP_BACKENDS: [HeapSlabBackend; NUM_SIZE_CLASSES] = build_heap_backends();
 
 #[cfg(feature = "alloc-slab")]
-static HEAP_TCACHE_SHARED: [TcacheShared; NUM_SIZE_CLASSES] =
-    [const { TcacheShared::new() }; NUM_SIZE_CLASSES];
+static HEAP_TCACHE_SHARED: [TcacheShared; NUM_SIZE_CLASSES] = build_heap_depots();
+
+/// The slab never gives pages of small items back, so holding those in the
+/// depot costs nothing and avoids the slab lock. Items over a page do go back
+/// to the page pool, so their depots keep the default limit.
+#[cfg(feature = "alloc-slab")]
+const fn build_heap_depots() -> [TcacheShared; NUM_SIZE_CLASSES] {
+    let mut depots = [const { TcacheShared::new() }; NUM_SIZE_CLASSES];
+    let mut idx = 0;
+    while idx < NUM_SIZE_CLASSES {
+        if SIZE_CLASSES[idx] <= PAGE_SIZE {
+            depots[idx] = TcacheShared::with_limit(usize::MAX);
+        }
+        idx += 1;
+    }
+    depots
+}
+
+/// The start of a free heap item: every size class has room for both links.
+#[cfg(feature = "alloc-slab")]
+pub type HeapItem = [usize; 2];
 
 #[cfg(feature = "alloc-slab")]
-pub fn make_heap_tcache(class_idx: usize) -> Tcache<'static, usize, HeapSlabBackend> {
+pub fn make_heap_tcache(class_idx: usize) -> Tcache<'static, HeapItem, HeapSlabBackend> {
     Tcache::new(&HEAP_BACKENDS[class_idx], &HEAP_TCACHE_SHARED[class_idx])
 }
 
@@ -139,7 +158,7 @@ unsafe impl GlobalAlloc for FluxHeapAllocator {
         tcache_free_preempt_disabled(
             &make_heap_tcache(class_idx),
             &mut percpu_ref.heap_tcache_locals[class_idx],
-            ptr.cast::<usize>(),
+            ptr.cast::<HeapItem>(),
         );
         preempt_enable();
     }

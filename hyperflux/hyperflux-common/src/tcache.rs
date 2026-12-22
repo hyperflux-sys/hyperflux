@@ -8,7 +8,8 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use crate::cache::CachePadded;
 
 pub const DEFAULT_MAGAZINE_SIZE: usize = 8;
-pub const MAX_DEPOT_MAGAZINES: usize = 64;
+/// How many magazines a depot keeps unless it is made with another limit.
+pub const DEFAULT_DEPOT_MAGAZINES: usize = 64;
 
 pub trait TcacheOps {
     fn alloc_batch(&self, count: usize, items: &mut [*mut u8]) -> usize;
@@ -76,53 +77,62 @@ impl<T> Default for TcacheLocal<T> {
     }
 }
 
-#[repr(C)]
-struct TcacheDepot<const DEPOT_CAP: usize> {
-    mags: [*mut u8; DEPOT_CAP],
+/// Full magazines, linked through the second word of each one's first item.
+/// The first word links the items within a magazine.
+struct TcacheDepot {
+    head: *mut u8,
     len: usize,
+    limit: usize,
 }
 
-unsafe impl<const DEPOT_CAP: usize> Send for TcacheDepot<DEPOT_CAP> {}
+unsafe impl Send for TcacheDepot {}
 
-impl<const DEPOT_CAP: usize> TcacheDepot<DEPOT_CAP> {
-    const fn new() -> Self {
+impl TcacheDepot {
+    const fn new(limit: usize) -> Self {
         Self {
-            mags: [ptr::null_mut(); DEPOT_CAP],
+            head: ptr::null_mut(),
             len: 0,
+            limit,
         }
     }
 
     fn push(&mut self, mag: *mut u8) -> bool {
-        if self.len >= DEPOT_CAP {
+        if self.len >= self.limit {
             return false;
         }
-
-        self.mags[self.len] = mag;
+        unsafe { ptr::write(mag.cast::<*mut u8>().add(1), self.head) };
+        self.head = mag;
         self.len += 1;
         true
     }
 
     fn pop(&mut self) -> *mut u8 {
-        if self.len == 0 {
-            return ptr::null_mut();
+        let mag = self.head;
+        if !mag.is_null() {
+            self.head = unsafe { ptr::read(mag.cast::<*mut u8>().add(1)) };
+            self.len -= 1;
         }
-
-        self.len -= 1;
-        self.mags[self.len]
+        mag
     }
 }
 
 /// Every vCPU takes the depot lock when its magazines run empty or full, so
 /// the depot has its own cache lines.
 #[repr(C)]
-pub struct TcacheShared<const DEPOT_CAP: usize = MAX_DEPOT_MAGAZINES> {
-    depot: CachePadded<SpinLock<TcacheDepot<DEPOT_CAP>>>,
+pub struct TcacheShared {
+    depot: CachePadded<SpinLock<TcacheDepot>>,
 }
 
-impl<const DEPOT_CAP: usize> TcacheShared<DEPOT_CAP> {
+impl TcacheShared {
     pub const fn new() -> Self {
+        Self::with_limit(DEFAULT_DEPOT_MAGAZINES)
+    }
+
+    /// A depot that keeps at most `limit` magazines. The rest go back to the
+    /// backend, one batch at a time.
+    pub const fn with_limit(limit: usize) -> Self {
         Self {
-            depot: CachePadded::new(SpinLock::new(TcacheDepot::new())),
+            depot: CachePadded::new(SpinLock::new(TcacheDepot::new(limit))),
         }
     }
 
@@ -142,43 +152,41 @@ impl<const DEPOT_CAP: usize> TcacheShared<DEPOT_CAP> {
     #[cfg(feature = "diagnostics")]
     pub fn snapshot_heads(&self, heads: &mut [*mut u8]) -> usize {
         let depot = self.depot.lock();
-        let count = core::cmp::min(depot.len, heads.len());
-        for (dst, src) in heads.iter_mut().zip(depot.mags.iter()).take(count) {
-            *dst = *src;
+        let mut mag = depot.head;
+        let mut count = 0;
+        while !mag.is_null() && count < heads.len() {
+            heads[count] = mag;
+            count += 1;
+            mag = unsafe { ptr::read(mag.cast::<*mut u8>().add(1)) };
         }
         count
     }
 }
 
-impl<const DEPOT_CAP: usize> Default for TcacheShared<DEPOT_CAP> {
+impl Default for TcacheShared {
     fn default() -> Self {
         Self::new()
     }
 }
 
-pub struct Tcache<
-    'a,
-    T,
-    O,
-    const MAG_SIZE: usize = DEFAULT_MAGAZINE_SIZE,
-    const DEPOT_CAP: usize = MAX_DEPOT_MAGAZINES,
-> where
-    O: TcacheOps,
-{
-    ops: &'a O,
-    shared: &'a TcacheShared<DEPOT_CAP>,
-    _marker: PhantomData<fn() -> T>,
-}
-
-impl<'a, T, O, const MAG_SIZE: usize, const DEPOT_CAP: usize> Tcache<'a, T, O, MAG_SIZE, DEPOT_CAP>
+pub struct Tcache<'a, T, O, const MAG_SIZE: usize = DEFAULT_MAGAZINE_SIZE>
 where
     O: TcacheOps,
 {
-    pub fn new(ops: &'a O, shared: &'a TcacheShared<DEPOT_CAP>) -> Self {
+    ops: &'a O,
+    shared: &'a TcacheShared,
+    _marker: PhantomData<fn() -> T>,
+}
+
+impl<'a, T, O, const MAG_SIZE: usize> Tcache<'a, T, O, MAG_SIZE>
+where
+    O: TcacheOps,
+{
+    pub fn new(ops: &'a O, shared: &'a TcacheShared) -> Self {
         assert!(MAG_SIZE > 0, "magazine size must be non-zero");
         assert!(
-            size_of::<T>() >= size_of::<usize>(),
-            "items must reserve next-pointer space"
+            size_of::<T>() >= 2 * size_of::<usize>(),
+            "items must have room for the item and magazine links"
         );
         assert!(
             align_of::<T>() >= align_of::<usize>(),
@@ -384,6 +392,7 @@ mod tests {
     #[repr(C)]
     struct TestItem {
         next: usize,
+        next_magazine: usize,
         id: usize,
     }
 
@@ -405,7 +414,11 @@ mod tests {
             let mut owned = Vec::with_capacity(item_count);
             let mut available = Vec::with_capacity(item_count);
             for id in 0..item_count {
-                let mut item = Box::new(TestItem { next: 0, id });
+                let mut item = Box::new(TestItem {
+                    next: 0,
+                    next_magazine: 0,
+                    id,
+                });
                 available.push((&mut *item as *mut TestItem).cast::<u8>());
                 owned.push(item);
             }
@@ -471,8 +484,8 @@ mod tests {
     #[test]
     fn alloc_returns_items_until_backend_is_empty() {
         let backend = TestBackend::new(4);
-        let shared = TcacheShared::<4>::new();
-        let cache = Tcache::<TestItem, _, 2, 4>::new(&backend, &shared);
+        let shared = TcacheShared::with_limit(4);
+        let cache = Tcache::<TestItem, _, 2>::new(&backend, &shared);
         let mut local = TcacheLocal::default();
         cache.init_local(&mut local);
 
@@ -489,10 +502,36 @@ mod tests {
     }
 
     #[test]
+    fn depot_keeps_whole_magazines_up_to_its_limit() {
+        let backend = TestBackend::new(12);
+        let shared = TcacheShared::with_limit(2);
+        let mut items = [ptr::null_mut(); 12];
+        assert_eq!(backend.alloc_batch(12, &mut items), 12);
+
+        let mags = [0, 4, 8].map(|start| link_items(&items[start..start + 4]));
+        assert!(shared.push_mag(mags[0]));
+        assert!(shared.push_mag(mags[1]));
+        assert!(!shared.push_mag(mags[2]), "the depot is full");
+        assert_eq!(shared.len(), 2);
+
+        for (mag, start) in [(mags[1], 4), (mags[0], 0)] {
+            assert_eq!(shared.pop_mag(), mag);
+            let mut item = mag;
+            for expected in &items[start..start + 4] {
+                assert_eq!(item, *expected);
+                item = unsafe { next_of(item) };
+            }
+            assert!(item.is_null());
+        }
+        assert!(shared.pop_mag().is_null());
+        assert_eq!(shared.len(), 0);
+    }
+
+    #[test]
     fn free_then_alloc_returns_same_items_in_lifo_order() {
         let backend = TestBackend::new(4);
-        let shared = TcacheShared::<4>::new();
-        let cache = Tcache::<TestItem, _, 4, 4>::new(&backend, &shared);
+        let shared = TcacheShared::with_limit(4);
+        let cache = Tcache::<TestItem, _, 4>::new(&backend, &shared);
         let mut local = TcacheLocal::default();
         cache.init_local(&mut local);
 
@@ -523,8 +562,8 @@ mod tests {
     #[test]
     fn alloc_slow_path_swaps_previous_magazine_before_touching_backend() {
         let backend = TestBackend::new(4);
-        let shared = TcacheShared::<4>::new();
-        let cache = Tcache::<TestItem, _, 2, 4>::new(&backend, &shared);
+        let shared = TcacheShared::with_limit(4);
+        let cache = Tcache::<TestItem, _, 2>::new(&backend, &shared);
         let mut local = TcacheLocal::default();
         cache.init_local(&mut local);
 
@@ -550,8 +589,8 @@ mod tests {
     #[test]
     fn free_overflow_moves_magazine_through_shared_depot() {
         let backend = TestBackend::new(6);
-        let shared = TcacheShared::<4>::new();
-        let cache = Tcache::<TestItem, _, 2, 4>::new(&backend, &shared);
+        let shared = TcacheShared::with_limit(4);
+        let cache = Tcache::<TestItem, _, 2>::new(&backend, &shared);
         let mut producer = TcacheLocal::default();
         let mut consumer = TcacheLocal::default();
         cache.init_local(&mut producer);
@@ -580,8 +619,8 @@ mod tests {
     #[test]
     fn depot_overflow_returns_magazine_to_backend() {
         let backend = TestBackend::new(8);
-        let shared = TcacheShared::<1>::new();
-        let cache = Tcache::<TestItem, _, 2, 1>::new(&backend, &shared);
+        let shared = TcacheShared::with_limit(1);
+        let cache = Tcache::<TestItem, _, 2>::new(&backend, &shared);
         let mut local = TcacheLocal::default();
         cache.init_local(&mut local);
 
@@ -607,8 +646,8 @@ mod tests {
     #[test]
     fn oom_returns_null_when_backend_cannot_supply_items() {
         let backend = TestBackend::new(0);
-        let shared = TcacheShared::<4>::new();
-        let cache = Tcache::<TestItem, _, 2, 4>::new(&backend, &shared);
+        let shared = TcacheShared::with_limit(4);
+        let cache = Tcache::<TestItem, _, 2>::new(&backend, &shared);
         let mut local = TcacheLocal::default();
         cache.init_local(&mut local);
 
@@ -619,8 +658,8 @@ mod tests {
     #[test]
     fn backend_partial_fill_is_still_consumed() {
         let backend = TestBackend::new(1);
-        let shared = TcacheShared::<4>::new();
-        let cache = Tcache::<TestItem, _, 2, 4>::new(&backend, &shared);
+        let shared = TcacheShared::with_limit(4);
+        let cache = Tcache::<TestItem, _, 2>::new(&backend, &shared);
         let mut local = TcacheLocal::default();
         cache.init_local(&mut local);
 
@@ -638,8 +677,8 @@ mod tests {
     #[test]
     fn test_local_accessors_report_state() {
         let backend = TestBackend::new(6);
-        let shared = TcacheShared::<4>::new();
-        let cache = Tcache::<TestItem, _, 2, 4>::new(&backend, &shared);
+        let shared = TcacheShared::with_limit(4);
+        let cache = Tcache::<TestItem, _, 2>::new(&backend, &shared);
         let mut local = TcacheLocal::default();
 
         assert!(!local.has_loaded());
