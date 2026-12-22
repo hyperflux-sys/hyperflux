@@ -781,9 +781,15 @@ pub(crate) struct Thread {
     // with scheduler run queues can corrupt runnable lists.
     pub wait_next: *mut Thread,
     pub cancel_next: *mut Thread,
-    pub sleep_next: *mut Thread,
+    // Links in the sleep list of vCPU `sleep_vcpu`, all guarded by that list's
+    // lock. `sleep_vcpu` is `NOT_SLEEPING` exactly when the thread is in none.
+    pub(crate) sleep_next: *mut Thread,
+    pub(crate) sleep_prev: *mut Thread,
+    pub(crate) sleep_vcpu: AtomicUsize,
     pub home_vcpu_hint: AtomicUsize,
 }
+
+pub(crate) const NOT_SLEEPING: usize = usize::MAX;
 
 unsafe impl Send for Thread {}
 unsafe impl Sync for Thread {}
@@ -903,6 +909,8 @@ mod tests {
             wait_next: ptr::null_mut(),
             cancel_next: ptr::null_mut(),
             sleep_next: ptr::null_mut(),
+            sleep_prev: ptr::null_mut(),
+            sleep_vcpu: AtomicUsize::new(NOT_SLEEPING),
             home_vcpu_hint: AtomicUsize::new(0),
         }
     }

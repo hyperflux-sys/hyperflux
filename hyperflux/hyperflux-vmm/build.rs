@@ -81,6 +81,7 @@ const GUEST_APPS_EXAMPLES: &[&str] = &[
     "heap_small_allocation_oom_signal",
     "heap_large_page_allocation_oom_signal",
     "heap_multivcpu_allocation_stress",
+    "remote_wake_sleep_probe",
     "contention_probe",
     "heap_cross_vcpu_mixed_pressure",
     "heap_slab_live_reuse_integrity",

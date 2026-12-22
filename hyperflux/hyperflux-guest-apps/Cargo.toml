@@ -230,6 +230,10 @@ name = "heap_multivcpu_allocation_stress"
 path = "examples/heap/heap_multivcpu_allocation_stress.rs"
 
 [[example]]
+name = "remote_wake_sleep_probe"
+path = "examples/remote_wake_sleep_probe.rs"
+
+[[example]]
 name = "contention_probe"
 path = "examples/contention_probe.rs"
 
