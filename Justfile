@@ -179,7 +179,7 @@ test:
   @just test-all
 
 # Run every workspace unit, integration, and doc test.
-test-all:
+test-all: test-fluxos-unit
   cd {{ workspace_dir }} && cargo test --workspace --all-targets --features fluxion/testing -- --test-threads=1
 
 # Backwards-compatible alias for the default lazy-mem test surface.
@@ -416,8 +416,12 @@ test-vmm-unit:
 test-vmm-integration:
   cd {{ workspace_dir }} && cargo test -p hyperflux-vmm --tests -- --test-threads=1
 
-# Run the FluxOS and guest-app integration suites owned by hyperflux-vmm.
-test-fluxos:
+# Run FluxOS's own unit tests on the host. `cargo test` skips them: the crate sets `test = false`.
+test-fluxos-unit:
+  cd {{ workspace_dir }} && cargo test --manifest-path hyperflux-fluxos/Cargo.toml --target x86_64-unknown-linux-gnu --lib -- --test-threads=1
+
+# Run FluxOS's unit tests, then the FluxOS and guest-app suites owned by hyperflux-vmm.
+test-fluxos: test-fluxos-unit
   cd {{ workspace_dir }} && cargo test -p hyperflux-vmm --test fluxos_api --test fluxos_boot --test fluxos_control_plane --test fluxos_core_reallocation --test fluxos_guest_apps --test fluxos_heap --test fluxos_tcache -- --test-threads=1
 
 # Build/load kFlux TEST_MODE, run FluxOS-backed suites, then unload. Self-contained.

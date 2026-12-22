@@ -4523,13 +4523,9 @@ extern "C" fn closure_entry_wrapper() {
 
 /// Guest-side unit tests for the oldest_ready_tsc publisher.
 ///
-/// These cover an 8-test matrix for the oldest-ready publisher. Note: the
-/// `hyperflux-fluxos` crate declares `test = false` in its `Cargo.toml`
-/// `[lib]` section because it targets `x86_64-unknown-none` (no_std kernel),
-/// so `cargo test -p hyperflux-fluxos` does not currently execute these.
-/// They are authored against the same semantics the runtime enforces and
-/// will compile unchanged when a host-target test harness is introduced
-/// (a planned follow-up).
+/// These cover the 8-test matrix for `oldest_ready_tsc`. The crate
+/// declares `test = false` because it targets `x86_64-unknown-none`;
+/// `just test-fluxos-unit` runs them on the host target.
 #[cfg(test)]
 mod sched_oldest_ready_tests {
     use super::*;
