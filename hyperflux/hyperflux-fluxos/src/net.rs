@@ -37,6 +37,7 @@ use hyperflux_common::{
 };
 
 use crate::sync::{Mutex, SpinLock};
+use crate::wait_list::{ThreadRef, WaitList, still_waiting};
 
 mod packet_stack;
 
@@ -1350,11 +1351,8 @@ enum PacketDispatchResult {
 
 struct PacketWaitState {
     generation: u64,
-    head: *mut crate::thread::Thread,
-    tail: *mut crate::thread::Thread,
+    waiters: WaitList,
 }
-
-unsafe impl Send for PacketWaitState {}
 
 struct PacketWaitEvent {
     state: SpinLock<PacketWaitState>,
@@ -1365,8 +1363,7 @@ impl PacketWaitEvent {
         Self {
             state: SpinLock::new(PacketWaitState {
                 generation: 0,
-                head: ptr::null_mut(),
-                tail: ptr::null_mut(),
+                waiters: WaitList::new(),
             }),
         }
     }
@@ -1386,12 +1383,14 @@ impl PacketWaitEvent {
     fn signal_with_notify_all(&self, notify_all: bool) {
         let owner = self.owner_key();
         if notify_all {
-            let waiters = {
-                let mut state = self.state.lock();
-                state.generation = state.generation.wrapping_add(1);
-                packet_wait_pop_all(&mut state)
-            };
-            packet_wait_wake_list(owner, waiters);
+            // Wake under the lock: a woken thread that waits here again has to
+            // take it, so this loop ends after the threads that wait now.
+            let mut state = self.state.lock();
+            state.generation = state.generation.wrapping_add(1);
+            while let Some(waiter) = state.waiters.pop() {
+                let _ = packet_wait_wake_one(owner, &waiter);
+            }
+            drop(state);
             profile_inc!(readiness_wake_signals);
             profile_inc!(readiness_wake_all_signals);
             return;
@@ -1405,9 +1404,12 @@ impl PacketWaitEvent {
                     state.generation = state.generation.wrapping_add(1);
                     woken = true;
                 }
-                packet_wait_pop_one(&mut state)
+                state.waiters.pop()
             };
-            if waiter.is_null() || packet_wait_wake_one(owner, waiter) {
+            let Some(waiter) = waiter else {
+                break;
+            };
+            if packet_wait_wake_one(owner, &waiter) {
                 break;
             }
         }
@@ -1435,19 +1437,13 @@ impl PacketWaitEvent {
                     }
                     (*current).set_wait_queue_waiting_for(owner);
                 }
-                packet_wait_push(&mut state, current);
+                unsafe { state.waiters.push(current) };
                 true
             };
 
             if should_park {
                 let _ = crate::sched::park_current_external_io(None);
-                let still_linked = unsafe { (*current).take_wait_queue_waiting_for(owner) };
-                if still_linked {
-                    // Normal Packet wakeups pop the waiter before unparking it.
-                    // Only a stale permit or unusual owner-window return leaves
-                    // the thread linked here.
-                    self.unlink_waiter(current);
-                }
+                self.finish_wait(current);
             }
         }
     }
@@ -1471,7 +1467,7 @@ impl PacketWaitEvent {
             }
             (*current).set_wait_queue_waiting_for(owner);
         }
-        packet_wait_push(&mut state, current);
+        unsafe { state.waiters.push(current) };
         Some(current)
     }
 
@@ -1480,15 +1476,17 @@ impl PacketWaitEvent {
             return;
         }
         let _ = crate::sched::park_current_external_io(None);
-        let still_linked = unsafe { (*current).take_wait_queue_waiting_for(self.owner_key()) };
-        if still_linked {
-            self.unlink_waiter(current);
-        }
+        self.finish_wait(current);
     }
 
-    fn unlink_waiter(&self, thread: *mut crate::thread::Thread) {
-        let mut state = self.state.lock();
-        let _ = packet_wait_remove(&mut state, thread);
+    /// Normal Packet wakeups pop the waiter before unparking it. A park permit
+    /// from elsewhere can return the thread while it is still in the list. Any
+    /// unpark clears the owner key, so only the list itself says which it was.
+    fn finish_wait(&self, current: *mut crate::thread::Thread) {
+        let _ = unsafe { (*current).take_wait_queue_waiting_for(self.owner_key()) };
+        if still_waiting(current) {
+            unsafe { self.state.lock().waiters.remove(current) };
+        }
     }
 
     fn owner_key(&self) -> usize {
@@ -1496,87 +1494,10 @@ impl PacketWaitEvent {
     }
 }
 
-fn packet_wait_wake_one(owner: usize, thread: *mut crate::thread::Thread) -> bool {
-    if thread.is_null() {
-        return false;
-    }
-    unsafe {
-        (*thread).wait_next = ptr::null_mut();
-    }
+fn packet_wait_wake_one(owner: usize, waiter: &ThreadRef) -> bool {
+    let thread = waiter.as_ptr();
     let registered = unsafe { (*thread).take_wait_queue_waiting_for(owner) };
     registered && crate::sched::unpark_thread(thread)
-}
-
-fn packet_wait_push(state: &mut PacketWaitState, thread: *mut crate::thread::Thread) {
-    unsafe {
-        (*thread).wait_next = ptr::null_mut();
-    }
-    if state.tail.is_null() {
-        state.head = thread;
-        state.tail = thread;
-        return;
-    }
-    unsafe {
-        (*state.tail).wait_next = thread;
-    }
-    state.tail = thread;
-}
-
-fn packet_wait_pop_one(state: &mut PacketWaitState) -> *mut crate::thread::Thread {
-    let thread = state.head;
-    if thread.is_null() {
-        return ptr::null_mut();
-    }
-    unsafe {
-        state.head = (*thread).wait_next;
-        if state.head.is_null() {
-            state.tail = ptr::null_mut();
-        }
-        (*thread).wait_next = ptr::null_mut();
-    }
-    thread
-}
-
-fn packet_wait_pop_all(state: &mut PacketWaitState) -> *mut crate::thread::Thread {
-    let head = state.head;
-    state.head = ptr::null_mut();
-    state.tail = ptr::null_mut();
-    head
-}
-
-fn packet_wait_remove(state: &mut PacketWaitState, thread: *mut crate::thread::Thread) -> bool {
-    let mut prev: *mut crate::thread::Thread = ptr::null_mut();
-    let mut current = state.head;
-    while !current.is_null() {
-        let next = unsafe { (*current).wait_next };
-        if current == thread {
-            if prev.is_null() {
-                state.head = next;
-            } else {
-                unsafe {
-                    (*prev).wait_next = next;
-                }
-            }
-            if state.tail == current {
-                state.tail = prev;
-            }
-            unsafe {
-                (*current).wait_next = ptr::null_mut();
-            }
-            return true;
-        }
-        prev = current;
-        current = next;
-    }
-    false
-}
-
-fn packet_wait_wake_list(owner: usize, mut thread: *mut crate::thread::Thread) {
-    while !thread.is_null() {
-        let next = unsafe { (*thread).wait_next };
-        let _ = packet_wait_wake_one(owner, thread);
-        thread = next;
-    }
 }
 
 struct PacketStreamWaiters {

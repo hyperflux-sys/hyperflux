@@ -28,6 +28,7 @@ mod tcache;
 pub mod thread;
 mod thread_alloc;
 pub mod time;
+mod wait_list;
 
 pub use attached_dir::{
     AttachedDir, AttachedDirError, AttachedDirExt, AttachedFile, open_attached_dir,

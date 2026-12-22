@@ -811,7 +811,7 @@ fn run_polling_vm(binary: &[u8], num_vcpus: usize) -> hyperflux_vmm::VmOutput {
     std::thread::spawn(move || {
         let mut vm = Vm::new(VmConfig {
             num_vcpus,
-            memory_size: 0x4000000,
+            memory_size: 0x8000000,
             spinning_vcpus: num_vcpus,
             ..VmConfig::default()
         })
@@ -841,6 +841,25 @@ fn test_fluxos_remote_wake_keeps_other_sleepers() {
         "serial: '{}'",
         output.serial_output
     );
+}
+
+/// The guest has 128 MiB. Threads that leaked their descriptors would need
+/// about 400 MiB before it finishes.
+#[test]
+fn test_fluxos_exited_threads_are_reused_safely() {
+    init_tracing();
+
+    let binary = load_guest_app_binary("thread_reuse_stress");
+    for num_vcpus in [1, 4] {
+        let output = run_polling_vm(&binary, num_vcpus);
+        assert!(
+            output
+                .serial_output
+                .contains("thread_reuse_stress: races ok"),
+            "{num_vcpus} vCPUs, serial: '{}'",
+            output.serial_output
+        );
+    }
 }
 
 #[test]

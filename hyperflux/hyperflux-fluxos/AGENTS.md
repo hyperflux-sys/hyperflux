@@ -14,6 +14,9 @@ early boot derives vCPU identity from the initial stack.
 - Movable work on parked or yielded vCPUs must remain stealable. Hard-pinned work
   is not stolen and can strand until its vCPU resumes. Local movable/pinned queue
   selection uses oldest `runnable_tsc` across the two heads.
+- A thread's descriptor is freed when its last `ThreadRef` goes. Anything that stores
+  a thread for another vCPU to use holds one, and whoever takes the thread out drops
+  it after the wake. A wait removes its own entry from every list before it returns.
 - To look at a sibling's movable queue, read its sample (`movable_queue_sample`, `sampled_head_can_run`),
   not the queue under its lock: idle vCPUs poll every sibling, and locking to
   look delays wakes. A sample can be stale; check again under the lock to steal.
