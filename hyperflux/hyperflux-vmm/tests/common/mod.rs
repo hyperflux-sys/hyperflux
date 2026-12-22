@@ -1,5 +1,4 @@
-pub mod lc_workload;
-pub mod tpch_fixture;
+pub mod guests;
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -8,7 +7,7 @@ use std::sync::Once;
 use hyperflux_common::DEFAULT_VM_MEMORY_SIZE;
 use hyperflux_vmm::{Vm, VmConfig, VmOutput};
 
-use tpch_fixture::guests::guest_app_path;
+use guests::guest_app_path;
 
 #[allow(dead_code)]
 static INIT: Once = Once::new();

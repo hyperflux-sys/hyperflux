@@ -30,10 +30,9 @@
 //! persistent connections, per-connection pipelining, and one short-lived
 //! worker uThread per request.
 //!
-//! ## Schema consistency
+//! ## `WorkloadMetric` records
 //!
-//! Emitted `WorkloadMetric` records remain byte-equivalent to the legacy
-//! smoke drivers' emission. TSC field mapping:
+//! TSC field mapping:
 //!
 //! * Pattern A: `submit_tsc` = host `rdtsc`; `exec_start_tsc` =
 //!   `accept_tsc`; `exec_end_tsc` = `compute_end_tsc`;
@@ -94,11 +93,7 @@ use serde::Serialize;
 use crate::config::{EffectivePhasePlan, LcPattern, LoadShape, VmConfig, WorkloadKind};
 use crate::workloads::{Workload, WorkloadContext, WorkloadError};
 
-/// Per-connection compute iteration count sent in every request header.
-/// Matches `PATTERN_A_ITERATIONS` / `PATTERN_B_ITERATIONS` (30_000) in the
-/// legacy smoke drivers so guest-side `synthetic_compute` runtime stays
-/// comparable across the three consumers (Pattern A smoke, Pattern B
-/// smoke, scenario adapter).
+/// Compute iterations a request asks for when the scenario sets no compute time.
 const DEFAULT_ITERATIONS_PER_REQUEST: u32 = 30_000;
 
 /// Conservative fallback for ad hoc runs when no explicit workload
@@ -107,12 +102,12 @@ const DEFAULT_ITERATIONS_PER_REQUEST: u32 = 30_000;
 const DEFAULT_ITERATIONS_PER_US: u64 = 2_400;
 
 /// Port range the Pattern A guest binary attempts to bind on (first
-/// successful bind wins). Mirrors `LC_PATTERN_A_PORTS` in
-/// `lc_pattern_a_driver.rs`. Kept distinct from Pattern B's block.
+/// successful bind wins). Mirrors `LISTEN_PORTS` in
+/// `lc_microservice_pattern_a.rs`. Kept distinct from Pattern B's block.
 const LC_PATTERN_A_PORTS: &[u16] = &[32301, 32311, 32321, 32331];
 
-/// Port range for Pattern B. Mirrors `LC_PATTERN_B_PORTS` in
-/// `lc_pattern_b_driver.rs`.
+/// Port range for Pattern B. Mirrors `LISTEN_PORTS` in
+/// `lc_microservice_pattern_b.rs`.
 const LC_PATTERN_B_PORTS: &[u16] = &[32401, 32411, 32421, 32431];
 /// Port range for Pattern C: four fixed persistent connections,
 /// spawn-per-request workers.
@@ -925,8 +920,7 @@ fn guest_app_binary_path(name: &str) -> PathBuf {
 }
 
 /// Blocking connect against any port in the block, with a bounded
-/// retry budget. Matches the legacy `connect_any_with_timeout` in
-/// `lc_pattern_a_driver.rs`.
+/// retry budget.
 fn connect_any_with_timeout(
     host: &str,
     ports: &[u16],
@@ -1868,7 +1862,7 @@ mod tests {
         assert_eq!(
             iterations_for_compute_us(0, 2_384),
             DEFAULT_ITERATIONS_PER_REQUEST,
-            "compute_us=0 preserves legacy smoke-test behavior"
+            "compute_us=0 uses the default iteration count"
         );
     }
 

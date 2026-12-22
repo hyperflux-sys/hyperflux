@@ -1,36 +1,8 @@
-//! Shared LC-microservice driver helpers.
+//! Arrival times and the per-request sample of the LC scenario workload
+//! (`eval/scenarios/src/workloads/lc.rs`).
 //!
-//! This crate is the single source-of-truth for arrival-process RNG,
-//! latency percentile analysis, and the per-request telemetry sample
-//! struct consumed by:
-//!
-//! * `hyperflux/hyperflux-vmm/tests/lc_pattern_a_driver.rs`
-//! * `hyperflux/hyperflux-vmm/tests/lc_pattern_b_driver.rs`
-//! * `eval/scenarios/src/workloads/lc.rs` (scenario adapter)
-//!
-//! Extracted from `hyperflux/hyperflux-vmm/tests/common/lc_workload.rs`
-//! into this crate. Keeping the helpers in one crate prevents
-//! cadence drift between the legacy smoke drivers and the scenario
-//! runner — silent drift would be an analysis hazard for colocation
-//! snapshots.
-//!
-//! ## What lives here
-//!
-//! * RNG + arrival-process generators: [`xorshift64`], [`next_unit`],
-//!   [`poisson_intervals`], [`step_function_intervals`].
-//! * Latency analysis: [`percentiles`], [`assert_slo`].
-//! * Telemetry struct: [`RequestSample`] (carries `host_submit_tsc`
-//!   for Pattern A).
-//! * Small utility: [`unix_ts_seconds`].
-//!
-//! ## What does NOT live here
-//!
-//! * `write_artifact` + `results_dir` — test-side only; write to a
-//!   hardcoded `/results/sliceN/*` path that is meaningless outside the
-//!   `hyperflux-vmm` dev-test tree. Kept in `tests/common/lc_workload.rs`.
-//! * Wire-protocol helpers — pattern-specific framing (40-byte reply
-//!   for Pattern A, 56-byte reply for Pattern B). Stay with their
-//!   respective test files.
+//! * Arrival times: [`xorshift64`], [`next_unit`], [`poisson_intervals`].
+//! * Per-request sample: [`RequestSample`].
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -83,82 +55,6 @@ pub fn poisson_intervals(mean_rate_hz: f64, count: usize, seed: u64) -> Vec<Dura
     out
 }
 
-/// Step-function arrival: `low_count` Poisson gaps at `rate_low_hz`,
-/// then `high_count` gaps at `rate_high_hz`. Concatenated in phase order
-/// so callers can split on `request_id <= low_count` for per-phase
-/// analysis.
-pub fn step_function_intervals(
-    rate_low_hz: f64,
-    rate_high_hz: f64,
-    low_count: usize,
-    high_count: usize,
-    seed: u64,
-) -> Vec<Duration> {
-    let mut state = if seed == 0 {
-        0xF00D_BABE_1234_5678
-    } else {
-        seed
-    };
-    let mut out = Vec::with_capacity(low_count + high_count);
-    for _ in 0..low_count {
-        let u = next_unit(&mut state);
-        out.push(Duration::from_secs_f64(-(1.0 - u).ln() / rate_low_hz));
-    }
-    for _ in 0..high_count {
-        let u = next_unit(&mut state);
-        out.push(Duration::from_secs_f64(-(1.0 - u).ln() / rate_high_hz));
-    }
-    out
-}
-
-// ---------------------------------------------------------------------
-// Latency analysis
-// ---------------------------------------------------------------------
-
-/// Compute percentiles via `floor(q * (n-1))` nearest-rank indexing.
-/// Mutates `samples` (sorts in place). If empty, returns zeros for each
-/// requested quantile.
-pub fn percentiles(samples: &mut [u64], quantiles: &[f64]) -> Vec<u64> {
-    if samples.is_empty() {
-        return vec![0; quantiles.len()];
-    }
-    samples.sort_unstable();
-    let n = samples.len();
-    let mut out = Vec::with_capacity(quantiles.len());
-    for &q in quantiles {
-        let q_clamped = q.clamp(0.0, 1.0);
-        let idx = (q_clamped * (n as f64 - 1.0)).floor() as usize;
-        out.push(samples[idx.min(n - 1)]);
-    }
-    out
-}
-
-/// Asserts that the violation fraction over `samples` is ≤
-/// `violation_fraction_max`, where a violation is a sample >
-/// `slo_cycles`. Returns the observed violation fraction.
-///
-/// # Panics
-///
-/// Panics if `samples` is empty or the violation fraction exceeds
-/// `violation_fraction_max`.
-pub fn assert_slo(samples: &[u64], slo_cycles: u64, violation_fraction_max: f64) -> f64 {
-    if samples.is_empty() {
-        panic!("assert_slo: empty sample set");
-    }
-    let violations = samples.iter().filter(|c| **c > slo_cycles).count();
-    let fraction = violations as f64 / samples.len() as f64;
-    assert!(
-        fraction <= violation_fraction_max,
-        "SLO violated: {}/{} samples > {} cycles (fraction {:.4} > {:.4})",
-        violations,
-        samples.len(),
-        slo_cycles,
-        fraction,
-        violation_fraction_max
-    );
-    fraction
-}
-
 // ---------------------------------------------------------------------
 // Telemetry struct
 // ---------------------------------------------------------------------
@@ -209,21 +105,6 @@ pub struct RequestSample {
 }
 
 // ---------------------------------------------------------------------
-// Small utility
-// ---------------------------------------------------------------------
-
-/// Seconds since the Unix epoch (best-effort; returns 0 on clock skew).
-/// Used by test drivers to build deterministic tag strings and by the
-/// scenario adapter for similar reasons.
-pub fn unix_ts_seconds() -> u64 {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-
-// ---------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------
 
@@ -253,40 +134,5 @@ mod tests {
     fn poisson_count_matches() {
         let gaps = poisson_intervals(1000.0, 128, 7);
         assert_eq!(gaps.len(), 128);
-    }
-
-    #[test]
-    fn step_function_count_matches() {
-        let gaps = step_function_intervals(500.0, 5000.0, 64, 32, 7);
-        assert_eq!(gaps.len(), 96);
-    }
-
-    #[test]
-    fn percentiles_on_sorted_range() {
-        let mut v: Vec<u64> = (0..=100).collect();
-        let p = percentiles(&mut v, &[0.0, 0.5, 0.99, 1.0]);
-        assert_eq!(p, vec![0, 50, 99, 100]);
-    }
-
-    #[test]
-    fn percentiles_empty_returns_zeros() {
-        let mut empty: Vec<u64> = Vec::new();
-        let p = percentiles(&mut empty, &[0.5, 0.99]);
-        assert_eq!(p, vec![0, 0]);
-    }
-
-    #[test]
-    fn assert_slo_passes_when_all_below() {
-        let samples = vec![100u64, 200, 300, 400];
-        let frac = assert_slo(&samples, 1000, 0.0);
-        assert_eq!(frac, 0.0);
-    }
-
-    #[test]
-    #[should_panic(expected = "SLO violated")]
-    fn assert_slo_panics_over_budget() {
-        let samples = vec![100u64, 200, 2000, 3000];
-        // 2 of 4 samples > 1000 → fraction 0.5 > max 0.1
-        assert_slo(&samples, 1000, 0.1);
     }
 }

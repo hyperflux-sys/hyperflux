@@ -1,11 +1,11 @@
 #![cfg(feature = "testing")]
 //! TPC-H continuous-query drain regression through the Fluxion daemon.
 //!
-//! This isolates the scenario drain path from the direct `Vm::run()` smoke:
-//! the TPC-H guest is identical, but lifecycle, Packet local switching,
+//! Covers the scenario drain path: VM lifecycle, Packet local switching,
 //! attached-dir servicing, and destroy all go through Fluxion.
 
-#[path = "../../hyperflux-vmm/tests/common/tpch_fixture.rs"]
+#[path = "../../hyperflux-vmm/tests/common/guests.rs"]
+mod guests;
 mod tpch_fixture;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -16,7 +16,7 @@ use fluxion::testing::FluxionDaemonHandle;
 use hyperflux_vmm::orchestrator::VmPriorityClass;
 use hyperflux_vmm::{AttachedDirSpec, VCpu, VmNetConfig};
 
-use tpch_fixture::guests::{guest_app_path, tpch_guest_path};
+use guests::{guest_app_path, tpch_guest_path};
 use tpch_fixture::make_smoke_fixture;
 
 const FIXTURE_ROWS: usize = 100_000;
