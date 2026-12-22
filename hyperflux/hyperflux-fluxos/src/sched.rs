@@ -4126,11 +4126,9 @@ fn unpark_thread_with_policy(
         return false;
     }
 
-    unsafe {
-        (*thread).park_timed_out.store(false, Ordering::Release);
-        (*thread).parked_deadline_tsc.store(0, Ordering::Release);
-    }
-
+    // Leave the deadline and the timed-out flag alone. Once the permit is set,
+    // the thread can return from this park and start another, so a write here
+    // could erase the next park's deadline. The thread resets both itself.
     if state == ThreadState::Blocked {
         if let Some(result) =
             try_unpark_thread_on_current_vcpu(thread, percpu_ptr, use_local_handoff, enqueue_front)
@@ -4664,6 +4662,34 @@ mod sched_oldest_ready_tests {
         }
         assert_eq!(sched.blocked_threads.load(Ordering::Acquire), 0);
         assert_eq!(sched.external_io_blocked_threads.load(Ordering::Acquire), 0);
+    }
+
+    /// A waker can be delayed until the thread has parked again. A wake that does
+    /// not make the thread ready must not touch the deadline of that park.
+    #[test]
+    fn late_wake_keeps_the_next_deadline() {
+        let thread = mk_thread(0, ThreadPlacement::Movable);
+        unsafe {
+            (*thread).set_state(ThreadState::Running);
+            (*thread).parked_deadline_tsc.store(500, Ordering::Release);
+
+            assert!(unpark_thread(thread));
+            assert!((*thread).park_permit.load(Ordering::Acquire));
+            assert_eq!((*thread).parked_deadline_tsc.load(Ordering::Acquire), 500);
+        }
+    }
+
+    /// The deadline won, so the wait has to report a timeout.
+    #[test]
+    fn late_wake_keeps_an_expired_timeout() {
+        let thread = mk_thread(0, ThreadPlacement::Movable);
+        unsafe {
+            (*thread).set_state(ThreadState::Ready);
+            (*thread).park_timed_out.store(true, Ordering::Release);
+
+            unpark_thread(thread);
+            assert!((*thread).park_timed_out.load(Ordering::Acquire));
+        }
     }
 
     #[test]
