@@ -9,6 +9,8 @@ LOG_PREFIX="[burst-startup]"
 
 # shellcheck source=../../bench/lib/common.sh
 source "${REPO_ROOT}/bench/lib/common.sh"
+# shellcheck source=../../bench/lib/cpu-affinity.sh
+source "${REPO_ROOT}/bench/lib/cpu-affinity.sh"
 
 note() {
   echo "${LOG_PREFIX} $*" >&2
@@ -248,6 +250,7 @@ case "${ACTUATION}" in
   *) die "burst-startup is kFlux-only; --actuation must be kflux" ;;
 esac
 
+bench_require_client_cpus --driver-cores "${DRIVER_CORES}"
 CONTROL_CORE="${CONTROL_CORE:-$(nth_core "${SERVICE_CORES}" 0)}"
 DATAPLANE_CORE="${DATAPLANE_CORE:-$(nth_core "${SERVICE_CORES}" 1)}"
 NET_CORE="${NET_CORE:-$(nth_core "${SERVICE_CORES}" 2)}"

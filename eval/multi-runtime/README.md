@@ -33,7 +33,8 @@ absent.
 The default CPU shape is fixed across the matrix:
 
 - Host placement follows the colocation-sweep convention: service/helper cores
-  `0,1,2`, VM allocation cores `3-10`, and host workload/helper cores `11-63`.
+  `0,1,2`, VM allocation cores `3-10`, and host workload/helper cores `11-63`
+  (every CPU after the VM cores that is not isolated or tickless).
 - Firecracker and Cloud Hypervisor alone: 8 vCPUs pinned over VM cores `3-10`.
 - Firecracker and Cloud Hypervisor static colocation: both the LC and BE VMs
   have 8 vCPUs pinned over the same VM-core set `3-10`.

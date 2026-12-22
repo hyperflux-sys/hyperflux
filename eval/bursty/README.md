@@ -12,7 +12,8 @@ warmup 5K qps (unmeasured) -> [5K qps -> 30K qps -> 60K qps] x 4
 The goal is to compare HyperFlux active-core redistribution against commodity
 control mechanisms over the same 8-core VM allocation pool. By default, host
 placement follows the colocation-sweep convention: service/helper cores `0,1,2`,
-VM allocation cores `3-10`, and host workload/helper cores `11-63`. The VMM
+VM allocation cores `3-10`, and host workload/helper cores `11-63` (every CPU
+after the VM cores that is not isolated or tickless). The VMM
 baselines boot 8 vCPUs per VM, while their measured oracle core budget
 redistributes as:
 

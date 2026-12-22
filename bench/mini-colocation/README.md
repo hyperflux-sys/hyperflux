@@ -286,6 +286,11 @@ For Firecracker driver pinning:
   (`FC_VCPU_CORES`/`MINI_FC_*_VCPU_CORES`, falling back to `FC_CORES` or
   `MINI_FC_*_CORES`). For `fc-static`, the shared pool is split by physical
   core, keeping SMT siblings together on one driver side.
+- Load generators run on housekeeping CPUs. The default leaves out isolated
+  (`isolcpus`) and tickless (`nohz_full`) CPUs, even if that means another NUMA
+  node, and a mask with isolated CPUs is refused: the kernel does not balance
+  threads across them, so a client can end up on a single CPU. All launchers
+  that place a load generator on this host apply the same rule.
 
 ### Optional core-transfer runtime telemetry
 

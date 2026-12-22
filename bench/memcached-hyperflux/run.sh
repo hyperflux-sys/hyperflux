@@ -8,6 +8,9 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 # shellcheck disable=SC1091
 source "${REPO_ROOT}/bench/lib/common.sh"
+# shellcheck source=../lib/cpu-affinity.sh
+# shellcheck disable=SC1091
+source "${REPO_ROOT}/bench/lib/cpu-affinity.sh"
 
 LOG_PREFIX="[memcached-hyperflux]"
 SOCKET_DIR=""
@@ -145,6 +148,7 @@ FLUXION_CONTROL_CORE="${FLUXION_CONTROL_CORE:-}"
 FLUXION_DATAPLANE_CORE="${FLUXION_DATAPLANE_CORE:-}"
 FLUXION_NET_CORE="${FLUXION_NET_CORE:-}"
 HOST_AFFINITY_CORES="${HOST_AFFINITY_CORES:-}"
+bench_require_client_cpus HOST_AFFINITY_CORES "${HOST_AFFINITY_CORES}"
 SERVER_TSC_KHZ="${SERVER_TSC_KHZ:-}"
 ACTUATION_BACKEND="${ACTUATION_BACKEND:-kflux}"
 case "${ACTUATION_BACKEND}" in

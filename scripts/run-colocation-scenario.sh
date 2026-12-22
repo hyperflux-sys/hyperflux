@@ -75,12 +75,13 @@
 #
 #   COLOCATION_HOST_CORES=14-31 scripts/run-colocation-scenario.sh memcached-short
 #             pins host-side helper work such as the scenario runner and client
-#             workloads away from Fluxion's managed VM cores. By default, the
-#             harness uses online cores outside FLUXION_ALLOWED_CORES when a
-#             bounded pool is configured, falling back to Fluxion service cores
-#             only on small hosts with no spare helper cores. The receive work
-#             of the Packet veth's host end is steered to the same cores, so
-#             they must be housekeeping (not isolated) CPUs.
+#             workloads away from Fluxion's managed VM cores. They must be
+#             housekeeping CPUs: threads are not balanced across isolated ones,
+#             and the receive work of the Packet veth's host end, which is
+#             steered to the same cores, cannot run there. By default, the
+#             harness uses the housekeeping CPUs outside FLUXION_ALLOWED_CORES
+#             when a bounded pool is configured, falling back to Fluxion
+#             service cores only on small hosts with no other cores.
 #
 #   COLOCATION_SKIP_EVALUATE=1 scripts/run-colocation-scenario.sh memcached-short
 #             runs the scenario and writes snapshots/summary without applying
@@ -348,6 +349,8 @@ run_root() {
   fi
 }
 
+# shellcheck source=bench/lib/cpu-affinity.sh
+source bench/lib/cpu-affinity.sh
 # shellcheck source=scripts/testbed.sh
 source scripts/testbed.sh
 testbed_load
@@ -492,18 +495,18 @@ derive_fluxion_service_cores() {
 }
 
 resolve_host_affinity_cores() {
-  local online="$1"
-  local allowed="$2"
-  local service="$3"
+  local allowed="$1"
+  local service="$2"
 
   if [[ -n "${COLOCATION_HOST_CORES:-}" ]]; then
+    bench_require_client_cpus COLOCATION_HOST_CORES "$COLOCATION_HOST_CORES" || return 1
     printf '%s\n' "$COLOCATION_HOST_CORES"
     return
   fi
 
   if [[ -n "$allowed" ]]; then
     local outside
-    outside="$(cpu_list_difference "$online" "$allowed")"
+    outside="$(bench_client_cpus_outside COLOCATION_HOST_CORES "$allowed")" || return 1
     if [[ -n "$outside" ]]; then
       printf '%s\n' "$outside"
       return
@@ -922,10 +925,9 @@ elif [[ "$COLOCATION_CORE_POLICY" == "bounded" ]]; then
     FLUXION_ALLOWED_CORES="$(first_n_online_cores "$online_cores" "$COLOCATION_BOUNDED_CORES")"
   fi
 fi
-ONLINE_CORES="$(cat /sys/devices/system/cpu/online 2>/dev/null || echo "0")"
 if [[ -n "$FLUXION_ALLOWED_CORES" ]]; then
   FLUXION_SERVICE_CORES="$(derive_fluxion_service_cores "$FLUXION_ALLOWED_CORES")"
-  COLOCATION_HOST_CORES_RESOLVED="$(resolve_host_affinity_cores "$ONLINE_CORES" "$FLUXION_ALLOWED_CORES" "$FLUXION_SERVICE_CORES")"
+  COLOCATION_HOST_CORES_RESOLVED="$(resolve_host_affinity_cores "$FLUXION_ALLOWED_CORES" "$FLUXION_SERVICE_CORES")"
   note "using Fluxion allowed cores=${FLUXION_ALLOWED_CORES}"
   if [[ -n "$FLUXION_SERVICE_CORES" ]]; then
     note "using Fluxion service/helper launch cores=${FLUXION_SERVICE_CORES}"
