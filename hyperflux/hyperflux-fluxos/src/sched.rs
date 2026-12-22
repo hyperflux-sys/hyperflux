@@ -3,11 +3,11 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::arch::asm;
 use core::mem::size_of;
+use core::ops::{Deref, DerefMut};
 use core::ptr;
-#[cfg(feature = "stack-diag")]
-use core::sync::atomic::AtomicU64;
 use core::sync::atomic::{
-    AtomicBool, AtomicPtr, AtomicU8, AtomicU16, AtomicUsize, Ordering, compiler_fence,
+    AtomicBool, AtomicPtr, AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering,
+    compiler_fence,
 };
 use core::time::Duration;
 
@@ -33,7 +33,7 @@ use crate::stack_guard::{PagePresenceChange, page_is_present};
 #[cfg(feature = "stack-diag")]
 use crate::stack_pool::STACK_TCACHE_SHARED;
 use crate::stack_pool::{STACK_ALLOCATOR, StackTcacheNode};
-use crate::sync::SpinLock;
+use crate::sync::{SpinLock, SpinLockGuard};
 #[cfg(feature = "stack-diag")]
 use crate::tcache::TcacheLocal;
 use crate::tcache::{tcache_alloc_preempt_disabled, tcache_free_preempt_disabled};
@@ -889,6 +889,78 @@ impl RunQueue {
     }
 }
 
+/// A run queue that other vCPUs can sample without taking its lock.
+///
+/// An idle vCPU looking for work checks every sibling's movable queue. Taking
+/// each lock just to read the length kept those locks contended whenever many
+/// vCPUs were idle. Every release of the lock publishes the length and the
+/// head's ready time instead. A sample can be stale, so a steal checks the
+/// queue again under the lock.
+#[repr(C)]
+struct SampledRunQueue {
+    queue: SpinLock<RunQueue>,
+    sampled_len: AtomicU32,
+    sampled_head_ready_tsc: AtomicU64,
+}
+
+impl SampledRunQueue {
+    const fn new() -> Self {
+        Self {
+            queue: SpinLock::new(RunQueue::new()),
+            sampled_len: AtomicU32::new(0),
+            sampled_head_ready_tsc: AtomicU64::new(u64::MAX),
+        }
+    }
+
+    fn lock(&self) -> SampledRunQueueGuard<'_> {
+        SampledRunQueueGuard {
+            queue: self.queue.lock(),
+            sampled: self,
+        }
+    }
+
+    /// Length and head ready time (`u64::MAX` if empty) at the last release.
+    fn sample(&self) -> (u32, u64) {
+        (
+            self.sampled_len.load(Ordering::Relaxed),
+            self.sampled_head_ready_tsc.load(Ordering::Relaxed),
+        )
+    }
+}
+
+struct SampledRunQueueGuard<'a> {
+    queue: SpinLockGuard<'a, RunQueue>,
+    sampled: &'a SampledRunQueue,
+}
+
+impl Deref for SampledRunQueueGuard<'_> {
+    type Target = RunQueue;
+
+    fn deref(&self) -> &RunQueue {
+        &self.queue
+    }
+}
+
+impl DerefMut for SampledRunQueueGuard<'_> {
+    fn deref_mut(&mut self) -> &mut RunQueue {
+        &mut self.queue
+    }
+}
+
+impl Drop for SampledRunQueueGuard<'_> {
+    // Runs before the `queue` field drops, so the sample is published while
+    // the lock is still held.
+    fn drop(&mut self) {
+        self.sampled
+            .sampled_len
+            .store(self.queue.len(), Ordering::Relaxed);
+        self.sampled.sampled_head_ready_tsc.store(
+            self.queue.head_ready_tsc().unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+    }
+}
+
 #[inline]
 fn read_tsc() -> u64 {
     let lo: u32;
@@ -1029,8 +1101,9 @@ pub struct Scheduler {
     // context is live again. Keeps in-flight stacks out of remote wake/steal paths.
     post_switch_current: *mut Thread,
     // Other vCPUs lock these to wake or steal threads. Each queue has its own
-    // cache lines, apart from each other and from the owner-only fields.
-    movable_run_queue: CachePadded<SpinLock<RunQueue>>,
+    // cache lines, apart from each other and from the owner-only fields. Idle
+    // vCPUs read the movable queue's sample without locking it.
+    movable_run_queue: CachePadded<SampledRunQueue>,
     pinned_run_queue: CachePadded<SpinLock<RunQueue>>,
     sleep_head: *mut Thread,
     blocked_threads: AtomicUsize,
@@ -1067,7 +1140,7 @@ impl Scheduler {
             vcpu_id,
             current: ptr::null_mut(),
             post_switch_current: ptr::null_mut(),
-            movable_run_queue: CachePadded::new(SpinLock::new(RunQueue::new())),
+            movable_run_queue: CachePadded::new(SampledRunQueue::new()),
             pinned_run_queue: CachePadded::new(SpinLock::new(RunQueue::new())),
             sleep_head: ptr::null_mut(),
             blocked_threads: AtomicUsize::new(0),
@@ -1625,7 +1698,7 @@ impl Scheduler {
         self.diagnose_stack_tcache_local("reentry_after_release", &get_percpu().stack_tcache_local);
         self.current = ptr::null_mut();
         self.post_switch_current = ptr::null_mut();
-        self.movable_run_queue = CachePadded::new(SpinLock::new(RunQueue::new()));
+        self.movable_run_queue = CachePadded::new(SampledRunQueue::new());
         self.pinned_run_queue = CachePadded::new(SpinLock::new(RunQueue::new()));
         self.sleep_head = ptr::null_mut();
         self.blocked_threads.store(0, Ordering::Release);
@@ -1835,7 +1908,7 @@ impl Scheduler {
         let (depth, queue_delay_ns, oldest_ready_tsc) = {
             let mut movable = self.movable_run_queue.lock();
             let mut pinned = self.pinned_run_queue.lock();
-            let target = if Self::is_thread_pinned(thread) {
+            let target: &mut RunQueue = if Self::is_thread_pinned(thread) {
                 &mut pinned
             } else {
                 &mut movable
@@ -2518,9 +2591,9 @@ impl Scheduler {
         start
     }
 
+    /// The movable queue's length and head ready time, without its lock.
     fn movable_queue_sample(&self) -> (u32, u64) {
-        let movable = self.movable_run_queue.lock();
-        (movable.len(), movable.head_ready_tsc().unwrap_or(u64::MAX))
+        self.movable_run_queue.sample()
     }
 
     fn this_vcpu_is_host_active() -> bool {
@@ -4754,6 +4827,32 @@ mod sched_oldest_ready_tests {
         assert!(!Scheduler::should_yield_for_external_io_waiters(
             1, 0, false, false
         ));
+    }
+
+    /// Siblings read the movable queue's length without its lock, so the
+    /// sample must follow every change made under the lock.
+    #[test]
+    fn movable_queue_sample_follows_each_lock_release() {
+        let sched = Scheduler::new(0);
+        assert_eq!(sched.movable_queue_sample(), (0, u64::MAX));
+
+        sched
+            .movable_run_queue
+            .lock()
+            .enqueue_preserving_timestamp(mk_thread(100, ThreadPlacement::Movable));
+        sched
+            .movable_run_queue
+            .lock()
+            .enqueue_preserving_timestamp(mk_thread(200, ThreadPlacement::Movable));
+        assert_eq!(sched.movable_queue_sample(), (2, 100));
+
+        let batch = sched.movable_run_queue.lock().drain_front_to_batch(1);
+        assert_eq!(batch.len(), 1);
+        assert_eq!(sched.movable_queue_sample(), (1, 200));
+
+        let batch = sched.movable_run_queue.lock().drain_front_to_batch(1);
+        assert_eq!(batch.len(), 1);
+        assert_eq!(sched.movable_queue_sample(), (0, u64::MAX));
     }
 
     /// A vCPU that executes again after a wait must stop being a victim its
