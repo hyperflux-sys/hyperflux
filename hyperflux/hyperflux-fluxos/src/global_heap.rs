@@ -6,7 +6,9 @@ use crate::percpu::{current_percpu_ptr_checked, preempt_disable, preempt_enable}
 #[cfg(feature = "alloc-slab")]
 use crate::slab::size_to_class;
 #[cfg(feature = "alloc-slab")]
-use crate::slab::{NUM_SIZE_CLASSES, SIZE_CLASSES, slab_alloc, slab_free};
+use crate::slab::{
+    NUM_SIZE_CLASSES, SIZE_CLASSES, slab_alloc, slab_alloc_batch, slab_free, slab_free_batch,
+};
 #[cfg(feature = "alloc-slab")]
 use crate::tcache::{
     Tcache, TcacheOps, TcacheShared, tcache_alloc_preempt_disabled, tcache_free_preempt_disabled,
@@ -28,24 +30,11 @@ pub struct HeapSlabBackend {
 #[cfg(feature = "alloc-slab")]
 impl TcacheOps for HeapSlabBackend {
     fn alloc_batch(&self, count: usize, items: &mut [*mut u8]) -> usize {
-        let mut n = 0;
-        for slot in items.iter_mut().take(count) {
-            let ptr = slab_alloc(self.size);
-            if ptr.is_null() {
-                break;
-            }
-            *slot = ptr;
-            n += 1;
-        }
-        n
+        slab_alloc_batch(self.size, &mut items[..count])
     }
 
     fn free_batch(&self, count: usize, items: &[*mut u8]) {
-        for &ptr in items.iter().take(count) {
-            if !ptr.is_null() {
-                slab_free(ptr, self.size);
-            }
-        }
+        slab_free_batch(self.size, &items[..count]);
     }
 }
 
