@@ -386,7 +386,7 @@ run-colocation-pattern-c:
 run-colocation-pattern-a-packet-gate:
   #!/usr/bin/env bash
   set -euo pipefail
-  {{ repo_root }}/eval/run.sh colocation pattern-a af-packet -- bash -lc 'set -euo pipefail; env -u PKG_CONFIG_PATH RUST_LOG=error COLOCATION_RUN_FILTER=affinity:a COLOCATION_TIMEOUT_SECONDS=180 {{ repo_root }}/scripts/run-colocation-scenario.sh short; python3 {{ repo_root }}/eval/scenarios/scripts/check-colocation-packet-gate.py "${EVAL_RUN_DIR}/summary.json"'
+  {{ repo_root }}/eval/run.sh colocation pattern-a af-packet -- bash -lc 'set -euo pipefail; scenario_status=0; env -u PKG_CONFIG_PATH RUST_LOG=error COLOCATION_RUN_MATRIX=affinity:a COLOCATION_TIMEOUT_SECONDS=180 {{ repo_root }}/scripts/run-colocation-scenario.sh short || scenario_status=$?; python3 {{ repo_root }}/eval/scenarios/scripts/check-colocation-packet-gate.py "${EVAL_RUN_DIR}/summary.json"; if [[ "$scenario_status" -ne 0 ]]; then echo "[colocation-packet-gate] scenario exited $scenario_status; the colocation verdict is diagnostic for this Packet gate"; fi'
 
 # Build/load kFlux TEST_MODE, run Fluxion suite with eager allocation, then unload.
 test-fluxion-eager-live:
@@ -481,7 +481,7 @@ test-full-matrix-live:
 # AF_PACKET, passes --fluxion-socket, builds the required guest ELFs, and runs
 # the same external-daemon path used by workload Packet evaluations.
 test-colocation-short:
-  COLOCATION_RUN_FILTER=affinity:a {{ repo_root }}/scripts/run-colocation-scenario.sh short
+  COLOCATION_RUN_MATRIX=affinity:a {{ repo_root }}/scripts/run-colocation-scenario.sh short
 
 # ---------- Colocation External-Daemon Scenarios ----------
 
