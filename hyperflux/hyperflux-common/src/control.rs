@@ -79,18 +79,18 @@ pub const RUNTIME_PROGRESS_LANE_BLOCK_SIZE: usize = 64 + RUNTIME_PROGRESS_LANE_C
 /// Shared ABI version for the lane-scoped runtime-progress block layout.
 pub const RUNTIME_PROGRESS_LANE_ABI_VERSION: u32 = 1;
 
-/// Fixed base address for the host-requested runtime-yield block.
-pub const RUNTIME_YIELD_BASE: u64 =
-    RUNTIME_PROGRESS_LANE_BASE + RUNTIME_PROGRESS_LANE_BLOCK_SIZE as u64;
+/// Fixed base address for the host-requested runtime-yield block, after the
+/// boot configuration.
+pub const RUNTIME_YIELD_BASE: u64 = 0x000D_5000;
 
 /// Number of vCPU lanes provisioned by the runtime-yield ABI.
 pub const RUNTIME_YIELD_LANE_COUNT: usize = 64;
 
 /// Size of the runtime-yield block.
-pub const RUNTIME_YIELD_BLOCK_SIZE: usize = 64 + RUNTIME_YIELD_LANE_COUNT * 24;
+pub const RUNTIME_YIELD_BLOCK_SIZE: usize = 64 + RUNTIME_YIELD_LANE_COUNT * 64;
 
 /// Shared ABI version for the runtime-yield block layout.
-pub const RUNTIME_YIELD_ABI_VERSION: u32 = 2;
+pub const RUNTIME_YIELD_ABI_VERSION: u32 = 3;
 
 /// Sentinel used before a runtime-yield request is armed.
 pub const RUNTIME_YIELD_NONE: u64 = u64::MAX;
@@ -906,7 +906,10 @@ impl Default for RuntimeProgressLaneBlock {
 /// injecting one preempt interrupt. Until the guest advances the generation,
 /// duplicate host requests are suppressed without putting an ioctl or syscall
 /// in the scheduler loop.
-#[repr(C)]
+///
+/// The vCPU writes its lane on every context switch, so each lane has a cache
+/// line of its own.
+#[repr(C, align(64))]
 pub struct RuntimeYieldLane {
     pub yield_request_generation: AtomicU64,
     pub scheduler_generation: AtomicU64,
@@ -1385,7 +1388,7 @@ mod tests {
             core::mem::size_of::<RuntimeYieldBlock>(),
             RUNTIME_YIELD_BLOCK_SIZE
         );
-        assert_eq!(RUNTIME_YIELD_BLOCK_SIZE, 1600);
+        assert_eq!(RUNTIME_YIELD_BLOCK_SIZE, 4160);
     }
 
     #[test]
@@ -1514,11 +1517,17 @@ mod tests {
     }
 
     #[test]
-    fn test_runtime_yield_block_addr() {
-        assert_eq!(
-            runtime_yield_block_addr(),
-            RUNTIME_PROGRESS_LANE_BASE + RUNTIME_PROGRESS_LANE_BLOCK_SIZE as u64
-        );
+    fn runtime_yield_lanes_do_not_share_cache_lines() {
+        let line = |lane: usize| {
+            (runtime_yield_block_addr() as usize
+                + core::mem::offset_of!(RuntimeYieldBlock, lanes)
+                + lane * core::mem::size_of::<RuntimeYieldLane>())
+                / 64
+        };
+        assert_eq!(core::mem::size_of::<RuntimeYieldLane>(), 64);
+        for lane in 1..RUNTIME_YIELD_LANE_COUNT {
+            assert_eq!(line(lane), line(lane - 1) + 1);
+        }
     }
 
     #[test]

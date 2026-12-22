@@ -299,7 +299,11 @@ const _: () = assert!(
         <= BOOT_CONFIG_BASE
 );
 const _: () =
-    assert!(BOOT_CONFIG_BASE + BOOT_CONFIG_SIZE as u64 <= crate::control::CONTROL_PLANE_BASE);
+    assert!(BOOT_CONFIG_BASE + BOOT_CONFIG_SIZE as u64 <= crate::control::RUNTIME_YIELD_BASE);
+const _: () = assert!(
+    crate::control::RUNTIME_YIELD_BASE + crate::control::RUNTIME_YIELD_BLOCK_SIZE as u64
+        <= crate::attached_dir::ATTACHED_DIR_BLOCK_BASE
+);
 const _: () = assert!(max_vcpus_for_default_layout() >= 64);
 const _: () = assert!(max_vcpus_for_default_layout() >= VCPU_ARCHITECTURAL_CAP);
 const _: () = assert!(
