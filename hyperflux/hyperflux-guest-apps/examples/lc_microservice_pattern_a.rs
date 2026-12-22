@@ -30,12 +30,11 @@
 //!     runqueue depth of `N - 1` on burst, observable via FluxOS
 //!     `avg_queue_delay_ns` / `total_runqueue_depth`.
 //!
-//! The legacy one-shot smoke drivers (`tests/lc_pattern_a_driver.rs`)
-//! continue to work: they open a connection, send one request, read the
-//! reply, and close. The reader uThread processes that single request,
-//! then its next `recv` returns EOF (0 bytes) and the reader exits.
+//! A one-shot client also works: it opens a connection, sends one request,
+//! reads the reply, and closes. The reader uThread processes that single
+//! request, then its next `recv` returns EOF (0 bytes) and the reader exits.
 //!
-//! ## Wire protocol (unchanged — contract with scenario adapter + smoke drivers)
+//! ## Wire protocol (contract with the scenario adapter)
 //!
 //! - Request (8 bytes LE): `iterations: u32` + `request_id: u32`.
 //! - Reply (40 bytes LE): 5 × u64 in order:

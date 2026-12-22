@@ -50,9 +50,7 @@ hyperflux-common = { path = "../../hyperflux/hyperflux-common" }
 # manifest at run-end.
 eval-snapshots = { path = "../snapshots" }
 
-# eval-lc-common provides the shared LC arrival-process generators +
-# RequestSample struct, so the scenario LC adapter and the legacy
-# hyperflux-vmm smoke drivers stay in cadence.
+# Poisson arrival times and the RequestSample struct of the LC workload.
 eval-lc-common = { path = "../lc-common" }
 
 # tpch-dataset-gen provides drain helpers (DrainRecord, DrainResult,
