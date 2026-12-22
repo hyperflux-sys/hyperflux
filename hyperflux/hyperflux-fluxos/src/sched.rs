@@ -893,14 +893,15 @@ impl RunQueue {
 ///
 /// An idle vCPU looking for work checks every sibling's movable queue. Taking
 /// each lock just to read the length kept those locks contended whenever many
-/// vCPUs were idle. Every release of the lock publishes the length and the
-/// head's ready time instead. A sample can be stale, so a steal checks the
-/// queue again under the lock.
+/// vCPUs were idle. Every release of the lock publishes the length, the head's
+/// ready time and whether the head is polling instead. A sample can be stale,
+/// so a steal checks the queue again under the lock.
 #[repr(C)]
 struct SampledRunQueue {
     queue: SpinLock<RunQueue>,
     sampled_len: AtomicU32,
     sampled_head_ready_tsc: AtomicU64,
+    sampled_head_polls: AtomicBool,
 }
 
 impl SampledRunQueue {
@@ -909,6 +910,7 @@ impl SampledRunQueue {
             queue: SpinLock::new(RunQueue::new()),
             sampled_len: AtomicU32::new(0),
             sampled_head_ready_tsc: AtomicU64::new(u64::MAX),
+            sampled_head_polls: AtomicBool::new(false),
         }
     }
 
@@ -925,6 +927,12 @@ impl SampledRunQueue {
             self.sampled_len.load(Ordering::Relaxed),
             self.sampled_head_ready_tsc.load(Ordering::Relaxed),
         )
+    }
+
+    /// Whether the queue had a head that was not polling at the last release.
+    fn sampled_head_can_run(&self) -> bool {
+        self.sampled_len.load(Ordering::Relaxed) != 0
+            && !self.sampled_head_polls.load(Ordering::Relaxed)
     }
 }
 
@@ -956,6 +964,12 @@ impl Drop for SampledRunQueueGuard<'_> {
             .store(self.queue.len(), Ordering::Relaxed);
         self.sampled.sampled_head_ready_tsc.store(
             self.queue.head_ready_tsc().unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+        // `poll_waiting` does not change while a thread is queued.
+        let head = self.queue.head();
+        self.sampled.sampled_head_polls.store(
+            !head.is_null() && unsafe { (*head).poll_waiting.load(Ordering::Relaxed) },
             Ordering::Relaxed,
         );
     }
@@ -3382,6 +3396,12 @@ impl Scheduler {
             if !runs_a_thread || victim.published_runqueue_depth() == 0 {
                 continue;
             }
+            // Pollers come here all the time, and nearly always the queue holds
+            // only pinned work or another polling thread. Taking the lock to
+            // find that out delays the victim's own context switches.
+            if !victim.movable_run_queue.sampled_head_can_run() {
+                continue;
+            }
             let batch = {
                 let mut movable = victim.movable_run_queue.lock();
                 let head = movable.head();
@@ -4853,6 +4873,40 @@ mod sched_oldest_ready_tests {
         let batch = sched.movable_run_queue.lock().drain_front_to_batch(1);
         assert_eq!(batch.len(), 1);
         assert_eq!(sched.movable_queue_sample(), (0, u64::MAX));
+    }
+
+    /// A polling vCPU skips a sibling's queue by its sample, so the sample has
+    /// to say whether the head can run, not only whether the queue is empty.
+    #[test]
+    fn sampled_head_can_run_only_when_the_head_is_not_polling() {
+        let sched = Scheduler::new(0);
+        assert!(!sched.movable_run_queue.sampled_head_can_run());
+
+        let polling = mk_thread(100, ThreadPlacement::Movable);
+        unsafe { (*polling).poll_waiting.store(true, Ordering::Release) };
+        sched
+            .movable_run_queue
+            .lock()
+            .enqueue_preserving_timestamp(polling);
+        assert!(!sched.movable_run_queue.sampled_head_can_run());
+
+        sched
+            .movable_run_queue
+            .lock()
+            .enqueue_preserving_timestamp(mk_thread(200, ThreadPlacement::Movable));
+        assert!(!sched.movable_run_queue.sampled_head_can_run());
+
+        assert_eq!(
+            sched.movable_run_queue.lock().drain_front_to_batch(1).len(),
+            1
+        );
+        assert!(sched.movable_run_queue.sampled_head_can_run());
+
+        assert_eq!(
+            sched.movable_run_queue.lock().drain_front_to_batch(1).len(),
+            1
+        );
+        assert!(!sched.movable_run_queue.sampled_head_can_run());
     }
 
     /// A vCPU that executes again after a wait must stop being a victim its
