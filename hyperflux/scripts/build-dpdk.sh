@@ -201,7 +201,9 @@ case "${MODE}" in
     check_build
     ;;
   build)
-    build_dpdk
+    # Callers capture the stdout of a function that builds DPDK if needed and
+    # then prints its pkg-config path, so the build must not write there.
+    build_dpdk >&2
     ;;
   clean)
     rm -rf "${DPDK_BUILD_DIR}"

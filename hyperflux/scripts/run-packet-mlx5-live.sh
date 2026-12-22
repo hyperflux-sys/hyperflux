@@ -119,6 +119,7 @@ require_cmd() {
 }
 
 source "${MLX5_COMMON_SCRIPT}"
+source "${ROOT_DIR}/scripts/cargo-test-binary.sh"
 
 cleanup() {
   cleanup_firewall
@@ -363,6 +364,7 @@ require_cmd ip
 require_cmd cargo
 require_cmd find
 require_cmd sort
+require_cmd python3
 require_cmd awk
 require_cmd pkg-config
 if [[ -n "${REMOTE_PEER}" ]]; then
@@ -486,22 +488,7 @@ export HF_PACKET_DPDK_EXPECT_DRIVER="${HF_PACKET_DPDK_EXPECT_DRIVER:-mlx5}"
 
 cd "${ROOT_DIR}"
 note "building packet_pci_live with dpdk-net/testing"
-cargo test -p fluxion \
-  --features "dpdk-net testing" \
-  --test packet_pci_live \
-  --no-run
-
-TEST_BIN="$(
-  find target/debug/deps -maxdepth 1 -type f -perm /111 -name 'packet_pci_live-*' \
-    -printf '%T@ %p\n' \
-    | sort -n \
-    | tail -n 1 \
-    | awk '{print $2}'
-)"
-
-if [[ -z "${TEST_BIN}" ]]; then
-  die "failed to locate compiled packet_pci_live test binary"
-fi
+TEST_BIN="$(build_test_binary packet_pci_live -p fluxion --features "dpdk-net testing")"
 
 TEST_ENV=(
   "HF_PACKET_DPDK_PCI_ADDR=${HF_PACKET_DPDK_PCI_ADDR}"

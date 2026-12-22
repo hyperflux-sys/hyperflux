@@ -13,6 +13,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DPDK_BUILD_SCRIPT="${ROOT_DIR}/scripts/build-dpdk.sh"
+source "${ROOT_DIR}/scripts/cargo-test-binary.sh"
 HOST_IFACE="${HF_PACKET_HOST_IFACE:-hf-pkt-host}"
 DPDK_IFACE="${HF_PACKET_DPDK_IFACE:-hf-pkt-dpdk}"
 HOST_CIDR="${HF_PACKET_HOST_CIDR:-10.77.0.1/24}"
@@ -139,8 +140,7 @@ fi
 
 require_cmd ip
 require_cmd cargo
-require_cmd find
-require_cmd sort
+require_cmd python3
 require_cmd awk
 require_cmd pkg-config
 
@@ -188,22 +188,7 @@ fi
 export HF_PACKET_AF_PACKET_IFACE="${DPDK_IFACE}"
 cd "${ROOT_DIR}"
 note "building packet_live with dpdk-net/testing"
-cargo test -p fluxion \
-  --features "dpdk-net testing" \
-  --test packet_live \
-  --no-run
-
-TEST_BIN="$(
-  find target/debug/deps -maxdepth 1 -type f -perm /111 -name 'packet_live-*' \
-    -printf '%T@ %p\n' \
-    | sort -n \
-    | tail -n 1 \
-    | awk '{print $2}'
-)"
-
-if [[ -z "${TEST_BIN}" ]]; then
-  die "failed to locate compiled packet_live test binary"
-fi
+TEST_BIN="$(build_test_binary packet_live -p fluxion --features "dpdk-net testing")"
 
 note "running ${TEST_BIN} under sudo with HF_PACKET_AF_PACKET_IFACE=${DPDK_IFACE}"
 run_root env \
