@@ -27,7 +27,7 @@ use hyperflux_vmm::kflux::{
 use hyperflux_vmm::metrics::{StartupMode, WarmPoolHitTier};
 #[cfg(feature = "dpdk-net")]
 use hyperflux_vmm::net_backend::GuestPacketFrame;
-use hyperflux_vmm::net_backend::{NetReactorHandle, NetWakeCallback, PacketQueuePressureSnapshot};
+use hyperflux_vmm::net_backend::PacketQueuePressureSnapshot;
 #[cfg(test)]
 use hyperflux_vmm::orchestrator::VcpuMetrics;
 use hyperflux_vmm::orchestrator::{
@@ -561,14 +561,8 @@ pub struct DataplaneConfig {
     pub actuation_backend: ActuationBackend,
     /// Cores available for VM vCPUs.
     pub vm_cores: Vec<usize>,
-    /// Core used by the shared network reactor.
+    /// Core reserved by `--net-core`, for info reporting.
     pub net_core: usize,
-    /// Shared network reactor handle (None in unit tests that do not spawn it).
-    pub net_reactor: Option<NetReactorHandle>,
-    /// Sender used by the reactor to request a host wake for a VM.
-    pub net_wake_tx: Option<mpsc::Sender<VmId>>,
-    /// Receiver drained by the dataplane to process pending network wake requests.
-    pub net_wake_rx: Option<mpsc::Receiver<VmId>>,
     /// Optional DPDK packet backend for Packet external I/O.
     #[cfg(feature = "dpdk-net")]
     pub dpdk_backend: Option<DpdkBackend>,
@@ -643,14 +637,8 @@ pub struct Dataplane {
     pub dp_core: usize,
     /// Control core ID (for info reporting).
     pub ctrl_core: usize,
-    /// Network reactor core ID (for info reporting).
+    /// Core reserved by `--net-core` (for info reporting).
     pub net_core: usize,
-    /// Shared network reactor handle.
-    pub net_reactor: Option<NetReactorHandle>,
-    /// Sender used to build per-VM wake callbacks for the reactor.
-    pub net_wake_tx: Option<mpsc::Sender<VmId>>,
-    /// Receiver for inbound network wake requests.
-    pub net_wake_rx: Option<mpsc::Receiver<VmId>>,
     /// Sender installed in vCPU threads for same-core resume events.
     pub packet_same_core_resume_tx: mpsc::Sender<PacketSameCoreResumeEvent>,
     /// Receiver drained by the dataplane before allocator policy runs.
@@ -1111,9 +1099,6 @@ impl Dataplane {
             dp_core,
             ctrl_core,
             net_core: config.net_core,
-            net_reactor: config.net_reactor,
-            net_wake_tx: config.net_wake_tx,
-            net_wake_rx: config.net_wake_rx,
             packet_same_core_resume_tx,
             packet_same_core_resume_rx,
             pending_network_wakes: FastHashMap::default(),
@@ -1573,7 +1558,7 @@ impl Dataplane {
                 break;
             }
 
-            // 1b. Record reactor wake requests. Admission is scheduler-owned:
+            // 1b. Record packet wake requests. Admission is scheduler-owned:
             // these requests become normal VmMetrics pressure below instead of
             // grabbing a free core ahead of the allocator.
             self.update_packet_wake_activity();
@@ -3632,7 +3617,6 @@ impl Dataplane {
                     "rx_ring_high_water": status.rx_ring_high_water,
                     "last_error": status.last_error,
                     "tx_doorbells_suppressed": status.tx_doorbells_suppressed,
-                    "tx_doorbells": status.tx_doorbells,
                     "rx_buffer_releases": status.rx_buffer_releases,
                     "rx_buffer_release_invalid": status.rx_buffer_release_invalid,
                     "rx_buffer_free_empty": status.rx_buffer_free_empty,
@@ -4929,31 +4913,18 @@ impl Dataplane {
         let vm_id = self.vms[vm_idx].id;
         let backend = self.vms[vm_idx].net_backend();
         let net_config = self.vms[vm_idx].config.net.clone();
-        let wake_cb: Option<NetWakeCallback> = self.net_wake_tx.as_ref().map(|tx| {
-            let tx = tx.clone();
-            Arc::new(move || {
-                let _ = tx.send(vm_id);
-            }) as NetWakeCallback
-        });
         if let Err(error) = self.packet_service.register_vm_with_control(
             vm_id,
             net_config,
-            backend.clone(),
+            backend,
             Some(self.vms[vm_idx].control.clone()),
         ) {
             warn!(vm_id, error = %error, "failed to register VM with packet service");
         }
-        let Some(reactor) = self.net_reactor.clone() else {
-            return;
-        };
-        reactor.register_vm(vm_id as u64, backend, wake_cb);
     }
 
     fn unregister_vm_network(&mut self, vm_id: VmId) {
         self.packet_service.unregister_vm(vm_id);
-        if let Some(reactor) = self.net_reactor.as_ref() {
-            reactor.unregister_vm(vm_id as u64);
-        }
         self.clear_pending_network_wakes_for_vm(vm_id);
         self.runtime_timer_last_due_generation.remove(&vm_id);
         self.clear_packet_residency_for_vm(vm_id);
@@ -6393,16 +6364,6 @@ impl Dataplane {
 
     #[doc(hidden)]
     pub fn process_network_wake_events(&mut self) {
-        let mut reactor_wakes = Vec::new();
-        if let Some(rx) = self.net_wake_rx.as_ref() {
-            while let Ok(vm_id) = rx.try_recv() {
-                reactor_wakes.push(vm_id);
-            }
-        }
-        for vm_id in reactor_wakes {
-            self.insert_pending_network_wake(vm_id, None, None);
-        }
-
         let pending: Vec<(VmId, Option<usize>, Option<usize>)> = self
             .pending_network_wakes
             .iter()

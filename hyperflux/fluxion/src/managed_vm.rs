@@ -32,7 +32,7 @@ use hyperflux_vmm::kflux::{KfluxCommand, KfluxGrantState, KfluxHandle, KfluxPark
 use hyperflux_vmm::metrics::{
     StartupHostTimestamps, StartupMode, StartupSchedulerAdmissionTrace, WarmPoolHitTier,
 };
-use hyperflux_vmm::net_backend::{NetBackend, NetBackendHandle};
+use hyperflux_vmm::net_backend::NetBackendHandle;
 use hyperflux_vmm::orchestrator::{VmPriorityClass, VmSchedulingConfig};
 use hyperflux_vmm::vcpu::VcpuRunResult;
 use hyperflux_vmm::vcpu::{ForcedPreemptionStats, VcpuResetState};
@@ -2051,8 +2051,6 @@ impl ManagedVm {
                         }
                     } else if port == ATTACHED_DIR_PORT {
                         attached_dir.handle_doorbell();
-                    } else if NetBackend::handles_port(port) {
-                        net.lock().unwrap().handle_io_out(port, &data);
                     }
                 }
                 Ok(VcpuRunResult::MmioWrite { addr, data }) => {
@@ -3035,6 +3033,7 @@ mod tests {
     use super::*;
     use hyperflux_common::ControlStatus;
     use hyperflux_common::control::{CONTROL_BLOCK_SIZE, VcpuControlBlock};
+    use hyperflux_vmm::net_backend::NetBackend;
     use hyperflux_vmm::vm::VmNetConfig;
 
     struct AlignedMemory {

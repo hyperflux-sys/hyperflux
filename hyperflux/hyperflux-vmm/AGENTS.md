@@ -2,7 +2,7 @@
 
 Host VMM library for KVM memory, vCPU lifecycle, control-plane state, orchestration,
 and kFlux bindings. Fluxion owns production scheduling; `Vm::run()` supports direct
-execution and integration tests with a host reactor for independent I/O progress.
+execution and integration tests.
 
 ## Lifecycle contracts
 
