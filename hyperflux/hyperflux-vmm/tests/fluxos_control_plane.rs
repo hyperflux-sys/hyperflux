@@ -816,6 +816,55 @@ fn test_fluxos_spinning_vcpus_zero_preserves_idle_yield() {
 }
 
 #[test]
+fn test_vm_run_returns_when_polling_vcpus_never_halt() {
+    init_tracing();
+
+    let binary = match load_guest_app_binary("print_exit") {
+        Some(b) => b,
+        None => {
+            info!("print_exit binary not found, skipping test");
+            return;
+        }
+    };
+    let cores = available_vm_cores(2);
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut vm = Vm::new(VmConfig {
+            num_vcpus: 2,
+            memory_size: 0x2000000,
+            spinning_vcpus: 2,
+            ..VmConfig::default()
+        })
+        .expect("Failed to create VM");
+        let loaded = vm.load_elf(&binary).expect("Failed to load ELF");
+        vm.setup_vcpus(loaded.entry_point)
+            .expect("Failed to set up vCPUs");
+        for (vcpu, &core) in cores.iter().enumerate() {
+            vm.activate_on_core(vcpu, core);
+        }
+        let _ = tx.send(vm.run().expect("Failed to run VM"));
+    });
+
+    // The vCPU that does not run main polls for work and never halts, so
+    // `run()` returns only if the host stops it once the guest shuts down.
+    let output = rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("Vm::run() did not return after the guest shut down");
+    assert!(
+        output
+            .serial_output
+            .contains("print_exit: thread joined, exiting"),
+        "serial: '{}'",
+        output.serial_output
+    );
+    assert!(
+        matches!(output.shutdown_reason, ShutdownReason::Halted),
+        "Expected clean halt. Got: {:?}",
+        output.shutdown_reason
+    );
+}
+
+#[test]
 fn test_fluxos_spinning_vcpus_holds_single_idle_vcpu_resident() {
     init_tracing();
 

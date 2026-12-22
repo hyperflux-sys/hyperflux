@@ -1,7 +1,7 @@
 use kvm_ioctls::VmFd;
 use tracing::debug;
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
@@ -424,6 +424,27 @@ pub struct Vm {
     startup_create_trace: StartupCreateTrace,
     last_elf_load_trace: StartupElfLoadTrace,
     stack_pool_clean_after_elf: bool,
+}
+
+/// Marks a `Vm::run()` vCPU thread as gone and wakes the thread waiting for it.
+/// A panicking vCPU thread also requests shutdown, so the others are stopped
+/// and the panic reaches the caller.
+struct VcpuThreadExit<'a> {
+    shutdown: &'a AtomicBool,
+    slot: &'a AtomicU64,
+    running: &'a AtomicUsize,
+    waiter: &'a std::thread::Thread,
+}
+
+impl Drop for VcpuThreadExit<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.shutdown.store(true, Ordering::Release);
+        }
+        self.slot.store(0, Ordering::Release);
+        self.running.fetch_sub(1, Ordering::AcqRel);
+        self.waiter.unpark();
+    }
 }
 
 impl Vm {
@@ -929,19 +950,36 @@ impl Vm {
         let shutdown = AtomicBool::new(false);
         let shutdown_reason: Mutex<Option<ShutdownReason>> = Mutex::new(None);
         let (tx, rx) = mpsc::channel::<u8>();
+        // A vCPU that polls for work in the guest never exits to the host on its
+        // own, so after one vCPU sees shutdown the others are signalled out of
+        // `KVM_RUN`. Each slot holds a running vCPU thread's pthread id, or 0.
+        crate::kflux::install_sigusr1_handler()?;
+        let vcpu_threads: Vec<AtomicU64> = vcpus.iter().map(|_| AtomicU64::new(0)).collect();
+        let running_vcpus = AtomicUsize::new(vcpus.len());
+        let waiter = std::thread::current();
         let (net_reactor, net_reactor_thread) =
             crate::net_backend::spawn_net_reactor("vm-net-reactor", None)?;
         net_reactor.register_vm(0, net.clone(), None);
 
         std::thread::scope(|s| {
-            for vcpu in &mut vcpus {
+            for (vcpu, thread_slot) in vcpus.iter_mut().zip(&vcpu_threads) {
                 let tx = tx.clone();
                 let control = &control;
+                let running_vcpus = &running_vcpus;
+                let waiter = &waiter;
                 let net = net.clone();
                 let attached_dir = attached_dir.clone();
                 let shutdown = &shutdown;
                 let shutdown_reason = &shutdown_reason;
                 s.spawn(move || {
+                    thread_slot.store(unsafe { libc::pthread_self() } as u64, Ordering::Release);
+                    // Runs on every exit from this thread, a panic included.
+                    let _exit = VcpuThreadExit {
+                        shutdown,
+                        slot: thread_slot,
+                        running: running_vcpus,
+                        waiter,
+                    };
                     let vcpu_id = vcpu.id();
                     let mut non_explicit_halt_count = 0usize;
                     loop {
@@ -1031,6 +1069,7 @@ impl Vm {
                                         *reason = Some(ShutdownReason::Halted);
                                     }
                                     shutdown.store(true, Ordering::Release);
+                                    waiter.unpark();
                                     break;
                                 } else if port == ATTACHED_DIR_PORT {
                                     // `attached_dir` hypercall doorbell. Runs
@@ -1060,6 +1099,7 @@ impl Vm {
                                     *reason = Some(ShutdownReason::Shutdown);
                                 }
                                 shutdown.store(true, Ordering::Release);
+                                waiter.unpark();
                                 break;
                             }
                             Ok(
@@ -1076,6 +1116,7 @@ impl Vm {
                                     *reason = Some(ShutdownReason::Error(e.to_string()));
                                 }
                                 shutdown.store(true, Ordering::Release);
+                                waiter.unpark();
                                 break;
                             }
                         }
@@ -1083,6 +1124,22 @@ impl Vm {
                 });
             }
             drop(tx);
+
+            while !shutdown.load(Ordering::Acquire) && running_vcpus.load(Ordering::Acquire) > 0 {
+                std::thread::park();
+            }
+            // Repeat the signal: one that lands between two `KVM_RUN` calls does
+            // not interrupt the next. Scoped threads are joined only after this
+            // closure returns, so every stored id still names a live thread.
+            while running_vcpus.load(Ordering::Acquire) > 0 {
+                for slot in &vcpu_threads {
+                    let thread = slot.load(Ordering::Acquire);
+                    if thread != 0 {
+                        unsafe { libc::pthread_kill(thread as libc::pthread_t, libc::SIGUSR1) };
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
         });
 
         net_reactor.shutdown();

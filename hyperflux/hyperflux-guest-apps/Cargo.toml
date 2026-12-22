@@ -230,6 +230,10 @@ name = "heap_multivcpu_allocation_stress"
 path = "examples/heap/heap_multivcpu_allocation_stress.rs"
 
 [[example]]
+name = "contention_probe"
+path = "examples/contention_probe.rs"
+
+[[example]]
 name = "heap_cross_vcpu_mixed_pressure"
 path = "examples/heap/heap_cross_vcpu_mixed_pressure.rs"
 
