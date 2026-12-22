@@ -60,6 +60,29 @@ impl<T> SpinLock<T> {
         }
     }
 
+    /// Runs `f` with the lock held and local IRQs off, then puts the IRQ state
+    /// back. `lock()` turns IRQs on once it holds the lock and may service a
+    /// deferred preemption when it is released, so a caller that has to keep
+    /// IRQs off uses this. Keep `f` short.
+    pub fn with_irqs_off<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
+        let irqs_were_on = crate::interrupts::local_irq_save();
+        while self
+            .locked
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            while self.locked.load(Ordering::Relaxed) {
+                core::hint::spin_loop();
+            }
+        }
+        let result = f(unsafe { &mut *self.data.get() });
+        self.locked.store(false, Ordering::Release);
+        if irqs_were_on {
+            crate::interrupts::local_irq_enable();
+        }
+        result
+    }
+
     #[allow(dead_code)]
     pub fn is_locked(&self) -> bool {
         self.locked.load(Ordering::Relaxed)

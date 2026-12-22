@@ -85,6 +85,21 @@ pub fn local_irq_disable() {
     }
 }
 
+/// Disables local IRQs and returns whether they were enabled.
+#[inline]
+pub fn local_irq_save() -> bool {
+    #[cfg(not(test))]
+    {
+        let rflags: u64;
+        unsafe {
+            asm!("pushfq", "pop {}", "cli", out(reg) rflags);
+        }
+        rflags & (1 << 9) != 0
+    }
+    #[cfg(test)]
+    false
+}
+
 #[inline]
 pub fn local_irq_enable() {
     #[cfg(not(test))]

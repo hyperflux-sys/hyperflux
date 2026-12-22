@@ -38,8 +38,8 @@ use crate::sync::{SpinLock, SpinLockGuard};
 use crate::tcache::TcacheLocal;
 use crate::tcache::{tcache_alloc_preempt_disabled, tcache_free_preempt_disabled};
 use crate::thread::{
-    JoinHandle, JoinState, SpawnError, THREAD_STACK_SIZE, Thread, ThreadBlockReason, ThreadContext,
-    ThreadPlacement, ThreadResumeKind, ThreadState, num_configured_vcpus,
+    JoinHandle, JoinState, NOT_SLEEPING, SpawnError, THREAD_STACK_SIZE, Thread, ThreadBlockReason,
+    ThreadContext, ThreadPlacement, ThreadResumeKind, ThreadState, num_configured_vcpus,
     read_runtime_capacity_snapshot,
 };
 use crate::thread_alloc::make_thread_tcache;
@@ -975,6 +975,127 @@ impl Drop for SampledRunQueueGuard<'_> {
     }
 }
 
+struct SleepLinks {
+    head: *mut Thread,
+}
+
+unsafe impl Send for SleepLinks {}
+
+/// Threads parked with a deadline on one vCPU.
+///
+/// Only the owning vCPU inserts and expires threads. A thread woken early can
+/// resume on another vCPU, so it takes itself off the list, under the lock,
+/// before its park returns. No thread stays linked after its wait ends.
+struct SleepList {
+    links: SpinLock<SleepLinks>,
+    len: AtomicUsize,
+}
+
+impl SleepList {
+    const fn new() -> Self {
+        Self {
+            links: SpinLock::new(SleepLinks {
+                head: ptr::null_mut(),
+            }),
+            len: AtomicUsize::new(0),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len.load(Ordering::Acquire) == 0
+    }
+
+    fn insert(&self, vcpu_id: usize, thread: *mut Thread) {
+        self.links.with_irqs_off(|links| unsafe {
+            debug_assert_eq!((*thread).sleep_vcpu.load(Ordering::Relaxed), NOT_SLEEPING);
+            (*thread).sleep_prev = ptr::null_mut();
+            (*thread).sleep_next = links.head;
+            if !links.head.is_null() {
+                (*links.head).sleep_prev = thread;
+            }
+            links.head = thread;
+            (*thread).sleep_vcpu.store(vcpu_id, Ordering::Release);
+            self.len.fetch_add(1, Ordering::AcqRel);
+        });
+    }
+
+    /// Unlinks `thread` if this list, vCPU `vcpu_id`'s, still holds it.
+    fn remove(&self, vcpu_id: usize, thread: *mut Thread) {
+        self.links.with_irqs_off(|links| unsafe {
+            if (*thread).sleep_vcpu.load(Ordering::Relaxed) == vcpu_id {
+                self.unlink(links, thread);
+            }
+        });
+    }
+
+    unsafe fn unlink(&self, links: &mut SleepLinks, thread: *mut Thread) {
+        unsafe {
+            let (prev, next) = ((*thread).sleep_prev, (*thread).sleep_next);
+            if prev.is_null() {
+                links.head = next;
+            } else {
+                (*prev).sleep_next = next;
+            }
+            if !next.is_null() {
+                (*next).sleep_prev = prev;
+            }
+            (*thread).sleep_next = ptr::null_mut();
+            (*thread).sleep_prev = ptr::null_mut();
+            (*thread).sleep_vcpu.store(NOT_SLEEPING, Ordering::Release);
+        }
+        self.len.fetch_sub(1, Ordering::AcqRel);
+    }
+
+    /// Makes ready and unlinks every blocked thread that `wants` accepts. The
+    /// caller owns the returned threads and has to enqueue them.
+    fn take_ready(&self, wants: impl Fn(&Thread) -> bool) -> TakenSleepers {
+        let mut taken = TakenSleepers {
+            head: ptr::null_mut(),
+        };
+        self.links.with_irqs_off(|links| {
+            let mut current = links.head;
+            while !current.is_null() {
+                unsafe {
+                    let next = (*current).sleep_next;
+                    if wants(&*current)
+                        && (*current)
+                            .compare_exchange_state(ThreadState::Blocked, ThreadState::Ready)
+                            .is_ok()
+                    {
+                        self.unlink(links, current);
+                        (*current).sleep_next = taken.head;
+                        taken.head = current;
+                    }
+                    current = next;
+                }
+            }
+        });
+        taken
+    }
+}
+
+/// Threads taken off a sleep list, chained through `sleep_next`. Whoever took
+/// them won their Blocked-to-Ready transition, so nothing else touches them.
+struct TakenSleepers {
+    head: *mut Thread,
+}
+
+impl Iterator for TakenSleepers {
+    type Item = *mut Thread;
+
+    fn next(&mut self) -> Option<*mut Thread> {
+        let thread = self.head;
+        if thread.is_null() {
+            return None;
+        }
+        unsafe {
+            self.head = (*thread).sleep_next;
+            (*thread).sleep_next = ptr::null_mut();
+        }
+        Some(thread)
+    }
+}
+
 #[inline]
 fn read_tsc() -> u64 {
     let lo: u32;
@@ -1119,7 +1240,8 @@ pub struct Scheduler {
     // vCPUs read the movable queue's sample without locking it.
     movable_run_queue: CachePadded<SampledRunQueue>,
     pinned_run_queue: CachePadded<SpinLock<RunQueue>>,
-    sleep_head: *mut Thread,
+    // Threads that resume on another vCPU lock this to take themselves off.
+    sleepers: CachePadded<SleepList>,
     blocked_threads: AtomicUsize,
     external_io_blocked_threads: AtomicUsize,
     next_thread_id: usize,
@@ -1156,7 +1278,7 @@ impl Scheduler {
             post_switch_current: ptr::null_mut(),
             movable_run_queue: CachePadded::new(SampledRunQueue::new()),
             pinned_run_queue: CachePadded::new(SpinLock::new(RunQueue::new())),
-            sleep_head: ptr::null_mut(),
+            sleepers: CachePadded::new(SleepList::new()),
             blocked_threads: AtomicUsize::new(0),
             external_io_blocked_threads: AtomicUsize::new(0),
             next_thread_id: 0,
@@ -1714,7 +1836,7 @@ impl Scheduler {
         self.post_switch_current = ptr::null_mut();
         self.movable_run_queue = CachePadded::new(SampledRunQueue::new());
         self.pinned_run_queue = CachePadded::new(SpinLock::new(RunQueue::new()));
-        self.sleep_head = ptr::null_mut();
+        self.sleepers = CachePadded::new(SleepList::new());
         self.blocked_threads.store(0, Ordering::Release);
         self.external_io_blocked_threads.store(0, Ordering::Release);
         self.boot_context = ThreadContext::new();
@@ -2191,6 +2313,8 @@ impl Scheduler {
                     wait_next: ptr::null_mut(),
                     cancel_next: ptr::null_mut(),
                     sleep_next: ptr::null_mut(),
+                    sleep_prev: ptr::null_mut(),
+                    sleep_vcpu: AtomicUsize::new(NOT_SLEEPING),
                     home_vcpu_hint: core::sync::atomic::AtomicUsize::new(self.vcpu_id),
                 },
             );
@@ -2462,53 +2586,17 @@ impl Scheduler {
     }
 
     fn make_movable_sleepers_stealable(&mut self) {
-        let mut remaining_head: *mut Thread = ptr::null_mut();
-        let mut remaining_tail: *mut Thread = ptr::null_mut();
-        let mut current = self.sleep_head;
-        self.sleep_head = ptr::null_mut();
-
-        while !current.is_null() {
-            let next = unsafe { (*current).sleep_next };
+        let movable = self
+            .sleepers
+            .take_ready(|thread| thread.placement() == ThreadPlacement::Movable);
+        for thread in movable {
             unsafe {
-                (*current).sleep_next = ptr::null_mut();
+                (*thread).park_timed_out.store(false, Ordering::Release);
+                (*thread).parked_deadline_tsc.store(0, Ordering::Release);
             }
-
-            let made_ready = unsafe {
-                (*current).placement() == ThreadPlacement::Movable
-                    && (*current)
-                        .compare_exchange_state(ThreadState::Blocked, ThreadState::Ready)
-                        .is_ok()
-            };
-
-            if made_ready {
-                unsafe {
-                    (*current).park_timed_out.store(false, Ordering::Release);
-                    (*current).parked_deadline_tsc.store(0, Ordering::Release);
-                }
-                self.note_thread_unblocked(current);
-                self.enqueue(current);
-            } else {
-                let still_sleeping = unsafe {
-                    (*current).state() == ThreadState::Blocked
-                        && (*current).parked_deadline_tsc.load(Ordering::Acquire) != 0
-                };
-                if still_sleeping {
-                    if remaining_tail.is_null() {
-                        remaining_head = current;
-                        remaining_tail = current;
-                    } else {
-                        unsafe {
-                            (*remaining_tail).sleep_next = current;
-                        }
-                        remaining_tail = current;
-                    }
-                }
-            }
-
-            current = next;
+            self.note_thread_unblocked(thread);
+            self.enqueue(thread);
         }
-
-        self.sleep_head = remaining_head;
     }
 
     fn should_yield_for_external_io_waiters(
@@ -2736,7 +2824,6 @@ impl Scheduler {
             (*thread).next = ptr::null_mut();
             (*thread).wait_next = ptr::null_mut();
             (*thread).cancel_next = ptr::null_mut();
-            (*thread).sleep_next = ptr::null_mut();
         }
     }
 
@@ -3144,7 +3231,11 @@ impl Scheduler {
                     (*current).next = ptr::null_mut();
                     (*current).wait_next = ptr::null_mut();
                     (*current).cancel_next = ptr::null_mut();
-                    (*current).sleep_next = ptr::null_mut();
+                    assert_eq!(
+                        (*current).sleep_vcpu.load(Ordering::Acquire),
+                        NOT_SLEEPING,
+                        "exiting thread is still in a sleep list"
+                    );
 
                     if !(*current).join_state.is_null() {
                         JoinState::release_local_no_preempt_enable((*current).join_state);
@@ -3451,87 +3542,38 @@ impl Scheduler {
     }
 
     fn service_timeouts(&mut self) -> bool {
-        if self.sleep_head.is_null() {
+        if self.sleepers.is_empty() {
             return false;
         }
 
         let now_tsc = read_tsc();
+        let expired = self.sleepers.take_ready(|thread| {
+            let deadline_tsc = thread.parked_deadline_tsc.load(Ordering::Acquire) as u64;
+            deadline_tsc != 0 && deadline_tsc <= now_tsc
+        });
         let mut woke_any = false;
-        let mut prev: *mut Thread = ptr::null_mut();
-        let mut current = self.sleep_head;
-
-        while !current.is_null() {
-            let next = unsafe { (*current).sleep_next };
-            let deadline_tsc =
-                unsafe { (*current).parked_deadline_tsc.load(Ordering::Acquire) } as u64;
-            let state = unsafe { (*current).state() };
-            let expired = deadline_tsc != 0 && deadline_tsc <= now_tsc;
-            let stale = state != ThreadState::Blocked || deadline_tsc == 0;
-
-            if expired || stale {
-                if prev.is_null() {
-                    self.sleep_head = next;
-                } else {
-                    unsafe {
-                        (*prev).sleep_next = next;
-                    }
-                }
-                unsafe {
-                    (*current).sleep_next = ptr::null_mut();
-                }
-
-                if expired && state == ThreadState::Blocked {
-                    unsafe {
-                        if (*current)
-                            .compare_exchange_state(ThreadState::Blocked, ThreadState::Ready)
-                            .is_err()
-                        {
-                            current = next;
-                            continue;
-                        }
-                        (*current).park_timed_out.store(true, Ordering::Release);
-                        (*current).park_permit.store(false, Ordering::Release);
-                        (*current).parked_deadline_tsc.store(0, Ordering::Release);
-                    }
-                    self.note_thread_unblocked(current);
-                    self.enqueue(current);
-                    woke_any = true;
-                }
-
-                current = next;
-                continue;
+        for thread in expired {
+            unsafe {
+                (*thread).park_timed_out.store(true, Ordering::Release);
+                (*thread).park_permit.store(false, Ordering::Release);
+                (*thread).parked_deadline_tsc.store(0, Ordering::Release);
             }
-
-            prev = current;
-            current = next;
+            self.note_thread_unblocked(thread);
+            self.enqueue(thread);
+            woke_any = true;
         }
-
         woke_any
     }
 
-    fn unlink_sleep_thread(&mut self, target: *mut Thread) {
-        let mut prev: *mut Thread = ptr::null_mut();
-        let mut current = self.sleep_head;
-
-        while !current.is_null() {
-            let next = unsafe { (*current).sleep_next };
-            if current == target {
-                if prev.is_null() {
-                    self.sleep_head = next;
-                } else {
-                    unsafe {
-                        (*prev).sleep_next = next;
-                    }
-                }
-                unsafe {
-                    (*current).sleep_next = ptr::null_mut();
-                }
-                return;
-            }
-
-            prev = current;
-            current = next;
+    /// Takes a resumed thread off the sleep list it parked on, if a wake got to
+    /// it before its deadline did. That list can belong to another vCPU.
+    fn leave_sleep_list(thread: *mut Thread) {
+        let vcpu_id = unsafe { (*thread).sleep_vcpu.load(Ordering::Acquire) };
+        if vcpu_id == NOT_SLEEPING {
+            return;
         }
+        let owner = SCHEDULERS[vcpu_id].load(Ordering::Acquire);
+        unsafe { (*owner).scheduler.sleepers.remove(vcpu_id, thread) };
     }
 
     fn park_current_with_deadline(
@@ -3558,10 +3600,7 @@ impl Scheduler {
                 .parked_deadline_tsc
                 .store(deadline_tsc.unwrap_or(0) as usize, Ordering::Release);
             if deadline_tsc.is_some() {
-                (*current).sleep_next = self.sleep_head;
-                self.sleep_head = current;
-            } else {
-                (*current).sleep_next = ptr::null_mut();
+                self.sleepers.insert(self.vcpu_id, current);
             }
             self.note_thread_blocked(current, reason);
 
@@ -3577,7 +3616,7 @@ impl Scheduler {
                         .is_ok(),
                     "park permit rollback observed non-blocked current thread"
                 );
-                self.unlink_sleep_thread(current);
+                self.sleepers.remove(self.vcpu_id, current);
                 (*current).park_timed_out.store(false, Ordering::Release);
                 (*current).parked_deadline_tsc.store(0, Ordering::Release);
                 self.note_thread_unblocked(current);
@@ -3599,10 +3638,11 @@ impl Scheduler {
         unsafe {
             (*current).park_permit.store(false, Ordering::Release);
         }
+        // `self` may be another vCPU's scheduler by now.
+        Self::leave_sleep_list(current);
         let timed_out = unsafe { (*current).park_timed_out.swap(false, Ordering::AcqRel) };
         unsafe {
             (*current).parked_deadline_tsc.store(0, Ordering::Release);
-            (*current).sleep_next = ptr::null_mut();
         }
         timed_out
     }
@@ -3773,7 +3813,7 @@ impl Scheduler {
                 if Self::should_yield_for_external_io_waiters(
                     blocked_threads,
                     external_io_blocked,
-                    !self.sleep_head.is_null() && !external_io_yield_with_sleepers_enabled(),
+                    !self.sleepers.is_empty() && !external_io_yield_with_sleepers_enabled(),
                     crate::net::packet_softirq_due_before_yield(self.vcpu_id),
                 ) {
                     if crate::net::packet_idle_poll_before_yield(self.vcpu_id, self.tsc_khz) {
@@ -3798,7 +3838,7 @@ impl Scheduler {
                     continue;
                 }
                 self.write_status_fast(ControlStatus::Running);
-                if !self.sleep_head.is_null() {
+                if !self.sleepers.is_empty() {
                     core::hint::spin_loop();
                     continue;
                 }
@@ -4342,7 +4382,6 @@ unsafe fn prepare_thread_context(
         (*thread).next = ptr::null_mut();
         (*thread).wait_next = ptr::null_mut();
         (*thread).cancel_next = ptr::null_mut();
-        (*thread).sleep_next = ptr::null_mut();
         (*thread)
             .home_vcpu_hint
             .store(bound_vcpu, Ordering::Release);
@@ -4560,6 +4599,8 @@ mod sched_oldest_ready_tests {
             wait_next: ptr::null_mut(),
             cancel_next: ptr::null_mut(),
             sleep_next: ptr::null_mut(),
+            sleep_prev: ptr::null_mut(),
+            sleep_vcpu: AtomicUsize::new(NOT_SLEEPING),
             home_vcpu_hint: AtomicUsize::new(0),
         });
         Box::leak(boxed) as *mut Thread
@@ -4898,6 +4939,71 @@ mod sched_oldest_ready_tests {
             1
         );
         assert!(!sched.movable_run_queue.sampled_head_can_run());
+    }
+
+    fn mk_sleeper(deadline_tsc: usize) -> *mut Thread {
+        let thread = mk_thread(0, ThreadPlacement::Movable);
+        unsafe {
+            (*thread).set_state(ThreadState::Blocked);
+            (*thread)
+                .parked_deadline_tsc
+                .store(deadline_tsc, Ordering::Release);
+        }
+        thread
+    }
+
+    /// A thread that is woken early and resumes elsewhere must leave the
+    /// other sleepers on the list, wherever it was linked.
+    #[test]
+    fn removing_a_sleeper_keeps_the_others() {
+        for removed in 0..3 {
+            let list = SleepList::new();
+            let sleepers = [mk_sleeper(10), mk_sleeper(10), mk_sleeper(10)];
+            for &thread in &sleepers {
+                list.insert(5, thread);
+            }
+            list.remove(5, sleepers[removed]);
+            // A second removal, or one through the wrong list, does nothing.
+            list.remove(5, sleepers[removed]);
+            list.remove(4, sleepers[(removed + 1) % 3]);
+
+            let mut expired: Vec<_> = list.take_ready(|_| true).collect();
+            expired.sort();
+            let mut kept: Vec<_> = (0..3)
+                .filter(|&i| i != removed)
+                .map(|i| sleepers[i])
+                .collect();
+            kept.sort();
+            assert_eq!(expired, kept);
+            assert!(list.is_empty());
+            for &thread in &sleepers {
+                assert_eq!(
+                    unsafe { (*thread).sleep_vcpu.load(Ordering::Relaxed) },
+                    NOT_SLEEPING
+                );
+            }
+        }
+    }
+
+    /// Only blocked threads that match are taken. One that a waker already
+    /// made ready stays linked until it removes itself.
+    #[test]
+    fn take_ready_leaves_unmatched_and_woken_sleepers() {
+        let list = SleepList::new();
+        let (due, later, woken) = (mk_sleeper(10), mk_sleeper(99), mk_sleeper(10));
+        for thread in [due, later, woken] {
+            list.insert(0, thread);
+        }
+        unsafe { (*woken).set_state(ThreadState::Ready) };
+
+        let taken: Vec<_> = list
+            .take_ready(|thread| thread.parked_deadline_tsc.load(Ordering::Relaxed) <= 50)
+            .collect();
+        assert_eq!(taken, [due]);
+        assert_eq!(list.len.load(Ordering::Relaxed), 2);
+
+        list.remove(0, woken);
+        assert_eq!(list.take_ready(|_| true).collect::<Vec<_>>(), [later]);
     }
 
     /// A vCPU that executes again after a wait must stop being a victim its

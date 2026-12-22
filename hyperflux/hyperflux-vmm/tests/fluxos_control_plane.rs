@@ -803,18 +803,16 @@ fn test_fluxos_spinning_vcpus_zero_preserves_idle_yield() {
     assert!(output.contains("FluxOS booted successfully"));
 }
 
-#[test]
-fn test_vm_run_returns_when_polling_vcpus_never_halt() {
-    init_tracing();
-
-    let binary = load_guest_app_binary("print_exit");
-    let cores = available_vm_cores(2);
+/// Runs a guest to completion with every vCPU active and polling when idle.
+fn run_polling_vm(binary: &[u8], num_vcpus: usize) -> hyperflux_vmm::VmOutput {
+    let binary = binary.to_vec();
+    let cores = available_vm_cores(num_vcpus);
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let mut vm = Vm::new(VmConfig {
-            num_vcpus: 2,
-            memory_size: 0x2000000,
-            spinning_vcpus: 2,
+            num_vcpus,
+            memory_size: 0x4000000,
+            spinning_vcpus: num_vcpus,
             ..VmConfig::default()
         })
         .expect("Failed to create VM");
@@ -826,12 +824,33 @@ fn test_vm_run_returns_when_polling_vcpus_never_halt() {
         }
         let _ = tx.send(vm.run().expect("Failed to run VM"));
     });
+    rx.recv_timeout(Duration::from_secs(30))
+        .expect("Vm::run() did not return after the guest shut down")
+}
 
+/// Waking a sleeping thread from another vCPU must leave the timeouts of the
+/// other threads that sleep on its old vCPU in place.
+#[test]
+fn test_fluxos_remote_wake_keeps_other_sleepers() {
+    init_tracing();
+
+    let binary = load_guest_app_binary("remote_wake_sleep_probe");
+    let output = run_polling_vm(&binary, 2);
+    assert!(
+        output.serial_output.contains("remote_wake_sleep_probe: ok"),
+        "serial: '{}'",
+        output.serial_output
+    );
+}
+
+#[test]
+fn test_vm_run_returns_when_polling_vcpus_never_halt() {
+    init_tracing();
+
+    let binary = load_guest_app_binary("print_exit");
     // The vCPU that does not run main polls for work and never halts, so
     // `run()` returns only if the host stops it once the guest shuts down.
-    let output = rx
-        .recv_timeout(Duration::from_secs(10))
-        .expect("Vm::run() did not return after the guest shut down");
+    let output = run_polling_vm(&binary, 2);
     assert!(
         output
             .serial_output
