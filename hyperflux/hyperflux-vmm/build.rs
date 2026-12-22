@@ -145,7 +145,11 @@ fn build_fluxos(fluxos_dir: &Path) {
     );
     println!(
         "cargo:rerun-if-changed={}",
-        fluxos_dir.join("link.ld").display()
+        fluxos_dir.join("fluxos.ld").display()
+    );
+    println!(
+        "cargo:rerun-if-changed={}",
+        fluxos_dir.join("build.rs").display()
     );
 
     println!("cargo:warning=Building hyperflux-fluxos...");
@@ -193,10 +197,6 @@ fn build_guest_apps(guest_apps_dir: &Path) {
     println!(
         "cargo:rerun-if-changed={}",
         guest_apps_dir.join("Cargo.toml").display()
-    );
-    println!(
-        "cargo:rerun-if-changed={}",
-        guest_apps_dir.join("link.ld").display()
     );
 
     verify_guest_app_manifest_examples(guest_apps_dir);

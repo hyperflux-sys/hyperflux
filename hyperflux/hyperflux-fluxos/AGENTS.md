@@ -47,6 +47,13 @@ early boot derives vCPU identity from the initial stack.
 Returning main signals VM shutdown. Applications using it must not define a second
 `_start` or panic handler; see [guest apps](../hyperflux-guest-apps/AGENTS.md).
 
+[`fluxos.ld`](fluxos.ld) is the linker script for every guest. `build.rs` writes it
+to `OUT_DIR` and adds that directory to the linker search path of each binary that
+depends on FluxOS. `FLUXOS_LAYOUT_TEXT_PAD`, `FLUXOS_LAYOUT_DATA_PAD`, and
+`FLUXOS_LAYOUT_BSS_PAD` (bytes, default 0, set at guest build time) shift code,
+data, and BSS. Use them to check that a change performs the same wherever the
+linker places things; never set them for normal builds.
+
 The stack pool grows from the aligned binary end to `stack_pd_boundary`; heap
 allocation ends at the dynamic `BootInfo.net_region_base`. Preserve stack guards.
 The allocator layers are per-vCPU magazines, slab classes, and the page pool;

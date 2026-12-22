@@ -1,11 +1,27 @@
-//! Warns when FluxOS is compiled size-optimized.
+//! Build-time checks and the guest linker script.
 //!
 //! FluxOS takes the optimization level of the application it is linked into,
 //! because Cargo reads `[profile]` only from the workspace root. A guest built
 //! with `opt-level = "s"` or `"z"` runs FluxOS and the application much slower,
 //! so say so in the application's build.
+//!
+//! Every guest links with `fluxos.ld`. This script writes it to `OUT_DIR` and
+//! adds `OUT_DIR` to the search path of every binary that depends on FluxOS,
+//! which is where the linker looks for `-Tfluxos.ld`.
 
 use std::env;
+use std::fs;
+use std::path::PathBuf;
+
+/// Environment variables that move a section's contents by that many bytes.
+const LAYOUT_PADS: [&str; 3] = [
+    "FLUXOS_LAYOUT_TEXT_PAD",
+    "FLUXOS_LAYOUT_DATA_PAD",
+    "FLUXOS_LAYOUT_BSS_PAD",
+];
+
+/// Larger offsets would only repeat cache-set and page placements.
+const MAX_LAYOUT_PAD: u64 = 4096;
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
@@ -16,5 +32,39 @@ fn main() {
              the release profile in hyperflux-fluxos/Cargo.toml (opt-level = 3) in their \
              workspace root."
         );
+    }
+
+    write_linker_script();
+}
+
+fn write_linker_script() {
+    println!("cargo:rerun-if-changed=fluxos.ld");
+    let mut script = fs::read_to_string("fluxos.ld").expect("read fluxos.ld");
+    for name in LAYOUT_PADS {
+        println!("cargo:rerun-if-env-changed={name}");
+        let pad = layout_pad(name);
+        if pad != 0 {
+            println!("cargo:warning={name}={pad}: guest layout is shifted for a layout test");
+        }
+        let placeholder = format!("@{name}@");
+        assert!(
+            script.contains(&placeholder),
+            "fluxos.ld has no {placeholder}"
+        );
+        script = script.replace(&placeholder, &pad.to_string());
+    }
+
+    let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
+    fs::write(out_dir.join("fluxos.ld"), script).expect("write fluxos.ld");
+    println!("cargo:rustc-link-search=native={}", out_dir.display());
+}
+
+fn layout_pad(name: &str) -> u64 {
+    let Ok(value) = env::var(name) else {
+        return 0;
+    };
+    match value.parse::<u64>() {
+        Ok(pad) if pad < MAX_LAYOUT_PAD => pad,
+        _ => panic!("{name}={value:?} must be a byte count below {MAX_LAYOUT_PAD}"),
     }
 }

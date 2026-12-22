@@ -106,3 +106,85 @@ fn every_guest_manifest_uses_the_guest_release_profile() {
     }
     assert!(problems.is_empty(), "{}", problems.join("\n"));
 }
+
+/// Directories a guest is built from. Each must link with FluxOS's `fluxos.ld`
+/// exactly once. `eval/common/guests/hyperflux-hello` keeps its own script.
+const GUEST_BUILD_DIRS: &[&str] = &[
+    "hyperflux/hyperflux-fluxos",
+    "hyperflux/hyperflux-guest-apps",
+    "hyperflux/hyperflux-guest-apps/rdtsc_trap_probe",
+    "hyperflux/hyperflux-guest-apps/startup_latency_probe",
+    "hyperflux/hyperflux-guest-apps/tpch_q1",
+    "hyperflux/hyperflux-guest-apps/tpch_q6",
+    "hyperflux/hyperflux-guest-apps/uthread_spawn_probe",
+    "hyperflux/apps/memcached_hyperflux",
+    "hyperflux/apps/webserver",
+    "hyperflux/apps/x264",
+    "eval/resource-efficiency/guest",
+];
+
+/// Where a guest built from `dir` names its linker script: the `rustflags`
+/// of every `.cargo/config.toml` from `dir` up to the repository root, which
+/// Cargo merges, and the build scripts of its packages. Scripts build some
+/// guests with `--manifest-path` from the repository root, where Cargo reads
+/// none of those configs, so those guests name the script in `build.rs`.
+fn linker_scripts(root: &Path, dir: &Path) -> Vec<String> {
+    let mut scripts = Vec::new();
+    let mut at = Some(dir);
+    while let Some(d) = at {
+        let config = d.join(".cargo/config.toml");
+        if config.exists() {
+            let doc: toml::Table = toml::from_str(&fs::read_to_string(&config).unwrap())
+                .unwrap_or_else(|e| panic!("{} does not parse: {e}", config.display()));
+            let flags = doc
+                .get("target")
+                .and_then(|t| t.get("x86_64-unknown-none"))
+                .and_then(|t| t.get("rustflags"))
+                .and_then(|f| f.as_array());
+            for flag in flags.into_iter().flatten() {
+                if let Some(script) = flag.as_str().and_then(|f| f.strip_prefix("link-arg=-T")) {
+                    scripts.push(format!("{script} ({})", config.display()));
+                }
+            }
+        }
+        if d == root {
+            break;
+        }
+        at = d.parent();
+    }
+
+    let mut packages = Vec::new();
+    manifests(dir, &mut packages);
+    for manifest in packages {
+        let build_rs = manifest.with_file_name("build.rs");
+        let Ok(text) = fs::read_to_string(&build_rs) else {
+            continue;
+        };
+        if let Some((_, rest)) = text.split_once("=-T") {
+            let script: String = rest
+                .chars()
+                .take_while(|c| *c != '"' && *c != '{')
+                .collect();
+            scripts.push(format!("{script} ({})", build_rs.display()));
+        }
+    }
+    scripts
+}
+
+/// lld reads a script named twice twice. Its second SECTIONS restarts at
+/// GUEST_CODE_START, which moved `__bss_start` and `__bss_end` there, and with
+/// a layout offset in `.text` overlaps the first.
+#[test]
+fn every_guest_links_with_fluxos_ld_once() {
+    let root = repo_root();
+    let mut problems = Vec::new();
+    for dir in GUEST_BUILD_DIRS {
+        let scripts = linker_scripts(&root, &root.join(dir));
+        if scripts.len() != 1 || !scripts[0].starts_with("fluxos.ld ") {
+            problems.push(format!(
+                "{dir}: linker scripts {scripts:?}, want fluxos.ld once"
+            ));
+        }
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
