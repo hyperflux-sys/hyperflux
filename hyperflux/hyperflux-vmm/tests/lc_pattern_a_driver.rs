@@ -441,13 +441,7 @@ fn lc_pattern_a_persistent_gap_smoke() {
     init_tracing();
     normalize_host_affinity();
 
-    let binary = match load_guest_app_binary("lc_microservice_pattern_a") {
-        Some(b) => b,
-        None => {
-            info!("lc_microservice_pattern_a binary not found, skipping test");
-            return;
-        }
-    };
+    let binary = load_guest_app_binary("lc_microservice_pattern_a");
 
     const COUNT: usize = 16;
     const GAP: Duration = Duration::from_millis(75);
@@ -521,13 +515,7 @@ fn lc_pattern_a_multi_persistent_connections_smoke() {
     init_tracing();
     normalize_host_affinity();
 
-    let binary = match load_guest_app_binary("lc_microservice_pattern_a") {
-        Some(b) => b,
-        None => {
-            info!("lc_microservice_pattern_a binary not found, skipping test");
-            return;
-        }
-    };
+    let binary = load_guest_app_binary("lc_microservice_pattern_a");
 
     const CLIENTS: usize = 11;
     const REQUESTS_PER_CLIENT: usize = 80;
@@ -605,13 +593,7 @@ fn lc_pattern_a_poisson_smoke() {
     init_tracing();
     normalize_host_affinity();
 
-    let binary = match load_guest_app_binary("lc_microservice_pattern_a") {
-        Some(b) => b,
-        None => {
-            info!("lc_microservice_pattern_a binary not found, skipping test");
-            return;
-        }
-    };
+    let binary = load_guest_app_binary("lc_microservice_pattern_a");
 
     const COUNT: usize = 200;
     const MEAN_RATE_HZ: f64 = 5000.0; // 200 µs mean inter-arrival
@@ -740,13 +722,7 @@ fn lc_pattern_a_step_function_smoke() {
     init_tracing();
     normalize_host_affinity();
 
-    let binary = match load_guest_app_binary("lc_microservice_pattern_a") {
-        Some(b) => b,
-        None => {
-            info!("lc_microservice_pattern_a binary not found, skipping test");
-            return;
-        }
-    };
+    let binary = load_guest_app_binary("lc_microservice_pattern_a");
 
     const LOW_COUNT: usize = 100;
     const HIGH_COUNT: usize = 100;

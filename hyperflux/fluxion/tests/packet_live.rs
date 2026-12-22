@@ -1,5 +1,8 @@
 #![cfg(feature = "dpdk-net")]
 
+#[path = "../../hyperflux-vmm/tests/common/guests.rs"]
+mod guests;
+
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -14,6 +17,8 @@ use hyperflux_common::NET_DEFAULT_MTU;
 use hyperflux_vmm::VmNetConfig;
 use hyperflux_vmm::orchestrator::VmPriorityClass;
 use hyperflux_vmm::vm::VmNetJumboFrame;
+
+use guests::guest_app_path;
 
 const HOST_IP: &str = "10.77.0.1";
 const LISTENER_IP_U32: u32 = 0x0a4d_0002;
@@ -84,21 +89,6 @@ impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.path);
     }
-}
-
-fn guest_app_path(name: &str) -> PathBuf {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .join(format!(
-            "hyperflux-guest-apps/target/x86_64-unknown-none/release/examples/{name}"
-        ));
-    assert!(
-        path.exists(),
-        "guest app {name:?} was not built at {}",
-        path.display()
-    );
-    path
 }
 
 fn spawn_fluxion(socket_path: &Path, iface: &str) -> FluxionChild {

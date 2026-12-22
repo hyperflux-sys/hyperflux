@@ -3,11 +3,12 @@ pub mod tpch_fixture;
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::path::PathBuf;
 use std::sync::Once;
 
 use hyperflux_common::DEFAULT_VM_MEMORY_SIZE;
 use hyperflux_vmm::{Vm, VmConfig, VmOutput};
+
+use tpch_fixture::guests::guest_app_path;
 
 #[allow(dead_code)]
 static INIT: Once = Once::new();
@@ -26,21 +27,11 @@ pub fn init_tracing() {
     });
 }
 
+/// Load an example from `hyperflux-guest-apps`. Fails the test if it is missing.
 #[allow(dead_code)]
-pub fn load_guest_app_binary(name: &str) -> Option<Vec<u8>> {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .join(format!(
-            "hyperflux-guest-apps/target/x86_64-unknown-none/release/examples/{}",
-            name
-        ));
-
-    if path.exists() {
-        fs::read(&path).ok()
-    } else {
-        None
-    }
+pub fn load_guest_app_binary(name: &str) -> Vec<u8> {
+    let path = guest_app_path(name);
+    fs::read(&path).unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()))
 }
 
 #[allow(dead_code)]

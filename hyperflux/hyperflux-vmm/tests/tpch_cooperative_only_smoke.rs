@@ -66,17 +66,7 @@ fn tpch_cooperative_only_smoke() {
     let fixture_path = fixture.path().to_path_buf();
 
     // ── 2. Load binary ────────────────────────────────────────────────────────
-    let binary = match load_tpch_binary("tpch_q1") {
-        Some(b) => b,
-        None => {
-            eprintln!(
-                "tpch_cooperative_only_smoke: tpch_q1 binary not found — skipping.\n\
-                 Build with: cargo build -p tpch_q1 \
-                 --target x86_64-unknown-none --release"
-            );
-            return;
-        }
-    };
+    let binary = load_tpch_binary("tpch_q1");
 
     // ── 3. Host TCP driver (spawn before VM so it's ready to connect) ─────────
     //

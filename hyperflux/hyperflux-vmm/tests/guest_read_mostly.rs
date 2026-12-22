@@ -17,8 +17,7 @@ const READ_MOSTLY: &[&str] = &["SCHEDULERS", "NET_MODE", "PACKET_RUNTIME_PTR"];
 
 #[test]
 fn read_mostly_statics_have_their_own_cache_lines() {
-    let binary = common::load_guest_app_binary("packet_listener")
-        .expect("the hyperflux-vmm build script builds the packet_listener guest");
+    let binary = common::load_guest_app_binary("packet_listener");
     let elf = Elf::parse(&binary).unwrap();
     let symbols: Vec<(&str, u64, u64)> = elf
         .syms

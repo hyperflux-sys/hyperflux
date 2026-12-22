@@ -252,17 +252,7 @@ fn tpch_selfloop_smoke() {
     if skip_q1 {
         eprintln!("tpch_selfloop_smoke: TPCH_SKIP_Q1 set — skipping Q1");
     } else {
-        let binary = match load_tpch_binary("tpch_q1_selfloop") {
-            Some(b) => b,
-            None => {
-                eprintln!(
-                    "tpch_selfloop_smoke: tpch_q1_selfloop binary not found — skipping.\n\
-                     Build with: cargo build -p tpch_q1 --bin tpch_q1_selfloop \
-                     --target x86_64-unknown-none --release"
-                );
-                return;
-            }
-        };
+        let binary = load_tpch_binary("tpch_q1_selfloop");
 
         let config_guard = make_config_dir(N_QUERIES, DURATION_MS);
         let config_path = config_guard.path().to_path_buf();
@@ -295,17 +285,7 @@ fn tpch_selfloop_smoke() {
     if skip_q6 {
         eprintln!("tpch_selfloop_smoke: TPCH_SKIP_Q6 set — skipping Q6");
     } else {
-        let binary = match load_tpch_binary("tpch_q6_selfloop") {
-            Some(b) => b,
-            None => {
-                eprintln!(
-                    "tpch_selfloop_smoke: tpch_q6_selfloop binary not found — skipping.\n\
-                     Build with: cargo build -p tpch_q6 --bin tpch_q6_selfloop \
-                     --target x86_64-unknown-none --release"
-                );
-                return;
-            }
-        };
+        let binary = load_tpch_binary("tpch_q6_selfloop");
 
         let config_guard = make_config_dir(N_QUERIES, DURATION_MS);
         let config_path = config_guard.path().to_path_buf();

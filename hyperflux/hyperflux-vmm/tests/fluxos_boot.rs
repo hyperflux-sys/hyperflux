@@ -5,13 +5,7 @@ use common::{load_guest_app_binary, run_app_all_active, run_app_with_vm_all_acti
 
 #[test]
 fn test_fluxos_boot_halt() {
-    let binary = match load_guest_app_binary("simple_halt") {
-        Some(b) => b,
-        None => {
-            eprintln!("simple_halt binary not found");
-            return;
-        }
-    };
+    let binary = load_guest_app_binary("simple_halt");
 
     let output = run_app_all_active(&binary, 1);
 
@@ -29,13 +23,7 @@ fn test_fluxos_boot_halt() {
 
 #[test]
 fn test_fluxos_boot() {
-    let binary = match load_guest_app_binary("simple_boot") {
-        Some(b) => b,
-        None => {
-            eprintln!("simple_boot binary not found");
-            return;
-        }
-    };
+    let binary = load_guest_app_binary("simple_boot");
 
     let output = run_app_all_active(&binary, 1);
 
@@ -48,13 +36,7 @@ fn test_fluxos_boot() {
 
 #[test]
 fn test_multi_vcpu_boot() {
-    let binary = match load_guest_app_binary("percpu_test") {
-        Some(b) => b,
-        None => {
-            eprintln!("FluxOS binary not found");
-            return;
-        }
-    };
+    let binary = load_guest_app_binary("percpu_test");
 
     let (output, vm) = run_app_with_vm_all_active(&binary, 4);
 

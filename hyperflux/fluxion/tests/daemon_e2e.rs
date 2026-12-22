@@ -22,6 +22,9 @@
 //! HF_KFLUX_INTEGRATION=1 cargo test -p fluxion --features fluxion/testing --test daemon_e2e -- --test-threads=1
 //! ```
 
+#[path = "../../hyperflux-vmm/tests/common/guests.rs"]
+mod guests;
+
 use std::path::PathBuf;
 use std::sync::Once;
 use std::thread;
@@ -31,6 +34,8 @@ use fluxion::control::{ApiCommand, VmSelector};
 use fluxion::dataplane::ActuationBackend;
 use fluxion::managed_vm::ManagedVm;
 use fluxion::testing::FluxionDaemonHandle;
+
+use guests::guest_app_path;
 
 static SIGUSR1_INIT: Once = Once::new();
 static TEST_TRACING_INIT: Once = Once::new();
@@ -134,18 +139,6 @@ fn ensure_kflux_loaded() {
 
 fn ensure_kflux_loaded_once() {
     KFLUX_MODULE_INIT.call_once(ensure_kflux_loaded);
-}
-
-/// Returns the path to the `parking_recovery_probe` guest binary, if built.
-fn guest_app_path(name: &str) -> Option<PathBuf> {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .join(format!(
-            "hyperflux-guest-apps/target/x86_64-unknown-none/release/examples/{}",
-            name
-        ));
-    path.exists().then_some(path)
 }
 
 // ---------------------------------------------------------------------------
@@ -285,13 +278,7 @@ fn serial_output(daemon: &FluxionDaemonHandle, vm: &str) -> String {
 /// Unix socket interface using sched_setaffinity actuation (no kFlux needed).
 #[test]
 fn test_daemon_e2e_create_list_info_destroy_affinity() {
-    let simple_boot = match guest_app_path("simple_boot") {
-        Some(p) => p,
-        None => {
-            eprintln!("SKIP: simple_boot guest binary not built");
-            return;
-        }
-    };
+    let simple_boot = guest_app_path("simple_boot");
 
     let cores = available_cores();
     let daemon = FluxionDaemonHandle::spawn(cores);
@@ -420,13 +407,7 @@ fn test_daemon_e2e_create_boot_destroy_kflux() {
     // a prior test run (e.g. dataplane_tests) cleaned it up on exit.
     ensure_kflux_loaded_once();
 
-    let simple_boot = match guest_app_path("simple_boot") {
-        Some(p) => p,
-        None => {
-            eprintln!("SKIP: simple_boot guest binary not built");
-            return;
-        }
-    };
+    let simple_boot = guest_app_path("simple_boot");
 
     let cores = available_cores();
     let daemon = FluxionDaemonHandle::spawn_with_actuation_backend(cores, ActuationBackend::Kflux);
@@ -475,13 +456,7 @@ fn test_daemon_e2e_kflux_stop_after_dormant_wake_stays_bounded() {
     install_sigusr1_handler();
     ensure_kflux_loaded_once();
 
-    let probe = match guest_app_path("queue_drain_probe") {
-        Some(path) => path,
-        None => {
-            eprintln!("SKIP: queue_drain_probe guest binary not built");
-            return;
-        }
-    };
+    let probe = guest_app_path("queue_drain_probe");
 
     let cores = available_cores();
     if cores.len() < 2 {
@@ -565,13 +540,7 @@ fn test_daemon_e2e_kflux_stop_after_dormant_wake_stays_bounded() {
 /// socket after the daemon runs its orchestration loop.
 #[test]
 fn test_daemon_e2e_metrics_after_two_vms_booted_affinity() {
-    let probe = match guest_app_path("control_metrics_probe") {
-        Some(p) => p,
-        None => {
-            eprintln!("SKIP: control_metrics_probe guest binary not built");
-            return;
-        }
-    };
+    let probe = guest_app_path("control_metrics_probe");
 
     let cores = available_cores();
     if cores.len() < 2 {
@@ -702,13 +671,7 @@ fn test_daemon_e2e_metrics_after_two_vms_booted_affinity() {
 /// a dormant vCPU on a specific core.
 #[test]
 fn test_daemon_e2e_wake_cmd_activates_dormant_vcpu() {
-    let probe = match guest_app_path("queue_drain_probe") {
-        Some(p) => p,
-        None => {
-            eprintln!("SKIP: queue_drain_probe guest binary not built");
-            return;
-        }
-    };
+    let probe = guest_app_path("queue_drain_probe");
 
     let cores = available_cores();
     if cores.len() < 2 {

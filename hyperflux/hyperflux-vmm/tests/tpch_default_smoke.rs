@@ -129,17 +129,7 @@ fn tpch_default_smoke() {
     if skip_q1 {
         eprintln!("tpch_default_smoke: TPCH_SKIP_Q1 set — skipping Q1 subtest");
     } else {
-        let binary = match load_tpch_binary("tpch_q1") {
-            Some(b) => b,
-            None => {
-                eprintln!(
-                    "tpch_default_smoke: tpch_q1 binary not found — skipping Q1.\n\
-                     Build with: cargo build -p tpch_q1 \
-                     --target x86_64-unknown-none --release"
-                );
-                return;
-            }
-        };
+        let binary = load_tpch_binary("tpch_q1");
         let fixture_path = fixture_root.clone();
         let driver_warmup = profile.driver_warmup;
         let connect_to = profile.connect;
@@ -213,17 +203,7 @@ fn tpch_default_smoke() {
     if skip_q6 {
         eprintln!("tpch_default_smoke: TPCH_SKIP_Q6 set — skipping Q6 subtest");
     } else {
-        let binary = match load_tpch_binary("tpch_q6") {
-            Some(b) => b,
-            None => {
-                eprintln!(
-                    "tpch_default_smoke: tpch_q6 binary not found — skipping Q6.\n\
-                     Build with: cargo build -p tpch_q6 \
-                     --target x86_64-unknown-none --release"
-                );
-                return;
-            }
-        };
+        let binary = load_tpch_binary("tpch_q6");
         let fixture_path = fixture_root.clone();
         let driver_warmup = profile.driver_warmup;
         let connect_to = profile.connect;
