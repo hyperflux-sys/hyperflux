@@ -60,17 +60,25 @@ const HLT_YIELD_NOTIFY_UNINIT: u8 = 0;
 const HLT_YIELD_NOTIFY_DISABLED: u8 = 1;
 const HLT_YIELD_NOTIFY_ENABLED: u8 = 2;
 const SPINNING_VCPUS_UNINIT: usize = usize::MAX;
+#[unsafe(link_section = ".data.fluxos_read_mostly")]
 static TEST_PROBE_PORT: AtomicU16 = AtomicU16::new(0);
+#[unsafe(link_section = ".data.fluxos_read_mostly")]
 static HLT_YIELD_NOTIFY: AtomicU8 = AtomicU8::new(HLT_YIELD_NOTIFY_UNINIT);
+#[unsafe(link_section = ".data.fluxos_read_mostly")]
 static EXTERNAL_IO_YIELD_WITH_SLEEPERS: AtomicU8 = AtomicU8::new(HLT_YIELD_NOTIFY_UNINIT);
+#[unsafe(link_section = ".data.fluxos_read_mostly")]
 static RUNTIME_YIELD_GEN: AtomicU8 = AtomicU8::new(HLT_YIELD_NOTIFY_UNINIT);
+#[unsafe(link_section = ".data.fluxos_read_mostly")]
 static LOCAL_HANDOFF_QUEUE: AtomicU8 = AtomicU8::new(HLT_YIELD_NOTIFY_UNINIT);
 static INITIAL_STACK_POOL_CLEAN: AtomicBool = AtomicBool::new(false);
 #[cfg(feature = "stack-diag")]
+#[unsafe(link_section = ".data.fluxos_read_mostly")]
 static STACK_REENTRY_DIAG: AtomicU8 = AtomicU8::new(HLT_YIELD_NOTIFY_UNINIT);
 #[cfg(feature = "stack-diag")]
+#[unsafe(link_section = ".data.fluxos_read_mostly")]
 static STACK_REENTRY_DIAG_PRECHECK: AtomicU8 = AtomicU8::new(HLT_YIELD_NOTIFY_UNINIT);
 #[cfg(feature = "stack-diag")]
+#[unsafe(link_section = ".data.fluxos_read_mostly")]
 static STACK_REENTRY_DIAG_PRECHECK_VERBOSE: AtomicU8 = AtomicU8::new(HLT_YIELD_NOTIFY_UNINIT);
 #[cfg(feature = "stack-diag")]
 static STACK_REENTRY_DIAG_PRINT_LOCK: AtomicBool = AtomicBool::new(false);
@@ -102,6 +110,7 @@ static STACK_GUARD_PROVENANCE_TSC: [AtomicU64; STACK_GUARD_PROVENANCE_LEN] =
 #[cfg(feature = "stack-diag")]
 static STACK_GUARD_PROVENANCE_EVENT_SEQ: [AtomicU64; STACK_GUARD_PROVENANCE_LEN] =
     [const { AtomicU64::new(0) }; STACK_GUARD_PROVENANCE_LEN];
+#[unsafe(link_section = ".data.fluxos_read_mostly")]
 static SPINNING_VCPUS_CONFIG: AtomicUsize = AtomicUsize::new(SPINNING_VCPUS_UNINIT);
 // Every vCPU updates this when it becomes resident or gives up its core, so
 // it has its own cache lines.
@@ -3764,6 +3773,7 @@ impl Scheduler {
     }
 }
 
+#[unsafe(link_section = ".data.fluxos_read_mostly")]
 static SCHEDULERS: [AtomicPtr<PerVcpu>; MAX_SUPPORTED_VCPUS] =
     [const { AtomicPtr::new(ptr::null_mut()) }; MAX_SUPPORTED_VCPUS];
 
