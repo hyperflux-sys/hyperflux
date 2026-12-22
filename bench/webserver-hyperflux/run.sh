@@ -8,6 +8,9 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 # shellcheck source=../lib/common.sh
 # shellcheck disable=SC1091
 source "${REPO_ROOT}/bench/lib/common.sh"
+# shellcheck source=../lib/cpu-affinity.sh
+# shellcheck disable=SC1091
+source "${REPO_ROOT}/bench/lib/cpu-affinity.sh"
 
 LOG_PREFIX="[webserver-hyperflux]"
 SOCKET_DIR=""
@@ -179,6 +182,7 @@ FLUXION_CONTROL_CORE="${FLUXION_CONTROL_CORE:-}"
 FLUXION_DATAPLANE_CORE="${FLUXION_DATAPLANE_CORE:-}"
 FLUXION_NET_CORE="${FLUXION_NET_CORE:-}"
 HOST_AFFINITY_CORES="${HOST_AFFINITY_CORES:-}"
+bench_require_client_cpus HOST_AFFINITY_CORES "${HOST_AFFINITY_CORES}"
 WEBSERVER_CAPTURE_SERIAL="${WEBSERVER_CAPTURE_SERIAL:-0}"
 WEBSERVER_TCPDUMP="${WEBSERVER_TCPDUMP:-0}"
 

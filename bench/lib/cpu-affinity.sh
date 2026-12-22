@@ -7,13 +7,87 @@ if [[ -n "${BENCH_LIB_CPU_AFFINITY_SH:-}" ]]; then
 fi
 BENCH_LIB_CPU_AFFINITY_SH=1
 
+BENCH_CPU_SYSFS="${BENCH_CPU_SYSFS:-/sys/devices/system/cpu}"
+
+# Load generators belong on housekeeping CPUs. The scheduler does not balance
+# threads across isolated CPUs (isolcpus), so a client that lands there can run
+# all its threads on one of them. The kernel also refuses to steer receive work
+# to isolated and to tickless CPUs (nohz_full).
+
+# bench_cpu_file NAME: a CPU list the kernel reports, empty if it has none.
+bench_cpu_file() {
+  local list=""
+  read -r list 2>/dev/null <"${BENCH_CPU_SYSFS}/$1" || true
+  [[ "${list}" =~ ^[0-9,-]+$ ]] || list=""   # nohz_full reads "(null)" when unset
+  printf '%s\n' "${list}"
+}
+
+# bench_cpu_lists minus|common A B: CPUs of list A not in B, or in both.
+bench_cpu_lists() {
+  python3 - "$@" <<'PY'
+import sys
+
+
+def expand(raw):
+    cpus = set()
+    for part in filter(None, (p.strip() for p in raw.split(","))):
+        lo, _, hi = part.partition("-")
+        cpus.update(range(int(lo), int(hi or lo) + 1))
+    return cpus
+
+
+a, b = expand(sys.argv[2]), expand(sys.argv[3])
+out = []
+for cpu in sorted(a - b if sys.argv[1] == "minus" else a & b):
+    if out and out[-1][1] == cpu - 1:
+        out[-1][1] = cpu
+    else:
+        out.append([cpu, cpu])
+print(",".join(str(lo) if lo == hi else f"{lo}-{hi}" for lo, hi in out))
+PY
+}
+
+bench_housekeeping_cpus() {
+  local online
+  online="$(bench_cpu_file online)"
+  bench_cpu_lists minus "${online:-0}" "$(bench_cpu_file isolated),$(bench_cpu_file nohz_full)"
+}
+
+# bench_client_cpus_outside VAR LIST: housekeeping CPUs that are not in LIST,
+# the default for a load generator. Empty if LIST covers the machine. Fails if
+# only isolated or tickless CPUs are left, and asks for VAR.
+bench_client_cpus_outside() {
+  local cpus online
+  cpus="$(bench_cpu_lists minus "$(bench_housekeeping_cpus)" "$2")"
+  if [[ -z "${cpus}" ]]; then
+    online="$(bench_cpu_file online)"
+    if [[ -n "$(bench_cpu_lists minus "${online:-0}" "$2")" ]]; then
+      printf '[bench] ERROR: every CPU outside %s is isolated or tickless, so none is left for the load generator; set %s\n' "$2" "$1" >&2
+      return 1
+    fi
+  fi
+  printf '%s\n' "${cpus}"
+}
+
+# bench_require_client_cpus VAR LIST: fail if LIST has isolated CPUs. A client
+# host of a two-host testbed has its own CPUs, which this host cannot check.
+bench_require_client_cpus() {
+  local isolated
+  [[ "${HF_TESTBED:-same-host}" == same-host ]] || return 0
+  isolated="$(bench_cpu_lists common "$2" "$(bench_cpu_file isolated)")"
+  [[ -n "${isolated}" ]] || return 0
+  printf '[bench] ERROR: %s=%s includes isolated CPUs %s, where the kernel does not balance threads; use housekeeping CPUs such as %s\n' \
+    "$1" "$2" "${isolated}" "$(bench_housekeeping_cpus)" >&2
+  return 1
+}
+
 bench_default_driver_cores_for_app_cores() {
   local app_cores="$1"
-  local online
-  online="$(cat /sys/devices/system/cpu/online 2>/dev/null || echo "0")"
-  python3 - "${online}" "${app_cores}" <<'PY'
+  python3 - "$(bench_housekeeping_cpus)" "${app_cores}" "${BENCH_CPU_SYSFS}" <<'PY'
 import pathlib
 import sys
+
+sysfs = pathlib.Path(sys.argv[3])
 
 
 def expand(raw):
@@ -49,7 +123,7 @@ def compress(cpus):
 
 
 def cpu_nodes(cpu):
-    cpu_path = pathlib.Path(f"/sys/devices/system/cpu/cpu{cpu}")
+    cpu_path = sysfs / f"cpu{cpu}"
     nodes = set()
     try:
         for child in cpu_path.iterdir():
@@ -61,9 +135,7 @@ def cpu_nodes(cpu):
 
 
 def thread_siblings(cpu):
-    sibling_path = pathlib.Path(
-        f"/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list"
-    )
+    sibling_path = sysfs / f"cpu{cpu}/topology/thread_siblings_list"
     try:
         return expand(sibling_path.read_text(encoding="utf-8").strip())
     except OSError:
@@ -108,9 +180,15 @@ bench_resolve_driver_cores() {
     override="${!var_name}"
     case "${override}" in
       disabled|none|off) printf '\n' ;;
-      *) printf '%s\n' "${override}" ;;
+      *)
+        bench_require_client_cpus "${var_name}" "${override}" || return 1
+        printf '%s\n' "${override}"
+        ;;
     esac
     return
+  fi
+  if [[ -n "${app_cores}" && "${HF_TESTBED:-same-host}" == same-host ]]; then
+    bench_client_cpus_outside "${var_name}" "${app_cores}" >/dev/null || return 1
   fi
   bench_default_driver_cores_for_app_cores "${app_cores}"
 }

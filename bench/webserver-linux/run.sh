@@ -5,6 +5,9 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+# shellcheck source=../lib/cpu-affinity.sh
+# shellcheck disable=SC1091
+source "${REPO_ROOT}/bench/lib/cpu-affinity.sh"
 
 LOG_PREFIX="[webserver-linux]"
 SERVER_PID=""
@@ -43,6 +46,7 @@ DURATION="${DURATION:-10}"
 WARMUP_SECONDS="${WARMUP_SECONDS:-3}"
 SERVER_CORES="${SERVER_CORES:-0-3}"
 DRIVER_AFFINITY_CORES="${DRIVER_AFFINITY_CORES:-}"
+bench_require_client_cpus DRIVER_AFFINITY_CORES "${DRIVER_AFFINITY_CORES}"
 MAX_CONNECTIONS="${MAX_CONNECTIONS:-4096}"
 DEFAULT_COMPUTE_ITERS="${DEFAULT_COMPUTE_ITERS:-32000}"
 
