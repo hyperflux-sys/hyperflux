@@ -234,6 +234,10 @@ name = "remote_wake_sleep_probe"
 path = "examples/remote_wake_sleep_probe.rs"
 
 [[example]]
+name = "thread_reuse_stress"
+path = "examples/thread_reuse_stress.rs"
+
+[[example]]
 name = "contention_probe"
 path = "examples/contention_probe.rs"
 

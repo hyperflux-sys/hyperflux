@@ -13,6 +13,7 @@ use crate::sync::{CancellationToken, Cancelled};
 use crate::tcache::{
     Tcache, TcacheOps, TcacheShared, tcache_alloc_preempt_disabled, tcache_free_preempt_disabled,
 };
+use crate::wait_list::ThreadRef;
 
 // x264 and Packet-heavy paths can take forced-preempt interrupts while already
 // deep in Rust encode/network frames. Keep enough headroom for the saved async
@@ -261,7 +262,10 @@ impl JoinState {
         state.done.store(true, Ordering::Release);
         let waiter = state.waiter.swap(ptr::null_mut(), Ordering::AcqRel);
         if !waiter.is_null() {
-            crate::sched::unpark_thread_after_current_completion(waiter);
+            // The slot's reference: the waiter may see `done`, return from
+            // join and exit before this wake is over.
+            let waiter = unsafe { ThreadRef::from_raw(waiter) };
+            crate::sched::unpark_thread_after_current_completion(waiter.as_ptr());
         }
     }
 
@@ -278,10 +282,16 @@ impl JoinState {
         if current == waiter {
             return true;
         }
-        state
+        // The slot holds a reference to the waiter.
+        let slot_ref = unsafe { ThreadRef::new(waiter) };
+        let registered = state
             .waiter
             .compare_exchange(ptr::null_mut(), waiter, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
+            .is_ok();
+        if registered {
+            let _ = slot_ref.into_raw();
+        }
+        registered
     }
 
     pub(crate) unsafe fn clear_waiter(ptr: *mut Self, waiter: *mut Thread) {
@@ -289,12 +299,13 @@ impl JoinState {
             return;
         }
         let state = unsafe { &*ptr };
-        let _ = state.waiter.compare_exchange(
-            waiter,
-            ptr::null_mut(),
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        );
+        if state
+            .waiter
+            .compare_exchange(waiter, ptr::null_mut(), Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            drop(unsafe { ThreadRef::from_raw(waiter) });
+        }
     }
 
     pub(crate) unsafe fn release(ptr: *mut Self) {
@@ -438,26 +449,27 @@ pub(crate) fn wait_with_cancel(
     }
 }
 
-#[derive(Clone, Copy)]
+/// Wakes one thread. It can outlive the thread, and then does nothing.
+#[derive(Clone)]
 pub struct UnparkHandle {
-    thread: *mut Thread,
+    thread: ThreadRef,
 }
 
 impl UnparkHandle {
     pub fn unpark(&self) -> bool {
-        crate::sched::unpark_thread(self.thread)
+        crate::sched::unpark_thread(self.thread.as_ptr())
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct CurrentThread {
-    thread: *mut Thread,
+    thread: ThreadRef,
 }
 
 impl CurrentThread {
     pub fn unpark_handle(&self) -> UnparkHandle {
         UnparkHandle {
-            thread: self.thread,
+            thread: self.thread.clone(),
         }
     }
 }
@@ -719,7 +731,9 @@ pub fn current() -> CurrentThread {
         !thread.is_null(),
         "current() requires a running guest thread"
     );
-    CurrentThread { thread }
+    CurrentThread {
+        thread: unsafe { ThreadRef::new(thread) },
+    }
 }
 
 pub fn available_parallelism() -> usize {
@@ -776,10 +790,13 @@ pub(crate) struct Thread {
     pub placement: AtomicU8,
     pub pinned_vcpu: AtomicUsize,
     pub next: *mut Thread,
-    // Separate wait-queue linkage from run-queue linkage. Wait queues can
-    // retain stale entries across timeout/cancel races, so sharing `next`
-    // with scheduler run queues can corrupt runnable lists.
-    pub wait_next: *mut Thread,
+    // Separate wait-queue linkage from run-queue linkage: a waker can make a
+    // thread runnable while it is still in a wait list.
+    pub(crate) wait_next: *mut Thread,
+    /// Whether the thread is in a `WaitList`, through `wait_next`.
+    pub(crate) wait_linked: AtomicBool,
+    /// Counted by `ThreadRef`. The descriptor is freed when it reaches zero.
+    pub(crate) refs: AtomicUsize,
     pub cancel_next: *mut Thread,
     // Links in the sleep list of vCPU `sleep_vcpu`, all guarded by that list's
     // lock. `sleep_vcpu` is `NOT_SLEEPING` exactly when the thread is in none.
@@ -876,48 +893,52 @@ impl Thread {
     }
 }
 
+/// A leaked thread that is not in any list, for unit tests.
+#[cfg(test)]
+pub(crate) fn test_thread() -> *mut Thread {
+    Box::leak(Box::new(Thread {
+        id: 1,
+        context: ThreadContext::new(),
+        async_context: AsyncThreadContext::new(),
+        resume_kind: ThreadResumeKind::Cooperative,
+        state: AtomicU8::new(ThreadState::Running.as_u8()),
+        handoff_busy: AtomicBool::new(false),
+        poll_waiting: AtomicBool::new(false),
+        queued: AtomicBool::new(false),
+        runnable_tsc: 0,
+        stack_base: ptr::null_mut(),
+        stack_size: 0,
+        join_state: ptr::null_mut(),
+        park_permit: AtomicBool::new(false),
+        park_timed_out: AtomicBool::new(false),
+        wait_queue_waiting: AtomicBool::new(false),
+        wait_queue_owner: AtomicUsize::new(0),
+        cancel_waiting: AtomicBool::new(false),
+        block_reason: AtomicU8::new(ThreadBlockReason::Generic.as_u8()),
+        parked_deadline_tsc: AtomicUsize::new(0),
+        task_class: AtomicU8::new(TaskClass::Default.as_u8()),
+        parallelism_hint: AtomicUsize::new(0),
+        placement: AtomicU8::new(ThreadPlacement::Movable.as_u8()),
+        pinned_vcpu: AtomicUsize::new(0),
+        next: ptr::null_mut(),
+        wait_next: ptr::null_mut(),
+        wait_linked: AtomicBool::new(false),
+        refs: AtomicUsize::new(1),
+        cancel_next: ptr::null_mut(),
+        sleep_next: ptr::null_mut(),
+        sleep_prev: ptr::null_mut(),
+        sleep_vcpu: AtomicUsize::new(NOT_SLEEPING),
+        home_vcpu_hint: AtomicUsize::new(0),
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn test_thread() -> Thread {
-        Thread {
-            id: 1,
-            context: ThreadContext::new(),
-            async_context: AsyncThreadContext::new(),
-            resume_kind: ThreadResumeKind::Cooperative,
-            state: AtomicU8::new(ThreadState::Running.as_u8()),
-            handoff_busy: AtomicBool::new(false),
-            poll_waiting: AtomicBool::new(false),
-            queued: AtomicBool::new(false),
-            runnable_tsc: 0,
-            stack_base: ptr::null_mut(),
-            stack_size: 0,
-            join_state: ptr::null_mut(),
-            park_permit: AtomicBool::new(false),
-            park_timed_out: AtomicBool::new(false),
-            wait_queue_waiting: AtomicBool::new(false),
-            wait_queue_owner: AtomicUsize::new(0),
-            cancel_waiting: AtomicBool::new(false),
-            block_reason: AtomicU8::new(ThreadBlockReason::Generic.as_u8()),
-            parked_deadline_tsc: AtomicUsize::new(0),
-            task_class: AtomicU8::new(TaskClass::Default.as_u8()),
-            parallelism_hint: AtomicUsize::new(0),
-            placement: AtomicU8::new(ThreadPlacement::Movable.as_u8()),
-            pinned_vcpu: AtomicUsize::new(0),
-            next: ptr::null_mut(),
-            wait_next: ptr::null_mut(),
-            cancel_next: ptr::null_mut(),
-            sleep_next: ptr::null_mut(),
-            sleep_prev: ptr::null_mut(),
-            sleep_vcpu: AtomicUsize::new(NOT_SLEEPING),
-            home_vcpu_hint: AtomicUsize::new(0),
-        }
-    }
-
     #[test]
     fn wait_queue_owner_prevents_cross_event_take() {
-        let thread = test_thread();
+        let thread = unsafe { &*test_thread() };
         thread.set_wait_queue_waiting_for(0xabc);
 
         assert!(!thread.take_wait_queue_waiting_for(0xdef));

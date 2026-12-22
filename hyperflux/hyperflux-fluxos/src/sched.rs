@@ -43,6 +43,7 @@ use crate::thread::{
     read_runtime_capacity_snapshot,
 };
 use crate::thread_alloc::make_thread_tcache;
+use crate::wait_list::ThreadRef;
 use hyperflux_common::MAX_SUPPORTED_VCPUS;
 
 const RUN_QUEUE_CAPACITY: usize = 32;
@@ -1270,6 +1271,25 @@ pub struct Scheduler {
     stack_diag: StackDiagRing,
 }
 
+/// Frees an exited thread's descriptor. Only the last `ThreadRef` calls this.
+pub(crate) unsafe fn free_thread_descriptor(thread: *mut Thread) {
+    assert!(
+        unsafe { (*thread).state() } == ThreadState::Dead,
+        "last reference to a live thread dropped"
+    );
+    let _guard = SchedulerPreemptGuard::new();
+    let percpu_ptr = rdgsbase();
+    if percpu_ptr.is_null() {
+        slab_free(thread.cast::<u8>(), size_of::<Thread>());
+    } else {
+        tcache_free_preempt_disabled(
+            &make_thread_tcache(),
+            unsafe { &mut (*percpu_ptr).thread_tcache_local },
+            thread,
+        );
+    }
+}
+
 impl Scheduler {
     pub const fn new(vcpu_id: usize) -> Self {
         Self {
@@ -2311,6 +2331,8 @@ impl Scheduler {
                     pinned_vcpu: core::sync::atomic::AtomicUsize::new(self.vcpu_id),
                     next: ptr::null_mut(),
                     wait_next: ptr::null_mut(),
+                    wait_linked: AtomicBool::new(false),
+                    refs: AtomicUsize::new(1),
                     cancel_next: ptr::null_mut(),
                     sleep_next: ptr::null_mut(),
                     sleep_prev: ptr::null_mut(),
@@ -2803,14 +2825,9 @@ impl Scheduler {
                 (*thread).stack_size = 0;
             }
 
-            // Thread objects are intrusive wait/run-queue nodes, and several
-            // FluxOS wait paths deliberately tolerate stale queue entries after
-            // timeout/cancel races. Returning the descriptor itself to the
-            // tcache creates an ABA hazard: a stale pointer can become a
-            // different live thread while the old stack is being retired. This
-            // prevents stale descriptor reuse by making a retired descriptor
-            // permanently non-runnable for this VM lifetime; only its stack is
-            // recycled.
+            // The thread is in no list by now. A waker or an unpark handle may
+            // still hold a reference, so the descriptor stays dead and valid
+            // until the last one goes.
             Self::unregister_thread_allocation(thread);
             (*thread).set_state(ThreadState::Dead);
             (*thread).handoff_busy.store(false, Ordering::Release);
@@ -2821,9 +2838,7 @@ impl Scheduler {
             (*thread).wait_queue_owner.store(0, Ordering::Release);
             (*thread).cancel_waiting.store(false, Ordering::Release);
             (*thread).parked_deadline_tsc.store(0, Ordering::Release);
-            (*thread).next = ptr::null_mut();
-            (*thread).wait_next = ptr::null_mut();
-            (*thread).cancel_next = ptr::null_mut();
+            drop(ThreadRef::from_raw(thread));
         }
     }
 
@@ -3229,8 +3244,10 @@ impl Scheduler {
                     percpu.thread_count = percpu.thread_count.saturating_sub(1);
                     (*current).queued.store(false, Ordering::Release);
                     (*current).next = ptr::null_mut();
-                    (*current).wait_next = ptr::null_mut();
-                    (*current).cancel_next = ptr::null_mut();
+                    assert!(
+                        !(*current).wait_linked.load(Ordering::Acquire),
+                        "exiting thread is still in a wait list"
+                    );
                     assert_eq!(
                         (*current).sleep_vcpu.load(Ordering::Acquire),
                         NOT_SLEEPING,
@@ -4597,6 +4614,8 @@ mod sched_oldest_ready_tests {
             pinned_vcpu: AtomicUsize::new(0),
             next: ptr::null_mut(),
             wait_next: ptr::null_mut(),
+            wait_linked: AtomicBool::new(false),
+            refs: AtomicUsize::new(1),
             cancel_next: ptr::null_mut(),
             sleep_next: ptr::null_mut(),
             sleep_prev: ptr::null_mut(),

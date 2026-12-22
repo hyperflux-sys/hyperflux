@@ -7,6 +7,8 @@ use core::time::Duration;
 
 use alloc::sync::Arc;
 
+use crate::wait_list::{ThreadRef, WaitList, still_waiting};
+
 #[repr(C)]
 pub(crate) struct SpinLock<T> {
     locked: AtomicBool,
@@ -190,7 +192,9 @@ struct CancelWaiterState {
 
 unsafe impl Send for CancelWaiterState {}
 
+/// Appends the current thread, with a reference that the list holds.
 fn push_cancel_waiter(state: &mut CancelWaiterState, thread: *mut crate::thread::Thread) {
+    let thread = unsafe { ThreadRef::new(thread) }.into_raw();
     unsafe {
         (*thread).cancel_next = ptr::null_mut();
     }
@@ -206,9 +210,9 @@ fn push_cancel_waiter(state: &mut CancelWaiterState, thread: *mut crate::thread:
     state.tail = thread;
 }
 
-fn pop_cancel_waiter(state: &mut CancelWaiterState) -> *mut crate::thread::Thread {
+fn pop_cancel_waiter(state: &mut CancelWaiterState) -> Option<ThreadRef> {
     if state.head.is_null() {
-        return ptr::null_mut();
+        return None;
     }
 
     let thread = state.head;
@@ -218,8 +222,8 @@ fn pop_cancel_waiter(state: &mut CancelWaiterState) -> *mut crate::thread::Threa
             state.tail = ptr::null_mut();
         }
         (*thread).cancel_next = ptr::null_mut();
+        Some(ThreadRef::from_raw(thread))
     }
-    thread
 }
 
 fn remove_cancel_waiter(state: &mut CancelWaiterState, thread: *mut crate::thread::Thread) -> bool {
@@ -241,6 +245,7 @@ fn remove_cancel_waiter(state: &mut CancelWaiterState, thread: *mut crate::threa
             }
             unsafe {
                 (*current).cancel_next = ptr::null_mut();
+                drop(ThreadRef::from_raw(current));
             }
             return true;
         }
@@ -304,14 +309,14 @@ impl CancellationToken {
                 let mut waiters = state.waiters.lock();
                 pop_cancel_waiter(&mut waiters)
             };
-            if waiter.is_null() {
+            let Some(waiter) = waiter else {
                 return true;
-            }
-            let registered = unsafe { (*waiter).take_cancel_waiting() };
+            };
+            let registered = unsafe { (*waiter.as_ptr()).take_cancel_waiting() };
             if !registered {
                 continue;
             }
-            let _ = crate::sched::unpark_thread(waiter);
+            let _ = crate::sched::unpark_thread(waiter.as_ptr());
         }
     }
 
@@ -384,75 +389,6 @@ pub(crate) fn shutdown_token() -> CancellationToken {
     }
 }
 
-#[derive(Default)]
-struct WaitQueueState {
-    head: *mut crate::thread::Thread,
-    tail: *mut crate::thread::Thread,
-}
-
-unsafe impl Send for WaitQueueState {}
-
-fn push_waiter(state: &mut WaitQueueState, thread: *mut crate::thread::Thread) {
-    unsafe {
-        (*thread).wait_next = core::ptr::null_mut();
-    }
-    if state.tail.is_null() {
-        state.head = thread;
-        state.tail = thread;
-        return;
-    }
-
-    unsafe {
-        (*state.tail).wait_next = thread;
-    }
-    state.tail = thread;
-}
-
-fn pop_waiter(state: &mut WaitQueueState) -> *mut crate::thread::Thread {
-    if state.head.is_null() {
-        return core::ptr::null_mut();
-    }
-
-    let thread = state.head;
-    unsafe {
-        state.head = (*thread).wait_next;
-        if state.head.is_null() {
-            state.tail = core::ptr::null_mut();
-        }
-        (*thread).wait_next = core::ptr::null_mut();
-    }
-    thread
-}
-
-fn remove_waiter(state: &mut WaitQueueState, thread: *mut crate::thread::Thread) -> bool {
-    let mut prev: *mut crate::thread::Thread = ptr::null_mut();
-    let mut current = state.head;
-
-    while !current.is_null() {
-        let next = unsafe { (*current).wait_next };
-        if current == thread {
-            if prev.is_null() {
-                state.head = next;
-            } else {
-                unsafe {
-                    (*prev).wait_next = next;
-                }
-            }
-            if state.tail == current {
-                state.tail = prev;
-            }
-            unsafe {
-                (*current).wait_next = ptr::null_mut();
-            }
-            return true;
-        }
-        prev = current;
-        current = next;
-    }
-
-    false
-}
-
 pub struct WaitTimeoutResult {
     timed_out: bool,
 }
@@ -464,25 +400,22 @@ impl WaitTimeoutResult {
 }
 
 pub struct WaitQueue {
-    waiters: SpinLock<WaitQueueState>,
+    waiters: SpinLock<WaitList>,
 }
 
 impl WaitQueue {
     pub const fn new() -> Self {
         Self {
-            waiters: SpinLock::new(WaitQueueState {
-                head: core::ptr::null_mut(),
-                tail: core::ptr::null_mut(),
-            }),
+            waiters: SpinLock::new(WaitList::new()),
         }
     }
 
     fn unlink_waiter(&self, thread: *mut crate::thread::Thread) {
         // A timeout, cancellation, or owner-window park permit can return from
-        // park without `wake_one` popping the waiter. Remove the stale entry
-        // before the thread can be reused or linked into a scheduler queue.
-        let mut waiters = self.waiters.lock();
-        let _ = remove_waiter(&mut waiters, thread);
+        // park without `wake_one` popping the waiter.
+        if still_waiting(thread) {
+            unsafe { self.waiters.lock().remove(thread) };
+        }
     }
 
     pub fn wait(&self) {
@@ -500,7 +433,7 @@ impl WaitQueue {
                 }
                 (*current).set_wait_queue_waiting(true);
             }
-            push_waiter(&mut waiters, current);
+            unsafe { waiters.push(current) };
         }
 
         let _ = crate::sched::park_current(None);
@@ -525,7 +458,7 @@ impl WaitQueue {
                 }
                 (*current).set_wait_queue_waiting(true);
             }
-            push_waiter(&mut waiters, current);
+            unsafe { waiters.push(current) };
         }
 
         let result = WaitTimeoutResult {
@@ -553,7 +486,7 @@ impl WaitQueue {
                 }
                 (*current).set_wait_queue_waiting(true);
             }
-            push_waiter(&mut waiters, current);
+            unsafe { waiters.push(current) };
         }
 
         let outcome = crate::thread::wait_with_cancel(None, Some(token));
@@ -587,7 +520,7 @@ impl WaitQueue {
                 }
                 (*current).set_wait_queue_waiting(true);
             }
-            push_waiter(&mut waiters, current);
+            unsafe { waiters.push(current) };
         }
 
         let outcome = crate::thread::wait_with_cancel(Some(timeout), Some(token));
@@ -604,19 +537,18 @@ impl WaitQueue {
 
     pub fn wake_one(&self) -> bool {
         loop {
-            let waiter = {
-                let mut waiters = self.waiters.lock();
-                pop_waiter(&mut waiters)
-            };
-            if waiter.is_null() {
+            // `waiter` holds a reference, so the thread can resume and exit
+            // while this wake is still using it.
+            let Some(waiter) = self.waiters.lock().pop() else {
                 return false;
-            }
-            let registered = unsafe { (*waiter).take_wait_queue_waiting() };
-            let blocked = unsafe { (*waiter).state() == crate::thread::ThreadState::Blocked };
+            };
+            let thread = waiter.as_ptr();
+            let registered = unsafe { (*thread).take_wait_queue_waiting() };
+            let blocked = unsafe { (*thread).state() == crate::thread::ThreadState::Blocked };
             if !registered && !blocked {
                 continue;
             }
-            if crate::sched::unpark_thread(waiter) {
+            if crate::sched::unpark_thread(thread) {
                 return true;
             }
         }
@@ -694,7 +626,7 @@ impl<T> Mutex<T> {
                     }
                     (*current).set_wait_queue_waiting(true);
                 }
-                push_waiter(&mut waiters, current);
+                unsafe { waiters.push(current) };
             }
 
             let _ = crate::sched::park_current(None);
@@ -770,7 +702,7 @@ impl Condvar {
                     false
                 } else {
                     (*current).set_wait_queue_waiting(true);
-                    push_waiter(&mut waiters, current);
+                    unsafe { waiters.push(current) };
                     true
                 }
             }
@@ -804,7 +736,7 @@ impl Condvar {
                     false
                 } else {
                     (*current).set_wait_queue_waiting(true);
-                    push_waiter(&mut waiters, current);
+                    unsafe { waiters.push(current) };
                     true
                 }
             }
@@ -841,7 +773,7 @@ impl Condvar {
                     false
                 } else {
                     (*current).set_wait_queue_waiting(true);
-                    push_waiter(&mut waiters, current);
+                    unsafe { waiters.push(current) };
                     true
                 }
             }
@@ -881,7 +813,7 @@ impl Condvar {
                     false
                 } else {
                     (*current).set_wait_queue_waiting(true);
-                    push_waiter(&mut waiters, current);
+                    unsafe { waiters.push(current) };
                     true
                 }
             }
@@ -927,7 +859,7 @@ impl Condvar {
                     false
                 } else {
                     (*current).set_wait_queue_waiting(true);
-                    push_waiter(&mut waiters, current);
+                    unsafe { waiters.push(current) };
                     true
                 }
             }
