@@ -14,7 +14,7 @@ early boot derives vCPU identity from the initial stack.
 - Movable work on parked or yielded vCPUs must remain stealable. Hard-pinned work
   is not stolen and can strand until its vCPU resumes. Local movable/pinned queue
   selection uses oldest `runnable_tsc` across the two heads.
-- To look at a sibling's movable queue, read its sample (`movable_queue_sample`),
+- To look at a sibling's movable queue, read its sample (`movable_queue_sample`, `sampled_head_can_run`),
   not the queue under its lock: idle vCPUs poll every sibling, and locking to
   look delays wakes. A sample can be stale; check again under the lock to steal.
 - A vCPU that executes again has been resumed by the host, so every return
