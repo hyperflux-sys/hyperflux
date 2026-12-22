@@ -9,6 +9,7 @@
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::lchown;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -257,31 +258,99 @@ pub struct InternalCommand {
 // Control server
 // ---------------------------------------------------------------------------
 
+/// Who may connect to the control socket. Root always can.
+///
+/// A client can boot any guest program and attach any host directory that
+/// Fluxion itself can read, so access to the socket is worth as much as the
+/// account Fluxion runs under.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SocketAccess {
+    /// User to give the socket to. `None` keeps the user Fluxion runs as.
+    pub owner: Option<u32>,
+    /// Group whose members may connect too. `None` admits no group.
+    pub group: Option<u32>,
+}
+
+impl SocketAccess {
+    /// Access for the user who started Fluxion, and for `group` if given.
+    /// Under sudo that is the user who ran sudo, not root.
+    pub fn for_starting_user(group: Option<u32>) -> Self {
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let is_root = unsafe { libc::geteuid() } == 0;
+        let sudo_uid = std::env::var("SUDO_UID").ok();
+        Self {
+            owner: sudo_uid
+                .filter(|_| is_root)
+                .and_then(|uid| uid.parse().ok()),
+            group,
+        }
+    }
+
+    /// Create the socket so that nobody else can connect, not even before
+    /// this returns.
+    fn bind(self, path: &Path) -> std::io::Result<UnixListener> {
+        let denied = if self.group.is_some() { 0o117 } else { 0o177 };
+        // SAFETY: umask cannot fail. It is process-wide, so a file that another
+        // thread creates in between gets the stricter mode too.
+        let previous = unsafe { libc::umask(denied) };
+        let listener = UnixListener::bind(path);
+        // SAFETY: as above.
+        unsafe { libc::umask(previous) };
+        let listener = listener?;
+        // Not `chown`: that would follow a link put in the socket's place.
+        if let Err(error) = lchown(path, self.owner, self.group) {
+            let _ = std::fs::remove_file(path);
+            let reason = match self.group {
+                Some(gid) => format!(
+                    "cannot give the socket to group {gid}: {error}. \
+                     Fluxion must run as root or belong to the group"
+                ),
+                None => format!("cannot give the socket to its user: {error}"),
+            };
+            return Err(std::io::Error::new(error.kind(), reason));
+        }
+        Ok(listener)
+    }
+}
+
+/// Look up a group by name or number, for `--socket-group`.
+pub fn parse_group(group: &str) -> Result<u32, String> {
+    if let Ok(gid) = group.parse() {
+        // chown reads -1 as "leave the group alone".
+        return if gid == u32::MAX {
+            Err("invalid group number".to_string())
+        } else {
+            Ok(gid)
+        };
+    }
+    let name = std::ffi::CString::new(group).map_err(|_| "invalid group name".to_string())?;
+    // SAFETY: `name` is a valid C string. The returned entry is static storage
+    // that the next lookup overwrites, and it is read before this returns.
+    // Fluxion looks up groups only while parsing its options.
+    let entry = unsafe { libc::getgrnam(name.as_ptr()).as_ref() };
+    entry
+        .map(|entry| entry.gr_gid)
+        .ok_or_else(|| format!("no group named '{group}'"))
+}
+
 /// The control server listens on a Unix socket and dispatches commands
 /// to the dataplane thread.
 pub struct ControlServer {
     socket_path: PathBuf,
+    listener: UnixListener,
     cmd_tx: mpsc::Sender<InternalCommand>,
 }
 
 impl ControlServer {
-    /// Create a new control server.
-    pub fn new(socket_path: PathBuf, cmd_tx: mpsc::Sender<InternalCommand>) -> Self {
-        Self {
-            socket_path,
-            cmd_tx,
-        }
-    }
-
-    /// Run the control server loop. This blocks forever.
-    ///
-    /// Each accepted client connection gets a small blocking handler thread.
-    /// The dataplane still serializes all VM state changes through `cmd_tx`,
-    /// but a long-lived client connection cannot starve unrelated `hf-ctl`
-    /// commands from being accepted.
-    pub fn run(&self) -> std::io::Result<()> {
+    /// Create the control socket and its pidfile. Fails if another Fluxion
+    /// uses the same socket, or if `access` cannot be applied.
+    pub fn bind(
+        socket_path: PathBuf,
+        access: SocketAccess,
+        cmd_tx: mpsc::Sender<InternalCommand>,
+    ) -> std::io::Result<Self> {
         // Check for an already-running Fluxion instance via pidfile
-        let pidfile_path = self.socket_path.with_extension("pid");
+        let pidfile_path = socket_path.with_extension("pid");
         if let Ok(old_pid_str) = std::fs::read_to_string(&pidfile_path)
             && let Ok(old_pid) = old_pid_str.trim().parse::<i32>()
         {
@@ -311,25 +380,39 @@ impl ControlServer {
         })?;
 
         // Clean up stale socket file if it exists
-        if self.socket_path.exists() {
-            std::fs::remove_file(&self.socket_path)?;
+        if socket_path.exists() {
+            std::fs::remove_file(&socket_path)?;
         }
 
         // Ensure parent directory exists
-        if let Some(parent) = self.socket_path.parent() {
+        if let Some(parent) = socket_path.parent() {
             std::fs::create_dir_all(parent).ok();
         }
 
-        let listener = UnixListener::bind(&self.socket_path)?;
+        let listener = access.bind(&socket_path).inspect_err(|_| {
+            let _ = std::fs::remove_file(&pidfile_path);
+        })?;
         info!(
-            socket_path = %self.socket_path.display(),
+            socket_path = %socket_path.display(),
+            owner = access.owner,
+            group = access.group,
             "Fluxion control server started"
         );
+        Ok(Self {
+            socket_path,
+            listener,
+            cmd_tx,
+        })
+    }
 
-        // Set socket permissions to 0666 so non-root clients can connect
-        set_socket_permissions(&self.socket_path);
-
-        for stream in listener.incoming() {
+    /// Run the control server loop. This blocks forever.
+    ///
+    /// Each accepted client connection gets a small blocking handler thread.
+    /// The dataplane still serializes all VM state changes through `cmd_tx`,
+    /// but a long-lived client connection cannot starve unrelated `hf-ctl`
+    /// commands from being accepted.
+    pub fn run(&self) {
+        for stream in self.listener.incoming() {
             match stream {
                 Ok(stream) => {
                     let cmd_tx = self.cmd_tx.clone();
@@ -344,8 +427,6 @@ impl ControlServer {
                 }
             }
         }
-
-        Ok(())
     }
 
     /// Handle a single client connection.
@@ -413,18 +494,69 @@ impl Drop for ControlServer {
     }
 }
 
-/// Set socket permissions to allow non-root access.
-fn set_socket_permissions(path: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    if let Err(e) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o666)) {
-        warn!(error = %e, "Failed to set socket permissions");
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use hyperflux_vmm::VmNetMode;
+    use std::os::unix::fs::MetadataExt;
+
+    fn bind_in(dir: &Path, access: SocketAccess) -> std::io::Result<ControlServer> {
+        let (cmd_tx, _cmd_rx) = mpsc::channel();
+        ControlServer::bind(dir.join("fluxion.sock"), access, cmd_tx)
+    }
+
+    fn socket_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("fluxion-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create socket dir");
+        dir
+    }
+
+    #[test]
+    fn control_socket_admits_only_its_owner_by_default() {
+        let dir = socket_dir("socket-owner");
+        let server = bind_in(&dir, SocketAccess::for_starting_user(None)).expect("bind");
+        let socket = std::fs::metadata(dir.join("fluxion.sock")).expect("stat socket");
+        assert_eq!(socket.mode() & 0o777, 0o600);
+        drop(server);
+        std::fs::remove_dir(&dir).expect("server removes its socket and pidfile");
+    }
+
+    #[test]
+    fn control_socket_admits_the_configured_group() {
+        let dir = socket_dir("socket-group");
+        // SAFETY: getegid has no preconditions and cannot fail.
+        let gid = unsafe { libc::getegid() };
+        let group = parse_group(&gid.to_string()).expect("own group");
+        let server = bind_in(&dir, SocketAccess::for_starting_user(Some(group))).expect("bind");
+        let socket = std::fs::metadata(dir.join("fluxion.sock")).expect("stat socket");
+        assert_eq!(socket.mode() & 0o777, 0o660);
+        assert_eq!(socket.gid(), gid);
+        drop(server);
+        std::fs::remove_dir(&dir).expect("server removes its socket and pidfile");
+    }
+
+    #[test]
+    fn control_socket_in_use_is_refused() {
+        let dir = socket_dir("socket-in-use");
+        let server = bind_in(&dir, SocketAccess::default()).expect("bind");
+        let error = bind_in(&dir, SocketAccess::default())
+            .err()
+            .expect("socket in use");
+        assert_eq!(error.kind(), std::io::ErrorKind::AddrInUse);
+        assert!(
+            dir.join("fluxion.sock").exists(),
+            "the first server keeps its socket"
+        );
+        drop(server);
+        std::fs::remove_dir(&dir).expect("server removes its socket and pidfile");
+    }
+
+    #[test]
+    fn unknown_groups_are_rejected() {
+        assert_eq!(parse_group("root"), Ok(0));
+        assert!(parse_group("no-such-group-here").is_err());
+        assert!(parse_group("4294967295").is_err());
+    }
 
     #[test]
     fn test_parse_create_command() {

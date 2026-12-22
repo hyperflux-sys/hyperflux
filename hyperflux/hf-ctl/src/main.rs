@@ -965,7 +965,14 @@ fn send_command(socket_path: &Path, cmd: &serde_json::Value) -> String {
                 "Error: cannot connect to Fluxion daemon at '{}': {e}",
                 socket_path.display()
             );
-            eprintln!("Is the Fluxion daemon running? Start it with: sudo ./fluxion");
+            if e.kind() == std::io::ErrorKind::PermissionDenied {
+                eprintln!(
+                    "Only root, the user who started Fluxion, and the group given to it with \
+                     --socket-group may connect."
+                );
+            } else {
+                eprintln!("Is the Fluxion daemon running? Start it with: sudo ./fluxion");
+            }
             process::exit(1);
         }
     };
