@@ -1,4 +1,6 @@
-pub use hyperflux_common::tcache::{Tcache, TcacheLocal, TcacheOps, TcacheShared};
+pub use hyperflux_common::tcache::{
+    DEFAULT_MAGAZINE_SIZE, Tcache, TcacheLocal, TcacheOps, TcacheShared,
+};
 
 use crate::percpu::preempt_is_disabled;
 

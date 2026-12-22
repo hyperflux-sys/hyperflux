@@ -75,12 +75,30 @@ const fn build_heap_depots() -> [TcacheShared; NUM_SIZE_CLASSES] {
     depots
 }
 
+#[cfg(feature = "alloc-slab")]
+const MAX_HEAP_MAGAZINE: usize = 64;
+
+/// Items per magazine. A vCPU caches up to two magazines of each class and
+/// takes the depot lock once per magazine, so small items use large ones. That
+/// is at most 32 KiB per class and vCPU for items up to a page.
+#[cfg(feature = "alloc-slab")]
+pub const fn heap_magazine_capacity(class_idx: usize) -> usize {
+    match SIZE_CLASSES[class_idx] {
+        0..=256 => MAX_HEAP_MAGAZINE,
+        257..=512 => 32,
+        513..=1024 => 16,
+        _ => crate::tcache::DEFAULT_MAGAZINE_SIZE,
+    }
+}
+
 /// The start of a free heap item: every size class has room for both links.
 #[cfg(feature = "alloc-slab")]
 pub type HeapItem = [usize; 2];
 
 #[cfg(feature = "alloc-slab")]
-pub fn make_heap_tcache(class_idx: usize) -> Tcache<'static, HeapItem, HeapSlabBackend> {
+pub fn make_heap_tcache(
+    class_idx: usize,
+) -> Tcache<'static, HeapItem, HeapSlabBackend, MAX_HEAP_MAGAZINE> {
     Tcache::new(&HEAP_BACKENDS[class_idx], &HEAP_TCACHE_SHARED[class_idx])
 }
 

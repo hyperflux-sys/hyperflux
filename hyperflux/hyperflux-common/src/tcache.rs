@@ -201,7 +201,17 @@ where
     }
 
     pub fn init_local(&self, local: &mut TcacheLocal<T>) {
-        local.reset(MAG_SIZE);
+        self.init_local_with_capacity(local, MAG_SIZE);
+    }
+
+    /// Uses magazines of `capacity` items, at most `MAG_SIZE`. Every local
+    /// cache of one depot has to use the same capacity.
+    pub fn init_local_with_capacity(&self, local: &mut TcacheLocal<T>, capacity: usize) {
+        assert!(
+            capacity > 0 && capacity <= MAG_SIZE,
+            "magazine capacity out of range"
+        );
+        local.reset(capacity);
     }
 
     #[inline]
@@ -250,12 +260,14 @@ where
         }
 
         let mut items = [ptr::null_mut(); MAG_SIZE];
-        let nr = self.ops.alloc_batch(MAG_SIZE, &mut items);
+        let nr = self
+            .ops
+            .alloc_batch(local.capacity, &mut items[..local.capacity]);
         if nr == 0 {
             return ptr::null_mut();
         }
 
-        debug_assert!(nr <= MAG_SIZE);
+        debug_assert!(nr <= local.capacity);
         local.loaded = link_items(&items[..nr]);
         self.take_loaded_item(local, nr)
     }

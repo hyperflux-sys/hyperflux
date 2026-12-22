@@ -300,8 +300,10 @@ pub fn init_percpu(vcpu_id: usize, control_block: *mut VcpuControlBlock) -> *mut
         crate::thread_alloc::make_thread_tcache().init_local(&mut (*raw).thread_tcache_local);
         #[cfg(feature = "alloc-slab")]
         for class_idx in 0..crate::slab::NUM_SIZE_CLASSES {
-            crate::global_heap::make_heap_tcache(class_idx)
-                .init_local(&mut (*raw).heap_tcache_locals[class_idx]);
+            crate::global_heap::make_heap_tcache(class_idx).init_local_with_capacity(
+                &mut (*raw).heap_tcache_locals[class_idx],
+                crate::global_heap::heap_magazine_capacity(class_idx),
+            );
         }
     }
 
