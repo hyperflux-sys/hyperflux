@@ -5,6 +5,8 @@ use core::ops::{Deref, DerefMut};
 use core::ptr;
 use core::sync::atomic::{AtomicBool, Ordering};
 
+use crate::cache::CachePadded;
+
 pub const DEFAULT_MAGAZINE_SIZE: usize = 8;
 pub const MAX_DEPOT_MAGAZINES: usize = 64;
 
@@ -110,15 +112,17 @@ impl<const DEPOT_CAP: usize> TcacheDepot<DEPOT_CAP> {
     }
 }
 
+/// Every vCPU takes the depot lock when its magazines run empty or full, so
+/// the depot has its own cache lines.
 #[repr(C)]
 pub struct TcacheShared<const DEPOT_CAP: usize = MAX_DEPOT_MAGAZINES> {
-    depot: SpinLock<TcacheDepot<DEPOT_CAP>>,
+    depot: CachePadded<SpinLock<TcacheDepot<DEPOT_CAP>>>,
 }
 
 impl<const DEPOT_CAP: usize> TcacheShared<DEPOT_CAP> {
     pub const fn new() -> Self {
         Self {
-            depot: SpinLock::new(TcacheDepot::new()),
+            depot: CachePadded::new(SpinLock::new(TcacheDepot::new())),
         }
     }
 

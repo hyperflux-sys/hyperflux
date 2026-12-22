@@ -11,6 +11,7 @@ use core::sync::atomic::{
 };
 use core::time::Duration;
 
+use hyperflux_common::cache::CachePadded;
 use hyperflux_common::{
     CONTROL_BLOCK_SIZE, CONTROL_PLANE_BASE, CONTROL_PORT, ControlCommand, ControlStatus,
     GUEST_CODE_START, METRICS_BASE, METRICS_BLOCK_SIZE, OLDEST_READY_TSC_EXT_OFFSET, PAGE_SIZE,
@@ -102,7 +103,9 @@ static STACK_GUARD_PROVENANCE_TSC: [AtomicU64; STACK_GUARD_PROVENANCE_LEN] =
 static STACK_GUARD_PROVENANCE_EVENT_SEQ: [AtomicU64; STACK_GUARD_PROVENANCE_LEN] =
     [const { AtomicU64::new(0) }; STACK_GUARD_PROVENANCE_LEN];
 static SPINNING_VCPUS_CONFIG: AtomicUsize = AtomicUsize::new(SPINNING_VCPUS_UNINIT);
-static RESIDENT_VCPUS: AtomicUsize = AtomicUsize::new(0);
+// Every vCPU updates this when it becomes resident or gives up its core, so
+// it has its own cache lines.
+static RESIDENT_VCPUS: CachePadded<AtomicUsize> = CachePadded::new(AtomicUsize::new(0));
 // Fatal-path stack ownership diagnostics. This registry is compiled only for
 // explicit diagnostic builds so normal benchmark runs do not pay its spawn/free
 // overhead.
