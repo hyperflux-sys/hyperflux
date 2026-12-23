@@ -50,17 +50,9 @@ struct Cli {
     #[arg(long)]
     dataplane_core: Option<usize>,
 
-    /// Core to keep free of VMs, besides the control and dataplane cores.
-    /// Nothing runs on it: it belonged to a network thread that Packet
-    /// networking does not need. It stays reserved so that the cores left for
-    /// VMs do not change. Default: first free core that is not
-    /// control/dataplane.
-    #[arg(long)]
-    net_core: Option<usize>,
-
     /// Core for the thread that writes the telemetry file. The thread is
     /// pinned to it, and it is never given to a VM. Must differ from the
-    /// dataplane and network cores. Default: the control core.
+    /// dataplane core. Default: the control core.
     #[arg(long, requires = "telemetry_output")]
     telemetry_core: Option<usize>,
 
@@ -313,68 +305,43 @@ fn main() {
         None => None,
     };
 
-    // 3. Determine control, dataplane, and reserved (net) cores
-    let (ctrl_core, dp_core, net_core) = match (cli.control_core, cli.dataplane_core, cli.net_core)
-    {
-        (Some(c), Some(d), Some(n)) => (c, d, n),
-        (Some(c), Some(d), None) => {
-            let n = topo
-                .cpus
-                .keys()
-                .copied()
-                .find(|&cpu| cpu != c && cpu != d)
-                .unwrap_or(d);
-            (c, d, n)
-        }
-        (Some(c), None, net) => {
+    // 3. Determine control and dataplane cores
+    let (ctrl_core, dp_core) = match (cli.control_core, cli.dataplane_core) {
+        (Some(c), Some(d)) => (c, d),
+        (Some(c), None) => {
             let d = topo
                 .ht_sibling(c)
                 .or_else(|| topo.cpus.keys().find(|&&k| k != c).copied())
                 .unwrap_or(c);
-            let n = net
-                .or_else(|| topo.cpus.keys().copied().find(|&cpu| cpu != c && cpu != d))
-                .unwrap_or(d);
-            (c, d, n)
+            (c, d)
         }
-        (None, Some(d), net) => {
+        (None, Some(d)) => {
             let c = topo
                 .ht_sibling(d)
                 .or_else(|| topo.cpus.keys().find(|&&k| k != d).copied())
                 .unwrap_or(d);
-            let n = net
-                .or_else(|| topo.cpus.keys().copied().find(|&cpu| cpu != c && cpu != d))
-                .unwrap_or(d);
-            (c, d, n)
+            (c, d)
         }
-        (None, None, Some(n)) => {
-            let (c, d) = topo
-                .auto_select_cores(allowed_cores.as_deref())
-                .expect("No cores available for Fluxion");
-            (c, d, n)
-        }
-        (None, None, None) => topo
-            .auto_select_cores_with_net(allowed_cores.as_deref())
+        (None, None) => topo
+            .auto_select_cores(allowed_cores.as_deref())
             .expect("No cores available for Fluxion"),
     };
 
-    info!(ctrl_core, dp_core, net_core, "Core assignment");
+    info!(ctrl_core, dp_core, "Core assignment");
 
     let telemetry_core = cli.telemetry_core.unwrap_or(ctrl_core);
     if cli.telemetry_core.is_some()
-        && (telemetry_core == dp_core
-            || telemetry_core == net_core
-            || !topo.cpus.contains_key(&telemetry_core))
+        && (telemetry_core == dp_core || !topo.cpus.contains_key(&telemetry_core))
     {
         eprintln!(
             "fluxion: --telemetry-core {telemetry_core} must be an online core other than the dataplane \
-             core ({dp_core}) and the network core ({net_core})"
+             core ({dp_core})"
         );
         std::process::exit(2);
     }
 
-    // 4. Compute VM-available cores (everything except ctrl + dp + net + telemetry)
-    let mut vm_cores =
-        topo.vm_cores_with_net(ctrl_core, dp_core, net_core, allowed_cores.as_deref());
+    // 4. Compute VM-available cores (everything except ctrl + dp + telemetry)
+    let mut vm_cores = topo.vm_cores(ctrl_core, dp_core, allowed_cores.as_deref());
     vm_cores.retain(|&core| core != telemetry_core);
     info!(vm_cores = ?vm_cores, "Cores available for VMs");
 
@@ -526,7 +493,6 @@ fn main() {
         orchestrator_config,
         actuation_backend: cli.actuation_backend.into(),
         vm_cores,
-        net_core,
         #[cfg(feature = "dpdk-net")]
         dpdk_backend,
     };

@@ -159,8 +159,6 @@ pub struct FluxionCoreConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dataplane_core: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub net_core: Option<usize>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vm_cores: Option<Vec<usize>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub num_vm_cores: Option<usize>,
@@ -480,16 +478,15 @@ mod tests {
             bounded_cores: Some(14),
             requested_allowed_cores_raw: Some("0,1,2,3".to_string()),
             requested_allowed_cores: Some(vec![0, 1, 2, 3]),
-            fluxion_launch_affinity_cores_raw: Some("0,1,2".to_string()),
-            fluxion_launch_affinity_cores: Some(vec![0, 1, 2]),
+            fluxion_launch_affinity_cores_raw: Some("0,1".to_string()),
+            fluxion_launch_affinity_cores: Some(vec![0, 1]),
             host_affinity_cores_raw: Some("4,5".to_string()),
             host_affinity_cores: Some(vec![4, 5]),
             effective_allowed_cores: Some(vec![0, 1, 2, 3]),
             control_core: Some(0),
             dataplane_core: Some(1),
-            net_core: Some(2),
-            vm_cores: Some(vec![3]),
-            num_vm_cores: Some(1),
+            vm_cores: Some(vec![2, 3]),
+            num_vm_cores: Some(2),
         };
 
         finalize_manifest(

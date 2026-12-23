@@ -270,12 +270,12 @@ SOCKET_DIR="$(mktemp -d -t fluxion-colocation.XXXXXX)"
 # Colocation evaluation is a contention gate: Fluxion must manage a bounded core pool so LC
 # pressure has to harvest BE/ADV surplus instead of draining an oversized
 # host-wide free pool. The default pool leaves 11 VM cores after Fluxion's
-# three control/dataplane/network reservations. Startup admission is now
+# control and dataplane reservations. Startup admission is now
 # scheduler-owned, so the query-barrier variant uses the same bounded pool
 # instead of needing extra boot cores. Operators can override this for
 # nonstandard hosts.
 COLOCATION_CORE_POLICY="${COLOCATION_CORE_POLICY:-bounded}"
-COLOCATION_BOUNDED_CORES="${COLOCATION_BOUNDED_CORES:-14}"
+COLOCATION_BOUNDED_CORES="${COLOCATION_BOUNDED_CORES:-13}"
 case "$COLOCATION_CORE_POLICY" in
   bounded|host-wide|host_wide) ;;
   *)
@@ -351,7 +351,7 @@ source scripts/testbed.sh
 testbed_load
 # Core knobs count harness CPUs; a profile with TESTBED_SERVER_CPUS renumbers
 # them (scripts/testbed.sh). Helper work on the server stays on housekeeping.
-testbed_map_server_cpus COLOCATION_ALLOWED_CORES COLOCATION_CONTROL_CORE COLOCATION_DATAPLANE_CORE COLOCATION_NET_CORE
+testbed_map_server_cpus COLOCATION_ALLOWED_CORES COLOCATION_CONTROL_CORE COLOCATION_DATAPLANE_CORE
 if testbed_is_two_host && [[ -z "${COLOCATION_HOST_CORES:-}" && -n "${TESTBED_SERVER_HOUSEKEEPING_CORES:-}" ]]; then
   COLOCATION_HOST_CORES="${TESTBED_SERVER_HOUSEKEEPING_CORES}"
 fi
@@ -471,22 +471,18 @@ derive_fluxion_service_cores() {
   local allowed="$1"
   local ctrl="${COLOCATION_CONTROL_CORE:-}"
   local dp="${COLOCATION_DATAPLANE_CORE:-}"
-  local net="${COLOCATION_NET_CORE:-}"
-  if [[ -n "$ctrl" || -n "$dp" || -n "$net" ]]; then
+  if [[ -n "$ctrl" || -n "$dp" ]]; then
     if [[ -z "$ctrl" ]]; then
       ctrl="$(first_n_online_cores "$allowed" 1)"
     fi
     if [[ -z "$dp" ]]; then
       dp="$(first_n_online_cores "$(cpu_list_difference "$allowed" "$ctrl")" 1)"
     fi
-    if [[ -z "$net" ]]; then
-      net="$(first_n_online_cores "$(cpu_list_difference "$allowed" "$(join_cpu_csv "$ctrl" "$dp")")" 1)"
-    fi
-    join_cpu_csv "$ctrl" "$dp" "$net"
+    join_cpu_csv "$ctrl" "$dp"
     return
   fi
 
-  first_n_online_cores "$allowed" 3
+  first_n_online_cores "$allowed" 2
 }
 
 resolve_host_affinity_cores() {
@@ -1126,9 +1122,6 @@ run_one() {
   fi
   if [[ -n "${COLOCATION_DATAPLANE_CORE:-}" ]]; then
     fluxion_cmd+=(--dataplane-core "$COLOCATION_DATAPLANE_CORE")
-  fi
-  if [[ -n "${COLOCATION_NET_CORE:-}" ]]; then
-    fluxion_cmd+=(--net-core "$COLOCATION_NET_CORE")
   fi
   local -a fluxion_net_args=()
   mapfile -t fluxion_net_args < <(testbed_fluxion_net_args "$COLOCATION_PACKET_DPDK_IFACE")

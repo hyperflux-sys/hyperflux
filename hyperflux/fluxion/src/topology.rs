@@ -111,32 +111,6 @@ impl Topology {
         Some((ctrl_core, dp_core))
     }
 
-    /// Auto-select the control and dataplane cores and the one `--net-core` reserves.
-    pub fn auto_select_cores_with_net(
-        &self,
-        allowed_cores: Option<&[usize]>,
-    ) -> Option<(usize, usize, usize)> {
-        let (ctrl_core, dp_core) = self.auto_select_cores(allowed_cores)?;
-        let available: Vec<usize> = if let Some(allowed) = allowed_cores {
-            allowed
-                .iter()
-                .copied()
-                .filter(|c| self.cpus.contains_key(c))
-                .collect()
-        } else {
-            self.cpus.keys().copied().collect()
-        };
-
-        let net_core = available
-            .iter()
-            .copied()
-            .find(|&cpu| cpu != ctrl_core && cpu != dp_core)
-            .or_else(|| available.get(1).copied())
-            .unwrap_or(ctrl_core);
-
-        Some((ctrl_core, dp_core, net_core))
-    }
-
     /// Get cores available for VMs (all cores except control and dataplane).
     pub fn vm_cores(
         &self,
@@ -158,18 +132,6 @@ impl Topology {
             .into_iter()
             .filter(|&c| c != ctrl_core && c != dp_core)
             .collect()
-    }
-
-    /// Get VM cores while excluding the core `--net-core` reserves as well.
-    pub fn vm_cores_with_net(
-        &self,
-        ctrl_core: usize,
-        dp_core: usize,
-        net_core: usize,
-        allowed_cores: Option<&[usize]>,
-    ) -> Vec<usize> {
-        let available = self.vm_cores(ctrl_core, dp_core, allowed_cores);
-        available.into_iter().filter(|&c| c != net_core).collect()
     }
 }
 

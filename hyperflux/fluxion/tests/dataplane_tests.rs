@@ -347,7 +347,6 @@ fn test_dataplane_with_optional_kflux(
         cmd_rx: rx,
         dp_core: 0,
         ctrl_core: 1,
-        net_core: 2,
         packet_same_core_resume_tx,
         packet_same_core_resume_rx,
         packet_service: PacketService::default(),

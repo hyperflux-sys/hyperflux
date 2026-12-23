@@ -152,9 +152,6 @@ fn spawn_fluxion(socket_path: &Path, pci_addr: &str) -> FluxionChild {
     if let Some(core) = env_nonempty("HF_PACKET_DATAPLANE_CORE") {
         cmd.arg("--dataplane-core").arg(core);
     }
-    if let Some(core) = env_nonempty("HF_PACKET_NET_CORE") {
-        cmd.arg("--net-core").arg(core);
-    }
 
     FluxionChild {
         child: cmd.spawn().expect("spawn fluxion with DPDK PCI PMD"),

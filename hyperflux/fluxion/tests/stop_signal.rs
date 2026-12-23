@@ -41,14 +41,14 @@ fn sigterm_runs_the_shutdown_path() {
         return;
     }
     let cpus = allowed_cpus();
-    if cpus.len() < 4 {
-        eprintln!("need 4 CPUs, have {}; skipping", cpus.len());
+    if cpus.len() < 3 {
+        eprintln!("need 3 CPUs, have {}; skipping", cpus.len());
         return;
     }
     let dir = std::env::temp_dir().join(format!("fluxion-stop-signal-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("temp dir");
     let socket = dir.join("fluxion.sock");
-    let vm_cores = cpus[3..]
+    let vm_cores = cpus[2..]
         .iter()
         .map(|cpu| cpu.to_string())
         .collect::<Vec<_>>()
@@ -58,7 +58,6 @@ fn sigterm_runs_the_shutdown_path() {
         .arg(&socket)
         .args(["--control-core", &cpus[0].to_string()])
         .args(["--dataplane-core", &cpus[1].to_string()])
-        .args(["--net-core", &cpus[2].to_string()])
         .args(["--allowed-cores", &vm_cores])
         .env("RUST_LOG", "fluxion=info")
         .stdout(Stdio::piped())

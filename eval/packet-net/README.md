@@ -259,7 +259,7 @@ colocation workload with Packet VM IPs (`10.77.0.40+` by default), enables guest
 Packet profiling, runs `snapshot-derive`/`colocation-evaluate`, and writes
 `derived/packet-net-workload-verdict.json` into the scenario snapshot.
 The workload gate uses a bounded core pool by default
-(`COLOCATION_CORE_POLICY=bounded`, `COLOCATION_BOUNDED_CORES=14`)
+(`COLOCATION_CORE_POLICY=bounded`, `COLOCATION_BOUNDED_CORES=13`)
 so LC burst pressure has to exercise real core transfers instead of absorbing
 idle host-wide cores. Set `COLOCATION_CORE_POLICY=host-wide` or provide
 `COLOCATION_ALLOWED_CORES` explicitly for exploratory runs.

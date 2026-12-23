@@ -189,7 +189,6 @@ FLUXION_ALLOWED_CORES="${FLUXION_ALLOWED_CORES:-}"
 FLUXION_SERVICE_CORES="${FLUXION_SERVICE_CORES:-}"
 FLUXION_CONTROL_CORE="${FLUXION_CONTROL_CORE:-}"
 FLUXION_DATAPLANE_CORE="${FLUXION_DATAPLANE_CORE:-}"
-FLUXION_NET_CORE="${FLUXION_NET_CORE:-}"
 FLUXION_PACKET_ACTIVE_RX_KICK="${FLUXION_PACKET_ACTIVE_RX_KICK:-0}"
 FLUXION_PACKET_HALTED_RX_KICK="${FLUXION_PACKET_HALTED_RX_KICK:-0}"
 SERVER_TSC_KHZ="${SERVER_TSC_KHZ:-}"
@@ -410,9 +409,6 @@ fi
 if [[ -n "${FLUXION_DATAPLANE_CORE}" ]]; then
   fluxion_cmd+=(--dataplane-core "${FLUXION_DATAPLANE_CORE}")
 fi
-if [[ -n "${FLUXION_NET_CORE}" ]]; then
-  fluxion_cmd+=(--net-core "${FLUXION_NET_CORE}")
-fi
 if [[ -n "${FLUXION_SERVICE_CORES}" ]]; then
   fluxion_cmd=(taskset -c "${FLUXION_SERVICE_CORES}" "${fluxion_cmd[@]}")
 fi
@@ -435,7 +431,6 @@ fi
   printf 'fluxion_service_cores=%s\n' "${FLUXION_SERVICE_CORES}"
   printf 'fluxion_control_core=%s\n' "${FLUXION_CONTROL_CORE}"
   printf 'fluxion_dataplane_core=%s\n' "${FLUXION_DATAPLANE_CORE}"
-  printf 'fluxion_net_core=%s\n' "${FLUXION_NET_CORE}"
   printf 'fluxion_packet_active_rx_kick=%s\n' "${FLUXION_PACKET_ACTIVE_RX_KICK}"
   printf 'fluxion_packet_halted_rx_kick=%s\n' "${FLUXION_PACKET_HALTED_RX_KICK}"
   printf 'fluxion_packet_local_tx_coalesce_target_frames=%s\n' "${FLUXION_PACKET_LOCAL_TX_COALESCE_TARGET_FRAMES:-}"

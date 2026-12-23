@@ -91,7 +91,7 @@ struct Cli {
     fluxion_core_policy: Option<String>,
 
     /// Runner/script-level bounded core count before Fluxion reserves
-    /// control/dataplane/network cores.
+    /// control/dataplane cores.
     #[arg(long, value_name = "N")]
     fluxion_bounded_cores: Option<usize>,
 
@@ -224,7 +224,6 @@ fn main() -> ExitCode {
             effective_allowed_cores: None,
             control_core: None,
             dataplane_core: None,
-            net_core: None,
             vm_cores: None,
             num_vm_cores: None,
         });

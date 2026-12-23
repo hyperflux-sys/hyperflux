@@ -561,8 +561,6 @@ pub struct DataplaneConfig {
     pub actuation_backend: ActuationBackend,
     /// Cores available for VM vCPUs.
     pub vm_cores: Vec<usize>,
-    /// Core reserved by `--net-core`, for info reporting.
-    pub net_core: usize,
     /// Optional DPDK packet backend for Packet external I/O.
     #[cfg(feature = "dpdk-net")]
     pub dpdk_backend: Option<DpdkBackend>,
@@ -637,8 +635,6 @@ pub struct Dataplane {
     pub dp_core: usize,
     /// Control core ID (for info reporting).
     pub ctrl_core: usize,
-    /// Core reserved by `--net-core` (for info reporting).
-    pub net_core: usize,
     /// Sender installed in vCPU threads for same-core resume events.
     pub packet_same_core_resume_tx: mpsc::Sender<PacketSameCoreResumeEvent>,
     /// Receiver drained by the dataplane before allocator policy runs.
@@ -1098,7 +1094,6 @@ impl Dataplane {
             cmd_rx,
             dp_core,
             ctrl_core,
-            net_core: config.net_core,
             packet_same_core_resume_tx,
             packet_same_core_resume_rx,
             pending_network_wakes: FastHashMap::default(),
@@ -4678,7 +4673,6 @@ impl Dataplane {
                 "daemon_uuid": self.daemon_uuid,
                 "dataplane_core": self.dp_core,
                 "control_core": self.ctrl_core,
-                "net_core": self.net_core,
                 "host_tsc_khz": host_tsc_khz,
                 "host_tsc_freq_hz": host_tsc_freq_hz,
                 "kflux_available": self.kflux.is_some(),

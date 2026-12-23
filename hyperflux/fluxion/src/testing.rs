@@ -178,7 +178,6 @@ impl FluxionDaemonHandle {
             orchestrator_config,
             actuation_backend,
             vm_cores,
-            net_core: 2,
             #[cfg(feature = "dpdk-net")]
             dpdk_backend: None,
         };
@@ -308,7 +307,7 @@ impl FluxionDaemonHandle {
         serde_json::from_str(line.trim()).expect("parse response JSON")
     }
 
-    /// Stop the daemon and join the control/dataplane/net threads.
+    /// Stop the daemon and join the control and dataplane threads.
     /// Returns the elapsed shutdown duration.
     pub fn stop(mut self) -> Duration {
         let stop_started = Instant::now();

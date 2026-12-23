@@ -76,7 +76,6 @@ Optional environment:
   HF_PACKET_ALLOWED_CORES    Optional Fluxion --allowed-cores value
   HF_PACKET_CONTROL_CORE     Optional Fluxion --control-core value
   HF_PACKET_DATAPLANE_CORE   Optional Fluxion --dataplane-core value
-  HF_PACKET_NET_CORE         Optional Fluxion --net-core value
   HF_PACKET_DPDK_PORT_ID     Optional Fluxion --dpdk-port-id value
   HF_PACKET_DPDK_RX_DESC     Optional Fluxion --dpdk-rx-desc value
   HF_PACKET_DPDK_TX_DESC     Optional Fluxion --dpdk-tx-desc value
@@ -503,7 +502,6 @@ TEST_ENV=(
   "HF_PACKET_ALLOWED_CORES=${HF_PACKET_ALLOWED_CORES:-}"
   "HF_PACKET_CONTROL_CORE=${HF_PACKET_CONTROL_CORE:-}"
   "HF_PACKET_DATAPLANE_CORE=${HF_PACKET_DATAPLANE_CORE:-}"
-  "HF_PACKET_NET_CORE=${HF_PACKET_NET_CORE:-}"
   "HF_PACKET_REMOTE_PEER=${REMOTE_PEER}"
   "HF_PACKET_REMOTE_SSH_KEY=${REMOTE_SSH_KEY}"
   "HF_PACKET_REMOTE_KNOWN_HOSTS=${REMOTE_KNOWN_HOSTS}"
