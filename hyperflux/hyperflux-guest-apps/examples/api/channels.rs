@@ -6,10 +6,106 @@ extern crate alloc;
 use alloc::boxed::Box;
 use core::time::Duration;
 
-use hyperflux_fluxos::sync::{mpsc, oneshot};
+use hyperflux_fluxos::sync::{CancellationToken, mpsc, oneshot};
 use hyperflux_fluxos::{serial_println, spawn_closure, time};
 
 hyperflux_fluxos::entry!(main);
+
+/// Runs `act` once the caller waits. Returns a token that is cancelled long
+/// after that, so that a wait which `act` did not wake still ends. What `act`
+/// returns stays alive until then.
+fn act_later<T>(act: impl FnOnce() -> T + 'static) -> CancellationToken {
+    let token = CancellationToken::new();
+    let late_cancel = token.clone();
+    spawn_closure(Box::new(move || {
+        time::sleep(Duration::from_millis(2));
+        let _kept = act();
+        time::sleep(Duration::from_millis(500));
+        late_cancel.cancel();
+    }))
+    .expect("helper should spawn")
+    .detach();
+    token
+}
+
+/// The other end of a channel has to wake a wait that can be cancelled.
+///
+/// Prints what failed instead of panicking: a panic halts the guest, and the
+/// host test would wait for it forever.
+fn cancelable_waits() -> bool {
+    let mut passed = true;
+    let mut check = |ok: bool, failure: &str| {
+        if !ok {
+            serial_println!("api_channels: {}", failure);
+            passed = false;
+        }
+    };
+
+    // The sender is gone by the time the receiver looks, but its value is not.
+    let (tx, rx) = mpsc::channel();
+    let token = act_later(move || tx.send(1u32).is_ok());
+    let received = rx.recv_cancelable(&token);
+    check(
+        !token.is_cancelled(),
+        "a send did not wake mpsc recv_cancelable",
+    );
+    check(
+        received == Ok(1),
+        "mpsc recv_cancelable lost a value whose sender is gone",
+    );
+
+    let (tx, rx) = mpsc::channel::<u32>();
+    let token = act_later(move || drop(tx));
+    let received = rx.recv_cancelable(&token);
+    check(
+        !token.is_cancelled() && received == Err(mpsc::RecvCancelableError::Closed),
+        "the last sender did not wake mpsc recv_cancelable",
+    );
+
+    let (tx, rx) = mpsc::bounded(1);
+    check(tx.send(1u32).is_ok(), "a send to an empty channel failed");
+    let token = act_later(move || {
+        let _ = rx.recv();
+        rx
+    });
+    let sent = tx.send_cancelable(2, &token);
+    check(
+        !token.is_cancelled() && sent.is_ok(),
+        "a receive did not wake send_cancelable",
+    );
+
+    let (tx, rx) = mpsc::bounded(1);
+    check(tx.send(1u32).is_ok(), "a send to an empty channel failed");
+    let token = act_later(move || {
+        rx.close();
+        rx
+    });
+    let sent = tx.send_cancelable(2, &token);
+    check(
+        !token.is_cancelled() && matches!(sent, Err(mpsc::SendCancelableError::Closed(2))),
+        "a close did not wake send_cancelable",
+    );
+
+    let (tx, mut rx) = oneshot::channel();
+    let token = act_later(move || tx.send(1u32).is_ok());
+    let received = rx.recv_cancelable(&token);
+    check(
+        !token.is_cancelled() && received == Ok(1),
+        "a send did not wake oneshot recv_cancelable",
+    );
+
+    // Cancelling still works when nothing else happens.
+    let (_tx, mut rx) = oneshot::channel::<u32>();
+    let token = CancellationToken::new();
+    let cancel = token.clone();
+    act_later(move || cancel.cancel());
+    check(
+        rx.recv_cancelable(&token) == Err(oneshot::RecvCancelableError::Cancelled),
+        "cancelling did not end oneshot recv_cancelable",
+    );
+
+    passed
+}
 
 fn main() {
     let (tx, rx) = mpsc::channel();
@@ -132,5 +228,7 @@ fn main() {
         Err(oneshot::RecvTimeoutError::Closed)
     );
 
-    serial_println!("api_channels: success");
+    if cancelable_waits() {
+        serial_println!("api_channels: success");
+    }
 }

@@ -1407,17 +1407,16 @@ pub mod mpsc {
                     return Ok(());
                 }
 
-                drop(state);
-                let outcome = crate::thread::wait_with_cancel(None, Some(token));
-                state = self.inner.state.lock();
-                if state.receiver_closed {
-                    return Err(SendCancelableError::Closed(value.take().unwrap()));
-                }
-                if matches!(outcome, crate::thread::WaitOutcome::Cancelled)
+                let (next_state, result) = self.inner.send_ready.wait_cancelable(state, token);
+                state = next_state;
+                if result.is_err()
                     && state
                         .capacity
                         .is_some_and(|capacity| state.queue.len() >= capacity)
                 {
+                    if state.receiver_closed {
+                        return Err(SendCancelableError::Closed(value.take().unwrap()));
+                    }
                     return Err(SendCancelableError::Cancelled(value.take().unwrap()));
                 }
             }
@@ -1502,15 +1501,12 @@ pub mod mpsc {
                     return Err(RecvCancelableError::Closed);
                 }
 
-                drop(state);
-                let outcome = crate::thread::wait_with_cancel(None, Some(token));
-                state = self.inner.state.lock();
-                if state.sender_count == 0 || state.receiver_closed {
-                    return Err(RecvCancelableError::Closed);
-                }
-                if matches!(outcome, crate::thread::WaitOutcome::Cancelled)
-                    && state.queue.is_empty()
-                {
+                let (next_state, result) = self.inner.recv_ready.wait_cancelable(state, token);
+                state = next_state;
+                if result.is_err() && state.queue.is_empty() {
+                    if state.sender_count == 0 || state.receiver_closed {
+                        return Err(RecvCancelableError::Closed);
+                    }
                     return Err(RecvCancelableError::Cancelled);
                 }
             }
@@ -1681,12 +1677,9 @@ pub mod oneshot {
                     }
                     State::Empty => {
                         *state = State::Empty;
-                        drop(state);
-                        let outcome = crate::thread::wait_with_cancel(None, Some(token));
-                        state = self.inner.state.lock();
-                        if matches!(outcome, crate::thread::WaitOutcome::Cancelled)
-                            && matches!(*state, State::Empty)
-                        {
+                        let (next_state, result) = self.inner.ready.wait_cancelable(state, token);
+                        state = next_state;
+                        if result.is_err() && matches!(*state, State::Empty) {
                             return Err(RecvCancelableError::Cancelled);
                         }
                     }
