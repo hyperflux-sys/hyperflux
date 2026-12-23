@@ -242,6 +242,10 @@ name = "thread_reuse_stress"
 path = "examples/thread_reuse_stress.rs"
 
 [[example]]
+name = "yield_fairness_probe"
+path = "examples/yield_fairness_probe.rs"
+
+[[example]]
 name = "contention_probe"
 path = "examples/contention_probe.rs"
 
