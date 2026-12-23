@@ -1,12 +1,14 @@
 use core::alloc::Layout;
 use core::ptr;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 
-use hyperflux_common::PAGE_SIZE;
+use hyperflux_common::cache::CachePadded;
 use hyperflux_common::tcache::TcacheOps;
+use hyperflux_common::{MAX_SUPPORTED_VCPUS, PAGE_SIZE};
 
+use crate::percpu::preempt_is_disabled;
 use crate::sync::SpinLock;
-use crate::tcache::{Tcache, TcacheShared};
+use crate::tcache::{Tcache, TcacheLocal, TcacheShared};
 use crate::thread::THREAD_STACK_SIZE;
 
 const STACK_GUARD_SIZE: usize = PAGE_SIZE;
@@ -97,12 +99,30 @@ impl FreeStackPool {
     }
 
     pub fn free_batch(&self, count: usize, items: &[*mut u8]) {
+        // Link the batch first. The first write to a stack can miss the cache,
+        // and the lock is shared by every vCPU.
+        let mut first: *mut u8 = ptr::null_mut();
+        let mut last: *mut u8 = ptr::null_mut();
+        let mut linked = 0;
         for &usable_ptr in items.iter().take(core::cmp::min(count, items.len())) {
             if usable_ptr.is_null() {
                 continue;
             }
-            self.push(unsafe { usable_ptr.sub(STACK_GUARD_SIZE) });
+            unsafe { *(usable_ptr as *mut *mut u8) = first };
+            first = unsafe { usable_ptr.sub(STACK_GUARD_SIZE) };
+            if last.is_null() {
+                last = usable_ptr;
+            }
+            linked += 1;
         }
+        if linked == 0 {
+            return;
+        }
+
+        let mut head = self.head.lock();
+        unsafe { *(last as *mut *mut u8) = *head };
+        *head = first;
+        self.count.fetch_add(linked, Ordering::Relaxed);
     }
 }
 
@@ -199,6 +219,75 @@ pub static FREE_STACK_POOL: FreeStackPool = FreeStackPool::new();
 
 pub fn make_stack_tcache() -> Tcache<'static, StackTcacheNode, FreeStackPool, STACK_MAG_SIZE> {
     Tcache::new(&FREE_STACK_POOL, &STACK_TCACHE_SHARED)
+}
+
+/// Magazines of free stacks that a vCPU has put where the others can take them.
+/// Each vCPU writes its own slots, so vCPUs that park together do not wait for
+/// each other, as they would for the lock of the depot or the free list.
+struct SharedStacks([AtomicPtr<u8>; 2]);
+
+static SHARED_STACKS: [CachePadded<SharedStacks>; MAX_SUPPORTED_VCPUS] =
+    [const { CachePadded::new(SharedStacks([const { AtomicPtr::new(ptr::null_mut()) }; 2])) };
+        MAX_SUPPORTED_VCPUS];
+
+/// Lets every vCPU take the stacks that this one has cached.
+pub fn share_cached_stacks(vcpu_id: usize, local: &mut TcacheLocal<StackTcacheNode>) {
+    debug_assert!(preempt_is_disabled());
+    if local.is_empty() {
+        return;
+    }
+    let cache = make_stack_tcache();
+    for (slot, mag) in SHARED_STACKS[vcpu_id]
+        .0
+        .iter()
+        .zip(cache.take_magazines(local))
+    {
+        if mag.is_null() {
+            continue;
+        }
+        let unused = slot.swap(mag, Ordering::AcqRel);
+        if !unused.is_null() {
+            unsafe { cache.release(local, unused) };
+        }
+    }
+}
+
+/// Moves one magazine that `vcpu_id` shared into an empty local cache.
+fn take_shared_stacks(vcpu_id: usize, local: &mut TcacheLocal<StackTcacheNode>) -> bool {
+    for slot in &SHARED_STACKS[vcpu_id].0 {
+        // Reading first keeps a scan of empty slots from writing to them.
+        if slot.load(Ordering::Relaxed).is_null() {
+            continue;
+        }
+        let mag = slot.swap(ptr::null_mut(), Ordering::AcqRel);
+        if !mag.is_null() {
+            unsafe { make_stack_tcache().install(local, mag) };
+            return true;
+        }
+    }
+    false
+}
+
+/// Takes a stack from this vCPU's cache, the stacks it shared, the common pool,
+/// or the stacks another vCPU shared, in this order. Returns null if all of
+/// them are empty. Running vCPUs may still have some in their caches.
+pub fn alloc_stack(
+    vcpu_id: usize,
+    local: &mut TcacheLocal<StackTcacheNode>,
+) -> *mut StackTcacheNode {
+    debug_assert!(preempt_is_disabled());
+    let cache = make_stack_tcache();
+    if local.is_empty() {
+        take_shared_stacks(vcpu_id, local);
+    }
+    let stack = cache.alloc(local);
+    if !stack.is_null() {
+        return stack;
+    }
+    if (0..MAX_SUPPORTED_VCPUS).any(|other| take_shared_stacks(other, local)) {
+        return cache.alloc(local);
+    }
+    ptr::null_mut()
 }
 
 #[allow(dead_code)]

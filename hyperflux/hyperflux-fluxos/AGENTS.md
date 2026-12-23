@@ -70,6 +70,12 @@ set once and then read on hot paths with
 `#[unsafe(link_section = ".data.fluxos_read_mostly")]`; `fluxos.ld` gives those
 cache lines of their own.
 
+Free thread stacks sit in per-vCPU caches, and there are few of them. A vCPU puts
+its cached stacks where the others can take them (`share_cached_stacks`) before it
+shows as parked or yielded. A running one does so in its scheduler loop after
+another vCPU's spawn found none (`STACK_REQUESTS`). That spawn yields and retries
+for up to 1 ms before it fails.
+
 The stack pool grows from the aligned binary end to `stack_pd_boundary`; heap
 allocation ends at the dynamic `BootInfo.net_region_base`. Preserve stack guards.
 The allocator layers are per-vCPU magazines, slab classes, and the page pool;

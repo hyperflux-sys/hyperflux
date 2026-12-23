@@ -56,6 +56,10 @@ impl<T> TcacheLocal<T> {
         !self.previous.is_null()
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.rounds == 0 && self.previous.is_null()
+    }
+
     pub const fn capacity(&self) -> usize {
         self.capacity
     }
@@ -243,6 +247,46 @@ where
         local.loaded = item;
     }
 
+    /// Empties the local cache and returns its magazines, which may be null.
+    /// Pass each one to `install` or `release` later, on any vCPU.
+    pub fn take_magazines(&self, local: &mut TcacheLocal<T>) -> [*mut u8; 2] {
+        local.rounds = 0;
+        [
+            core::mem::replace(&mut local.previous, ptr::null_mut()),
+            core::mem::replace(&mut local.loaded, ptr::null_mut()),
+        ]
+    }
+
+    /// Makes `mag` the content of an empty local cache.
+    ///
+    /// # Safety
+    /// `mag` came from `take_magazines` of a cache with the same depot, and
+    /// nothing else uses it.
+    pub unsafe fn install(&self, local: &mut TcacheLocal<T>, mag: *mut u8) {
+        debug_assert!(local.is_empty());
+        local.rounds = unsafe { mag_len(mag) };
+        local.loaded = mag;
+        debug_assert!(local.rounds <= local.capacity);
+    }
+
+    /// Gives a magazine to the depot if it is full and to the backend if not.
+    ///
+    /// # Safety
+    /// As for `install`.
+    pub unsafe fn release(&self, local: &TcacheLocal<T>, mag: *mut u8) {
+        if unsafe { mag_len(mag) } == local.capacity {
+            self.release_full_mag(mag);
+        } else {
+            self.free_mag(mag);
+        }
+    }
+
+    fn release_full_mag(&self, mag: *mut u8) {
+        if !self.shared.push_mag(mag) {
+            self.free_mag(mag);
+        }
+    }
+
     fn alloc_slow(&self, local: &mut TcacheLocal<T>) -> *mut T {
         debug_assert_eq!(local.rounds, 0);
         debug_assert!(local.loaded.is_null());
@@ -279,10 +323,7 @@ where
         if local.previous.is_null() {
             local.previous = local.loaded;
         } else {
-            let prev = local.previous;
-            if !self.shared.push_mag(prev) {
-                self.free_mag(prev);
-            }
+            self.release_full_mag(local.previous);
             local.previous = local.loaded;
         }
 
@@ -325,6 +366,15 @@ fn link_items(items: &[*mut u8]) -> *mut u8 {
     }
     unsafe { set_next(*items.last().unwrap(), ptr::null_mut()) };
     items[0]
+}
+
+unsafe fn mag_len(mut mag: *mut u8) -> usize {
+    let mut len = 0;
+    while !mag.is_null() {
+        len += 1;
+        mag = unsafe { next_of(mag) };
+    }
+    len
 }
 
 #[inline]
@@ -653,6 +703,51 @@ mod tests {
         assert_eq!(shared.len(), 1);
         assert_eq!(backend.free_calls(), 1);
         assert_eq!(backend.freed_batches()[0].len(), 2);
+    }
+
+    /// Every item one cache held is usable by another, whether its magazines
+    /// are installed there or released.
+    #[test]
+    fn taken_magazines_keep_every_item() {
+        for held in 1..=6 {
+            for install in [false, true] {
+                let backend = TestBackend::new(6);
+                let shared = TcacheShared::with_limit(1);
+                let cache = Tcache::<TestItem, _, 2>::new(&backend, &shared);
+                let mut idle = TcacheLocal::default();
+                let mut busy = TcacheLocal::default();
+                cache.init_local(&mut idle);
+                cache.init_local(&mut busy);
+
+                let items: Vec<_> = (0..held).map(|_| cache.alloc(&mut idle)).collect();
+                for item in items {
+                    cache.free(&mut idle, item);
+                }
+                let mags = cache.take_magazines(&mut idle);
+                assert!(idle.is_empty() && !idle.has_loaded());
+
+                let mut taken = Vec::new();
+                for mag in mags.into_iter().filter(|mag| !mag.is_null()) {
+                    if install {
+                        unsafe { cache.install(&mut busy, mag) };
+                        while !busy.is_empty() {
+                            taken.push(cache.alloc(&mut busy) as usize);
+                        }
+                    } else {
+                        unsafe { cache.release(&busy, mag) };
+                    }
+                }
+                while taken.len() < 6 {
+                    let item = cache.alloc(&mut busy);
+                    assert!(!item.is_null(), "held {held}, install {install}");
+                    taken.push(item as usize);
+                }
+                assert!(cache.alloc(&mut busy).is_null());
+                taken.sort_unstable();
+                taken.dedup();
+                assert_eq!(taken.len(), 6);
+            }
+        }
     }
 
     #[test]
