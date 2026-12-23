@@ -843,6 +843,21 @@ fn test_fluxos_remote_wake_keeps_other_sleepers() {
     );
 }
 
+/// Every join has to notice a thread that finishes while it starts to wait, and
+/// must not take an unrelated wake for the end of the thread.
+#[test]
+fn test_fluxos_joins_wait_for_completion() {
+    init_tracing();
+
+    let binary = load_guest_app_binary("join_completion_probe");
+    let output = run_polling_vm(&binary, 3);
+    assert!(
+        output.serial_output.contains("join_completion_probe: ok"),
+        "serial: '{}'",
+        output.serial_output
+    );
+}
+
 /// The guest has 128 MiB. Threads that leaked their descriptors would need
 /// about 400 MiB before it finishes.
 #[test]
