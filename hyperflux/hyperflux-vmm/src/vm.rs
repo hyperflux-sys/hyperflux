@@ -158,7 +158,7 @@ fn mac_to_string(mac: [u8; 6]) -> String {
 fn effective_boot_env(config: &VmConfig) -> Vec<(String, String)> {
     let mut env = Vec::new();
     match config.net.mode {
-        VmNetMode::Disabled | VmNetMode::HostSocket => {
+        VmNetMode::Disabled => {
             env.push(("HYPERFLUX_NET_MODE".to_string(), "disabled".to_string()));
         }
         VmNetMode::Packet => {
@@ -207,7 +207,6 @@ fn effective_boot_env(config: &VmConfig) -> Vec<(String, String)> {
 #[serde(rename_all = "snake_case")]
 pub enum VmNetMode {
     Disabled,
-    HostSocket,
     Packet,
 }
 
@@ -221,7 +220,6 @@ impl From<VmNetMode> for hyperflux_common::net::NetMode {
     fn from(value: VmNetMode) -> Self {
         match value {
             VmNetMode::Disabled => Self::Disabled,
-            VmNetMode::HostSocket => Self::HostSocket,
             VmNetMode::Packet => Self::Packet,
         }
     }
@@ -277,13 +275,6 @@ impl VmNetConfig {
         Self::default()
     }
 
-    pub fn host_socket() -> Self {
-        Self {
-            mode: VmNetMode::HostSocket,
-            ..Self::default()
-        }
-    }
-
     pub fn packet(ipv4: u32, netmask: u32, gateway: u32, mac: [u8; 6]) -> Self {
         Self {
             mode: VmNetMode::Packet,
@@ -311,13 +302,6 @@ impl VmNetConfig {
     }
 
     pub fn validate(&self) -> Result<()> {
-        if self.mode == VmNetMode::HostSocket {
-            return Err(Error::InvalidConfig(
-                "host-socket networking is deprecated; use packet or disabled networking"
-                    .to_string(),
-            ));
-        }
-
         if self.mode == VmNetMode::Packet {
             let effective_mtu = self.effective_mtu();
             if !(576..=NET_PACKET_MAX_MTU).contains(&effective_mtu) {
@@ -945,7 +929,6 @@ impl Vm {
         self.mark_guest_memory_dirty();
         let mut vcpus = std::mem::take(&mut self.vcpus);
         let control = std::mem::replace(&mut self.control, ControlPlane::empty());
-        let net = self.net.clone();
         let attached_dir = self.attached_dir.clone();
         let shutdown = AtomicBool::new(false);
         let shutdown_reason: Mutex<Option<ShutdownReason>> = Mutex::new(None);
@@ -957,9 +940,6 @@ impl Vm {
         let vcpu_threads: Vec<AtomicU64> = vcpus.iter().map(|_| AtomicU64::new(0)).collect();
         let running_vcpus = AtomicUsize::new(vcpus.len());
         let waiter = std::thread::current();
-        let (net_reactor, net_reactor_thread) =
-            crate::net_backend::spawn_net_reactor("vm-net-reactor", None)?;
-        net_reactor.register_vm(0, net.clone(), None);
 
         std::thread::scope(|s| {
             for (vcpu, thread_slot) in vcpus.iter_mut().zip(&vcpu_threads) {
@@ -967,7 +947,6 @@ impl Vm {
                 let control = &control;
                 let running_vcpus = &running_vcpus;
                 let waiter = &waiter;
-                let net = net.clone();
                 let attached_dir = attached_dir.clone();
                 let shutdown = &shutdown;
                 let shutdown_reason = &shutdown_reason;
@@ -1077,8 +1056,6 @@ impl Vm {
                                     // handle-table mutex is the only cross-vCPU
                                     // serialization point.
                                     attached_dir.handle_doorbell();
-                                } else if NetBackend::handles_port(port) {
-                                    net.lock().unwrap().handle_io_out(port, &data);
                                 }
                             }
                             Ok(VcpuRunResult::MmioWrite { addr, data }) => {
@@ -1141,9 +1118,6 @@ impl Vm {
                 std::thread::sleep(Duration::from_millis(1));
             }
         });
-
-        net_reactor.shutdown();
-        let _ = net_reactor_thread.join();
 
         let mut serial_output = String::new();
         for byte in rx.try_iter() {
@@ -1887,17 +1861,6 @@ mod tests {
         assert!(
             net.validate().is_err(),
             "explicit jumbo enable should reject an unsupported effective MTU"
-        );
-    }
-
-    #[test]
-    fn test_host_socket_net_config_is_rejected() {
-        let err = VmNetConfig::host_socket()
-            .validate()
-            .expect_err("host-socket must be rejected");
-        assert!(
-            err.to_string().contains("deprecated"),
-            "unexpected error: {err}"
         );
     }
 

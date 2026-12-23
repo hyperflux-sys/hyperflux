@@ -44,7 +44,7 @@ Options:
   --service-cores LIST    Fluxion/helper core mask [default: 0,1,2]
   --control-core N        Fluxion control core [default: first service core]
   --dataplane-core N      Fluxion dataplane core [default: second service core]
-  --net-core N            Fluxion network-reactor core [default: third service core]
+  --net-core N            Core Fluxion keeps free of VMs [default: third service core]
   --vm-cores LIST         Physical core set for HyperFlux vCPUs [default: 3-10]
   --driver-cores LIST     Core set for the Python/hf-ctl driver [default: 11-last]
   --out-root DIR          Result directory [default: eval/burst-startup/results/<timestamp>]

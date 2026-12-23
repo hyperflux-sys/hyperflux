@@ -289,11 +289,6 @@ if [[ ! "$COLOCATION_BOUNDED_CORES" =~ ^[1-9][0-9]*$ ]]; then
   die "COLOCATION_BOUNDED_CORES must be a positive integer"
 fi
 
-COLOCATION_NET_MODE="${COLOCATION_NET_MODE:-packet}"
-if [[ "$COLOCATION_NET_MODE" != "packet" ]]; then
-  die "COLOCATION_NET_MODE must be 'packet'; HostSocket is deprecated"
-fi
-
 COLOCATION_PACKET_HOST_IFACE="${COLOCATION_PACKET_HOST_IFACE:-hf-col-host}"
 COLOCATION_PACKET_DPDK_IFACE="${COLOCATION_PACKET_DPDK_IFACE:-hf-col-dpdk}"
 COLOCATION_PACKET_HOST_CIDR="${COLOCATION_PACKET_HOST_CIDR:-10.77.0.1/24}"
@@ -853,7 +848,7 @@ cleanup() {
   local exit_code=$?
   stop_fluxion
   testbed_stop_clock
-  if [[ "$COLOCATION_NET_MODE" == "packet" ]] && ! testbed_is_two_host; then
+  if ! testbed_is_two_host; then
     run_root ip link del "$COLOCATION_PACKET_HOST_IFACE" >/dev/null 2>&1 || true
   fi
   if [[ "$WE_LOADED_KFLUX" == "1" ]]; then
@@ -948,7 +943,7 @@ scenario_name=${SCENARIO_NAME}
 runner_scenario_name=${RUNNER_SCENARIO_NAME}
 run_matrix=${RUN_MATRIX_RAW}
 run_filter=${COLOCATION_RUN_FILTER:-}
-net_mode=${COLOCATION_NET_MODE}
+net_mode=packet
 packet_host_iface=${COLOCATION_PACKET_HOST_IFACE}
 packet_dpdk_iface=${COLOCATION_PACKET_DPDK_IFACE}
 packet_host_cidr=${COLOCATION_PACKET_HOST_CIDR}
@@ -1219,7 +1214,7 @@ run_one() {
   elif [[ -n "$COLOCATION_HOST_CORES_RESOLVED" ]]; then
     runner_cmd+=(--host-affinity-cores "$COLOCATION_HOST_CORES_RESOLVED")
   fi
-  runner_cmd+=(--net-mode packet --packet-net-base-octet "$COLOCATION_PACKET_BASE_OCTET")
+  runner_cmd+=(--packet-net-base-octet "$COLOCATION_PACKET_BASE_OCTET")
   if [[ -n "$COLOCATION_SNAPSHOT_ROOT" ]]; then
     runner_cmd+=(--snapshot-root "$COLOCATION_SNAPSHOT_ROOT")
   fi

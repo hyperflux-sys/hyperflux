@@ -28,7 +28,6 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use hyperflux_common::telemetry::HarvestSink;
-use hyperflux_vmm::net_backend::{self, NetReactorHandle};
 use hyperflux_vmm::orchestrator::OrchestratorConfig;
 
 use crate::control::{ApiCommand, ApiResponse, InternalCommand};
@@ -36,15 +35,12 @@ use crate::dataplane::{ActuationBackend, Dataplane, DataplaneConfig};
 
 /// A running Fluxion daemon spawned in-process.
 ///
-/// Owns the control/dataplane threads, the Unix socket temp directory,
-/// and the net reactor handle. Dropping the handle performs a
-/// best-effort shutdown; callers should prefer [`Self::stop`] for a
-/// deterministic join and timing capture.
+/// Owns the control/dataplane threads and the Unix socket temp directory.
+/// Dropping the handle performs a best-effort shutdown; callers should prefer
+/// [`Self::stop`] for a deterministic join and timing capture.
 pub struct FluxionDaemonHandle {
     socket_path: PathBuf,
     stop_flag: Arc<AtomicBool>,
-    net_reactor: Option<NetReactorHandle>,
-    net_thread: Option<JoinHandle<()>>,
     dataplane_thread: Option<JoinHandle<()>>,
     control_thread: Option<JoinHandle<()>>,
     /// Keep the TempDir alive so the socket directory is not cleaned up.
@@ -176,9 +172,6 @@ impl FluxionDaemonHandle {
 
         // Dataplane ↔ control thread channel
         let (cmd_tx, cmd_rx) = mpsc::channel();
-        let (net_wake_tx, net_wake_rx) = mpsc::channel();
-        let (net_reactor, net_thread) = net_backend::spawn_net_reactor("test-net-reactor", None)
-            .expect("spawn test net reactor");
 
         // Build the dataplane
         let config = DataplaneConfig {
@@ -186,9 +179,6 @@ impl FluxionDaemonHandle {
             actuation_backend,
             vm_cores,
             net_core: 2,
-            net_reactor: Some(net_reactor.clone()),
-            net_wake_tx: Some(net_wake_tx),
-            net_wake_rx: Some(net_wake_rx),
             #[cfg(feature = "dpdk-net")]
             dpdk_backend: None,
         };
@@ -290,8 +280,6 @@ impl FluxionDaemonHandle {
         Self {
             socket_path,
             stop_flag,
-            net_reactor: Some(net_reactor),
-            net_thread: Some(net_thread),
             dataplane_thread: Some(dataplane_thread),
             control_thread: Some(control_thread),
             _socket_dir: socket_dir,
@@ -342,12 +330,6 @@ impl FluxionDaemonHandle {
         if let Some(dp) = self.dataplane_thread.take() {
             let _ = dp.join();
         }
-        if let Some(net_reactor) = self.net_reactor.take() {
-            net_reactor.shutdown();
-        }
-        if let Some(net) = self.net_thread.take() {
-            let _ = net.join();
-        }
         stop_started.elapsed()
     }
 }
@@ -356,9 +338,6 @@ impl Drop for FluxionDaemonHandle {
     fn drop(&mut self) {
         // Best-effort cleanup if not already stopped.
         self.stop_flag.store(true, Ordering::Relaxed);
-        if let Some(net_reactor) = self.net_reactor.take() {
-            net_reactor.shutdown();
-        }
         // Unblock the accept loop before removing the socket.
         let _ = UnixStream::connect(&self.socket_path);
         let _ = std::fs::remove_file(&self.socket_path);

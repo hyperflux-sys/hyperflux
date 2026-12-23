@@ -26,10 +26,7 @@ use fluxion::warm_pool::{WarmPool, WarmPoolConfig};
 use hyperflux_common::{
     METRICS_MAGIC, METRICS_VERSION, MetricsBlockHeader, VcpuControlBlock, control_block_addr,
     metrics_block_addr,
-    net::{
-        NET_COMMAND_RING_OFFSET, NET_COMPLETION_RING_OFFSET, NET_RX_QUEUE_OFFSET,
-        NET_TX_QUEUE_OFFSET, NetMode, NetQueueHeader, NetRegionHeader,
-    },
+    net::{NetMode, NetPacketLane, NetQueueHeader, NetRegionHeader},
 };
 use hyperflux_vmm::orchestrator::{VmPriorityClass, VmSchedulingConfig};
 use hyperflux_vmm::vm::VmConfig;
@@ -397,15 +394,9 @@ fn test_memory_zeroed_after_release() {
     let mut dirty_header = NetRegionHeader::new_with_mode(NetMode::Packet);
     dirty_header.abi_version = 0xFFFF_FFFF;
     dirty_header.mode = 0xEE;
-    dirty_header.queue_shards = 0xAAAA;
     dirty_header.flags = 0x5555;
     dirty_header.device_config_offset = 0x0102_0304;
     dirty_header.device_status_offset = 0x0506_0708;
-    dirty_header.command_ring_offset = 0x1112_1314;
-    dirty_header.completion_ring_offset = 0x2122_2324;
-    dirty_header.tx_queue_offset = 0x3132_3334;
-    dirty_header.rx_queue_offset = 0x4142_4344;
-    dirty_header.conn_table_offset = 0x5152_5354;
     dirty_header.packet_arena_offset = 0x6162_6364;
     dirty_header.packet_buf_size = 0x7172_7374;
     dirty_header.packet_slot_count = 0x8182_8384;
@@ -413,12 +404,13 @@ fn test_memory_zeroed_after_release() {
     dirty_header.rx_packet_slots = 0xA1A2_A3A4;
     dirty_header.wake_interest_offset = 0xB1B2_B3B4;
     *net_header = dirty_header;
-    for offset in [
-        NET_COMMAND_RING_OFFSET,
-        NET_COMPLETION_RING_OFFSET,
-        NET_TX_QUEUE_OFFSET,
-        NET_RX_QUEUE_OFFSET,
-    ] {
+    let lane = NetPacketLane::new(0);
+    let lane_queue_offsets = [
+        lane.tx_queue_offset,
+        lane.rx_queue_offset,
+        lane.rx_release_queue_offset,
+    ];
+    for offset in lane_queue_offsets {
         let queue = unsafe {
             &mut *(mem_slice.as_ptr().add(net_control_offset + offset as usize)
                 as *mut NetQueueHeader)
@@ -492,17 +484,11 @@ fn test_memory_zeroed_after_release() {
     let net_header =
         unsafe { &*(mem_slice.as_ptr().add(net_control_offset) as *const NetRegionHeader) };
     assert_eq!(net_header.abi_version, 0);
-    assert_eq!(net_header.queue_shards, 0);
-    assert_eq!(net_header.command_ring_offset, 0);
-    assert_eq!(net_header.completion_ring_offset, 0);
-    assert_eq!(net_header.tx_queue_offset, 0);
-    assert_eq!(net_header.rx_queue_offset, 0);
-    for offset in [
-        NET_COMMAND_RING_OFFSET,
-        NET_COMPLETION_RING_OFFSET,
-        NET_TX_QUEUE_OFFSET,
-        NET_RX_QUEUE_OFFSET,
-    ] {
+    assert_eq!(net_header.mode, 0);
+    assert_eq!(net_header.packet_arena_offset, 0);
+    assert_eq!(net_header.packet_buf_size, 0);
+    assert_eq!(net_header.packet_slot_count, 0);
+    for offset in lane_queue_offsets {
         let queue = unsafe {
             &*(mem_slice.as_ptr().add(net_control_offset + offset as usize)
                 as *const NetQueueHeader)

@@ -149,9 +149,6 @@ fn normalize_net_mode(input: &str) -> Result<String, String> {
     match input {
         "packet" => Ok("packet".to_string()),
         "disabled" | "none" | "off" => Ok("disabled".to_string()),
-        "host-socket" | "host_socket" => {
-            Err("host-socket networking is deprecated; use 'packet' or 'disabled'".to_string())
-        }
         other => Err(format!(
             "invalid net.mode '{}': expected 'packet' or 'disabled'",
             other
@@ -554,7 +551,7 @@ jumbo_frame = "allow"
     }
 
     #[test]
-    fn test_parse_rejects_host_socket_net_config() {
+    fn test_parse_rejects_unknown_net_mode() {
         let toml = r#"
 name = "app"
 max_cores = 1
@@ -564,8 +561,11 @@ elf = "app"
 [net]
 mode = "host-socket"
 "#;
-        let err = parse_config(toml).expect_err("host socket rejected");
-        assert!(err.contains("deprecated"), "unexpected error: {err}");
+        let err = parse_config(toml).expect_err("unknown mode rejected");
+        assert!(
+            err.contains("expected 'packet' or 'disabled'"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]

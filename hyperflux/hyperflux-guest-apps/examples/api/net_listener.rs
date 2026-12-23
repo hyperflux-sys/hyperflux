@@ -1,51 +1,67 @@
+//! Serves `api_net_client` over Packet networking.
+//!
+//! Together the two guests cover the TCP calls that the other Packet guests do
+//! not use: the `try_*` variants, `tcp_connect`, `tcp_listen`, `connect_raw`
+//! and two open connections that are answered in the opposite order.
+
 #![no_std]
 #![no_main]
 
-use hyperflux_fluxos::net::{TcpListener, tcp_listen};
+use hyperflux_fluxos::net::{TcpListener, TcpStream, tcp_listen};
 use hyperflux_fluxos::serial_println;
 
 hyperflux_fluxos::entry!(main);
 
-const BIND_ONLY_PORTS: [u16; 4] = [32113, 32123, 32133, 32143];
-const ACTIVE_PORTS: [u16; 4] = [32114, 32124, 32134, 32144];
+const PORT: u16 = 34008;
+
+fn recv_request(stream: &TcpStream) -> [u8; 2] {
+    let mut request = [0u8; 2];
+    let mut received = 0;
+    while received < request.len() {
+        let n = stream
+            .recv(&mut request[received..])
+            .expect("recv should succeed");
+        assert!(n > 0, "client closed before its full request");
+        received += n;
+    }
+    request
+}
 
 fn main() {
-    let mut bind_only = None;
-    for port in BIND_ONLY_PORTS {
-        if let Ok(listener) = TcpListener::bind(port, 1) {
-            bind_only = Some(listener);
-            break;
-        }
-    }
-    let bind_only = bind_only.expect("TcpListener::bind should work");
-    bind_only.close();
-
-    let mut listener = None;
-    for port in ACTIVE_PORTS {
-        if let Ok(bound_listener) = tcp_listen(port, 1) {
-            listener = Some(bound_listener);
-            break;
-        }
-    }
-    let listener = listener.expect("tcp_listen should work");
+    // Closing a listener frees its port.
+    TcpListener::bind(PORT, 1)
+        .expect("bind should succeed")
+        .close();
+    let listener = tcp_listen(PORT, 2).expect("tcp_listen should succeed");
     assert!(
         listener
             .try_accept()
             .expect("try_accept should not fail")
             .is_none(),
-        "try_accept should report pending before a host client connects"
+        "try_accept should find no connection before the client starts"
     );
+    serial_println!("api_net_listener: listening");
 
-    let stream = listener.accept().expect("accept should succeed");
-    let mut buf = [0u8; 32];
-    let received = stream.recv(&mut buf).expect("recv should succeed");
-    assert_eq!(&buf[..received], b"HELLO");
+    let mut a = listener.accept().expect("accept should succeed");
+    let mut b = listener.accept().expect("accept should succeed");
+    assert_ne!(a.conn_id(), b.conn_id());
+    match (&recv_request(&a), &recv_request(&b)) {
+        (b"A1", b"B1") => {}
+        (b"B1", b"A1") => core::mem::swap(&mut a, &mut b),
+        other => panic!("unexpected requests {:?}", other),
+    }
+
+    // The client checks that A stays silent until it has asked for more on B.
+    assert_eq!(b.send(b"B-OK").expect("send should succeed"), 4);
+    assert_eq!(&recv_request(&b), b"B2");
     assert_eq!(
-        stream.try_send(b"WORLD").expect("try_send should succeed"),
-        Some(5)
+        a.try_send(b"A-OK").expect("try_send should succeed"),
+        Some(4)
     );
-    stream.close();
-    listener.close();
+    assert_eq!(&recv_request(&a), b"A2");
 
+    a.close();
+    b.close();
+    listener.close();
     serial_println!("api_net_listener: success");
 }

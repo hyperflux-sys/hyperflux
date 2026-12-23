@@ -15,7 +15,7 @@ use hyperflux_vmm::control::ControlPlane;
 use hyperflux_vmm::host_tsc::host_tsc_now;
 use hyperflux_vmm::net_backend::{
     GuestPacketFrame, GuestPacketLease, GuestPacketRef, NetBackend, NetBackendHandle,
-    NetWakeCallback, PacketRxBatchStats, PacketRxFrameRef, PacketTxDrainStats, PacketTxHostRelease,
+    PacketRxBatchStats, PacketRxFrameRef, PacketTxDrainStats, PacketTxHostRelease,
     PacketTxLeaseBatch,
 };
 use hyperflux_vmm::{VmNetConfig, VmNetMode};
@@ -1702,7 +1702,6 @@ impl PacketService {
         vm_id: VmId,
         config: VmNetConfig,
         backend: NetBackendHandle,
-        _wake_callback: Option<NetWakeCallback>,
     ) -> Result<(), String> {
         self.register_vm_with_control(vm_id, config, backend, None)
     }
@@ -6371,21 +6370,11 @@ mod tests {
         let (_mem_b, backend_b) = packet_backend(packet_config(0x0a00_0002, [2, 0, 0, 0, 0, 3]));
 
         service
-            .register_vm(
-                1,
-                packet_config(0x0a00_0002, [2, 0, 0, 0, 0, 2]),
-                backend_a,
-                None,
-            )
+            .register_vm(1, packet_config(0x0a00_0002, [2, 0, 0, 0, 0, 2]), backend_a)
             .expect("register first VM");
         assert!(
             service
-                .register_vm(
-                    2,
-                    packet_config(0x0a00_0002, [2, 0, 0, 0, 0, 3]),
-                    backend_b,
-                    None,
-                )
+                .register_vm(2, packet_config(0x0a00_0002, [2, 0, 0, 0, 0, 3]), backend_b)
                 .is_err()
         );
     }
@@ -6400,10 +6389,10 @@ mod tests {
         set_wake_interest(&mut mem_b, 1, 0);
 
         service
-            .register_vm(1, packet_config(0x0a00_0002, mac_a), backend_a, None)
+            .register_vm(1, packet_config(0x0a00_0002, mac_a), backend_a)
             .expect("register source VM");
         service
-            .register_vm(2, packet_config(0x0a00_0003, mac_b), backend_b, None)
+            .register_vm(2, packet_config(0x0a00_0003, mac_b), backend_b)
             .expect("register target VM");
 
         let frame = ethernet_frame(mac_b, mac_a, 0x0800, 64);
@@ -6448,10 +6437,10 @@ mod tests {
         let (_mem_b, backend_b) = packet_backend(packet_config(0x0a00_0003, mac_b));
 
         service
-            .register_vm(1, packet_config(0x0a00_0002, mac_a), backend_a, None)
+            .register_vm(1, packet_config(0x0a00_0002, mac_a), backend_a)
             .expect("register source VM");
         service
-            .register_vm(2, packet_config(0x0a00_0003, mac_b), backend_b, None)
+            .register_vm(2, packet_config(0x0a00_0003, mac_b), backend_b)
             .expect("register target VM");
         service.set_vm_active_for_wake(2, true);
 
@@ -6493,10 +6482,10 @@ mod tests {
         let (mut mem_b, backend_b) = packet_backend(packet_config(0x0a00_0003, mac_b));
 
         service
-            .register_vm(1, packet_config(0x0a00_0002, mac_a), backend_a, None)
+            .register_vm(1, packet_config(0x0a00_0002, mac_a), backend_a)
             .expect("register source VM");
         service
-            .register_vm(2, packet_config(0x0a00_0003, mac_b), backend_b, None)
+            .register_vm(2, packet_config(0x0a00_0003, mac_b), backend_b)
             .expect("register target VM");
 
         service.route_from_vm(
@@ -6523,10 +6512,10 @@ mod tests {
         let (_mem_b, backend_b) = packet_backend(packet_config(0x0a00_0003, mac_b));
 
         service
-            .register_vm(1, packet_config(0x0a00_0002, mac_a), backend_a, None)
+            .register_vm(1, packet_config(0x0a00_0002, mac_a), backend_a)
             .expect("register source VM");
         service
-            .register_vm(2, packet_config(0x0a00_0003, mac_b), backend_b, None)
+            .register_vm(2, packet_config(0x0a00_0003, mac_b), backend_b)
             .expect("register target VM");
 
         service.route_from_vm(
@@ -6561,10 +6550,10 @@ mod tests {
         set_wake_interest(&mut mem_b, 1, 0);
 
         service
-            .register_vm(1, packet_config(0x0a00_0002, mac_a), backend_a, None)
+            .register_vm(1, packet_config(0x0a00_0002, mac_a), backend_a)
             .expect("register source VM");
         service
-            .register_vm(2, packet_config(0x0a00_0003, mac_b), backend_b, None)
+            .register_vm(2, packet_config(0x0a00_0003, mac_b), backend_b)
             .expect("register target VM");
         service.set_vm_active_for_wake(2, true);
 
@@ -6598,7 +6587,7 @@ mod tests {
         let (_mem, backend) = packet_backend(packet_config(0x0a00_0003, mac));
 
         service
-            .register_vm(2, packet_config(0x0a00_0003, mac), backend, None)
+            .register_vm(2, packet_config(0x0a00_0003, mac), backend)
             .expect("register VM");
         service.set_vm_active_lanes(2, 4, 0b0010);
 
@@ -6618,7 +6607,7 @@ mod tests {
         let (_mem, backend) = packet_backend(packet_config(0x0a00_0003, mac));
 
         service
-            .register_vm(2, packet_config(0x0a00_0003, mac), backend, None)
+            .register_vm(2, packet_config(0x0a00_0003, mac), backend)
             .expect("register VM");
         service.set_vm_active_lanes(2, 4, 0b0101);
 
@@ -6638,7 +6627,7 @@ mod tests {
         let (_mem, backend) = packet_backend(packet_config(0x0a00_0003, mac));
 
         service
-            .register_vm(2, packet_config(0x0a00_0003, mac), backend, None)
+            .register_vm(2, packet_config(0x0a00_0003, mac), backend)
             .expect("register VM");
         service.set_vm_lane_activity(2, 4, 0b0010, 0, 0b0010);
 
@@ -6657,7 +6646,7 @@ mod tests {
         let (_mem, backend) = packet_backend(packet_config(0x0a00_0003, mac));
 
         service
-            .register_vm(2, packet_config(0x0a00_0003, mac), backend, None)
+            .register_vm(2, packet_config(0x0a00_0003, mac), backend)
             .expect("register VM");
         service.set_vm_lane_activity(2, 4, 0, 0b0100, 0);
 
@@ -6678,7 +6667,7 @@ mod tests {
         let (_mem, backend) = packet_backend(packet_config(0x0a00_0003, mac));
 
         service
-            .register_vm(2, packet_config(0x0a00_0003, mac), backend, None)
+            .register_vm(2, packet_config(0x0a00_0003, mac), backend)
             .expect("register VM");
         service.set_vm_active_lanes(2, 4, 0);
 
@@ -6702,7 +6691,7 @@ mod tests {
         let (mut mem, backend) = packet_backend(packet_config(0x0a00_0003, mac));
 
         service
-            .register_vm(2, packet_config(0x0a00_0003, mac), backend, None)
+            .register_vm(2, packet_config(0x0a00_0003, mac), backend)
             .expect("register VM");
         service.set_vm_active_lanes(2, 4, 0b1010);
 
@@ -6798,7 +6787,7 @@ mod tests {
         let (_packet_mem, backend) = packet_backend_with_vcpus(packet_config(0x0a00_0003, mac), 4);
 
         service
-            .register_vm(2, packet_config(0x0a00_0003, mac), backend, None)
+            .register_vm(2, packet_config(0x0a00_0003, mac), backend)
             .expect("register VM");
         service.set_vm_active_lanes(2, 4, 0b1111);
 
@@ -6832,7 +6821,7 @@ mod tests {
         let (_mem, backend) = packet_backend_with_vcpus(packet_config(0x0a00_0003, mac), 2);
 
         service
-            .register_vm(2, packet_config(0x0a00_0003, mac), backend, None)
+            .register_vm(2, packet_config(0x0a00_0003, mac), backend)
             .expect("register VM");
         service.set_vm_active_lanes(2, 2, 0b11);
 
@@ -6864,10 +6853,10 @@ mod tests {
         let (_mem_b, backend_b) = packet_backend(packet_config(0x0a00_0003, mac_b));
 
         service
-            .register_vm(1, packet_config(0x0a00_0002, mac_a), backend_a, None)
+            .register_vm(1, packet_config(0x0a00_0002, mac_a), backend_a)
             .expect("register source VM");
         service
-            .register_vm(2, packet_config(0x0a00_0003, mac_b), backend_b, None)
+            .register_vm(2, packet_config(0x0a00_0003, mac_b), backend_b)
             .expect("register target VM");
         service.set_vm_active_lanes(2, 4, 0b1111);
 
@@ -6911,10 +6900,10 @@ mod tests {
         let (_mem_b, backend_b) = packet_backend(packet_config(0x0a00_0003, mac_b));
 
         service
-            .register_vm(1, packet_config(0x0a00_0002, mac_a), backend_a, None)
+            .register_vm(1, packet_config(0x0a00_0002, mac_a), backend_a)
             .expect("register source VM");
         service
-            .register_vm(2, packet_config(0x0a00_0003, mac_b), backend_b, None)
+            .register_vm(2, packet_config(0x0a00_0003, mac_b), backend_b)
             .expect("register target VM");
         service.set_vm_active_lanes(2, 4, 0b1111);
 
@@ -6960,10 +6949,10 @@ mod tests {
         let (_mem_b, backend_b) = packet_backend(packet_config(0x0a00_0003, mac_b));
 
         service
-            .register_vm(1, packet_config(0x0a00_0002, mac_a), backend_a, None)
+            .register_vm(1, packet_config(0x0a00_0002, mac_a), backend_a)
             .expect("register source VM");
         service
-            .register_vm(2, packet_config(0x0a00_0003, mac_b), backend_b, None)
+            .register_vm(2, packet_config(0x0a00_0003, mac_b), backend_b)
             .expect("register target VM");
 
         let frame = ethernet_frame(mac_b, mac_a, 0x86dd, 64);
@@ -6993,10 +6982,10 @@ mod tests {
         let (_mem_b, backend_b) = packet_backend(packet_config(0x0a00_0003, mac_b));
 
         service
-            .register_vm(1, packet_config(0x0a00_0002, mac_a), backend_a, None)
+            .register_vm(1, packet_config(0x0a00_0002, mac_a), backend_a)
             .expect("register source VM");
         service
-            .register_vm(2, packet_config(0x0a00_0003, mac_b), backend_b, None)
+            .register_vm(2, packet_config(0x0a00_0003, mac_b), backend_b)
             .expect("register target VM");
 
         let frame = ethernet_frame(wrong_mac, mac_a, 0x86dd, 64);
@@ -7023,7 +7012,7 @@ mod tests {
         let (_mem, backend) = packet_backend(packet_config(0x0a00_0003, mac));
 
         service
-            .register_vm(2, packet_config(0x0a00_0003, mac), backend, None)
+            .register_vm(2, packet_config(0x0a00_0003, mac), backend)
             .expect("register VM");
         service.set_vm_active_lanes(2, 4, 0b1111);
 
@@ -7057,7 +7046,7 @@ mod tests {
         let (_mem, backend) = packet_backend_with_vcpus(packet_config(0x0a00_0003, mac), 64);
 
         service
-            .register_vm(2, packet_config(0x0a00_0003, mac), backend, None)
+            .register_vm(2, packet_config(0x0a00_0003, mac), backend)
             .expect("register VM");
         service.set_vm_active_lanes(2, 64, u64::MAX);
 
@@ -7095,7 +7084,7 @@ mod tests {
         let (_mem, backend) = packet_backend(packet_config(0x0a00_0003, mac));
 
         service
-            .register_vm(2, packet_config(0x0a00_0003, mac), backend, None)
+            .register_vm(2, packet_config(0x0a00_0003, mac), backend)
             .expect("register VM");
         service.set_vm_active_lanes(2, 4, 0b1111);
 
@@ -7134,7 +7123,7 @@ mod tests {
         let (_mem, backend) = packet_backend(packet_config(0x0a00_0003, mac));
 
         service
-            .register_vm(2, packet_config(0x0a00_0003, mac), backend, None)
+            .register_vm(2, packet_config(0x0a00_0003, mac), backend)
             .expect("register VM");
         service.set_vm_active_lanes(2, 4, 0b1111);
 
@@ -7178,7 +7167,7 @@ mod tests {
         let (_mem, backend) = packet_backend(packet_config(0x0a00_0003, mac));
 
         service
-            .register_vm(2, packet_config(0x0a00_0003, mac), backend, None)
+            .register_vm(2, packet_config(0x0a00_0003, mac), backend)
             .expect("register VM");
         service.set_vm_active_lanes(2, 4, 0b1111);
 
@@ -7234,7 +7223,7 @@ mod tests {
         let (_mem, backend) = packet_backend(packet_config(0x0a00_0003, mac));
 
         service
-            .register_vm(2, packet_config(0x0a00_0003, mac), backend, None)
+            .register_vm(2, packet_config(0x0a00_0003, mac), backend)
             .expect("register VM");
         service.set_vm_active_lanes(2, 4, 0b1111);
 
@@ -7276,7 +7265,7 @@ mod tests {
         let (_mem, backend) = packet_backend(packet_config(0x0a00_0003, mac));
 
         service
-            .register_vm(2, packet_config(0x0a00_0003, mac), backend, None)
+            .register_vm(2, packet_config(0x0a00_0003, mac), backend)
             .expect("register VM");
         service.set_vm_active_lanes(2, 4, 0b1111);
 
@@ -7323,7 +7312,7 @@ mod tests {
         let (_mem, backend) = packet_backend(packet_config(0x0a00_0003, mac));
 
         service
-            .register_vm(2, packet_config(0x0a00_0003, mac), backend, None)
+            .register_vm(2, packet_config(0x0a00_0003, mac), backend)
             .expect("register VM");
         service.set_vm_active_lanes(2, 4, 0b1111);
 
@@ -7358,7 +7347,7 @@ mod tests {
         let (_mem, backend) = packet_backend(packet_config(0x0a00_0003, mac));
 
         service
-            .register_vm(2, packet_config(0x0a00_0003, mac), backend, None)
+            .register_vm(2, packet_config(0x0a00_0003, mac), backend)
             .expect("register VM");
 
         service.set_vm_active_lanes(2, 4, 0b0001);
@@ -7380,7 +7369,7 @@ mod tests {
         set_wake_interest(&mut mem, 1, 0);
 
         service
-            .register_vm(2, packet_config(0x0a00_0003, mac), backend, None)
+            .register_vm(2, packet_config(0x0a00_0003, mac), backend)
             .expect("register VM");
         service.set_vm_active_lanes(2, 4, 0);
 
@@ -7416,7 +7405,7 @@ mod tests {
         set_wake_interest(&mut mem, 0, 1);
 
         service
-            .register_vm(1, packet_config(0x0a00_0002, mac), backend, None)
+            .register_vm(1, packet_config(0x0a00_0002, mac), backend)
             .expect("register VM");
 
         let frame = ethernet_frame([9, 9, 9, 9, 9, 9], mac, 0x0800, 46);
@@ -7452,7 +7441,7 @@ mod tests {
         set_wake_interest(&mut mem, 0, 1);
 
         service
-            .register_vm(1, packet_config(0x0a00_0002, mac), backend, None)
+            .register_vm(1, packet_config(0x0a00_0002, mac), backend)
             .expect("register VM");
 
         let frame = ethernet_frame([9, 9, 9, 9, 9, 9], mac, 0x0800, 46);
@@ -7478,7 +7467,7 @@ mod tests {
         let (mut mem, backend) = packet_backend(packet_config(0x0a00_0002, mac));
 
         service
-            .register_vm(1, packet_config(0x0a00_0002, mac), backend, None)
+            .register_vm(1, packet_config(0x0a00_0002, mac), backend)
             .expect("register VM");
 
         let frame = ethernet_frame([9, 9, 9, 9, 9, 9], mac, 0x0800, 46);
@@ -7503,10 +7492,10 @@ mod tests {
         let (_mem_b, backend_b) = packet_backend(packet_config(0x0a00_0003, mac_b));
 
         service
-            .register_vm(1, packet_config(0x0a00_0002, mac_a), backend_a, None)
+            .register_vm(1, packet_config(0x0a00_0002, mac_a), backend_a)
             .expect("register VM A");
         service
-            .register_vm(2, packet_config(0x0a00_0003, mac_b), backend_b, None)
+            .register_vm(2, packet_config(0x0a00_0003, mac_b), backend_b)
             .expect("register VM B");
 
         let frame = ethernet_frame([9, 9, 9, 9, 9, 9], mac_a, 0x0800, 46);
@@ -7534,7 +7523,7 @@ mod tests {
         set_wake_interest(&mut mem, 0, 1);
 
         service
-            .register_vm(1, packet_config(0x0a00_0002, mac), backend, None)
+            .register_vm(1, packet_config(0x0a00_0002, mac), backend)
             .expect("register VM");
         service.set_vm_active_lanes(1, 4, 0b1111);
 
@@ -7597,10 +7586,10 @@ mod tests {
         set_wake_interest(&mut mem_b, 1, 0);
 
         service
-            .register_vm(1, packet_config(0x0a00_0002, mac_a), backend_a, None)
+            .register_vm(1, packet_config(0x0a00_0002, mac_a), backend_a)
             .expect("register source VM");
         service
-            .register_vm(2, packet_config(0x0a00_0003, mac_b), backend_b, None)
+            .register_vm(2, packet_config(0x0a00_0003, mac_b), backend_b)
             .expect("register target VM");
 
         let first = ethernet_frame(mac_b, mac_a, 0x0800, 46);
@@ -7644,7 +7633,7 @@ mod tests {
         let (mut mem, backend) = packet_backend_with_vcpus(packet_config(0x0a00_0003, mac), 2);
 
         service
-            .register_vm(2, packet_config(0x0a00_0003, mac), backend.clone(), None)
+            .register_vm(2, packet_config(0x0a00_0003, mac), backend.clone())
             .expect("register target VM");
         service.set_vm_active_lanes(2, 2, 0b11);
 
@@ -7689,13 +7678,13 @@ mod tests {
         let (mut mem_c, backend_c) = packet_backend(packet_config(0x0a00_0004, mac_c));
 
         service
-            .register_vm(1, packet_config(0x0a00_0002, mac_a), backend_a, None)
+            .register_vm(1, packet_config(0x0a00_0002, mac_a), backend_a)
             .expect("register VM A");
         service
-            .register_vm(2, packet_config(0x0a00_0003, mac_b), backend_b, None)
+            .register_vm(2, packet_config(0x0a00_0003, mac_b), backend_b)
             .expect("register VM B");
         service
-            .register_vm(3, packet_config(0x0a00_0004, mac_c), backend_c, None)
+            .register_vm(3, packet_config(0x0a00_0004, mac_c), backend_c)
             .expect("register VM C");
 
         let write_round =
@@ -7746,13 +7735,13 @@ mod tests {
         set_wake_interest(&mut mem_c, 1, 0);
 
         service
-            .register_vm(1, packet_config(0x0a00_0002, mac_a), backend_a, None)
+            .register_vm(1, packet_config(0x0a00_0002, mac_a), backend_a)
             .expect("register source VM");
         service
-            .register_vm(2, packet_config(0x0a00_0003, mac_b), backend_b, None)
+            .register_vm(2, packet_config(0x0a00_0003, mac_b), backend_b)
             .expect("register first target VM");
         service
-            .register_vm(3, packet_config(0x0a00_0004, mac_c), backend_c, None)
+            .register_vm(3, packet_config(0x0a00_0004, mac_c), backend_c)
             .expect("register second target VM");
 
         let first = ethernet_frame(mac_b, mac_a, 0x0800, 46);
@@ -7791,10 +7780,10 @@ mod tests {
         let (_mem_b, backend_b) = packet_backend(packet_config(0x0a00_0003, mac_b));
 
         service
-            .register_vm(1, packet_config(0x0a00_0002, mac_a), backend_a, None)
+            .register_vm(1, packet_config(0x0a00_0002, mac_a), backend_a)
             .expect("register source VM");
         service
-            .register_vm(2, packet_config(0x0a00_0003, mac_b), backend_b, None)
+            .register_vm(2, packet_config(0x0a00_0003, mac_b), backend_b)
             .expect("register target VM");
         service.set_vm_active_lanes(2, 1, 1);
 
@@ -7840,10 +7829,10 @@ mod tests {
         let (_mem_b, backend_b) = packet_backend(packet_config(0x0a00_0003, mac_b));
 
         service
-            .register_vm(1, packet_config(0x0a00_0002, mac_a), backend_a, None)
+            .register_vm(1, packet_config(0x0a00_0002, mac_a), backend_a)
             .expect("register source VM");
         service
-            .register_vm(2, packet_config(0x0a00_0003, mac_b), backend_b, None)
+            .register_vm(2, packet_config(0x0a00_0003, mac_b), backend_b)
             .expect("register target VM");
         service.set_vm_active_lanes(2, 1, 1);
 
@@ -7878,10 +7867,10 @@ mod tests {
         let (_mem_b, backend_b) = packet_backend(packet_config(0x0a00_0003, mac_b));
 
         service
-            .register_vm(1, packet_config(0x0a00_0002, mac_a), backend_a, None)
+            .register_vm(1, packet_config(0x0a00_0002, mac_a), backend_a)
             .expect("register source VM");
         service
-            .register_vm(2, packet_config(0x0a00_0003, mac_b), backend_b, None)
+            .register_vm(2, packet_config(0x0a00_0003, mac_b), backend_b)
             .expect("register target VM");
         service.set_vm_active_lanes(1, 2, 0b11);
         service.set_vm_active_lanes(2, 1, 1);
@@ -7924,13 +7913,13 @@ mod tests {
         let (mut mem_c, backend_c) = packet_backend(packet_config(0x0a00_0004, mac_c));
 
         service
-            .register_vm(1, packet_config(0x0a00_0002, mac_a), backend_a, None)
+            .register_vm(1, packet_config(0x0a00_0002, mac_a), backend_a)
             .expect("register first source VM");
         service
-            .register_vm(2, packet_config(0x0a00_0003, mac_b), backend_b, None)
+            .register_vm(2, packet_config(0x0a00_0003, mac_b), backend_b)
             .expect("register target VM");
         service
-            .register_vm(3, packet_config(0x0a00_0004, mac_c), backend_c, None)
+            .register_vm(3, packet_config(0x0a00_0004, mac_c), backend_c)
             .expect("register second source VM");
         service.set_vm_active_lanes(2, 1, 1);
 
@@ -7976,10 +7965,10 @@ mod tests {
         let (mut mem_b, backend_b) = packet_backend(packet_config(0x0a00_0003, mac_b));
 
         service
-            .register_vm(1, packet_config(0x0a00_0002, mac_a), backend_a, None)
+            .register_vm(1, packet_config(0x0a00_0002, mac_a), backend_a)
             .expect("register source VM");
         service
-            .register_vm(2, packet_config(0x0a00_0003, mac_b), backend_b, None)
+            .register_vm(2, packet_config(0x0a00_0003, mac_b), backend_b)
             .expect("register target VM");
         service.set_vm_active_lanes(2, 1, 1);
 
@@ -8006,7 +7995,7 @@ mod tests {
         let (mut mem_a, backend_a) = packet_backend(packet_config(0x0a00_0002, mac_a));
 
         service
-            .register_vm(1, packet_config(0x0a00_0002, mac_a), backend_a, None)
+            .register_vm(1, packet_config(0x0a00_0002, mac_a), backend_a)
             .expect("register source VM");
 
         let first = ethernet_frame([9, 9, 9, 9, 9, 9], mac_a, 0x0800, 46);
@@ -8050,7 +8039,7 @@ mod tests {
         let (mut mem_a, backend_a) = packet_backend(packet_config(0x0a00_0002, mac_a));
 
         service
-            .register_vm(1, packet_config(0x0a00_0002, mac_a), backend_a, None)
+            .register_vm(1, packet_config(0x0a00_0002, mac_a), backend_a)
             .expect("register source VM");
 
         let first = ethernet_frame([9, 9, 9, 9, 9, 9], mac_a, 0x0800, 46);
@@ -8153,15 +8142,10 @@ mod tests {
         set_wake_interest(&mut mem_b, 1, 0);
 
         service
-            .register_vm(1, packet_config(0x0a00_0002, mac_a), backend_a, None)
+            .register_vm(1, packet_config(0x0a00_0002, mac_a), backend_a)
             .expect("register source VM");
         service
-            .register_vm(
-                2,
-                packet_config(0x0a00_0003, mac_b),
-                backend_b.clone(),
-                None,
-            )
+            .register_vm(2, packet_config(0x0a00_0003, mac_b), backend_b.clone())
             .expect("register target VM");
 
         let fill_frames: Vec<_> = (0..hyperflux_common::NET_PACKET_LANE_RING_LEN - 1)
@@ -8209,15 +8193,10 @@ mod tests {
         let (mut mem_b, backend_b) = packet_backend(packet_config(0x0a00_0003, mac_b));
 
         service
-            .register_vm(1, packet_config(0x0a00_0002, mac_a), backend_a, None)
+            .register_vm(1, packet_config(0x0a00_0002, mac_a), backend_a)
             .expect("register source VM");
         service
-            .register_vm(
-                2,
-                packet_config(0x0a00_0003, mac_b),
-                backend_b.clone(),
-                None,
-            )
+            .register_vm(2, packet_config(0x0a00_0003, mac_b), backend_b.clone())
             .expect("register target VM");
         service.set_vm_active_lanes(2, 1, 1);
 
@@ -8322,15 +8301,10 @@ mod tests {
         let (mut mem_b, backend_b) = packet_backend(packet_config(0x0a00_0003, mac_b));
 
         service
-            .register_vm(1, packet_config(0x0a00_0002, mac_a), backend_a, None)
+            .register_vm(1, packet_config(0x0a00_0002, mac_a), backend_a)
             .expect("register source VM");
         service
-            .register_vm(
-                2,
-                packet_config(0x0a00_0003, mac_b),
-                backend_b.clone(),
-                None,
-            )
+            .register_vm(2, packet_config(0x0a00_0003, mac_b), backend_b.clone())
             .expect("register target VM");
 
         let fill_frames: Vec<_> = (0..hyperflux_common::NET_PACKET_LANE_RING_LEN - 1)
@@ -8377,15 +8351,10 @@ mod tests {
         let (mut mem_b, backend_b) = packet_backend(packet_config(0x0a00_0003, mac_b));
 
         service
-            .register_vm(1, packet_config(0x0a00_0002, mac_a), backend_a, None)
+            .register_vm(1, packet_config(0x0a00_0002, mac_a), backend_a)
             .expect("register source VM");
         service
-            .register_vm(
-                2,
-                packet_config(0x0a00_0003, mac_b),
-                backend_b.clone(),
-                None,
-            )
+            .register_vm(2, packet_config(0x0a00_0003, mac_b), backend_b.clone())
             .expect("register target VM");
 
         let fill_frames: Vec<_> = (0..hyperflux_common::NET_PACKET_LANE_RING_LEN - 1)
@@ -8440,10 +8409,10 @@ mod tests {
         set_wake_interest(&mut mem_b, 1, 0);
 
         service
-            .register_vm(1, packet_config(0x0a00_0002, mac_a), backend_a, None)
+            .register_vm(1, packet_config(0x0a00_0002, mac_a), backend_a)
             .expect("register first VM");
         service
-            .register_vm(2, packet_config(0x0a00_0003, mac_b), backend_b, None)
+            .register_vm(2, packet_config(0x0a00_0003, mac_b), backend_b)
             .expect("register target VM");
 
         let first = ethernet_frame(mac_b, mac_a, 0x0800, 46);
@@ -8476,12 +8445,7 @@ mod tests {
         set_wake_interest(&mut mem_b, 1, 0);
 
         service
-            .register_vm(
-                2,
-                packet_config(0x0a00_0003, mac_b),
-                backend_b.clone(),
-                None,
-            )
+            .register_vm(2, packet_config(0x0a00_0003, mac_b), backend_b.clone())
             .expect("register target VM");
 
         let fill_frames: Vec<_> = (0..hyperflux_common::NET_PACKET_LANE_RING_LEN - 1)
@@ -8524,12 +8488,7 @@ mod tests {
         let (mut mem_b, backend_b) = packet_backend(packet_config(0x0a00_0003, mac_b));
 
         service
-            .register_vm(
-                2,
-                packet_config(0x0a00_0003, mac_b),
-                backend_b.clone(),
-                None,
-            )
+            .register_vm(2, packet_config(0x0a00_0003, mac_b), backend_b.clone())
             .expect("register target VM");
 
         unsafe {
@@ -8585,10 +8544,10 @@ mod tests {
         let (_mem_b, backend_b) = packet_backend(packet_config(0x0a00_0003, mac_b));
 
         service
-            .register_vm(1, packet_config(0x0a00_0002, mac_a), backend_a, None)
+            .register_vm(1, packet_config(0x0a00_0002, mac_a), backend_a)
             .expect("register source VM");
         service
-            .register_vm(2, packet_config(0x0a00_0003, mac_b), backend_b, None)
+            .register_vm(2, packet_config(0x0a00_0003, mac_b), backend_b)
             .expect("register target VM");
 
         let local_frame = ethernet_frame(mac_b, mac_a, 0x0800, 64);
@@ -8778,10 +8737,10 @@ mod tests {
         set_wake_interest(&mut mem_b, 1, 0);
 
         service
-            .register_vm(1, packet_config(0x0a00_0002, mac_a), backend_a, None)
+            .register_vm(1, packet_config(0x0a00_0002, mac_a), backend_a)
             .expect("register source VM");
         service
-            .register_vm(2, packet_config(0x0a00_0003, mac_b), backend_b, None)
+            .register_vm(2, packet_config(0x0a00_0003, mac_b), backend_b)
             .expect("register target VM");
 
         for _ in 0..2 {

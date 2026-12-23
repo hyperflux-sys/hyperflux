@@ -50,8 +50,11 @@ struct Cli {
     #[arg(long)]
     dataplane_core: Option<usize>,
 
-    /// Core to pin the shared network reactor thread to.
-    /// Default: first free core that is not control/dataplane.
+    /// Core to keep free of VMs, besides the control and dataplane cores.
+    /// Nothing runs on it: it belonged to a network thread that Packet
+    /// networking does not need. It stays reserved so that the cores left for
+    /// VMs do not change. Default: first free core that is not
+    /// control/dataplane.
     #[arg(long)]
     net_core: Option<usize>,
 
@@ -310,7 +313,7 @@ fn main() {
         None => None,
     };
 
-    // 3. Determine control, dataplane, and network-reactor cores
+    // 3. Determine control, dataplane, and reserved (net) cores
     let (ctrl_core, dp_core, net_core) = match (cli.control_core, cli.dataplane_core, cli.net_core)
     {
         (Some(c), Some(d), Some(n)) => (c, d, n),
@@ -375,12 +378,7 @@ fn main() {
     vm_cores.retain(|&core| core != telemetry_core);
     info!(vm_cores = ?vm_cores, "Cores available for VMs");
 
-    // 5. Spawn the network reactor thread before VM boot can begin.
-    let (net_wake_tx, net_wake_rx) = mpsc::channel();
-    let (net_reactor, _net_reactor_handle) =
-        hyperflux_vmm::net_backend::spawn_net_reactor("fluxion-net", Some(net_core))
-            .expect("Failed to spawn net reactor thread");
-
+    // 5. Initialize the DPDK backend, if external networking is requested
     #[cfg(feature = "dpdk-net")]
     let dpdk_backend = match (
         cli.dpdk_af_packet_iface.as_deref(),
@@ -529,9 +527,6 @@ fn main() {
         actuation_backend: cli.actuation_backend.into(),
         vm_cores,
         net_core,
-        net_reactor: Some(net_reactor),
-        net_wake_tx: Some(net_wake_tx),
-        net_wake_rx: Some(net_wake_rx),
         #[cfg(feature = "dpdk-net")]
         dpdk_backend,
     };

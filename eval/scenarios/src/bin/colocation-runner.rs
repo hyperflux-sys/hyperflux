@@ -79,17 +79,6 @@ struct Cli {
     #[arg(long, value_name = "PATH")]
     fluxion_socket: Option<PathBuf>,
 
-    /// Network backend for workload VMs. Packet is the only supported
-    /// benchmark path and requires `--fluxion-socket` pointed at an
-    /// external Fluxion daemon with AF_PACKET enabled.
-    #[arg(long, value_enum, default_value = "packet")]
-    net_mode: NetModeArg,
-
-    /// Deprecated alias for the default Packet mode. Kept so older scripts
-    /// fail less abruptly; use `--net-mode packet` instead.
-    #[arg(long)]
-    packet_net_profile: bool,
-
     /// Last-octet base for Packet workload VM IPs. VM slots receive
     /// `10.77.0.<base + slot_index>` and matching locally-administered
     /// MAC addresses.
@@ -162,11 +151,6 @@ impl From<LcPatternArg> for LcPattern {
             LcPatternArg::C => LcPattern::C,
         }
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
-enum NetModeArg {
-    Packet,
 }
 
 fn main() -> ExitCode {
@@ -244,12 +228,6 @@ fn main() -> ExitCode {
             vm_cores: None,
             num_vm_cores: None,
         });
-    }
-    if cli.packet_net_profile {
-        eprintln!("[colocation-runner] --packet-net-profile is deprecated; Packet is the default");
-    }
-    match cli.net_mode {
-        NetModeArg::Packet => {}
     }
     eprintln!(
         "[colocation-runner] packet workload networking: base_ip=10.77.0.{}",

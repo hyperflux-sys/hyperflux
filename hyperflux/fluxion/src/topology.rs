@@ -111,7 +111,7 @@ impl Topology {
         Some((ctrl_core, dp_core))
     }
 
-    /// Auto-select control, dataplane, and network-reactor cores.
+    /// Auto-select the control and dataplane cores and the one `--net-core` reserves.
     pub fn auto_select_cores_with_net(
         &self,
         allowed_cores: Option<&[usize]>,
@@ -160,7 +160,7 @@ impl Topology {
             .collect()
     }
 
-    /// Get VM cores while excluding the network-reactor core as well.
+    /// Get VM cores while excluding the core `--net-core` reserves as well.
     pub fn vm_cores_with_net(
         &self,
         ctrl_core: usize,

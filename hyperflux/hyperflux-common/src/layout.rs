@@ -77,9 +77,7 @@
 //!                     │ (2 MB for small normal-MTU Packet VMs;     │
 //!                     │  larger when jumbo packet slots require it)│
 //!                     │   NetRegionHeader                          │
-//!                     │   Command / Completion rings (ctrl plane)  │
-//!                     │   Legacy host-socket TX/RX descriptor queues│
-//!                     │   Conn table                               │
+//!                     │   Device config, status and profile blocks │
 //!                     │   Packet lane table + per-lane TX/RX rings │
 //!                     │   Packet arena (slot size is in header)    │
 //!                     │ See `hyperflux-common/src/net.rs` for the  │

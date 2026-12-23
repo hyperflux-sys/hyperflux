@@ -384,7 +384,7 @@ pub struct VmMetrics {
     /// determined by the normal pressure and reclaim-safety checks.
     pub is_warming_up: bool,
     /// Host-side wake intent for work that is not visible in the guest
-    /// runqueue metrics yet, such as a net-reactor packet for a zero-core VM.
+    /// runqueue metrics yet, such as a packet for a zero-core VM.
     /// This is internal policy state, not control-plane or telemetry ABI.
     #[serde(skip_serializing)]
     pub external_wake_pending: bool,

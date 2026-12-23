@@ -82,16 +82,10 @@ SCENARIO_CONFIG="eval/scenarios/colocation-canonical-short.json"
 SCENARIO_NAME="colocation-canonical-short"
 ACTUATION="kflux"
 LC_PATTERN="b"   # Pattern B: 30s consistently produces ≥1 real harvest
-SWEEP_NET_MODE="${SWEEP_NET_MODE:-packet}"
 SWEEP_PACKET_HOST_IFACE="${SWEEP_PACKET_HOST_IFACE:-hf-sweep-host}"
 SWEEP_PACKET_DPDK_IFACE="${SWEEP_PACKET_DPDK_IFACE:-hf-sweep-dpdk}"
 SWEEP_PACKET_HOST_CIDR="${SWEEP_PACKET_HOST_CIDR:-10.77.0.1/24}"
 SWEEP_PACKET_BASE_OCTET="${SWEEP_PACKET_BASE_OCTET:-40}"
-
-if [[ "$SWEEP_NET_MODE" != "packet" ]]; then
-  echo "[sweep-policy] ERROR: SWEEP_NET_MODE must be packet; HostSocket is deprecated" >&2
-  exit 2
-fi
 
 run_root() {
   if [[ "${EUID}" -eq 0 ]]; then
@@ -156,35 +150,22 @@ echo "[sweep-policy] sweep run: $STAMP"
 echo "[sweep-policy] output:    $SWEEP_DIR"
 echo "[sweep-policy] axes: poll_us∈{50,100,200}  grant_ns∈{5000,10000,50000}  warmup_ms∈{1000,2000,3000}"
 echo "[sweep-policy] pattern: ${ACTUATION}-${LC_PATTERN}  (Pattern B, 30s, kFlux)"
-echo "[sweep-policy] net mode:  ${SWEEP_NET_MODE}"
 
 # ── 1. build ──────────────────────────────────────────────────────────────────
+PKG_CONFIG_PATH="$(resolve_dpdk_pkg_config_path)"
+export PKG_CONFIG_PATH
+DPDK_LIB_DIR="$(PKG_CONFIG_PATH="$PKG_CONFIG_PATH" pkg-config --variable=libdir libdpdk || true)"
+if [[ -n "$DPDK_LIB_DIR" ]]; then
+  export LD_LIBRARY_PATH="${DPDK_LIB_DIR}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+fi
+setup_packet_links
+
 if [[ "$SKIP_BUILD" -eq 0 ]]; then
   echo "[sweep-policy] building fluxion (release)..."
-  if [[ "$SWEEP_NET_MODE" == "packet" ]]; then
-    PKG_CONFIG_PATH="$(resolve_dpdk_pkg_config_path)"
-    export PKG_CONFIG_PATH
-    DPDK_LIB_DIR="$(PKG_CONFIG_PATH="$PKG_CONFIG_PATH" pkg-config --variable=libdir libdpdk || true)"
-    if [[ -n "$DPDK_LIB_DIR" ]]; then
-      export LD_LIBRARY_PATH="${DPDK_LIB_DIR}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
-    fi
-    setup_packet_links
-    ( cd hyperflux && cargo build --release -p fluxion --features dpdk-net )
-  else
-    ( cd hyperflux && sg kvm -c "cargo build --release -p fluxion" ) 2>&1 | grep -v "^$" || \
-      ( cd hyperflux && cargo build --release -p fluxion )
-  fi
+  ( cd hyperflux && cargo build --release -p fluxion --features dpdk-net )
 
   echo "[sweep-policy] building colocation-runner + colocation-evaluate + snapshot-derive (release)..."
   cargo build --manifest-path eval/scenarios/Cargo.toml --release 2>&1 | grep -v "^$"
-elif [[ "$SWEEP_NET_MODE" == "packet" ]]; then
-  PKG_CONFIG_PATH="$(resolve_dpdk_pkg_config_path)"
-  export PKG_CONFIG_PATH
-  DPDK_LIB_DIR="$(PKG_CONFIG_PATH="$PKG_CONFIG_PATH" pkg-config --variable=libdir libdpdk || true)"
-  if [[ -n "$DPDK_LIB_DIR" ]]; then
-    export LD_LIBRARY_PATH="${DPDK_LIB_DIR}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
-  fi
-  setup_packet_links
 fi
 
 for bin in "$FLUXION_BIN" "$RUNNER_BIN" "$DERIVE_BIN" "$EVAL_BIN"; do
@@ -218,9 +199,7 @@ stop_fluxion() {
 cleanup() {
   stop_fluxion
   unload_kflux
-  if [[ "$SWEEP_NET_MODE" == "packet" ]]; then
-    run_root ip link del "$SWEEP_PACKET_HOST_IFACE" >/dev/null 2>&1 || true
-  fi
+  run_root ip link del "$SWEEP_PACKET_HOST_IFACE" >/dev/null 2>&1 || true
   rm -rf "$SOCKET_DIR" 2>/dev/null || true
 }
 trap cleanup EXIT
@@ -251,31 +230,21 @@ for poll_us in 50 100 200; do
         --socket "$SOCKET_PATH"
         --telemetry-output "$FLUXION_JSONL"
         --actuation-backend "$ACTUATION"
+        --dpdk-af-packet-iface "$SWEEP_PACKET_DPDK_IFACE"
       )
-      if [[ "$SWEEP_NET_MODE" == "packet" ]]; then
-        fluxion_cmd+=(--dpdk-af-packet-iface "$SWEEP_PACKET_DPDK_IFACE")
-      fi
 
       # Start fluxion with env-var tunable overrides.
-      if [[ "$SWEEP_NET_MODE" == "packet" ]]; then
-        FLUXION_POLL_US="$poll_us" \
-        FLUXION_GRANT_THRESHOLD_NS="$grant_ns" \
-        FLUXION_WARMUP_GRACE_MS="$warmup_ms" \
-        run_root env \
-          PKG_CONFIG_PATH="${PKG_CONFIG_PATH:-}" \
-          LD_LIBRARY_PATH="${LD_LIBRARY_PATH:-}" \
-          FLUXION_POLL_US="$poll_us" \
-          FLUXION_GRANT_THRESHOLD_NS="$grant_ns" \
-          FLUXION_WARMUP_GRACE_MS="$warmup_ms" \
-          "${fluxion_cmd[@]}" \
-          >"$FLUXION_LOG" 2>&1 &
-      else
+      FLUXION_POLL_US="$poll_us" \
+      FLUXION_GRANT_THRESHOLD_NS="$grant_ns" \
+      FLUXION_WARMUP_GRACE_MS="$warmup_ms" \
+      run_root env \
+        PKG_CONFIG_PATH="${PKG_CONFIG_PATH:-}" \
+        LD_LIBRARY_PATH="${LD_LIBRARY_PATH:-}" \
         FLUXION_POLL_US="$poll_us" \
         FLUXION_GRANT_THRESHOLD_NS="$grant_ns" \
         FLUXION_WARMUP_GRACE_MS="$warmup_ms" \
         "${fluxion_cmd[@]}" \
-          >"$FLUXION_LOG" 2>&1 &
-      fi
+        >"$FLUXION_LOG" 2>&1 &
       FLUXION_PID=$!
 
       # Wait up to 10 s for the socket
@@ -306,7 +275,6 @@ for poll_us in 50 100 200; do
           --actuation "$ACTUATION" \
           --lc-pattern "$LC_PATTERN" \
           --fluxion-socket "$SOCKET_PATH" \
-          --net-mode "$SWEEP_NET_MODE" \
           --packet-net-base-octet "$SWEEP_PACKET_BASE_OCTET" \
         || RUNNER_RC=$?
 

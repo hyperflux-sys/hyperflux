@@ -1,33 +1,25 @@
 //! FluxOS guest-side networking.
 //!
-//! The stable TCP API remains unchanged, but the transport now uses:
-//!
-//! - a command ring for cold-path operations
-//! - a completion ring for host replies
-//! - one TX descriptor ring backed by fixed packet buffers
-//! - one RX descriptor ring backed by fixed packet buffers
-//!
-//! Packet mode uses a FluxOS-owned TCP/IP stack: blocking TCP
-//! operations park guest uThreads on per-socket events, while `try_*` calls poll
-//! once and return without parking. New benchmark workloads should use Packet.
+//! FluxOS owns the TCP/IP stack and exchanges Ethernet frames with the host
+//! through shared-memory rings (Packet mode). Blocking TCP operations park guest
+//! uThreads on per-socket events, while `try_*` calls poll once and return
+//! without parking. Without networking, connecting and listening fail with
+//! [`NetError::NetworkUnreachable`].
 
 extern crate alloc;
 
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::arch::asm;
 use core::ptr;
 use core::sync::atomic::{self, AtomicPtr, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use hyperflux_common::cache::CachePadded;
 
 use hyperflux_common::{
-    NET_ABI_VERSION, NET_CTRL_PORT, NET_CTRL_RING_LEN, NET_DEFAULT_MTU, NET_DESC_RING_LEN,
-    NET_DEVICE_CONFIG_OFFSET, NET_DEVICE_PROFILE_OFFSET, NET_DEVICE_STATUS_OFFSET,
-    NET_DOORBELL_PORT, NET_MAX_CONNS, NET_PACKET_MAX_LANES, NET_PACKET_RX_DECOUPLED_BUFFER_RELEASE,
+    NET_ABI_VERSION, NET_DEFAULT_MTU, NET_DEVICE_CONFIG_OFFSET, NET_DEVICE_PROFILE_OFFSET,
+    NET_DEVICE_STATUS_OFFSET, NET_PACKET_MAX_LANES, NET_PACKET_RX_DECOUPLED_BUFFER_RELEASE,
     NET_REGION_HEADER_OFFSET, NET_TX_ACTIVITY_OFFSET, NET_WAKE_INTEREST_OFFSET,
-    NET_WAKE_INTEREST_RX, NET_WAKE_INTEREST_TX, NetCmdKind, NetCommand, NetCompletion,
-    NetCompletionStatus, NetConnEntry, NetDesc, NetDeviceConfig, NetDeviceProfile, NetDeviceState,
+    NET_WAKE_INTEREST_RX, NET_WAKE_INTEREST_TX, NetDeviceConfig, NetDeviceProfile, NetDeviceState,
     NetDeviceStatus, NetError, NetMode, NetPacketDesc, NetPacketLane, NetPacketRxReleaseBitmap,
     NetPacketTxActivity, NetPacketTxReleaseBitmap, NetQueueHeader, NetRegionHeader,
     NetWakeInterest, PACKET_RUNTIME_MAX_LANES, RUNTIME_PROGRESS_LANE_COUNT,
@@ -99,22 +91,8 @@ static PACKET_RESIDENT_HOLD: CachePadded<PacketResidentHold> =
         owner_tsc: AtomicU64::new(0),
     });
 
-/// Serialize command submission and completion waits.
-static CMD_LOCK: Mutex<()> = Mutex::new(());
-
-/// Serialize TX descriptor publication.
-static TX_LOCK: Mutex<()> = Mutex::new(());
-
-/// Serialize RX descriptor consumption. Multiple movable reader uThreads can
-/// call `try_recv` on different vCPUs after work stealing; the shared RX ring
-/// tail is single-consumer state and must be advanced by one pump at a time.
-static RX_LOCK: Mutex<()> = Mutex::new(());
-
 /// Serialize guest-owned wake-interest updates observed by Fluxion.
 static PACKET_WAKE_INTEREST_LOCK: CachePadded<Mutex<()>> = CachePadded::new(Mutex::new(()));
-
-/// Guest-local networking state.
-static NET_STATE: Mutex<Option<NetState>> = Mutex::new(None);
 
 /// Guest-owned packet-mode TCP/IP runtime. The outer mutex is only the
 /// initialization anchor; hot Packet paths load `PACKET_RUNTIME_PTR` and lock
@@ -618,49 +596,6 @@ pub(crate) fn profile_tcp_retransmit_timer(
     }
 }
 
-#[derive(Debug, Clone)]
-struct QueuedPacket {
-    data: Vec<u8>,
-    flags: u16,
-    offset: usize,
-}
-
-struct NetState {
-    next_seq: u32,
-    completed: BTreeMap<u32, NetCompletion>,
-    pending_accept: BTreeMap<u32, u32>,
-    rx_queues: Vec<VecDeque<QueuedPacket>>,
-}
-
-impl NetState {
-    fn new() -> Self {
-        let mut rx_queues = Vec::with_capacity(NET_MAX_CONNS as usize + 1);
-        for _ in 0..=NET_MAX_CONNS {
-            rx_queues.push(VecDeque::new());
-        }
-
-        Self {
-            next_seq: 1,
-            completed: BTreeMap::new(),
-            pending_accept: BTreeMap::new(),
-            rx_queues,
-        }
-    }
-
-    fn alloc_seq(&mut self) -> u32 {
-        let seq = self.next_seq;
-        self.next_seq = self.next_seq.wrapping_add(1).max(1);
-        seq
-    }
-}
-
-fn ensure_net_state(state: &mut Option<NetState>) -> &mut NetState {
-    if state.is_none() {
-        *state = Some(NetState::new());
-    }
-    state.as_mut().unwrap()
-}
-
 #[derive(Clone, Copy)]
 struct PacketNetConfig {
     mac: [u8; 6],
@@ -700,7 +635,7 @@ const PACKET_RESIDENT_HOLD_US: u64 = 5_000;
 const PACKET_LISTEN_BACKLOG_CAP: usize = 4096;
 const PACKET_MAX_SHARDS: usize = PACKET_RUNTIME_MAX_LANES;
 const PACKET_SHARD_INGRESS_CAP: usize = 512;
-const PACKET_RX_DISPATCH_BUDGET: usize = NET_DESC_RING_LEN as usize;
+const PACKET_RX_DISPATCH_BUDGET: usize = 256;
 const PACKET_HANDLE_LOCAL_BITS: u32 = 24;
 
 const fn packet_per_shard_listen_backlog(backlog: usize, shard_count: usize) -> usize {
@@ -2816,11 +2751,6 @@ fn packet_mode_active() -> bool {
 }
 
 #[inline]
-fn host_socket_mode_active() -> bool {
-    active_net_mode() == NetMode::HostSocket
-}
-
-#[inline]
 fn region_header() -> *mut NetRegionHeader {
     (net_base() + NET_REGION_HEADER_OFFSET) as *mut NetRegionHeader
 }
@@ -2966,37 +2896,6 @@ impl Drop for PacketWakeInterestGuard {
 }
 
 #[inline]
-fn command_ring_header() -> *mut NetQueueHeader {
-    let offset = unsafe { ptr::read_volatile(&(*region_header()).command_ring_offset) as u64 };
-    (net_base() + offset) as *mut NetQueueHeader
-}
-
-#[inline]
-fn completion_ring_header() -> *mut NetQueueHeader {
-    let offset = unsafe { ptr::read_volatile(&(*region_header()).completion_ring_offset) as u64 };
-    (net_base() + offset) as *mut NetQueueHeader
-}
-
-#[inline]
-fn tx_ring_header() -> *mut NetQueueHeader {
-    let offset = unsafe { ptr::read_volatile(&(*region_header()).tx_queue_offset) as u64 };
-    (net_base() + offset) as *mut NetQueueHeader
-}
-
-#[inline]
-fn rx_ring_header() -> *mut NetQueueHeader {
-    let offset = unsafe { ptr::read_volatile(&(*region_header()).rx_queue_offset) as u64 };
-    (net_base() + offset) as *mut NetQueueHeader
-}
-
-#[inline]
-fn conn_table_entry(conn_id: u32) -> *mut NetConnEntry {
-    let offset = unsafe { ptr::read_volatile(&(*region_header()).conn_table_offset) as u64 };
-    let base = net_base() + offset;
-    (base + (conn_id as u64) * core::mem::size_of::<NetConnEntry>() as u64) as *mut NetConnEntry
-}
-
-#[inline]
 fn packet_buf_ptr(buf_idx: u32) -> *mut u8 {
     let header = unsafe { ptr::read_volatile(region_header()) };
     let base = net_base() + header.packet_arena_offset as u64;
@@ -3006,37 +2905,6 @@ fn packet_buf_ptr(buf_idx: u32) -> *mut u8 {
 #[inline]
 fn packet_buf_size_from_header() -> usize {
     unsafe { ptr::read_volatile(&(*region_header()).packet_buf_size) as usize }
-}
-
-#[inline]
-fn ring_slots_base(header: *mut NetQueueHeader) -> usize {
-    header as usize + core::mem::size_of::<NetQueueHeader>()
-}
-
-#[inline]
-fn command_slot(index: u32) -> *mut NetCommand {
-    let header = command_ring_header();
-    (ring_slots_base(header) + index as usize * core::mem::size_of::<NetCommand>())
-        as *mut NetCommand
-}
-
-#[inline]
-fn completion_slot(index: u32) -> *mut NetCompletion {
-    let header = completion_ring_header();
-    (ring_slots_base(header) + index as usize * core::mem::size_of::<NetCompletion>())
-        as *mut NetCompletion
-}
-
-#[inline]
-fn tx_desc_slot(index: u32) -> *mut NetDesc {
-    let header = tx_ring_header();
-    (ring_slots_base(header) + index as usize * core::mem::size_of::<NetDesc>()) as *mut NetDesc
-}
-
-#[inline]
-fn rx_desc_slot(index: u32) -> *mut NetDesc {
-    let header = rx_ring_header();
-    (ring_slots_base(header) + index as usize * core::mem::size_of::<NetDesc>()) as *mut NetDesc
 }
 
 #[inline]
@@ -3168,18 +3036,6 @@ pub(crate) fn release_packet_rx_buffer_for_lane(lane_id: usize, buf_idx: u32) ->
         release_packet_rx_buffer(meta, buf_idx)
     } else {
         true
-    }
-}
-
-#[inline]
-fn port_out_u16(port: u16, value: u16) {
-    unsafe {
-        asm!(
-            "out dx, ax",
-            in("dx") port,
-            in("ax") value,
-            options(nostack, preserves_flags)
-        );
     }
 }
 
@@ -3698,235 +3554,6 @@ fn write_packet_tx_desc(
     }
 }
 
-fn conn_index(conn_id: u32) -> Result<usize, NetError> {
-    if conn_id == 0 || conn_id > NET_MAX_CONNS {
-        return Err(NetError::BadConnId);
-    }
-    Ok(conn_id as usize)
-}
-
-fn push_command(cmd: NetCommand) -> Result<bool, NetError> {
-    let ring = command_ring_header();
-    let head = unsafe { ptr::read_volatile(&(*ring).head) };
-    let tail = unsafe { ptr::read_volatile(&(*ring).tail) };
-    let size = unsafe { ptr::read_volatile(&(*ring).size) };
-    let next_head = (head + 1) & (size - 1);
-    if next_head == tail {
-        return Ok(false);
-    }
-
-    let slot = command_slot(head);
-    unsafe {
-        ptr::write_volatile(slot, cmd);
-    }
-    atomic::fence(Ordering::Release);
-    unsafe {
-        ptr::write_volatile(&mut (*ring).head, next_head);
-    }
-    port_out_u16(NET_CTRL_PORT, 0);
-    Ok(true)
-}
-
-fn drain_completions() {
-    let ring = completion_ring_header();
-    let mut state_guard = NET_STATE.lock();
-    let state = ensure_net_state(&mut state_guard);
-
-    loop {
-        let head = unsafe { ptr::read_volatile(&(*ring).head) };
-        let tail = unsafe { ptr::read_volatile(&(*ring).tail) };
-        if head == tail {
-            break;
-        }
-
-        atomic::fence(Ordering::Acquire);
-        let slot = completion_slot(tail);
-        let completion = unsafe { ptr::read_volatile(slot) };
-        state.completed.insert(completion.seq, completion);
-
-        let size = unsafe { ptr::read_volatile(&(*ring).size) };
-        let next_tail = (tail + 1) & (size - 1);
-        unsafe {
-            ptr::write_volatile(&mut (*ring).tail, next_tail);
-        }
-    }
-}
-
-fn wait_for_completion(seq: u32) -> NetCompletion {
-    loop {
-        drain_completions();
-        {
-            let mut state_guard = NET_STATE.lock();
-            let state = ensure_net_state(&mut state_guard);
-            if let Some(completion) = state.completed.remove(&seq) {
-                return completion;
-            }
-        }
-        crate::thread::yield_now();
-    }
-}
-
-fn pump_rx() {
-    let _guard = RX_LOCK.lock();
-    let ring = rx_ring_header();
-
-    loop {
-        let head = unsafe { ptr::read_volatile(&(*ring).head) };
-        let tail = unsafe { ptr::read_volatile(&(*ring).tail) };
-        if head == tail {
-            break;
-        }
-
-        atomic::fence(Ordering::Acquire);
-        let slot = rx_desc_slot(tail);
-        let desc = unsafe { ptr::read_volatile(slot) };
-        let len = desc.len as usize;
-        let copy_len = core::cmp::min(len, packet_buf_size_from_header());
-
-        if let Ok(index) = conn_index(desc.conn_id) {
-            let mut data = Vec::with_capacity(copy_len);
-            if copy_len > 0 {
-                unsafe {
-                    data.set_len(copy_len);
-                    core::ptr::copy_nonoverlapping(
-                        packet_buf_ptr(desc.buf_idx),
-                        data.as_mut_ptr(),
-                        copy_len,
-                    );
-                }
-            }
-
-            let mut state_guard = NET_STATE.lock();
-            let state = ensure_net_state(&mut state_guard);
-            state.rx_queues[index].push_back(QueuedPacket {
-                data,
-                flags: desc.flags,
-                offset: 0,
-            });
-        }
-
-        let size = unsafe { ptr::read_volatile(&(*ring).size) };
-        let next_tail = (tail + 1) & (size - 1);
-        unsafe {
-            ptr::write_volatile(&mut (*ring).tail, next_tail);
-        }
-    }
-}
-
-fn recv_from_packet_queue(queue: &mut VecDeque<QueuedPacket>, buf: &mut [u8]) -> Option<usize> {
-    loop {
-        let packet = queue.front_mut()?;
-
-        if packet.offset >= packet.data.len() {
-            let flags = packet.flags;
-            queue.pop_front();
-            if (flags & hyperflux_common::PKT_FLAG_FIN) != 0 {
-                return Some(0);
-            }
-            continue;
-        }
-
-        let available = packet.data.len() - packet.offset;
-        let copy_len = core::cmp::min(available, buf.len());
-        let start = packet.offset;
-        let end = start + copy_len;
-        buf[..copy_len].copy_from_slice(&packet.data[start..end]);
-        packet.offset = end;
-
-        if packet.offset >= packet.data.len()
-            && (packet.flags & hyperflux_common::PKT_FLAG_FIN) == 0
-        {
-            queue.pop_front();
-        }
-        return Some(copy_len);
-    }
-}
-
-fn clear_rx_queue(conn_id: u32) {
-    let Ok(index) = conn_index(conn_id) else {
-        return;
-    };
-    let mut state_guard = NET_STATE.lock();
-    if let Some(state) = state_guard.as_mut() {
-        state.rx_queues[index].clear();
-    }
-}
-
-fn issue_command_blocking(
-    setup: impl FnOnce(u32) -> NetCommand,
-) -> Result<NetCompletion, NetError> {
-    let _guard = CMD_LOCK.lock();
-    let seq = {
-        let mut state_guard = NET_STATE.lock();
-        let state = ensure_net_state(&mut state_guard);
-        state.alloc_seq()
-    };
-
-    let cmd = setup(seq);
-    loop {
-        if push_command(cmd)? {
-            break;
-        }
-        drain_completions();
-        crate::thread::yield_now();
-    }
-
-    Ok(wait_for_completion(seq))
-}
-
-fn issue_accept_nonblocking(listener_id: u32) -> Result<Option<TcpStream>, NetError> {
-    let _guard = CMD_LOCK.lock();
-    drain_completions();
-
-    {
-        let mut state_guard = NET_STATE.lock();
-        let state = ensure_net_state(&mut state_guard);
-        if let Some(seq) = state.pending_accept.get(&listener_id).copied() {
-            if let Some(completion) = state.completed.remove(&seq) {
-                state.pending_accept.remove(&listener_id);
-                return parse_accept_completion(completion);
-            }
-            return Ok(None);
-        }
-    }
-
-    let seq = {
-        let mut state_guard = NET_STATE.lock();
-        let state = ensure_net_state(&mut state_guard);
-        state.alloc_seq()
-    };
-
-    let mut cmd = NetCommand::new(NetCmdKind::Accept, seq);
-    cmd.conn_id = listener_id;
-    if !push_command(cmd)? {
-        return Ok(None);
-    }
-
-    drain_completions();
-    let mut state_guard = NET_STATE.lock();
-    let state = ensure_net_state(&mut state_guard);
-    if let Some(completion) = state.completed.remove(&seq) {
-        parse_accept_completion(completion)
-    } else {
-        state.pending_accept.insert(listener_id, seq);
-        Ok(None)
-    }
-}
-
-fn parse_completion(completion: NetCompletion) -> Result<u32, NetError> {
-    match completion.status() {
-        NetCompletionStatus::Complete => Ok(completion.conn_id),
-        NetCompletionStatus::Error | NetCompletionStatus::Pending => Err(completion.error()),
-    }
-}
-
-fn parse_accept_completion(completion: NetCompletion) -> Result<Option<TcpStream>, NetError> {
-    match completion.status() {
-        NetCompletionStatus::Complete => Ok(Some(TcpStream::host_socket(completion.conn_id))),
-        NetCompletionStatus::Error | NetCompletionStatus::Pending => Err(completion.error()),
-    }
-}
-
 fn packet_runtime() -> Result<&'static PacketRuntime, NetError> {
     let runtime = PACKET_RUNTIME_PTR.load(Ordering::Acquire);
     if runtime.is_null() {
@@ -4109,9 +3736,7 @@ fn packet_stream_close(stream_id: u32) {
 
 fn packet_listener_bind(port: u16, backlog: u32) -> Result<TcpListener, NetError> {
     let listener_id = with_packet_runtime(|runtime| runtime.listen(port, backlog as usize))?;
-    Ok(TcpListener {
-        inner: TcpListenerInner::Packet { listener_id },
-    })
+    Ok(TcpListener { listener_id })
 }
 
 fn packet_listener_try_accept(listener_id: u32) -> Result<Option<TcpStream>, NetError> {
@@ -4222,44 +3847,17 @@ impl From<(u32, u16)> for SocketAddrV4 {
     }
 }
 
-enum TcpStreamInner {
-    HostSocket { conn_id: u32 },
-    Packet(PacketStreamHandle),
-}
-
 pub struct TcpStream {
-    inner: TcpStreamInner,
+    handle: PacketStreamHandle,
 }
 
 impl TcpStream {
-    fn host_socket(conn_id: u32) -> Self {
-        Self {
-            inner: TcpStreamInner::HostSocket { conn_id },
-        }
-    }
-
     fn packet(handle: PacketStreamHandle) -> Self {
-        Self {
-            inner: TcpStreamInner::Packet(handle),
-        }
+        Self { handle }
     }
 
     pub fn connect(addr: impl Into<SocketAddrV4>) -> Result<Self, NetError> {
-        let addr = addr.into();
-        if packet_mode_active() {
-            return packet_connect(addr);
-        }
-        if !host_socket_mode_active() {
-            return Err(NetError::NetworkUnreachable);
-        }
-        let completion = issue_command_blocking(|seq| {
-            let mut cmd = NetCommand::new(NetCmdKind::Connect, seq);
-            cmd.remote_ip = addr.ip().into_u32();
-            cmd.remote_port = addr.port();
-            cmd
-        })?;
-        let conn_id = parse_completion(completion)?;
-        Ok(Self::host_socket(conn_id))
+        packet_connect(addr.into())
     }
 
     pub fn connect_raw(ip: u32, port: u16) -> Result<Self, NetError> {
@@ -4267,121 +3865,19 @@ impl TcpStream {
     }
 
     pub fn send(&self, data: &[u8]) -> Result<usize, NetError> {
-        if let TcpStreamInner::Packet(handle) = &self.inner {
-            return packet_stream_send(handle, data);
-        }
-        if data.is_empty() {
-            return Ok(0);
-        }
-
-        let mut sent = 0;
-        let mut remaining = data;
-        while !remaining.is_empty() {
-            let chunk_len = core::cmp::min(remaining.len(), packet_buf_size_from_header());
-            loop {
-                match self.try_send(&remaining[..chunk_len])? {
-                    Some(written) => {
-                        sent += written;
-                        remaining = &remaining[written..];
-                        break;
-                    }
-                    None => {
-                        crate::thread::yield_now();
-                    }
-                }
-            }
-        }
-        Ok(sent)
+        packet_stream_send(&self.handle, data)
     }
 
     pub fn try_send(&self, data: &[u8]) -> Result<Option<usize>, NetError> {
-        if let TcpStreamInner::Packet(handle) = &self.inner {
-            return packet_stream_try_send(handle, data);
-        }
-        if data.is_empty() {
-            return Ok(Some(0));
-        }
-        let conn_id = match &self.inner {
-            TcpStreamInner::HostSocket { conn_id } => *conn_id,
-            TcpStreamInner::Packet(_) => return Err(NetError::BadConnId),
-        };
-
-        let _guard = TX_LOCK.lock();
-        let ring = tx_ring_header();
-        let head = unsafe { ptr::read_volatile(&(*ring).head) };
-        let tail = unsafe { ptr::read_volatile(&(*ring).tail) };
-        let size = unsafe { ptr::read_volatile(&(*ring).size) };
-        let next_head = (head + 1) & (size - 1);
-        if next_head == tail {
-            return Ok(None);
-        }
-
-        let chunk_len = core::cmp::min(data.len(), packet_buf_size_from_header());
-        let buf_idx = head;
-        unsafe {
-            core::ptr::copy_nonoverlapping(data.as_ptr(), packet_buf_ptr(buf_idx), chunk_len);
-        }
-
-        let slot = tx_desc_slot(head);
-        let desc = NetDesc {
-            seq: 0,
-            conn_id,
-            buf_idx,
-            len: chunk_len as u16,
-            flags: 0,
-            _reserved: [0u8; 16],
-        };
-        unsafe {
-            ptr::write_volatile(slot, desc);
-        }
-
-        let was_empty = head == tail;
-        atomic::fence(Ordering::Release);
-        unsafe {
-            ptr::write_volatile(&mut (*ring).head, next_head);
-        }
-        if was_empty {
-            port_out_u16(NET_DOORBELL_PORT, 0);
-        }
-
-        Ok(Some(chunk_len))
+        packet_stream_try_send(&self.handle, data)
     }
 
     pub fn recv(&self, buf: &mut [u8]) -> Result<usize, NetError> {
-        if let TcpStreamInner::Packet(handle) = &self.inner {
-            return packet_stream_recv(handle, buf);
-        }
-        if buf.is_empty() {
-            return Ok(0);
-        }
-
-        loop {
-            match self.try_recv(buf)? {
-                Some(read) => return Ok(read),
-                None => {
-                    crate::thread::yield_now();
-                }
-            }
-        }
+        packet_stream_recv(&self.handle, buf)
     }
 
     pub fn try_recv(&self, buf: &mut [u8]) -> Result<Option<usize>, NetError> {
-        if let TcpStreamInner::Packet(handle) = &self.inner {
-            return packet_stream_try_recv(handle, buf);
-        }
-        if buf.is_empty() {
-            return Ok(Some(0));
-        }
-
-        pump_rx();
-        let conn_id = match &self.inner {
-            TcpStreamInner::HostSocket { conn_id } => *conn_id,
-            TcpStreamInner::Packet(_) => return Err(NetError::BadConnId),
-        };
-        let index = conn_index(conn_id)?;
-        let mut state_guard = NET_STATE.lock();
-        let state = ensure_net_state(&mut state_guard);
-        Ok(recv_from_packet_queue(&mut state.rx_queues[index], buf))
+        packet_stream_try_recv(&self.handle, buf)
     }
 
     pub fn close(self) {
@@ -4389,126 +3885,35 @@ impl TcpStream {
     }
 
     pub fn conn_id(&self) -> u32 {
-        match &self.inner {
-            TcpStreamInner::HostSocket { conn_id } => *conn_id,
-            TcpStreamInner::Packet(handle) => handle.stream_id,
-        }
+        self.handle.stream_id
     }
 
     pub(crate) fn take_rx_ready_tsc(&self) -> Option<u64> {
-        match &self.inner {
-            TcpStreamInner::HostSocket { .. } => None,
-            TcpStreamInner::Packet(handle) => packet_stream_take_rx_ready_tsc(handle),
-        }
+        packet_stream_take_rx_ready_tsc(&self.handle)
     }
 }
 
 impl Drop for TcpStream {
     fn drop(&mut self) {
-        if let TcpStreamInner::Packet(handle) = &self.inner {
-            packet_stream_close(handle.stream_id);
-            return;
-        }
-        let conn_id = match &self.inner {
-            TcpStreamInner::HostSocket { conn_id } => *conn_id,
-            TcpStreamInner::Packet(_) => return,
-        };
-        clear_rx_queue(conn_id);
-        let _ = (|| -> Result<(), NetError> {
-            let _guard = TX_LOCK.lock();
-            let ring = tx_ring_header();
-            loop {
-                let head = unsafe { ptr::read_volatile(&(*ring).head) };
-                let tail = unsafe { ptr::read_volatile(&(*ring).tail) };
-                let size = unsafe { ptr::read_volatile(&(*ring).size) };
-                let next_head = (head + 1) & (size - 1);
-                if next_head != tail {
-                    let desc = NetDesc {
-                        seq: 0,
-                        conn_id,
-                        buf_idx: head,
-                        len: 0,
-                        flags: hyperflux_common::PKT_FLAG_FIN,
-                        _reserved: [0u8; 16],
-                    };
-                    unsafe {
-                        ptr::write_volatile(tx_desc_slot(head), desc);
-                    }
-                    atomic::fence(Ordering::Release);
-                    unsafe {
-                        ptr::write_volatile(&mut (*ring).head, next_head);
-                    }
-                    port_out_u16(NET_DOORBELL_PORT, 0);
-                    break;
-                }
-                crate::thread::yield_now();
-            }
-            let _ = issue_command_blocking(|seq| {
-                let mut cmd = NetCommand::new(NetCmdKind::Close, seq);
-                cmd.conn_id = conn_id;
-                cmd
-            })?;
-            Ok(())
-        })();
+        packet_stream_close(self.handle.stream_id);
     }
 }
 
-#[derive(Clone, Copy)]
-enum TcpListenerInner {
-    HostSocket { conn_id: u32 },
-    Packet { listener_id: u32 },
-}
-
 pub struct TcpListener {
-    inner: TcpListenerInner,
+    listener_id: u32,
 }
 
 impl TcpListener {
     pub fn bind(port: u16, backlog: u32) -> Result<Self, NetError> {
-        if packet_mode_active() {
-            return packet_listener_bind(port, backlog);
-        }
-        if !host_socket_mode_active() {
-            return Err(NetError::NetworkUnreachable);
-        }
-        let bind_completion = issue_command_blocking(|seq| {
-            let mut cmd = NetCommand::new(NetCmdKind::Bind, seq);
-            cmd.local_port = port;
-            cmd
-        })?;
-        let bind_id = parse_completion(bind_completion)?;
-
-        let listen_completion = issue_command_blocking(|seq| {
-            let mut cmd = NetCommand::new(NetCmdKind::Listen, seq);
-            cmd.conn_id = bind_id;
-            cmd.backlog = backlog.min(255) as u8;
-            cmd
-        })?;
-        let conn_id = parse_completion(listen_completion)?;
-        Ok(Self {
-            inner: TcpListenerInner::HostSocket { conn_id },
-        })
+        packet_listener_bind(port, backlog)
     }
 
     pub fn accept(&self) -> Result<TcpStream, NetError> {
-        if let TcpListenerInner::Packet { listener_id } = self.inner {
-            return packet_listener_accept(listener_id);
-        }
-        loop {
-            match self.try_accept()? {
-                Some(stream) => return Ok(stream),
-                None => {
-                    crate::thread::yield_now();
-                }
-            }
-        }
+        packet_listener_accept(self.listener_id)
     }
 
     pub fn try_accept(&self) -> Result<Option<TcpStream>, NetError> {
-        match self.inner {
-            TcpListenerInner::HostSocket { conn_id } => issue_accept_nonblocking(conn_id),
-            TcpListenerInner::Packet { listener_id } => packet_listener_try_accept(listener_id),
-        }
+        packet_listener_try_accept(self.listener_id)
     }
 
     pub fn close(self) {
@@ -4518,18 +3923,7 @@ impl TcpListener {
 
 impl Drop for TcpListener {
     fn drop(&mut self) {
-        if let TcpListenerInner::Packet { listener_id } = self.inner {
-            packet_listener_close(listener_id);
-            return;
-        }
-        let TcpListenerInner::HostSocket { conn_id } = self.inner else {
-            return;
-        };
-        let _ = issue_command_blocking(|seq| {
-            let mut cmd = NetCommand::new(NetCmdKind::Close, seq);
-            cmd.conn_id = conn_id;
-            cmd
-        });
+        packet_listener_close(self.listener_id);
     }
 }
 
@@ -5632,7 +5026,6 @@ fn packet_config_from_host_region() -> (NetMode, Option<PacketNetConfig>) {
             }
             (NetMode::Disabled, None)
         }
-        NetMode::HostSocket => unreachable!(),
     }
 }
 
@@ -5655,24 +5048,6 @@ fn init_packet_lane_headers(packet_lane_count: usize) {
                     NetPacketRxReleaseBitmap::new(),
                 );
             }
-        }
-    }
-}
-
-fn init_legacy_queue_headers_and_conn_table() {
-    unsafe {
-        ptr::write_volatile(
-            command_ring_header(),
-            NetQueueHeader::new(NET_CTRL_RING_LEN),
-        );
-        ptr::write_volatile(
-            completion_ring_header(),
-            NetQueueHeader::new(NET_CTRL_RING_LEN),
-        );
-        ptr::write_volatile(tx_ring_header(), NetQueueHeader::new(NET_DESC_RING_LEN));
-        ptr::write_volatile(rx_ring_header(), NetQueueHeader::new(NET_DESC_RING_LEN));
-        for conn_id in 0..NET_MAX_CONNS {
-            ptr::write_volatile(conn_table_entry(conn_id), NetConnEntry::empty());
         }
     }
 }
@@ -5726,12 +5101,7 @@ fn init_net_region_from_guest(mode: NetMode, packet_config: Option<PacketNetConf
         ptr::write_volatile(device_profile_ptr(), NetDeviceProfile::new());
     }
 
-    if mode != NetMode::Packet {
-        init_legacy_queue_headers_and_conn_table();
-    }
-    if mode != NetMode::HostSocket {
-        init_packet_lane_headers(packet_lane_count);
-    }
+    init_packet_lane_headers(packet_lane_count);
 }
 
 /// Initialize the guest networking region.
@@ -5775,8 +5145,6 @@ pub fn init_net(base: u64, size: u64, host_initialized: bool) {
         init_net_region_from_guest(mode, packet_config);
     }
 
-    let mut state_guard = NET_STATE.lock();
-    *state_guard = None;
     let mut packet_guard = PACKET_RUNTIME.lock();
     *packet_guard = packet_config.map(PacketRuntime::new);
     let packet_ptr = packet_guard
@@ -5806,7 +5174,6 @@ pub fn init_net(base: u64, size: u64, host_initialized: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloc::collections::VecDeque;
     use alloc::vec;
     use core::sync::atomic::AtomicBool;
 
@@ -5956,16 +5323,6 @@ mod tests {
             ptr::write_volatile(wake_interest_ptr(), NetWakeInterest::new());
             ptr::write_volatile(tx_activity_ptr(), NetPacketTxActivity::new());
             ptr::write_volatile(device_profile_ptr(), NetDeviceProfile::new());
-            ptr::write_volatile(
-                command_ring_header(),
-                NetQueueHeader::new(NET_CTRL_RING_LEN),
-            );
-            ptr::write_volatile(
-                completion_ring_header(),
-                NetQueueHeader::new(NET_CTRL_RING_LEN),
-            );
-            ptr::write_volatile(tx_ring_header(), NetQueueHeader::new(NET_DESC_RING_LEN));
-            ptr::write_volatile(rx_ring_header(), NetQueueHeader::new(NET_DESC_RING_LEN));
             for lane in 0..lane_count as usize {
                 let meta = NetPacketLane::new_with_lane_count(lane as u16, lane_count);
                 ptr::write_volatile(packet_lane_ptr(lane), meta);
@@ -6204,103 +5561,11 @@ mod tests {
     }
 
     #[test]
-    fn host_initialized_packet_init_does_not_rewrite_legacy_state() {
-        with_host_initialized_packet_test_region(1, 1, |base, size, _config| {
-            let legacy_ring = NetQueueHeader {
-                head: 7,
-                tail: 5,
-                size: 123,
-                flags: 0x80,
-                _reserved: [0u8; 48],
-            };
-            let legacy_conn = NetConnEntry {
-                conn_id: 42,
-                state: 3,
-                proto: 17,
-                queue_shard: 2,
-                flags: 0xaa,
-                peer_ip: 0x0a00_0001,
-                peer_port: 443,
-                local_port: 10000,
-                _reserved: [0xbb; 16],
-            };
-            unsafe {
-                ptr::write_volatile(command_ring_header(), legacy_ring);
-                ptr::write_volatile(conn_table_entry(0), legacy_conn);
-            }
-
-            init_net(base, size, true);
-
-            let observed_ring = unsafe { ptr::read_volatile(command_ring_header()) };
-            assert_eq!(observed_ring.head, legacy_ring.head);
-            assert_eq!(observed_ring.tail, legacy_ring.tail);
-            assert_eq!(observed_ring.size, legacy_ring.size);
-            assert_eq!(observed_ring.flags, legacy_ring.flags);
-            let observed_conn = unsafe { ptr::read_volatile(conn_table_entry(0)) };
-            assert_eq!(observed_conn.conn_id, legacy_conn.conn_id);
-            assert_eq!(observed_conn.state, legacy_conn.state);
-            assert_eq!(observed_conn.proto, legacy_conn.proto);
-            assert_eq!(observed_conn.flags, legacy_conn.flags);
-        });
-    }
-
-    #[test]
     #[should_panic]
     fn host_initialized_packet_init_rejects_lane_count_mismatch() {
         with_host_initialized_packet_test_region(1, 2, |base, size, _config| {
             init_net(base, size, true);
         });
-    }
-
-    #[test]
-    fn recv_preserves_unread_packet_bytes() {
-        let mut queue = VecDeque::new();
-        queue.push_back(QueuedPacket {
-            data: vec![1, 2, 3, 4, 5],
-            flags: 0,
-            offset: 0,
-        });
-
-        let mut first = [0u8; 2];
-        assert_eq!(recv_from_packet_queue(&mut queue, &mut first), Some(2));
-        assert_eq!(first, [1, 2]);
-        assert_eq!(queue.len(), 1);
-
-        let mut second = [0u8; 4];
-        assert_eq!(recv_from_packet_queue(&mut queue, &mut second), Some(3));
-        assert_eq!(&second[..3], &[3, 4, 5]);
-        assert!(queue.is_empty());
-    }
-
-    #[test]
-    fn recv_reports_fin_after_buffered_data_is_consumed() {
-        let mut queue = VecDeque::new();
-        queue.push_back(QueuedPacket {
-            data: vec![9, 8, 7],
-            flags: hyperflux_common::PKT_FLAG_FIN,
-            offset: 0,
-        });
-
-        let mut buf = [0u8; 8];
-        assert_eq!(recv_from_packet_queue(&mut queue, &mut buf), Some(3));
-        assert_eq!(&buf[..3], &[9, 8, 7]);
-        assert_eq!(recv_from_packet_queue(&mut queue, &mut buf), Some(0));
-        assert!(queue.is_empty());
-    }
-
-    #[test]
-    fn clearing_rx_queue_drops_stale_connection_bytes() {
-        let mut queue = VecDeque::new();
-        queue.push_back(QueuedPacket {
-            data: vec![42],
-            flags: 0,
-            offset: 0,
-        });
-
-        queue.clear();
-
-        let mut buf = [0u8; 1];
-        assert_eq!(recv_from_packet_queue(&mut queue, &mut buf), None);
     }
 
     // The acceptor scans every shard and can take a connection after the

@@ -83,8 +83,8 @@ const LISTEN_BACKLOG: u32 = 4096;
 const MAX_REQUESTS: u32 = 10_000_000;
 
 /// Drain completed connection-reader handles when the pending vec reaches
-/// this size. Draining must be nonblocking because legacy proxy paths can
-/// deliver EOF after the reader has already sent its final reply.
+/// this size. Draining must not block: a reader sends its last reply and then
+/// waits for the peer to close.
 const HANDLE_DRAIN_THRESHOLD: usize = 64;
 
 /// Per-accepted-connection scheduler handoffs. Accept is now a real blocking
@@ -253,7 +253,7 @@ fn main() {
     // Shared shutdown flag: set by any reader that observes the
     // `iterations == 0` sentinel. The accept loop yields to spawned readers
     // before checking it again, so a sentinel connection can shut the app down
-    // without a legacy proxy-era polling loop.
+    // without a polling loop.
     let shutdown: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
 
     // `served` counts accepted connections, not requests. With persistent

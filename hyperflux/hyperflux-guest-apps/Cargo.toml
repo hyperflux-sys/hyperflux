@@ -122,8 +122,8 @@ name = "api_net_listener"
 path = "examples/api/net_listener.rs"
 
 [[example]]
-name = "api_net_multi_client"
-path = "examples/api/net_multi_client.rs"
+name = "api_net_disabled"
+path = "examples/api/net_disabled.rs"
 
 [[example]]
 name = "packet_host_client"
@@ -262,10 +262,6 @@ name = "heap_dealloc_edge_defenses"
 path = "examples/heap/heap_dealloc_edge_defenses.rs"
 
 [[example]]
-name = "net_echo"
-path = "examples/net_echo.rs"
-
-[[example]]
 name = "control_metrics_probe"
 path = "examples/control_metrics_probe.rs"
 
@@ -304,10 +300,6 @@ path = "examples/transfer_donor.rs"
 [[example]]
 name = "transfer_recipient"
 path = "examples/transfer_recipient.rs"
-
-[[example]]
-name = "lc_microservice_skeleton"
-path = "examples/lc_microservice_skeleton.rs"
 
 [[example]]
 name = "lc_microservice_calibrate"

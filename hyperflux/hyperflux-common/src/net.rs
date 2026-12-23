@@ -1,13 +1,8 @@
 //! Shared networking ABI for FluxOS <-> host communication.
 //!
-//! The layout keeps a para-virtual shared-memory transport with a queue-group
-//! ABI:
+//! FluxOS owns TCP/IP state, and the host moves complete Ethernet frames
+//! (`Packet` mode) through a shared-memory region with:
 //!
-//! - one command ring (guest -> host)
-//! - one completion ring (host -> guest)
-//! - one legacy TX descriptor ring (guest -> host)
-//! - one legacy RX descriptor ring (host -> guest)
-//! - one host-owned connection table
 //! - one packet-device config block
 //! - one packet-device status block
 //! - one guest-owned wake-interest block
@@ -17,9 +12,7 @@
 //! - per-lane Packet retained-TX buffer release bitmaps
 //! - one shared packet arena with fixed-size buffer slots
 //!
-//! `Packet` is the primary network path: FluxOS owns TCP/IP state and the host
-//! moves complete Ethernet frames. New code should either configure `Packet`
-//! explicitly or leave networking disabled.
+//! A VM has no networking unless it is configured for `Packet` explicitly.
 
 // ── Memory region constants ──────────────────────────────────────────────
 
@@ -32,24 +25,18 @@ pub const NET_REGION_BASE: u64 = 0x01E0_0000;
 /// Runtime VM layouts usually reserve less than this: Packet buffer space is
 /// sized from the configured lane count and packet buffer size, then rounded
 /// up to 2 MiB. Jumbo Packet VMs can reserve more than this when the VM memory
-/// size allows it; this constant remains the conservative legacy fallback.
+/// size allows it; this constant remains the conservative fallback.
 pub const NET_REGION_MAX_SIZE: u64 = 0x0220_0000;
 
 /// Minimum dynamic net tail reservation. This keeps the tail hugepage-aligned
-/// and leaves enough room for legacy descriptor rings plus Packet metadata.
+/// and leaves enough room for Packet metadata.
 pub const NET_REGION_MIN_SIZE: u64 = 0x0020_0000;
 
 /// Compatibility alias for callers that still need the architectural maximum.
 pub const NET_REGION_SIZE: u64 = NET_REGION_MAX_SIZE;
 
 /// Shared ABI version for the current network layout.
-pub const NET_ABI_VERSION: u32 = 27;
-
-/// Number of queue shards provisioned by the ABI.
-pub const NET_QUEUE_SHARDS: u32 = 1;
-
-/// Ring length for TX/RX descriptor queues.
-pub const NET_DESC_RING_LEN: u32 = 256;
+pub const NET_ABI_VERSION: u32 = 28;
 
 /// Maximum host-visible Packet lanes provisioned by the ABI.
 pub const NET_PACKET_MAX_LANES: u32 = crate::control::RUNTIME_PROGRESS_LANE_COUNT as u32;
@@ -63,7 +50,7 @@ pub const NET_PACKET_LANE_TX_RETAINED_SLOTS: u32 = NET_PACKET_LANE_RING_LEN;
 
 /// Highest lane count that gets an extra retained-TX pool while preserving the
 /// existing maximum 64-lane network tail size. At 32 lanes the dynamic layout
-/// uses 32 * (2 TX rings + 1 RX ring) buffers, which is still below the legacy
+/// uses 32 * (2 TX rings + 1 RX ring) buffers, which is still below the
 /// 64-lane max of 64 * (1 TX ring + 1 RX ring) buffers.
 pub const NET_PACKET_TX_RETAINED_MAX_LANES: u32 = NET_PACKET_MAX_LANES / 2;
 
@@ -97,9 +84,6 @@ pub const NET_PACKET_LANE_RELEASE_RING_COUNT: u64 = if NET_PACKET_RX_DECOUPLED_B
 };
 pub const NET_PACKET_LANE_QUEUE_COUNT: u64 = 2 + NET_PACKET_LANE_RELEASE_RING_COUNT;
 
-/// Ring length for command/completion queues.
-pub const NET_CTRL_RING_LEN: u32 = 64;
-
 /// Ethernet header length for Packet frames, excluding FCS.
 pub const NET_ETH_HEADER_LEN: u16 = 14;
 
@@ -120,9 +104,6 @@ pub const NET_PACKET_BUF_ALIGN: u64 = 64;
 /// Maximum packet-buffer slot size after alignment.
 pub const NET_PACKET_MAX_BUF_SIZE: usize =
     align_up(NET_PACKET_MAX_FRAME_LEN as u64, NET_PACKET_BUF_ALIGN) as usize;
-
-/// Maximum host-visible connection or listener IDs.
-pub const NET_MAX_CONNS: u32 = 256;
 
 /// Default IPv4 MTU exposed by the packet-device ABI.
 pub const NET_DEFAULT_MTU: u16 = 1500;
@@ -246,34 +227,18 @@ pub const fn net_region_layout_with_packet_buf_size(
     NetRegionLayout::new_with_packet_buf_size(memory_size, packet_lane_count, packet_buf_size)
 }
 
-// ── I/O ports ────────────────────────────────────────────────────────────
-
-/// Guest -> host doorbell for TX descriptors.
-pub const NET_DOORBELL_PORT: u16 = 0x521;
-
-/// Guest -> host doorbell for command-ring work.
-pub const NET_CTRL_PORT: u16 = 0x530;
-
-const _: () = assert!(NET_DOORBELL_PORT != crate::control::CONTROL_PORT);
-const _: () = assert!(NET_DOORBELL_PORT != crate::control::SHUTDOWN_PORT);
-const _: () = assert!(NET_CTRL_PORT != crate::control::CONTROL_PORT);
-const _: () = assert!(NET_CTRL_PORT != crate::control::SHUTDOWN_PORT);
-const _: () = assert!(NET_DOORBELL_PORT != NET_CTRL_PORT);
-
 // ── Generic queue header ─────────────────────────────────────────────────
 
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NetMode {
     Disabled = 0,
-    HostSocket = 1,
     Packet = 2,
 }
 
 impl From<u8> for NetMode {
     fn from(value: u8) -> Self {
         match value {
-            1 => Self::HostSocket,
             2 => Self::Packet,
             _ => Self::Disabled,
         }
@@ -283,7 +248,7 @@ impl From<u8> for NetMode {
 /// Region flag: `NetDeviceConfig` contains a valid static IPv4 identity.
 pub const NET_REGION_FLAG_HAS_DEVICE_CONFIG: u16 = 1 << 0;
 
-/// Shared ring header used by command, completion, TX, and RX queues.
+/// Shared ring header of a Packet lane's TX and RX queues.
 #[repr(C, align(64))]
 #[derive(Debug, Clone, Copy)]
 pub struct NetQueueHeader {
@@ -293,13 +258,10 @@ pub struct NetQueueHeader {
     pub tail: u32,
     /// Ring size (must be a power of two).
     pub size: u32,
-    /// Flags (see `NET_QUEUE_FLAG_*`).
+    /// Unused, zero.
     pub flags: u32,
     pub _reserved: [u8; 48],
 }
-
-/// Ring flag: producer would like a doorbell notification.
-pub const NET_QUEUE_FLAG_NEEDS_NOTIFY: u32 = 1 << 0;
 
 impl NetQueueHeader {
     pub const fn new(size: u32) -> Self {
@@ -335,17 +297,11 @@ impl NetQueueHeader {
 #[derive(Debug, Clone, Copy)]
 pub struct NetRegionHeader {
     pub abi_version: u32,
-    pub queue_shards: u16,
     pub flags: u16,
     pub mode: u8,
-    pub _pad0: [u8; 3],
+    pub _pad0: u8,
     pub device_config_offset: u32,
     pub device_status_offset: u32,
-    pub command_ring_offset: u32,
-    pub completion_ring_offset: u32,
-    pub tx_queue_offset: u32,
-    pub rx_queue_offset: u32,
-    pub conn_table_offset: u32,
     pub packet_arena_offset: u32,
     pub packet_buf_size: u32,
     pub packet_slot_count: u32,
@@ -361,7 +317,7 @@ pub struct NetRegionHeader {
     pub packet_lane_table_offset: u32,
     /// Size of each `NetPacketLane` table entry.
     pub packet_lane_entry_size: u32,
-    pub _reserved1: [u8; 48],
+    pub _reserved1: [u8; 72],
 }
 
 impl NetRegionHeader {
@@ -382,20 +338,14 @@ impl NetRegionHeader {
         let rx_packet_slots = packet_rx_slots_for_lanes(packet_lane_count);
         Self {
             abi_version: NET_ABI_VERSION,
-            queue_shards: NET_QUEUE_SHARDS as u16,
             flags: match mode {
                 NetMode::Packet => NET_REGION_FLAG_HAS_DEVICE_CONFIG,
                 _ => 0,
             },
             mode: mode as u8,
-            _pad0: [0u8; 3],
+            _pad0: 0,
             device_config_offset: NET_DEVICE_CONFIG_OFFSET as u32,
             device_status_offset: NET_DEVICE_STATUS_OFFSET as u32,
-            command_ring_offset: NET_COMMAND_RING_OFFSET as u32,
-            completion_ring_offset: NET_COMPLETION_RING_OFFSET as u32,
-            tx_queue_offset: NET_TX_QUEUE_OFFSET as u32,
-            rx_queue_offset: NET_RX_QUEUE_OFFSET as u32,
-            conn_table_offset: NET_CONN_TABLE_OFFSET as u32,
             packet_arena_offset: NET_PACKET_ARENA_OFFSET as u32,
             packet_buf_size,
             packet_slot_count: tx_packet_slots + rx_packet_slots,
@@ -407,7 +357,7 @@ impl NetRegionHeader {
             packet_lane_ring_len: packet_lane_ring_len_for_count(packet_lane_count) as u16,
             packet_lane_table_offset: NET_PACKET_LANE_TABLE_OFFSET as u32,
             packet_lane_entry_size: core::mem::size_of::<NetPacketLane>() as u32,
-            _reserved1: [0u8; 48],
+            _reserved1: [0u8; 72],
         }
     }
 
@@ -573,20 +523,6 @@ impl NetDeviceConfig {
         }
     }
 
-    pub const fn host_socket() -> Self {
-        Self {
-            mode: NetMode::HostSocket as u8,
-            mac: [0u8; 6],
-            _pad0: 0,
-            ipv4: 0,
-            netmask: 0,
-            gateway: 0,
-            mtu: NET_DEFAULT_MTU,
-            flags: 0,
-            _reserved: [0u8; 36],
-        }
-    }
-
     pub const fn packet(mac: [u8; 6], ipv4: u32, netmask: u32, gateway: u32, mtu: u16) -> Self {
         Self {
             mode: NetMode::Packet as u8,
@@ -631,11 +567,8 @@ pub struct NetDeviceStatus {
     pub tx_ring_high_water: u32,
     pub rx_ring_high_water: u32,
     pub last_error: u32,
-    /// Packet-mode TX frames published without an I/O-port doorbell.
+    /// TX frames published. The host polls, so no frame rings a doorbell.
     pub tx_doorbells_suppressed: u64,
-    /// Packet-mode TX doorbells observed by the host. Should stay zero on the
-    /// polled Packet path; the legacy host-socket path used this port.
-    pub tx_doorbells: u64,
     /// Packet-mode RX buffers reclaimed from the guest release ring.
     pub rx_buffer_releases: u64,
     /// Invalid or duplicate Packet RX buffer release descriptors.
@@ -663,7 +596,6 @@ impl NetDeviceStatus {
             rx_ring_high_water: 0,
             last_error: NetError::Success as u32,
             tx_doorbells_suppressed: 0,
-            tx_doorbells: 0,
             rx_buffer_releases: 0,
             rx_buffer_release_invalid: 0,
             rx_buffer_free_empty: 0,
@@ -1046,171 +978,9 @@ impl Default for NetDeviceProfile {
     }
 }
 
-// ── Control path ─────────────────────────────────────────────────────────
-
-#[repr(u8)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NetCmdKind {
-    None = 0,
-    Connect = 1,
-    Bind = 2,
-    Listen = 3,
-    Accept = 4,
-    Close = 5,
-    Shutdown = 6,
-}
-
-impl From<u8> for NetCmdKind {
-    fn from(value: u8) -> Self {
-        match value {
-            1 => Self::Connect,
-            2 => Self::Bind,
-            3 => Self::Listen,
-            4 => Self::Accept,
-            5 => Self::Close,
-            6 => Self::Shutdown,
-            _ => Self::None,
-        }
-    }
-}
-
-#[repr(C, align(32))]
-#[derive(Debug, Clone, Copy)]
-pub struct NetCommand {
-    pub seq: u32,
-    pub kind: u8,
-    pub proto: u8,
-    pub backlog: u8,
-    pub shutdown_how: u8,
-    pub conn_id: u32,
-    pub remote_ip: u32,
-    pub remote_port: u16,
-    pub local_port: u16,
-    pub _reserved: [u8; 12],
-}
-
-impl NetCommand {
-    pub const fn new(kind: NetCmdKind, seq: u32) -> Self {
-        Self {
-            seq,
-            kind: kind as u8,
-            proto: 0,
-            backlog: 0,
-            shutdown_how: 0,
-            conn_id: 0,
-            remote_ip: 0,
-            remote_port: 0,
-            local_port: 0,
-            _reserved: [0u8; 12],
-        }
-    }
-
-    pub fn kind(&self) -> NetCmdKind {
-        NetCmdKind::from(self.kind)
-    }
-}
-
-#[repr(u8)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NetCompletionStatus {
-    Pending = 0,
-    Complete = 1,
-    Error = 2,
-}
-
-impl From<u8> for NetCompletionStatus {
-    fn from(value: u8) -> Self {
-        match value {
-            1 => Self::Complete,
-            2 => Self::Error,
-            _ => Self::Pending,
-        }
-    }
-}
-
-#[repr(C, align(32))]
-#[derive(Debug, Clone, Copy)]
-pub struct NetCompletion {
-    pub seq: u32,
-    pub kind: u8,
-    pub status: u8,
-    pub _pad0: [u8; 2],
-    pub conn_id: u32,
-    pub error_code: u32,
-    pub _reserved: [u8; 16],
-}
-
-impl NetCompletion {
-    pub const fn empty() -> Self {
-        Self {
-            seq: 0,
-            kind: NetCmdKind::None as u8,
-            status: NetCompletionStatus::Pending as u8,
-            _pad0: [0u8; 2],
-            conn_id: 0,
-            error_code: NetError::Success as u32,
-            _reserved: [0u8; 16],
-        }
-    }
-
-    pub fn kind(&self) -> NetCmdKind {
-        NetCmdKind::from(self.kind)
-    }
-
-    pub fn status(&self) -> NetCompletionStatus {
-        NetCompletionStatus::from(self.status)
-    }
-
-    pub fn error(&self) -> NetError {
-        NetError::from(self.error_code)
-    }
-}
-
-impl Default for NetCompletion {
-    fn default() -> Self {
-        Self::empty()
-    }
-}
-
 // ── Data path ────────────────────────────────────────────────────────────
 
-#[repr(C, align(32))]
-#[derive(Debug, Clone, Copy)]
-pub struct NetDesc {
-    pub seq: u32,
-    pub conn_id: u32,
-    pub buf_idx: u32,
-    pub len: u16,
-    pub flags: u16,
-    pub _reserved: [u8; 16],
-}
-
-impl NetDesc {
-    pub const fn empty() -> Self {
-        Self {
-            seq: 0,
-            conn_id: 0,
-            buf_idx: 0,
-            len: 0,
-            flags: 0,
-            _reserved: [0u8; 16],
-        }
-    }
-}
-
-impl Default for NetDesc {
-    fn default() -> Self {
-        Self::empty()
-    }
-}
-
-/// Packet flag: connection closed cleanly.
-pub const PKT_FLAG_FIN: u16 = 1 << 0;
-/// Packet flag: connection reset / abrupt close.
-pub const PKT_FLAG_RST: u16 = 1 << 1;
-
-/// Packet-mode descriptor. The ring slot size intentionally matches
-/// `NetDesc`, allowing the same queue offsets to serve both modes.
+/// Packet-mode descriptor, one 32-byte ring slot.
 #[repr(C, align(32))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NetPacketDesc {
@@ -1373,70 +1143,6 @@ const fn endpoint_le(left: [u8; 6], right: [u8; 6]) -> bool {
     true
 }
 
-// ── Connection table ─────────────────────────────────────────────────────
-
-#[repr(u8)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NetConnState {
-    Free = 0,
-    Bound = 1,
-    Listening = 2,
-    Connected = 3,
-    Closed = 4,
-}
-
-impl From<u8> for NetConnState {
-    fn from(value: u8) -> Self {
-        match value {
-            1 => Self::Bound,
-            2 => Self::Listening,
-            3 => Self::Connected,
-            4 => Self::Closed,
-            _ => Self::Free,
-        }
-    }
-}
-
-#[repr(C, align(32))]
-#[derive(Debug, Clone, Copy)]
-pub struct NetConnEntry {
-    pub conn_id: u32,
-    pub state: u8,
-    pub proto: u8,
-    pub queue_shard: u8,
-    pub flags: u8,
-    pub peer_ip: u32,
-    pub peer_port: u16,
-    pub local_port: u16,
-    pub _reserved: [u8; 16],
-}
-
-impl NetConnEntry {
-    pub const fn empty() -> Self {
-        Self {
-            conn_id: 0,
-            state: NetConnState::Free as u8,
-            proto: 0,
-            queue_shard: 0,
-            flags: 0,
-            peer_ip: 0,
-            peer_port: 0,
-            local_port: 0,
-            _reserved: [0u8; 16],
-        }
-    }
-
-    pub fn state(&self) -> NetConnState {
-        NetConnState::from(self.state)
-    }
-}
-
-impl Default for NetConnEntry {
-    fn default() -> Self {
-        Self::empty()
-    }
-}
-
 // ── Errors ───────────────────────────────────────────────────────────────
 
 #[repr(u32)]
@@ -1451,22 +1157,6 @@ pub enum NetError {
     TooManyConns = 6,
     InvalidArg = 7,
     Internal = 255,
-}
-
-impl From<u32> for NetError {
-    fn from(value: u32) -> Self {
-        match value {
-            0 => Self::Success,
-            1 => Self::ConnectionRefused,
-            2 => Self::AddrInUse,
-            3 => Self::BadConnId,
-            4 => Self::TimedOut,
-            5 => Self::NetworkUnreachable,
-            6 => Self::TooManyConns,
-            7 => Self::InvalidArg,
-            _ => Self::Internal,
-        }
-    }
 }
 
 impl core::fmt::Display for NetError {
@@ -1508,36 +1198,14 @@ pub const NET_DEVICE_PROFILE_OFFSET: u64 = align_up(
     NET_TX_ACTIVITY_OFFSET + core::mem::size_of::<NetPacketTxActivity>() as u64,
     64,
 );
-pub const NET_COMMAND_RING_OFFSET: u64 = align_up(
+/// Unused bytes in front of the lane table. They set where the rings and packet
+/// buffers behind it fall within a page, and were chosen by measurement: without
+/// them a same-host round trip takes about 0.1 us longer.
+const NET_PACKET_LANE_TABLE_PADDING: u64 = 256;
+pub const NET_PACKET_LANE_TABLE_OFFSET: u64 = align_up(
     NET_DEVICE_PROFILE_OFFSET + core::mem::size_of::<NetDeviceProfile>() as u64,
     64,
-);
-pub const NET_COMMAND_SLOTS_OFFSET: u64 = NET_COMMAND_RING_OFFSET + 64;
-pub const NET_COMPLETION_RING_OFFSET: u64 = align_up(
-    NET_COMMAND_SLOTS_OFFSET
-        + (NET_CTRL_RING_LEN as u64) * core::mem::size_of::<NetCommand>() as u64,
-    64,
-);
-pub const NET_COMPLETION_SLOTS_OFFSET: u64 = NET_COMPLETION_RING_OFFSET + 64;
-pub const NET_TX_QUEUE_OFFSET: u64 = align_up(
-    NET_COMPLETION_SLOTS_OFFSET
-        + (NET_CTRL_RING_LEN as u64) * core::mem::size_of::<NetCompletion>() as u64,
-    64,
-);
-pub const NET_TX_DESC_SLOTS_OFFSET: u64 = NET_TX_QUEUE_OFFSET + 64;
-pub const NET_RX_QUEUE_OFFSET: u64 = align_up(
-    NET_TX_DESC_SLOTS_OFFSET + (NET_DESC_RING_LEN as u64) * core::mem::size_of::<NetDesc>() as u64,
-    64,
-);
-pub const NET_RX_DESC_SLOTS_OFFSET: u64 = NET_RX_QUEUE_OFFSET + 64;
-pub const NET_CONN_TABLE_OFFSET: u64 = align_up(
-    NET_RX_DESC_SLOTS_OFFSET + (NET_DESC_RING_LEN as u64) * core::mem::size_of::<NetDesc>() as u64,
-    64,
-);
-pub const NET_PACKET_LANE_TABLE_OFFSET: u64 = align_up(
-    NET_CONN_TABLE_OFFSET + (NET_MAX_CONNS as u64) * core::mem::size_of::<NetConnEntry>() as u64,
-    64,
-);
+) + NET_PACKET_LANE_TABLE_PADDING;
 pub const NET_PACKET_LANE_QUEUE_STRIDE: u64 = align_up(
     (core::mem::size_of::<NetQueueHeader>() as u64
         + (NET_PACKET_LANE_DESC_RING_LEN as u64) * core::mem::size_of::<NetPacketDesc>() as u64)
@@ -1583,31 +1251,6 @@ pub const fn device_profile_base() -> u64 {
 }
 
 #[inline]
-pub const fn command_ring_slots_base() -> u64 {
-    NET_REGION_BASE + NET_COMMAND_SLOTS_OFFSET
-}
-
-#[inline]
-pub const fn completion_ring_slots_base() -> u64 {
-    NET_REGION_BASE + NET_COMPLETION_SLOTS_OFFSET
-}
-
-#[inline]
-pub const fn tx_desc_slots_base() -> u64 {
-    NET_REGION_BASE + NET_TX_DESC_SLOTS_OFFSET
-}
-
-#[inline]
-pub const fn rx_desc_slots_base() -> u64 {
-    NET_REGION_BASE + NET_RX_DESC_SLOTS_OFFSET
-}
-
-#[inline]
-pub const fn conn_table_base() -> u64 {
-    NET_REGION_BASE + NET_CONN_TABLE_OFFSET
-}
-
-#[inline]
 pub const fn packet_lane_table_base() -> u64 {
     NET_REGION_BASE + NET_PACKET_LANE_TABLE_OFFSET
 }
@@ -1615,31 +1258,6 @@ pub const fn packet_lane_table_base() -> u64 {
 #[inline]
 pub const fn packet_arena_base() -> u64 {
     NET_REGION_BASE + NET_PACKET_ARENA_OFFSET
-}
-
-#[inline]
-pub const fn command_slot_addr(index: u32) -> u64 {
-    command_ring_slots_base() + (index as u64) * core::mem::size_of::<NetCommand>() as u64
-}
-
-#[inline]
-pub const fn completion_slot_addr(index: u32) -> u64 {
-    completion_ring_slots_base() + (index as u64) * core::mem::size_of::<NetCompletion>() as u64
-}
-
-#[inline]
-pub const fn tx_desc_addr(index: u32) -> u64 {
-    tx_desc_slots_base() + (index as u64) * core::mem::size_of::<NetDesc>() as u64
-}
-
-#[inline]
-pub const fn rx_desc_addr(index: u32) -> u64 {
-    rx_desc_slots_base() + (index as u64) * core::mem::size_of::<NetDesc>() as u64
-}
-
-#[inline]
-pub const fn conn_entry_addr(index: u32) -> u64 {
-    conn_table_base() + (index as u64) * core::mem::size_of::<NetConnEntry>() as u64
 }
 
 #[inline]
@@ -1761,23 +1379,12 @@ pub const fn packet_lane_count_for_layout(lane_count: u16) -> u32 {
 
 #[inline]
 pub const fn packet_tx_slots_for_lanes(lane_count: u16) -> u32 {
-    let lane_slots =
-        packet_lane_count_for_layout(lane_count) * packet_lane_tx_slots_for_count(lane_count);
-    if lane_slots < NET_DESC_RING_LEN {
-        NET_DESC_RING_LEN
-    } else {
-        lane_slots
-    }
+    packet_lane_count_for_layout(lane_count) * packet_lane_tx_slots_for_count(lane_count)
 }
 
 #[inline]
 pub const fn packet_rx_slots_for_lanes(lane_count: u16) -> u32 {
-    let lane_slots = packet_lane_count_for_layout(lane_count) * NET_PACKET_LANE_RING_LEN;
-    if lane_slots < NET_DESC_RING_LEN {
-        NET_DESC_RING_LEN
-    } else {
-        lane_slots
-    }
+    packet_lane_count_for_layout(lane_count) * NET_PACKET_LANE_RING_LEN
 }
 
 #[inline]
@@ -1840,13 +1447,7 @@ const _: () = assert!(core::mem::size_of::<NetQueueHeader>() == 64);
 const _: () = assert!(core::mem::size_of::<NetPacketRxReleaseBitmap>() == 64);
 const _: () = assert!(core::mem::size_of::<NetPacketTxReleaseBitmap>() == 64);
 const _: () = assert!(core::mem::align_of::<NetQueueHeader>() == 64);
-const _: () = assert!(core::mem::size_of::<NetCommand>() == 32);
-const _: () = assert!(core::mem::size_of::<NetCompletion>() == 32);
-const _: () = assert!(core::mem::size_of::<NetDesc>() == 32);
 const _: () = assert!(core::mem::size_of::<NetPacketDesc>() == 32);
-const _: () = assert!(core::mem::size_of::<NetConnEntry>() == 32);
-const _: () = assert!(NET_DESC_RING_LEN > 0 && (NET_DESC_RING_LEN & (NET_DESC_RING_LEN - 1)) == 0);
-const _: () = assert!(NET_CTRL_RING_LEN > 0 && (NET_CTRL_RING_LEN & (NET_CTRL_RING_LEN - 1)) == 0);
 const _: () = assert!(NET_PACKET_LANE_DESC_RING_LEN >= NET_PACKET_LANE_RING_LEN);
 const _: () = assert!(NET_PACKET_ARENA_OFFSET < NET_REGION_MAX_SIZE);
 const _: () = assert!(
@@ -1885,7 +1486,6 @@ mod tests {
         let header = NetRegionHeader::new();
         assert_eq!(header.abi_version, NET_ABI_VERSION);
         assert_eq!(header.mode(), NetMode::Disabled);
-        assert_eq!(header.queue_shards as u32, NET_QUEUE_SHARDS);
         assert_eq!(header.packet_buf_size as usize, NET_PACKET_BUF_SIZE);
         assert_eq!(header.packet_slot_count, packet_slot_count_for_lanes(1));
         assert_eq!(header.packet_lane_count, 1);
@@ -2056,15 +1656,9 @@ mod tests {
         assert!(NET_DEVICE_CONFIG_OFFSET < NET_DEVICE_STATUS_OFFSET);
         assert!(NET_DEVICE_STATUS_OFFSET < NET_WAKE_INTEREST_OFFSET);
         assert!(NET_WAKE_INTEREST_OFFSET < NET_DEVICE_PROFILE_OFFSET);
-        assert!(NET_DEVICE_PROFILE_OFFSET < NET_COMMAND_RING_OFFSET);
-        assert!(NET_COMMAND_RING_OFFSET < NET_COMPLETION_RING_OFFSET);
-        assert!(NET_COMPLETION_RING_OFFSET < NET_TX_QUEUE_OFFSET);
-        assert!(NET_TX_QUEUE_OFFSET < NET_RX_QUEUE_OFFSET);
-        assert!(NET_RX_QUEUE_OFFSET < NET_CONN_TABLE_OFFSET);
-        assert!(NET_CONN_TABLE_OFFSET < NET_PACKET_LANE_TABLE_OFFSET);
+        assert!(NET_DEVICE_PROFILE_OFFSET < NET_PACKET_LANE_TABLE_OFFSET);
         assert!(NET_PACKET_LANE_TABLE_OFFSET < NET_PACKET_LANE_QUEUES_OFFSET);
         assert!(NET_PACKET_LANE_QUEUES_OFFSET < NET_PACKET_ARENA_OFFSET);
-        assert!(NET_CONN_TABLE_OFFSET < NET_PACKET_ARENA_OFFSET);
     }
 
     #[test]
@@ -2220,11 +1814,7 @@ mod tests {
     }
 
     #[test]
-    fn test_packet_desc_reuses_stream_desc_slot_size() {
-        assert_eq!(
-            core::mem::size_of::<NetPacketDesc>(),
-            core::mem::size_of::<NetDesc>()
-        );
+    fn test_packet_desc_hints_round_trip() {
         let desc = NetPacketDesc {
             buf_idx: 7,
             len: 128,
@@ -2288,41 +1878,5 @@ mod tests {
             crate::layout::net_region_base(0x10000000),
             0x10000000 - NET_REGION_SIZE
         );
-    }
-
-    #[test]
-    fn test_command_and_completion_status_enums() {
-        assert_eq!(
-            NetCmdKind::from(NetCmdKind::Accept as u8),
-            NetCmdKind::Accept
-        );
-        assert_eq!(
-            NetCompletionStatus::from(NetCompletionStatus::Complete as u8),
-            NetCompletionStatus::Complete
-        );
-    }
-
-    #[test]
-    fn test_connection_state_decode() {
-        assert_eq!(
-            NetConnState::from(NetConnState::Listening as u8),
-            NetConnState::Listening
-        );
-        assert_eq!(NetConnState::from(0xFF), NetConnState::Free);
-    }
-
-    #[test]
-    fn test_command_completion_and_desc_defaults() {
-        let cmd = NetCommand::new(NetCmdKind::Connect, 7);
-        assert_eq!(cmd.seq, 7);
-        assert_eq!(cmd.kind(), NetCmdKind::Connect);
-
-        let completion = NetCompletion::empty();
-        assert_eq!(completion.status(), NetCompletionStatus::Pending);
-        assert_eq!(completion.error(), NetError::Success);
-
-        let desc = NetDesc::empty();
-        assert_eq!(desc.buf_idx, 0);
-        assert_eq!(desc.len, 0);
     }
 }

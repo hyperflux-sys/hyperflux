@@ -348,9 +348,6 @@ fn test_dataplane_with_optional_kflux(
         dp_core: 0,
         ctrl_core: 1,
         net_core: 2,
-        net_reactor: None,
-        net_wake_tx: None,
-        net_wake_rx: None,
         packet_same_core_resume_tx,
         packet_same_core_resume_rx,
         packet_service: PacketService::default(),
@@ -5904,9 +5901,7 @@ fn test_pending_network_wake_waits_for_scheduler_owned_admission() {
     let be = test_vm_with_vcpus(1, 202, 1);
     let mut dataplane = test_dataplane(vec![7, 8], vec![lc.vm, be.vm]);
     dataplane.test_hooks.core_affinity = Some(Arc::new(|_, _| true));
-    let (tx, rx) = mpsc::channel();
-    dataplane.net_wake_rx = Some(rx);
-    tx.send(1).expect("queue BE network wake");
+    dataplane.pending_network_wakes.insert((1, None), None);
 
     dataplane.process_network_wake_events();
     assert_eq!(
