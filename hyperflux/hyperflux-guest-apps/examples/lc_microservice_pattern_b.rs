@@ -252,7 +252,8 @@ fn spawn_one_worker(pool: &Arc<Mutex<PoolState>>, receiver: &Arc<mpsc::Receiver<
 }
 
 /// Drain `count` workers: pop them from the pool, cancel their drain
-/// tokens so their `recv_cancelable` wakes, then join each handle.
+/// tokens, which they check at least every `WORKER_POLL_MS`, then join
+/// each handle.
 ///
 /// Join is synchronous. The drained worker finishes its in-flight
 /// request (if any) and exits on its next loop iteration, so the
@@ -615,15 +616,10 @@ fn main() {
 /// to process one last time if the queue is non-empty, or on the next
 /// timeout if the queue is empty).
 fn worker_loop(receiver: Arc<mpsc::Receiver<Request>>, worker_id: usize, drain: CancellationToken) {
-    // IMPORTANT: we deliberately do NOT use `recv_cancelable` here. That
-    // API parks via `sched::park_current`, which does not register the
-    // thread on `send_ready`'s Condvar waiter queue — so `Sender::send`'s
-    // `recv_ready.notify_one()` cannot wake a worker that's parked in
-    // `recv_cancelable`. Until that API is fixed upstream in
-    // `hyperflux-fluxos/src/sync.rs`, we poll with a short `recv_timeout`
-    // and check the drain token at the top of each loop iteration.
-    // `recv_timeout` goes through `recv_ready.wait_timeout(...)` which
-    // properly integrates with send notifications.
+    // A send wakes `recv_timeout` right away, so the poll interval only bounds
+    // how long an idle worker takes to notice its drain token.
+    // `recv_cancelable` would avoid the polling. This stays as it is so that
+    // results remain comparable with earlier runs.
     let poll_timeout = Duration::from_millis(WORKER_POLL_MS);
     loop {
         if drain.is_cancelled() {
