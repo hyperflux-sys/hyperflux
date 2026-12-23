@@ -170,7 +170,7 @@ fn run_connection(
         .map_err(|e| format!("set read timeout failed: {e}"))?;
 
     while Instant::now() < deadline && !should_stop(cfg) {
-        let request_id = next_request_id.fetch_add(1, Ordering::Relaxed);
+        let request_id = take_request_id(&next_request_id);
         let submit_tsc = timestamp_ticks();
         let req = EncodeRequest {
             request_id: request_id as u32,
@@ -215,6 +215,17 @@ fn run_connection(
             });
     }
     Ok(())
+}
+
+/// The server takes `SHUTDOWN_SENTINEL` as a request to close the connection,
+/// so no encode request may carry it.
+fn take_request_id(next: &AtomicU64) -> u64 {
+    loop {
+        let request_id = next.fetch_add(1, Ordering::Relaxed);
+        if request_id as u32 != x264_common::SHUTDOWN_SENTINEL {
+            return request_id;
+        }
+    }
 }
 
 fn should_stop(cfg: &DriverConfig) -> bool {
@@ -446,4 +457,17 @@ fn timestamp_ticks() -> u64 {
 #[allow(dead_code)]
 fn _request_len_guard() {
     let _ = REQUEST_LEN;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn request_ids_skip_the_shutdown_sentinel() {
+        let sentinel = u64::from(x264_common::SHUTDOWN_SENTINEL);
+        let next = AtomicU64::new(sentinel - 1);
+        assert_eq!(take_request_id(&next), sentinel - 1);
+        assert_eq!(take_request_id(&next), sentinel + 1);
+    }
 }
