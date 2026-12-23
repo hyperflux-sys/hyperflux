@@ -895,33 +895,48 @@ impl RunQueue {
 #[repr(C)]
 struct SampledRunQueue {
     queue: SpinLock<RunQueue>,
-    scan: CachePadded<ScanLine>,
+    scan: &'static CachePadded<ScanLine>,
 }
 
-/// Everything a sibling reads about a vCPU when it looks for work.
-///
-/// It has a cache line of its own and is written only when a value changes, so
-/// siblings that scan again and again hit in their caches, and the owner's
-/// locks and counters do not share a line with their reads.
+/// Everything a sibling reads about a vCPU's movable queue when it looks for
+/// work. It is written only when a value changes, so siblings that scan again
+/// and again hit in their caches.
 struct ScanLine {
     len: AtomicU32,
     /// The head's ready time, `u64::MAX` if the queue is empty.
     head_ready_tsc: AtomicU64,
     head_polls: AtomicBool,
-    /// The vCPU is parked or has yielded, so siblings drain its whole queue.
-    parked_draining: AtomicBool,
 }
 
+impl ScanLine {
+    /// Whether the queue had a head that was not polling at the last release.
+    fn head_can_run(&self) -> bool {
+        self.len.load(Ordering::Relaxed) != 0 && !self.head_polls.load(Ordering::Relaxed)
+    }
+}
+
+/// One line per vCPU, next to each other and away from everything else. A CPU
+/// that reads a line also prefetches the ones that follow. When these lines sat
+/// in each vCPU's own state, every scan pulled the owners' queues and locks out
+/// of their caches.
+static SCAN_LINES: [CachePadded<ScanLine>; MAX_SUPPORTED_VCPUS] = [const {
+    CachePadded::new(ScanLine {
+        len: AtomicU32::new(0),
+        head_ready_tsc: AtomicU64::new(u64::MAX),
+        head_polls: AtomicBool::new(false),
+    })
+}; MAX_SUPPORTED_VCPUS];
+
+/// One bit per vCPU that is parked or has yielded, so siblings drain its whole
+/// movable queue. Every vCPU reads this after each thread it runs.
+static PARKED_DRAINING: CachePadded<AtomicU64> = CachePadded::new(AtomicU64::new(0));
+const _: () = assert!(MAX_SUPPORTED_VCPUS <= u64::BITS as usize);
+
 impl SampledRunQueue {
-    const fn new() -> Self {
+    const fn new(vcpu_id: usize) -> Self {
         Self {
             queue: SpinLock::new(RunQueue::new()),
-            scan: CachePadded::new(ScanLine {
-                len: AtomicU32::new(0),
-                head_ready_tsc: AtomicU64::new(u64::MAX),
-                head_polls: AtomicBool::new(false),
-                parked_draining: AtomicBool::new(false),
-            }),
+            scan: &SCAN_LINES[vcpu_id],
         }
     }
 
@@ -938,11 +953,6 @@ impl SampledRunQueue {
             self.scan.len.load(Ordering::Relaxed),
             self.scan.head_ready_tsc.load(Ordering::Relaxed),
         )
-    }
-
-    /// Whether the queue had a head that was not polling at the last release.
-    fn sampled_head_can_run(&self) -> bool {
-        self.scan.len.load(Ordering::Relaxed) != 0 && !self.scan.head_polls.load(Ordering::Relaxed)
     }
 }
 
@@ -969,7 +979,7 @@ impl Drop for SampledRunQueueGuard<'_> {
     // Runs before the `queue` field drops, so the sample is published while
     // the lock is still held.
     fn drop(&mut self) {
-        let scan = &*self.sampled.scan;
+        let scan = self.sampled.scan;
         // Only the lock holder writes these, so a plain check is enough.
         let len = self.queue.len();
         if scan.len.load(Ordering::Relaxed) != len {
@@ -1307,7 +1317,7 @@ impl Scheduler {
             vcpu_id,
             current: ptr::null_mut(),
             post_switch_current: ptr::null_mut(),
-            movable_run_queue: CachePadded::new(SampledRunQueue::new()),
+            movable_run_queue: CachePadded::new(SampledRunQueue::new(vcpu_id)),
             pinned_run_queue: CachePadded::new(SpinLock::new(RunQueue::new())),
             sleepers: CachePadded::new(SleepList::new()),
             blocked_threads: AtomicUsize::new(0),
@@ -1864,7 +1874,9 @@ impl Scheduler {
         self.diagnose_stack_tcache_local("reentry_after_release", &get_percpu().stack_tcache_local);
         self.current = ptr::null_mut();
         self.post_switch_current = ptr::null_mut();
-        self.movable_run_queue = CachePadded::new(SampledRunQueue::new());
+        self.movable_run_queue = CachePadded::new(SampledRunQueue::new(self.vcpu_id));
+        // Releasing the lock publishes that the queue is empty.
+        drop(self.movable_run_queue.lock());
         self.pinned_run_queue = CachePadded::new(SpinLock::new(RunQueue::new()));
         self.sleepers = CachePadded::new(SleepList::new());
         self.blocked_threads.store(0, Ordering::Release);
@@ -2365,12 +2377,6 @@ impl Scheduler {
             as *mut hyperflux_common::VcpuControlBlock
     }
 
-    /// Run-queue depth as last published to the host; siblings read it
-    /// without this scheduler's queue lock.
-    fn published_runqueue_depth(&self) -> u32 {
-        unsafe { ptr::read_volatile(&(*self.control_block_ptr()).runqueue_depth) }
-    }
-
     fn poll_control_plane(&mut self) -> Option<ControlCommand> {
         let block = self.control_block_ptr();
         match unsafe { hyperflux_common::VcpuControlBlock::take_command(block) } {
@@ -2726,20 +2732,20 @@ impl Scheduler {
     }
 
     fn is_parked_draining(&self) -> bool {
-        self.movable_run_queue
-            .scan
-            .parked_draining
-            .load(Ordering::Acquire)
+        PARKED_DRAINING.load(Ordering::Acquire) & (1 << self.vcpu_id) != 0
     }
 
     /// Only the owning vCPU calls this. It runs on every resume, and most find
     /// the flag already clear.
     fn set_parked_draining(&self, draining: bool) {
-        if self.is_parked_draining() != draining {
-            self.movable_run_queue
-                .scan
-                .parked_draining
-                .store(draining, Ordering::Release);
+        if self.is_parked_draining() == draining {
+            return;
+        }
+        let bit = 1 << self.vcpu_id;
+        if draining {
+            PARKED_DRAINING.fetch_or(bit, Ordering::Release);
+        } else {
+            PARKED_DRAINING.fetch_and(!bit, Ordering::Release);
         }
     }
 
@@ -3370,67 +3376,56 @@ impl Scheduler {
     }
 
     fn select_parked_steal_victim(
-        &self,
         configured_vcpus: usize,
         self_vcpu: usize,
         start: usize,
     ) -> Option<usize> {
-        let mut best = None;
-        for offset in 0..(configured_vcpus - 1) {
-            let victim_id = (start + offset) % configured_vcpus;
-            if victim_id == self_vcpu {
-                continue;
-            }
-
-            let victim_ptr = SCHEDULERS[victim_id].load(Ordering::SeqCst);
-            if victim_ptr.is_null() {
-                continue;
-            }
-
-            let victim = unsafe { &*victim_ptr };
-            if !victim.scheduler.is_parked_draining() {
-                continue;
-            }
-
-            let (len, oldest) = victim.scheduler.movable_queue_sample();
-            if len == 0 {
-                continue;
-            }
-            best = Self::better_steal_candidate(best, (victim_id, len, oldest));
+        let parked = PARKED_DRAINING.load(Ordering::Acquire);
+        if parked & !(1 << self_vcpu) == 0 {
+            return None;
         }
-
-        best.map(|(victim_id, _, _)| victim_id)
+        Self::select_steal_victim(configured_vcpus, self_vcpu, start, 0, |victim_id| {
+            parked & (1 << victim_id) != 0
+        })
     }
 
     fn select_active_steal_victim(
-        &self,
         configured_vcpus: usize,
         self_vcpu: usize,
         start: usize,
         local_movable_len: u32,
     ) -> Option<usize> {
+        let parked = PARKED_DRAINING.load(Ordering::Acquire);
+        Self::select_steal_victim(
+            configured_vcpus,
+            self_vcpu,
+            start,
+            local_movable_len,
+            |victim_id| parked & (1 << victim_id) == 0,
+        )
+    }
+
+    /// The best sibling among those `eligible` whose movable queue holds more
+    /// than `min_len` threads. A vCPU that has not booted has an empty queue.
+    fn select_steal_victim(
+        configured_vcpus: usize,
+        self_vcpu: usize,
+        start: usize,
+        min_len: u32,
+        eligible: impl Fn(usize) -> bool,
+    ) -> Option<usize> {
         let mut best = None;
-        for offset in 0..(configured_vcpus - 1) {
+        for offset in 0..configured_vcpus {
             let victim_id = (start + offset) % configured_vcpus;
-            if victim_id == self_vcpu {
+            if victim_id == self_vcpu || !eligible(victim_id) {
                 continue;
             }
-
-            let victim_ptr = SCHEDULERS[victim_id].load(Ordering::SeqCst);
-            if victim_ptr.is_null() {
-                continue;
+            let scan = &SCAN_LINES[victim_id];
+            let len = scan.len.load(Ordering::Relaxed);
+            if len > min_len {
+                let oldest = scan.head_ready_tsc.load(Ordering::Relaxed);
+                best = Self::better_steal_candidate(best, (victim_id, len, oldest));
             }
-
-            let victim = unsafe { &*victim_ptr };
-            if victim.scheduler.is_parked_draining() {
-                continue;
-            }
-
-            let (len, oldest) = victim.scheduler.movable_queue_sample();
-            if len <= local_movable_len {
-                continue;
-            }
-            best = Self::better_steal_candidate(best, (victim_id, len, oldest));
         }
 
         best.map(|(victim_id, _, _)| victim_id)
@@ -3491,7 +3486,8 @@ impl Scheduler {
 
         let self_vcpu = this_vcpu_id();
         let start = Self::randomized_vcpu_start(configured_vcpus, self_vcpu);
-        if let Some(victim_id) = self.select_parked_steal_victim(configured_vcpus, self_vcpu, start)
+        if let Some(victim_id) =
+            Self::select_parked_steal_victim(configured_vcpus, self_vcpu, start)
         {
             return self.try_steal_batch_from(victim_id, self.movable_queue_sample().0, true);
         }
@@ -3521,6 +3517,12 @@ impl Scheduler {
             if victim_id == self_vcpu {
                 continue;
             }
+            // Pollers come here all the time, and nearly always the queue holds
+            // only pinned work or another polling thread. Taking the lock to
+            // find that out delays the victim's own context switches.
+            if !SCAN_LINES[victim_id].head_can_run() {
+                continue;
+            }
             let victim_ptr = SCHEDULERS[victim_id].load(Ordering::Acquire);
             if victim_ptr.is_null() {
                 continue;
@@ -3529,13 +3531,7 @@ impl Scheduler {
             let runs_a_thread = lanes
                 .lane_snapshot(victim_id)
                 .is_some_and(|lane| lane.is_running());
-            if !runs_a_thread || victim.published_runqueue_depth() == 0 {
-                continue;
-            }
-            // Pollers come here all the time, and nearly always the queue holds
-            // only pinned work or another polling thread. Taking the lock to
-            // find that out delays the victim's own context switches.
-            if !victim.movable_run_queue.sampled_head_can_run() {
+            if !runs_a_thread {
                 continue;
             }
             let batch = {
@@ -3569,7 +3565,8 @@ impl Scheduler {
         let start = Self::randomized_vcpu_start(configured_vcpus, self_vcpu);
         let local_movable_len = self.movable_queue_sample().0;
 
-        if let Some(victim_id) = self.select_parked_steal_victim(configured_vcpus, self_vcpu, start)
+        if let Some(victim_id) =
+            Self::select_parked_steal_victim(configured_vcpus, self_vcpu, start)
         {
             let batch = self.try_steal_batch_from(victim_id, local_movable_len, true);
             if !batch.is_empty() {
@@ -3578,7 +3575,7 @@ impl Scheduler {
         }
 
         if let Some(victim_id) =
-            self.select_active_steal_victim(configured_vcpus, self_vcpu, start, local_movable_len)
+            Self::select_active_steal_victim(configured_vcpus, self_vcpu, start, local_movable_len)
         {
             return self.try_steal_batch_from(victim_id, local_movable_len, false);
         }
@@ -5022,7 +5019,7 @@ mod sched_oldest_ready_tests {
     #[test]
     fn sampled_head_can_run_only_when_the_head_is_not_polling() {
         let sched = Scheduler::new(0);
-        assert!(!sched.movable_run_queue.sampled_head_can_run());
+        assert!(!sched.movable_run_queue.scan.head_can_run());
 
         let polling = mk_thread(100, ThreadPlacement::Movable);
         unsafe { (*polling).poll_waiting.store(true, Ordering::Release) };
@@ -5030,25 +5027,25 @@ mod sched_oldest_ready_tests {
             .movable_run_queue
             .lock()
             .enqueue_preserving_timestamp(polling);
-        assert!(!sched.movable_run_queue.sampled_head_can_run());
+        assert!(!sched.movable_run_queue.scan.head_can_run());
 
         sched
             .movable_run_queue
             .lock()
             .enqueue_preserving_timestamp(mk_thread(200, ThreadPlacement::Movable));
-        assert!(!sched.movable_run_queue.sampled_head_can_run());
+        assert!(!sched.movable_run_queue.scan.head_can_run());
 
         assert_eq!(
             sched.movable_run_queue.lock().drain_front_to_batch(1).len(),
             1
         );
-        assert!(sched.movable_run_queue.sampled_head_can_run());
+        assert!(sched.movable_run_queue.scan.head_can_run());
 
         assert_eq!(
             sched.movable_run_queue.lock().drain_front_to_batch(1).len(),
             1
         );
-        assert!(!sched.movable_run_queue.sampled_head_can_run());
+        assert!(!sched.movable_run_queue.scan.head_can_run());
     }
 
     fn mk_sleeper(deadline_tsc: usize) -> *mut Thread {
@@ -5128,9 +5125,8 @@ mod sched_oldest_ready_tests {
             .lock()
             .enqueue_preserving_timestamp(mk_thread(100, ThreadPlacement::Movable));
         SCHEDULERS[WAITER].store(waiter, Ordering::SeqCst);
-        let sibling = Scheduler::new(0);
         let drained_by_sibling =
-            || sibling.select_parked_steal_victim(MAX_SUPPORTED_VCPUS, 0, 1) == Some(WAITER);
+            || Scheduler::select_parked_steal_victim(MAX_SUPPORTED_VCPUS, 0, 1) == Some(WAITER);
 
         waiter.scheduler.set_parked_draining(true);
         assert!(drained_by_sibling(), "a waiting vCPU's queue is drained");
