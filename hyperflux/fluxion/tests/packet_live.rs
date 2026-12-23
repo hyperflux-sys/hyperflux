@@ -115,11 +115,6 @@ fn spawn_fluxion(socket_path: &Path, iface: &str) -> FluxionChild {
     {
         cmd.arg("--dataplane-core").arg(core);
     }
-    if let Ok(core) = std::env::var("HF_PACKET_NET_CORE")
-        && !core.is_empty()
-    {
-        cmd.arg("--net-core").arg(core);
-    }
     if let Ok(mtu) = std::env::var("HF_PACKET_DPDK_MTU")
         && !mtu.is_empty()
     {

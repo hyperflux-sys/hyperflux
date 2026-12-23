@@ -248,11 +248,10 @@ CH_QUEUE_COUNT="${CH_NET_QUEUES:-$((BOOT_VCPUS * 2))}"
 
 DEFAULT_VM_HOST_CORES="${BURSTY_VM_HOST_CORES:-3-10}"
 DEFAULT_SERVICE_CORES="${BURSTY_SERVICE_CORES:-0,1,2}"
-DEFAULT_HF_ALLOWED_CORES="${BURSTY_HF_ALLOWED_CORES:-0,1,2,3,4,5,6,7,8,9,10}"
-DEFAULT_HF_BOUNDED_CORES="${BURSTY_HF_BOUNDED_CORES:-11}"
+DEFAULT_HF_ALLOWED_CORES="${BURSTY_HF_ALLOWED_CORES:-0,1,3,4,5,6,7,8,9,10}"
+DEFAULT_HF_BOUNDED_CORES="${BURSTY_HF_BOUNDED_CORES:-10}"
 DEFAULT_HF_CONTROL_CORE="${BURSTY_HF_CONTROL_CORE:-0}"
 DEFAULT_HF_DATAPLANE_CORE="${BURSTY_HF_DATAPLANE_CORE:-1}"
-DEFAULT_HF_NET_CORE="${BURSTY_HF_NET_CORE:-2}"
 DEFAULT_DRIVER_CORES="${BURSTY_DRIVER_CORES:-$(bench_client_cpus_outside BURSTY_DRIVER_CORES 0-10)}"
 DEFAULT_LC_DRIVER_CORES="${BURSTY_LC_DRIVER_CORES:-${DEFAULT_DRIVER_CORES}}"
 DEFAULT_BE_DRIVER_CORES="${BURSTY_BE_DRIVER_CORES:-${DEFAULT_DRIVER_CORES}}"
@@ -686,7 +685,6 @@ hyperflux_allowed_cores=${DEFAULT_HF_ALLOWED_CORES}
 hyperflux_bounded_cores=${DEFAULT_HF_BOUNDED_CORES}
 hyperflux_control_core=${DEFAULT_HF_CONTROL_CORE}
 hyperflux_dataplane_core=${DEFAULT_HF_DATAPLANE_CORE}
-hyperflux_net_core=${DEFAULT_HF_NET_CORE}
 driver_cores=${DEFAULT_DRIVER_CORES}
 lc_driver_cores=${DEFAULT_LC_DRIVER_CORES}
 be_driver_cores=${DEFAULT_BE_DRIVER_CORES}
@@ -727,9 +725,9 @@ $(phase_shape_description)
   Firecracker and Cloud Hypervisor baselines boot ${BOOT_VCPUS} vCPUs per VM so
   their provisioned guest shape can stay fixed across phases.
   HyperFlux follows the colocation-sweep placement convention: Fluxion's
-  allowed set is ${DEFAULT_HF_ALLOWED_CORES}, service/helper launch cores are
-  ${DEFAULT_SERVICE_CORES}, and the bounded policy has ${DEFAULT_HF_BOUNDED_CORES}
-  total cores, leaving an 8-core managed VM pool after service reservations.
+  allowed set is ${DEFAULT_HF_ALLOWED_CORES}, it runs on
+  ${DEFAULT_HF_CONTROL_CORE} and ${DEFAULT_HF_DATAPLANE_CORE}, and the bounded policy has ${DEFAULT_HF_BOUNDED_CORES}
+  total cores, leaving an 8-core managed VM pool after its own two cores.
 $(baseline_schedule_description)
 - Baseline actuation: cgroup and Cloud Hypervisor hotplug receive a best-case oracle
   at known phase boundaries. The offset-0 allocation is installed before drivers
@@ -1091,7 +1089,6 @@ run_hyperflux_colocation_case() {
     printf 'hyperflux_allowed_cores=%s\n' "${DEFAULT_HF_ALLOWED_CORES}"
     printf 'hyperflux_control_core=%s\n' "${DEFAULT_HF_CONTROL_CORE}"
     printf 'hyperflux_dataplane_core=%s\n' "${DEFAULT_HF_DATAPLANE_CORE}"
-    printf 'hyperflux_net_core=%s\n' "${DEFAULT_HF_NET_CORE}"
     printf 'hyperflux_host_cores=%s\n' "${DEFAULT_DRIVER_CORES}"
     printf 'skip_evaluate=%s\n' "${COLOCATION_SKIP_EVALUATE:-1}"
     printf 'tpch_mode=%s\n' "${TPCH_MODE_VALUE}"
@@ -1114,7 +1111,6 @@ run_hyperflux_colocation_case() {
   COLOCATION_BOUNDED_CORES="${DEFAULT_HF_BOUNDED_CORES}" \
   COLOCATION_CONTROL_CORE="${DEFAULT_HF_CONTROL_CORE}" \
   COLOCATION_DATAPLANE_CORE="${DEFAULT_HF_DATAPLANE_CORE}" \
-  COLOCATION_NET_CORE="${DEFAULT_HF_NET_CORE}" \
   COLOCATION_HOST_CORES="${DEFAULT_DRIVER_CORES}" \
   COLOCATION_SNAPSHOT_ROOT="${case_root}" \
   COLOCATION_SUMMARY_ROOT="${case_root}" \
@@ -1522,7 +1518,6 @@ run_case() {
         "FLUXION_SERVICE_CORES=${DEFAULT_SERVICE_CORES}" \
         "FLUXION_CONTROL_CORE=${DEFAULT_HF_CONTROL_CORE}" \
         "FLUXION_DATAPLANE_CORE=${DEFAULT_HF_DATAPLANE_CORE}" \
-        "FLUXION_NET_CORE=${DEFAULT_HF_NET_CORE}" \
         "HOST_AFFINITY_CORES=${DEFAULT_DRIVER_CORES}" \
         || rc=$?
       ;;

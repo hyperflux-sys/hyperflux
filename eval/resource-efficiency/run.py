@@ -24,7 +24,7 @@ SIBLING_CPUS=[]
 # Server CPU layout in harness numbers. A testbed profile with TESTBED_SERVER_CPUS
 # renumbers it (scripts/testbed.sh); main() sets CORES to the result. The
 # helper CPU runs the guest peer on one host and stays idle on two.
-LAYOUT=dict(control=0,dataplane=1,workload=list(range(2,10)),helper=10,net=11,orchestrator=12)
+LAYOUT=dict(control=0,dataplane=1,workload=list(range(2,10)),helper=10,orchestrator=12)
 CORES=LAYOUT
 POLICY={'FLUXION_POLL_US':'10','FLUXION_MIN_HOLD_US':'100','FLUXION_COOLDOWN_MS':'500','FLUXION_GRANT_THRESHOLD_NS':'10000','FLUXION_WARMUP_GRACE_MS':'2000'}
 
@@ -95,7 +95,7 @@ def metadata(storage):
         guest_binary_source=str(BINS),host_binary_source=str(HOST),backend='kflux',live_storage=storage,
         kflux_module_sha256=hashlib.sha256(KFLUX_MODULE.read_bytes()).hexdigest(),
         workload_cores=CORES['workload'],helper_core=CORES['helper'],orchestrator_core=CORES['orchestrator'],
-        control_core=CORES['control'],dataplane_core=CORES['dataplane'],net_core=CORES['net'],
+        control_core=CORES['control'],dataplane_core=CORES['dataplane'],
         policy=POLICY,guest_memory_mb={'hp':1024,'lp':256,'peer':1024},
         testbed=TESTBED and {k:v for k,v in TESTBED.items() if k!='peer_remote'},
         peer_host_sha256=TESTBED and hashlib.sha256(PEER_HOST.read_bytes()).hexdigest())
@@ -136,7 +136,7 @@ def trial(out, cfg, rounds, wait, seconds, trace, kernel_trace=False, repetition
     sock=sock_dir/'fluxion.sock'
     W=CORES['workload']
     argv=[str(out.parent/'binaries/fluxion'),'--control-core',str(CORES['control']),'--dataplane-core',str(CORES['dataplane']),
-          '--net-core',str(CORES['net']),'--allowed-cores',cpus(W+[CORES['helper']]),'--socket',str(sock),'--actuation-backend','kflux','--telemetry-output',str(out/'allocation.jsonl')]
+          '--allowed-cores',cpus(W+[CORES['helper']]),'--socket',str(sock),'--actuation-backend','kflux','--telemetry-output',str(out/'allocation.jsonl')]
     if not telemetry: argv=argv[:-2]
     env=os.environ.copy();env.update(POLICY);env['HF_DISABLE_WARM_POOL']='1';env['HF_EXPERIMENT_EMPTY_CORE_SET']='1'
     passed=[*POLICY,'HF_DISABLE_WARM_POOL','HF_EXPERIMENT_EMPTY_CORE_SET']
@@ -362,7 +362,7 @@ def run_locked(a,out,stamp,topology,storage):
     save(out/'metadata.json',meta)
     env_meta=dict(EXP_NAME='resource-efficiency',ACTUATION_MODE='kflux',DATE_UTC=stamp.strftime('%Y-%m-%d'),TIME_UTC=stamp.strftime('%H%M%S'),HOSTNAME=meta['host'],KERNEL_RELEASE=command(['uname','-r']),GIT_COMMIT=meta['commit'],GIT_DIRTY=str(bool(meta['dirty'])).lower(),RUN_DIR=str(out),WORKTREE=str(ROOT))
     (out/'metadata.env').write_text(''.join(k+'='+shlex.quote(v)+'\n' for k,v in env_meta.items()))
-    (out/'notes.md').write_text(f'ServerlessBench-inspired within-invocation experiment.\n\nEight workload cores: {cpus(CORES["workload"])}; helper: {CORES["helper"]}; control/dataplane/net: {CORES["control"]}/{CORES["dataplane"]}/{CORES["net"]}; orchestration: {CORES["orchestrator"]}.\nSee harness-source/README.md for timestamp definitions, fixed-allocation semantics, and limitations.\nEach trial retains its outcome and logs; the manifest contains the full planned order.\n')
+    (out/'notes.md').write_text(f'ServerlessBench-inspired within-invocation experiment.\n\nEight workload cores: {cpus(CORES["workload"])}; helper: {CORES["helper"]}; control/dataplane: {CORES["control"]}/{CORES["dataplane"]}; orchestration: {CORES["orchestrator"]}.\nSee harness-source/README.md for timestamp definitions, fixed-allocation semantics, and limitations.\nEach trial retains its outcome and logs; the manifest contains the full planned order.\n')
     (out/'binaries').mkdir()
     for n in ['hp','lp','peer']: shutil.copy2(BINS/n,out/'binaries'/n)
     shutil.copy2(HOST,out/'binaries/fluxion')

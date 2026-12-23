@@ -35,7 +35,6 @@ Environment:
   HF_PACKET_ALLOWED_CORES    Optional Fluxion --allowed-cores value
   HF_PACKET_CONTROL_CORE     Optional Fluxion --control-core value
   HF_PACKET_DATAPLANE_CORE   Optional Fluxion --dataplane-core value
-  HF_PACKET_NET_CORE         Optional Fluxion --net-core value
   HF_PACKET_DPDK_MTU         Optional Fluxion --dpdk-mtu/veth MTU value (default: 1500)
   HF_PACKET_VM_MTU           Optional Packet VM requested MTU (default: 1500)
   HF_PACKET_VM_JUMBO_FRAME   Optional Packet VM jumbo policy: auto|enabled|disabled
@@ -199,5 +198,4 @@ run_root env \
   "HF_PACKET_ALLOWED_CORES=${HF_PACKET_ALLOWED_CORES:-}" \
   "HF_PACKET_CONTROL_CORE=${HF_PACKET_CONTROL_CORE:-}" \
   "HF_PACKET_DATAPLANE_CORE=${HF_PACKET_DATAPLANE_CORE:-}" \
-  "HF_PACKET_NET_CORE=${HF_PACKET_NET_CORE:-}" \
   "${TEST_BIN}" --ignored --nocapture --test-threads=1

@@ -44,7 +44,6 @@ Options:
   --service-cores LIST    Fluxion/helper core mask [default: 0,1,2]
   --control-core N        Fluxion control core [default: first service core]
   --dataplane-core N      Fluxion dataplane core [default: second service core]
-  --net-core N            Core Fluxion keeps free of VMs [default: third service core]
   --vm-cores LIST         Physical core set for HyperFlux vCPUs [default: 3-10]
   --driver-cores LIST     Core set for the Python/hf-ctl driver [default: 11-last]
   --out-root DIR          Result directory [default: eval/burst-startup/results/<timestamp>]
@@ -152,7 +151,6 @@ VM_CORES="${BURST_STARTUP_VM_CORES:-$(default_vm_cores "${CPU_COUNT}")}"
 DRIVER_CORES="${BURST_STARTUP_DRIVER_CORES:-$(default_driver_cores "${CPU_COUNT}")}"
 CONTROL_CORE="${BURST_STARTUP_CONTROL_CORE:-}"
 DATAPLANE_CORE="${BURST_STARTUP_DATAPLANE_CORE:-}"
-NET_CORE="${BURST_STARTUP_NET_CORE:-}"
 OUT_ROOT=""
 BOOT_TIMEOUT_S="${BURST_STARTUP_BOOT_TIMEOUT_S:-}"
 POLL_INTERVAL_S="${BURST_STARTUP_POLL_INTERVAL_S:-0.002}"
@@ -181,7 +179,6 @@ while [[ "$#" -gt 0 ]]; do
     --service-cores) SERVICE_CORES="${2:-}"; shift 2 ;;
     --control-core) CONTROL_CORE="${2:-}"; shift 2 ;;
     --dataplane-core) DATAPLANE_CORE="${2:-}"; shift 2 ;;
-    --net-core) NET_CORE="${2:-}"; shift 2 ;;
     --vm-cores) VM_CORES="${2:-}"; shift 2 ;;
     --driver-cores) DRIVER_CORES="${2:-}"; shift 2 ;;
     --out-root) OUT_ROOT="${2:-}"; shift 2 ;;
@@ -253,7 +250,6 @@ esac
 bench_require_client_cpus --driver-cores "${DRIVER_CORES}"
 CONTROL_CORE="${CONTROL_CORE:-$(nth_core "${SERVICE_CORES}" 0)}"
 DATAPLANE_CORE="${DATAPLANE_CORE:-$(nth_core "${SERVICE_CORES}" 1)}"
-NET_CORE="${NET_CORE:-$(nth_core "${SERVICE_CORES}" 2)}"
 OUT_ROOT="${OUT_ROOT:-${SCRIPT_DIR}/results/${STAMP}}"
 FLUXION_SOCKET="${FLUXION_SOCKET_ARG:-${OUT_ROOT}/fluxion.sock}"
 BENCH_CARGO_TARGET_DIR="${BENCH_CARGO_TARGET_DIR:-${REPO_ROOT}/hyperflux/target/bench-burst-startup}"
@@ -284,7 +280,6 @@ actuation=${ACTUATION}
 service_cores=${SERVICE_CORES}
 control_core=${CONTROL_CORE}
 dataplane_core=${DATAPLANE_CORE}
-net_core=${NET_CORE}
 vm_cores=${VM_CORES}
 driver_cores=${DRIVER_CORES}
 boot_timeout_s=${BOOT_TIMEOUT_S}
@@ -346,7 +341,6 @@ if [[ "${SKIP_SETUP}" -ne 1 ]]; then
     --allowed-cores "${VM_CORES}"
     --control-core "${CONTROL_CORE}"
     --dataplane-core "${DATAPLANE_CORE}"
-    --net-core "${NET_CORE}"
   )
   if command -v taskset >/dev/null 2>&1 && [[ -n "${SERVICE_CORES}" ]]; then
     fluxion_cmd=(taskset -c "${SERVICE_CORES}" "${fluxion_cmd[@]}")

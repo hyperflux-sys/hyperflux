@@ -27,8 +27,8 @@ impl Drop for Daemon {
 fn cross_vm_benchmark_both_workloads_affinity() {
     let cores = hyperflux_vmm::VCpu::get_current_affinity().expect("CPU affinity");
     assert!(
-        cores.len() >= 4,
-        "requires four available CPUs and /dev/kvm access"
+        cores.len() >= 3,
+        "requires three available CPUs and /dev/kvm access"
     );
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -51,10 +51,8 @@ fn cross_vm_benchmark_both_workloads_affinity() {
                 &cores[0].to_string(),
                 "--dataplane-core",
                 &cores[1].to_string(),
-                "--net-core",
-                &cores[2].to_string(),
                 "--allowed-cores",
-                &cores[..4]
+                &cores[..3]
                     .iter()
                     .map(usize::to_string)
                     .collect::<Vec<_>>()

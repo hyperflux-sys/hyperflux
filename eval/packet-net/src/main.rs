@@ -2008,7 +2008,6 @@ fn spawn_fluxion(
         ("HF_PACKET_ALLOWED_CORES", "--allowed-cores"),
         ("HF_PACKET_CONTROL_CORE", "--control-core"),
         ("HF_PACKET_DATAPLANE_CORE", "--dataplane-core"),
-        ("HF_PACKET_NET_CORE", "--net-core"),
         ("HF_PACKET_DPDK_MTU", "--dpdk-mtu"),
     ] {
         if let Ok(value) = std::env::var(env_key)

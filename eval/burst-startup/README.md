@@ -36,7 +36,7 @@ The default setup is tuned for the best current HyperFlux one-shot burst path:
   the 5K burst.
 - Fluxion is launched with `prlimit --nofile=1048576:1048576` by default so
   KVM can hold thousands of per-VM descriptors during a 5K burst.
-- control, dataplane, and `--net-core` cores default to `0`, `1`, and `2`.
+- control and dataplane cores default to `0` and `1`.
 - VM vCPU placement defaults to cores `3-<75% mark>` when enough CPUs exist
   (`3-23` on this 32-CPU host).
 - the driver defaults to the final quarter of the online CPU set when enough

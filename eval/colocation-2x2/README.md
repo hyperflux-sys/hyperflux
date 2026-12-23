@@ -21,7 +21,7 @@ Useful overrides:
 
 ```bash
 COLOCATION_RUN_MATRIX=kflux:a eval/colocation-2x2/run.sh
-COLOCATION_BOUNDED_CORES=19 eval/colocation-2x2/run.sh
+COLOCATION_BOUNDED_CORES=18 eval/colocation-2x2/run.sh
 COLOCATION_SNAPSHOT_ROOT=/tmp/hf-2x2 eval/colocation-2x2/run.sh
 ```
 

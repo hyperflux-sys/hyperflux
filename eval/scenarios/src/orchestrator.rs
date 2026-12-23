@@ -2049,7 +2049,6 @@ fn fluxion_core_config_from_info(
         if let Some(data) = info.data.as_ref() {
             config.control_core = json_usize(data.get("control_core"));
             config.dataplane_core = json_usize(data.get("dataplane_core"));
-            config.net_core = json_usize(data.get("net_core"));
             config.vm_cores = json_usize_array(data.get("vm_cores"));
             config.num_vm_cores = json_usize(data.get("num_vm_cores"))
                 .or_else(|| config.vm_cores.as_ref().map(Vec::len));
@@ -2059,9 +2058,6 @@ fn fluxion_core_config_from_info(
                 effective.push(core);
             }
             if let Some(core) = config.dataplane_core {
-                effective.push(core);
-            }
-            if let Some(core) = config.net_core {
                 effective.push(core);
             }
             if let Some(vm_cores) = config.vm_cores.as_ref() {
@@ -2793,8 +2789,8 @@ mod tests {
             bounded_cores: Some(14),
             requested_allowed_cores_raw: Some("0,1,2,3,4".to_string()),
             requested_allowed_cores: Some(vec![0, 1, 2, 3, 4]),
-            fluxion_launch_affinity_cores_raw: Some("0,1,2".to_string()),
-            fluxion_launch_affinity_cores: Some(vec![0, 1, 2]),
+            fluxion_launch_affinity_cores_raw: Some("0,1".to_string()),
+            fluxion_launch_affinity_cores: Some(vec![0, 1]),
             host_affinity_cores_raw: Some("5,6".to_string()),
             host_affinity_cores: Some(vec![5, 6]),
             ..eval_snapshots::FluxionCoreConfig::default()
@@ -2804,9 +2800,8 @@ mod tests {
             serde_json::json!({
                 "control_core": 0,
                 "dataplane_core": 1,
-                "net_core": 2,
-                "num_vm_cores": 2,
-                "vm_cores": [3, 4],
+                "num_vm_cores": 3,
+                "vm_cores": [2, 3, 4],
             }),
         );
 
@@ -2817,14 +2812,13 @@ mod tests {
         assert_eq!(config.core_policy.as_deref(), Some("bounded"));
         assert_eq!(config.bounded_cores, Some(14));
         assert_eq!(config.requested_allowed_cores, Some(vec![0, 1, 2, 3, 4]));
-        assert_eq!(config.fluxion_launch_affinity_cores, Some(vec![0, 1, 2]));
+        assert_eq!(config.fluxion_launch_affinity_cores, Some(vec![0, 1]));
         assert_eq!(config.host_affinity_cores, Some(vec![5, 6]));
         assert_eq!(config.effective_allowed_cores, Some(vec![0, 1, 2, 3, 4]));
         assert_eq!(config.control_core, Some(0));
         assert_eq!(config.dataplane_core, Some(1));
-        assert_eq!(config.net_core, Some(2));
-        assert_eq!(config.vm_cores, Some(vec![3, 4]));
-        assert_eq!(config.num_vm_cores, Some(2));
+        assert_eq!(config.vm_cores, Some(vec![2, 3, 4]));
+        assert_eq!(config.num_vm_cores, Some(3));
     }
 
     #[test]

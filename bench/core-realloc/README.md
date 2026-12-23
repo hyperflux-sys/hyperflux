@@ -91,7 +91,7 @@ VCPUS=1 TARGET_VCPU=0 SPINNING_VCPUS=1 MEMORY_MB=64 \
 ```
 
 Set `ACTUATION_BACKEND=affinity` to measure the `sched_setaffinity` fallback.
-Set `FLUXION_ALLOWED_CORES=2-7` to pin Fluxion's control/dataplane/net and VM
+Set `FLUXION_ALLOWED_CORES=2-7` to pin Fluxion's control/dataplane and VM
 core pool selection to a known CPU set. If `BOOT_CORE` or `WAKE_CORE` is unset,
 the client chooses cores from `hf-ctl info`/Fluxion `vm_cores`.
 `SPINNING_VCPUS=1` remains the default so the yielding probe stays resident

@@ -93,8 +93,8 @@ HyperFlux defaults:
   cores, with spinning_vcpus controlled by --hf-lc-spinning-vcpus.
   LC guaranteed=4, BE guaranteed=0, both max=8, spinning_vcpus=0.
   LC workloads are open-loop; BE TPC-H and x264 use closed-loop donors.
-  COLOCATION_BOUNDED_CORES defaults to 11 so Fluxion has 8 VM cores after its
-  three service reservations.
+  COLOCATION_BOUNDED_CORES defaults to 10 so Fluxion has 8 VM cores after its
+  control and dataplane cores.
 EOF
 }
 
@@ -1641,7 +1641,7 @@ run_hyperflux() {
   COLOCATION_SCENARIO_NAME="${scenario_name}" \
   COLOCATION_RUN_MATRIX="${ACTUATION}:a" \
   COLOCATION_TPCH_Q1_BIN="$(tpch_be_bin)" \
-  COLOCATION_BOUNDED_CORES="${COLOCATION_BOUNDED_CORES:-11}" \
+  COLOCATION_BOUNDED_CORES="${COLOCATION_BOUNDED_CORES:-10}" \
   COLOCATION_SNAPSHOT_ROOT="${scenario_dir}" \
   COLOCATION_SUMMARY_ROOT="${scenario_dir}" \
   COLOCATION_TIMEOUT_SECONDS="${COLOCATION_TIMEOUT_SECONDS:-900}" \
@@ -1672,7 +1672,7 @@ run_hyperflux_alone() {
   COLOCATION_SCENARIO_CONFIG="${scenario_path}" \
   COLOCATION_SCENARIO_NAME="${scenario_name}" \
   COLOCATION_RUN_MATRIX="${ACTUATION}:a" \
-  COLOCATION_BOUNDED_CORES="${COLOCATION_BOUNDED_CORES:-11}" \
+  COLOCATION_BOUNDED_CORES="${COLOCATION_BOUNDED_CORES:-10}" \
   COLOCATION_SNAPSHOT_ROOT="${scenario_dir}" \
   COLOCATION_SUMMARY_ROOT="${scenario_dir}" \
   COLOCATION_SKIP_EVALUATE=1 \

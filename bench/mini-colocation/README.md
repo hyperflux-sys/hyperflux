@@ -11,7 +11,7 @@ This folder contains a small wrapper harness for one-LC/one-BE comparisons.
 | `fc-static` | runnable for `lc=memcached, be=x264` | Two Firecracker VMs launched together. Static allocation is a shared core mask, not a split: by default both LC and BE have 8 vCPUs and both are pinned over cores `0-7`. |
 | `ch-static` | runnable for `lc=memcached, be=x264` | Two Cloud Hypervisor VMs launched together with the same static semantics as `fc-static`: by default both VMs have 8 vCPUs and both are pinned over cores `0-7`. Supports both `tap` and `vhost-user-net` network modes. |
 | `hyperflux-alone` | runnable for `memcached`, `webserver` | One HyperFlux LC VM, no BE donor. Used for no-colocation baselines, including no-spin and spin8 memcached runs. |
-| `hyperflux` | runnable for `lc=memcached`, `lc=webserver`, and `lc=tpch`, `be=tpch` or `be=x264` | HyperFlux LC+BE colocation with LC `guaranteed_cores=4`, BE `guaranteed_cores=0`, both `vcpus_max=8`, and `spinning_vcpus=0`. The wrapper sets the Fluxion bounded pool to 11 cores, which leaves 8 VM cores after the control/dataplane/network reservations. |
+| `hyperflux` | runnable for `lc=memcached`, `lc=webserver`, and `lc=tpch`, `be=tpch` or `be=x264` | HyperFlux LC+BE colocation with LC `guaranteed_cores=4`, BE `guaranteed_cores=0`, both `vcpus_max=8`, and `spinning_vcpus=0`. The wrapper sets the Fluxion bounded pool to 10 cores, which leaves 8 VM cores after the control and dataplane cores. |
 
 `tpch` and the common typo `tcph` are accepted as app names. As LC, TPC-H uses
 the open-loop `tpch_lc` Q1 adapter and the host target-rate driver shape. As

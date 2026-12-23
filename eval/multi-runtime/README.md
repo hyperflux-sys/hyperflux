@@ -44,9 +44,8 @@ The default CPU shape is fixed across the matrix:
   queue shape with its host backend pinned to the service core set.
 - HyperFlux alone: one Memcached VM with max 8 vCPUs and guaranteed 8 cores.
 - HyperFlux colocation: Memcached max 8 / guaranteed 4 cores, x264 max 8 /
-  guaranteed 0 cores, with `COLOCATION_BOUNDED_CORES=11` and service cores
-  `0,1,2`, which preserves the existing mini-colocation convention of an
-  8-core VM allocation pool after service reservations.
+  guaranteed 0 cores, on cores `0,1,3-10`: Fluxion runs on
+  `0` and `1`, and the VMs share the same eight cores `3-10` as the baselines.
 - Host load generators and helper work default to affinity `11-63`; FC/CH
   service or vhost-user-net helper work defaults to `0,1,2`.
 - Memcached driver shape is normalized through the mini-colocation runner:

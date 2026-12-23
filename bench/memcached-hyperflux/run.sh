@@ -146,7 +146,6 @@ FLUXION_ALLOWED_CORES="${FLUXION_ALLOWED_CORES:-}"
 FLUXION_SERVICE_CORES="${FLUXION_SERVICE_CORES:-}"
 FLUXION_CONTROL_CORE="${FLUXION_CONTROL_CORE:-}"
 FLUXION_DATAPLANE_CORE="${FLUXION_DATAPLANE_CORE:-}"
-FLUXION_NET_CORE="${FLUXION_NET_CORE:-}"
 HOST_AFFINITY_CORES="${HOST_AFFINITY_CORES:-}"
 bench_require_client_cpus HOST_AFFINITY_CORES "${HOST_AFFINITY_CORES}"
 SERVER_TSC_KHZ="${SERVER_TSC_KHZ:-}"
@@ -168,7 +167,7 @@ testbed_load
 # renumbers them, Fluxion's default pool is every CPU the profile lists rather
 # than the whole host.
 testbed_map_server_cpus FLUXION_ALLOWED_CORES FLUXION_SERVICE_CORES FLUXION_CONTROL_CORE \
-  FLUXION_DATAPLANE_CORE FLUXION_NET_CORE VM_ALLOWED_CORES
+  FLUXION_DATAPLANE_CORE VM_ALLOWED_CORES
 if [[ -z "${FLUXION_ALLOWED_CORES}" ]] && testbed_has_server_cpus; then
   FLUXION_ALLOWED_CORES="$(IFS=,; printf '%s' "${TESTBED_SERVER_CPU_MAP[*]}")"
 fi
@@ -289,9 +288,6 @@ fi
 if [[ -n "${FLUXION_DATAPLANE_CORE}" ]]; then
   fluxion_cmd+=(--dataplane-core "${FLUXION_DATAPLANE_CORE}")
 fi
-if [[ -n "${FLUXION_NET_CORE}" ]]; then
-  fluxion_cmd+=(--net-core "${FLUXION_NET_CORE}")
-fi
 if [[ -n "${FLUXION_SERVICE_CORES}" ]]; then
   fluxion_cmd=(taskset -c "${FLUXION_SERVICE_CORES}" "${fluxion_cmd[@]}")
 fi
@@ -300,7 +296,6 @@ fi
   printf 'fluxion_service_cores=%s\n' "${FLUXION_SERVICE_CORES}"
   printf 'fluxion_control_core=%s\n' "${FLUXION_CONTROL_CORE}"
   printf 'fluxion_dataplane_core=%s\n' "${FLUXION_DATAPLANE_CORE}"
-  printf 'fluxion_net_core=%s\n' "${FLUXION_NET_CORE}"
   printf 'host_affinity_cores=%s\n' "${HOST_AFFINITY_CORES}"
   printf 'actuation_backend=%s\n' "${ACTUATION_BACKEND}"
   printf 'vm_max_cores=%s\n' "${VM_MAX_CORES}"

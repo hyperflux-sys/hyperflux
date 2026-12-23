@@ -443,7 +443,6 @@ def write_manifest(args: argparse.Namespace, summary: dict[str, int | float | st
             "service_cores": run_env.get("service_cores", ""),
             "control_core": run_env.get("control_core", ""),
             "dataplane_core": run_env.get("dataplane_core", ""),
-            "net_core": run_env.get("net_core", ""),
             "vm_cores": run_env.get("vm_cores", args.allowed_cores),
             "driver_cores": run_env.get("driver_cores", ""),
             "actuation": run_env.get("actuation", ""),
