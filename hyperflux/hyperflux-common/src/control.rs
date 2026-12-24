@@ -18,7 +18,6 @@ pub const CONTROL_PLANE_BASE: u64 = 0x000F_0000;
 
 /// Size of each per-vCPU control block in bytes (cache-line aligned)
 pub const CONTROL_BLOCK_SIZE: usize = 64;
-const _: () = assert!(CONTROL_PLANE_BASE == 0x000F_0000);
 
 /// Fixed base address for the host-owned runtime-capacity block.
 pub const RUNTIME_CAPACITY_BASE: u64 = 0x000D_0000;

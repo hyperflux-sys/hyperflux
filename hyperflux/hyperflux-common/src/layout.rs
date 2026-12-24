@@ -304,8 +304,9 @@ const _: () = assert!(
         + crate::control::RUNTIME_PROGRESS_LANE_BLOCK_SIZE as u64
         <= BOOT_CONFIG_BASE
 );
-// Update the memory map above when this address changes.
+// Update the memory map above when one of these addresses changes.
 const _: () = assert!(crate::control::RUNTIME_YIELD_BASE == 0x000D_5000);
+const _: () = assert!(crate::control::CONTROL_PLANE_BASE == 0x000F_0000);
 const _: () = assert!(crate::control::RUNTIME_YIELD_BASE.is_multiple_of(64));
 const _: () = assert!(
     crate::control::RUNTIME_YIELD_BASE + crate::control::RUNTIME_YIELD_BLOCK_SIZE as u64
