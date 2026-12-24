@@ -894,24 +894,39 @@ impl RunQueue {
 ///
 /// An idle vCPU looking for work checks every sibling's movable queue. Taking
 /// each lock just to read the length kept those locks contended whenever many
-/// vCPUs were idle. Every release of the lock publishes the length, the head's
-/// ready time and whether the head is polling instead. A sample can be stale,
-/// so a steal checks the queue again under the lock.
+/// vCPUs were idle. Every release of the lock publishes what a scan needs
+/// instead. A sample can be stale, so a steal checks the queue again under the
+/// lock.
 #[repr(C)]
 struct SampledRunQueue {
     queue: SpinLock<RunQueue>,
-    sampled_len: AtomicU32,
-    sampled_head_ready_tsc: AtomicU64,
-    sampled_head_polls: AtomicBool,
+    scan: CachePadded<ScanLine>,
+}
+
+/// Everything a sibling reads about a vCPU when it looks for work.
+///
+/// It has a cache line of its own and is written only when a value changes, so
+/// siblings that scan again and again hit in their caches, and the owner's
+/// locks and counters do not share a line with their reads.
+struct ScanLine {
+    len: AtomicU32,
+    /// The head's ready time, `u64::MAX` if the queue is empty.
+    head_ready_tsc: AtomicU64,
+    head_polls: AtomicBool,
+    /// The vCPU is parked or has yielded, so siblings drain its whole queue.
+    parked_draining: AtomicBool,
 }
 
 impl SampledRunQueue {
     const fn new() -> Self {
         Self {
             queue: SpinLock::new(RunQueue::new()),
-            sampled_len: AtomicU32::new(0),
-            sampled_head_ready_tsc: AtomicU64::new(u64::MAX),
-            sampled_head_polls: AtomicBool::new(false),
+            scan: CachePadded::new(ScanLine {
+                len: AtomicU32::new(0),
+                head_ready_tsc: AtomicU64::new(u64::MAX),
+                head_polls: AtomicBool::new(false),
+                parked_draining: AtomicBool::new(false),
+            }),
         }
     }
 
@@ -925,15 +940,14 @@ impl SampledRunQueue {
     /// Length and head ready time (`u64::MAX` if empty) at the last release.
     fn sample(&self) -> (u32, u64) {
         (
-            self.sampled_len.load(Ordering::Relaxed),
-            self.sampled_head_ready_tsc.load(Ordering::Relaxed),
+            self.scan.len.load(Ordering::Relaxed),
+            self.scan.head_ready_tsc.load(Ordering::Relaxed),
         )
     }
 
     /// Whether the queue had a head that was not polling at the last release.
     fn sampled_head_can_run(&self) -> bool {
-        self.sampled_len.load(Ordering::Relaxed) != 0
-            && !self.sampled_head_polls.load(Ordering::Relaxed)
+        self.scan.len.load(Ordering::Relaxed) != 0 && !self.scan.head_polls.load(Ordering::Relaxed)
     }
 }
 
@@ -960,19 +974,22 @@ impl Drop for SampledRunQueueGuard<'_> {
     // Runs before the `queue` field drops, so the sample is published while
     // the lock is still held.
     fn drop(&mut self) {
-        self.sampled
-            .sampled_len
-            .store(self.queue.len(), Ordering::Relaxed);
-        self.sampled.sampled_head_ready_tsc.store(
-            self.queue.head_ready_tsc().unwrap_or(u64::MAX),
-            Ordering::Relaxed,
-        );
+        let scan = &*self.sampled.scan;
+        // Only the lock holder writes these, so a plain check is enough.
+        let len = self.queue.len();
+        if scan.len.load(Ordering::Relaxed) != len {
+            scan.len.store(len, Ordering::Relaxed);
+        }
+        let head_ready_tsc = self.queue.head_ready_tsc().unwrap_or(u64::MAX);
+        if scan.head_ready_tsc.load(Ordering::Relaxed) != head_ready_tsc {
+            scan.head_ready_tsc.store(head_ready_tsc, Ordering::Relaxed);
+        }
         // `poll_waiting` does not change while a thread is queued.
         let head = self.queue.head();
-        self.sampled.sampled_head_polls.store(
-            !head.is_null() && unsafe { (*head).poll_waiting.load(Ordering::Relaxed) },
-            Ordering::Relaxed,
-        );
+        let head_polls = !head.is_null() && unsafe { (*head).poll_waiting.load(Ordering::Relaxed) };
+        if scan.head_polls.load(Ordering::Relaxed) != head_polls {
+            scan.head_polls.store(head_polls, Ordering::Relaxed);
+        }
     }
 }
 
@@ -1252,7 +1269,6 @@ pub struct Scheduler {
     boot_context: ThreadContext,
     boot_pending: bool,
     park_requested: bool,
-    parked_draining: AtomicBool,
     // Scheduler-local continuations that should run after already-ready local
     // work without publishing through normal run queues. This is intentionally
     // private until a park boundary flushes it; it is for short same-vCPU
@@ -1308,7 +1324,6 @@ impl Scheduler {
             boot_context: ThreadContext::new(),
             boot_pending: false,
             park_requested: false,
-            parked_draining: AtomicBool::new(false),
             local_handoff_queue: ThreadBatch::new(),
             post_switch_defer_ready: false,
             metrics: SpinLock::new(SchedulerMetricsState::new()),
@@ -1862,7 +1877,7 @@ impl Scheduler {
         self.boot_context = ThreadContext::new();
         self.boot_pending = false;
         self.park_requested = false;
-        self.parked_draining.store(false, Ordering::Release);
+        self.set_parked_draining(false);
         self.local_handoff_queue = ThreadBatch::new();
         self.post_switch_defer_ready = false;
         self.metrics = SpinLock::new(SchedulerMetricsState::new());
@@ -2536,7 +2551,7 @@ impl Scheduler {
         // work is later enqueued here, active sibling schedulers must drain it
         // even when they are not locally idle; otherwise barrier-style movable
         // workers can strand behind an explicit-wake boundary.
-        self.parked_draining.store(true, Ordering::Release);
+        self.set_parked_draining(true);
         self.refresh_metrics();
         // This is a voluntary explicit-wake boundary, not a reclaim ack.
         if hlt_yield_notify_enabled() {
@@ -2566,7 +2581,7 @@ impl Scheduler {
     /// running siblings drain its whole movable queue after every thread
     /// switch.
     fn end_wait(&mut self) {
-        self.parked_draining.store(false, Ordering::Release);
+        self.set_parked_draining(false);
         self.mark_resident();
         // No metrics publication here. The published snapshot is a function of
         // the two run queues, and every mutation of either one publishes a
@@ -2650,7 +2665,7 @@ impl Scheduler {
         self.release_resident_for_forced_parking();
         self.flush_local_handoffs();
         self.make_movable_sleepers_stealable();
-        self.parked_draining.store(true, Ordering::Release);
+        self.set_parked_draining(true);
         self.refresh_metrics();
         #[cfg(feature = "core-transfer-probe")]
         transfer_probe().publish_park();
@@ -2713,6 +2728,24 @@ impl Scheduler {
             start = (start + 1) % configured_vcpus;
         }
         start
+    }
+
+    fn is_parked_draining(&self) -> bool {
+        self.movable_run_queue
+            .scan
+            .parked_draining
+            .load(Ordering::Acquire)
+    }
+
+    /// Only the owning vCPU calls this. It runs on every resume, and most find
+    /// the flag already clear.
+    fn set_parked_draining(&self, draining: bool) {
+        if self.is_parked_draining() != draining {
+            self.movable_run_queue
+                .scan
+                .parked_draining
+                .store(draining, Ordering::Release);
+        }
     }
 
     /// The movable queue's length and head ready time, without its lock.
@@ -3360,7 +3393,7 @@ impl Scheduler {
             }
 
             let victim = unsafe { &*victim_ptr };
-            if !victim.scheduler.parked_draining.load(Ordering::Acquire) {
+            if !victim.scheduler.is_parked_draining() {
                 continue;
             }
 
@@ -3394,7 +3427,7 @@ impl Scheduler {
             }
 
             let victim = unsafe { &*victim_ptr };
-            if victim.scheduler.parked_draining.load(Ordering::Acquire) {
+            if victim.scheduler.is_parked_draining() {
                 continue;
             }
 
@@ -3420,7 +3453,7 @@ impl Scheduler {
         }
 
         let victim = unsafe { &*victim_ptr };
-        let victim_is_parked = victim.scheduler.parked_draining.load(Ordering::Acquire);
+        let victim_is_parked = victim.scheduler.is_parked_draining();
         if require_parked && !victim_is_parked {
             return ThreadBatch::new();
         }
@@ -5067,10 +5100,7 @@ mod sched_oldest_ready_tests {
         let drained_by_sibling =
             || sibling.select_parked_steal_victim(MAX_SUPPORTED_VCPUS, 0, 1) == Some(WAITER);
 
-        waiter
-            .scheduler
-            .parked_draining
-            .store(true, Ordering::Release);
+        waiter.scheduler.set_parked_draining(true);
         assert!(drained_by_sibling(), "a waiting vCPU's queue is drained");
 
         waiter.scheduler.end_wait();
