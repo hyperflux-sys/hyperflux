@@ -44,9 +44,15 @@
 //!                     │                                            │
 //!         0x000D_1000 ├────────────────────────────────────────────┤ ← BOOT_CONFIG_BASE
 //!                     │ Boot config region (args/env/blob)         │ 16 KB
-//!                     │                                            │
+//!         0x000D_5000 ├────────────────────────────────────────────┤ ← RUNTIME_YIELD_BASE
+//!                     │ Runtime-yield block, guest and host write  │
+//!                     │ (64 B header + 64 vCPU lanes × 64 B)       │ 4160 B
+//!         0x000D_6040 ├────────────────────────────────────────────┤
 //!                     │          (gap, mapped, unused)             │
-//!                     │                                            │
+//!         0x000E_0000 ├────────────────────────────────────────────┤ ← ATTACHED_DIR_BLOCK_BASE
+//!                     │ Attached-directory request/response block  │ 4 KB
+//!         0x000E_1000 ├────────────────────────────────────────────┤
+//!                     │          (gap, mapped, unused)             │
 //!         0x000F_0000 ├────────────────────────────────────────────┤ ← CONTROL_PLANE_BASE
 //!                     │ Per-vCPU control blocks (N × 64 B)         │
 //!                     │ (MMIO-based guest <-> host signaling)      │
@@ -62,9 +68,9 @@
 //!                     │                                            │
 //!  binary_end_aligned ├────────────────────────────────────────────┤ ← BootInfo.stack_start
 //!                     │ Thread stack pool (FluxOS runtime)         │
-//!                     │  ┌─ 128 KB per thread ─────────────────┐   │
+//!                     │  ┌─ 256 KB per thread ─────────────────┐   │
 //!                     │  │ guard page (4 KB, unmapped at boot) │   │
-//!                     │  │ usable stack (124 KB)               │   │
+//!                     │  │ usable stack (252 KB)               │   │
 //!                     │  └─────────────────────────────────────┘   │
 //!                     │ Mapped with 4 KB PTEs (PD[B+1..K])         │
 //!   stack_pd_boundary ├────────────────────────────────────────────┤ ← heap_pool_start
@@ -296,8 +302,14 @@ const _: () = assert!(
         + crate::control::RUNTIME_PROGRESS_LANE_BLOCK_SIZE as u64
         <= BOOT_CONFIG_BASE
 );
-const _: () =
-    assert!(BOOT_CONFIG_BASE + BOOT_CONFIG_SIZE as u64 <= crate::control::CONTROL_PLANE_BASE);
+// Update the memory map above when one of these addresses changes.
+const _: () = assert!(crate::control::RUNTIME_YIELD_BASE == 0x000D_5000);
+const _: () = assert!(crate::control::CONTROL_PLANE_BASE == 0x000F_0000);
+const _: () = assert!(crate::control::RUNTIME_YIELD_BASE.is_multiple_of(64));
+const _: () = assert!(
+    crate::control::RUNTIME_YIELD_BASE + crate::control::RUNTIME_YIELD_BLOCK_SIZE as u64
+        <= crate::attached_dir::ATTACHED_DIR_BLOCK_BASE
+);
 const _: () = assert!(max_vcpus_for_default_layout() >= 64);
 const _: () = assert!(max_vcpus_for_default_layout() >= VCPU_ARCHITECTURAL_CAP);
 const _: () = assert!(
