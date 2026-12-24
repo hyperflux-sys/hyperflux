@@ -9,6 +9,8 @@
 
 use core::sync::atomic::{AtomicU8, AtomicU64, Ordering, compiler_fence};
 
+use crate::layout::{BOOT_CONFIG_BASE, BOOT_CONFIG_SIZE};
+
 const RUNTIME_SEQLOCK_SNAPSHOT_RETRIES: usize = 64;
 
 /// Fixed base address for per-vCPU control blocks in infrastructure zone (PD[0]).
@@ -79,9 +81,9 @@ pub const RUNTIME_PROGRESS_LANE_BLOCK_SIZE: usize = 64 + RUNTIME_PROGRESS_LANE_C
 /// Shared ABI version for the lane-scoped runtime-progress block layout.
 pub const RUNTIME_PROGRESS_LANE_ABI_VERSION: u32 = 1;
 
-/// Fixed base address for the host-requested runtime-yield block, after the
-/// boot configuration.
-pub const RUNTIME_YIELD_BASE: u64 = 0x000D_5000;
+/// Fixed base address for the host-requested runtime-yield block, right after
+/// the boot configuration.
+pub const RUNTIME_YIELD_BASE: u64 = BOOT_CONFIG_BASE + BOOT_CONFIG_SIZE as u64;
 
 /// Number of vCPU lanes provisioned by the runtime-yield ABI.
 pub const RUNTIME_YIELD_LANE_COUNT: usize = 64;
