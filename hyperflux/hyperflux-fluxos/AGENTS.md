@@ -17,9 +17,11 @@ early boot derives vCPU identity from the initial stack.
 - A thread's descriptor is freed when its last `ThreadRef` goes. Anything that stores
   a thread for another vCPU to use holds one, and whoever takes the thread out drops
   it after the wake. A wait removes its own entry from every list before it returns.
-- To look at a sibling's movable queue, read its sample (`movable_queue_sample`, `sampled_head_can_run`),
-  not the queue under its lock: idle vCPUs poll every sibling, and locking to
-  look delays wakes. A sample can be stale; check again under the lock to steal.
+- To look at a sibling's movable queue, read its entry in `SCAN_LINES` and its
+  bit in `PARKED_DRAINING`, not the queue under its lock: idle vCPUs poll every
+  sibling, and locking to look delays wakes. An entry can be stale; check again
+  under the lock to steal. Do not add a scan that reads a sibling's `PerVcpu`:
+  the CPU prefetches the lines after it, which hold the sibling's locks.
 - A vCPU that executes again has been resumed by the host, so every return
   from a yield or park ends the wait (`end_wait`), whether or not an Activate
   came with it. A vCPU left marked as waiting has its movable queue drained by
