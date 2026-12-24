@@ -649,6 +649,7 @@ struct RunQueue {
     rq: [*mut Thread; RUN_QUEUE_CAPACITY],
     rq_head: usize,
     rq_len: usize,
+    // Holds threads only while the ring is full.
     rq_overflow_head: *mut Thread,
     rq_overflow_tail: *mut Thread,
     total_len: u32,
@@ -713,21 +714,22 @@ impl RunQueue {
             .runnable_tsc_sum
             .saturating_add(unsafe { (*thread).runnable_tsc as u128 });
 
-        if self.rq_len < RUN_QUEUE_CAPACITY {
-            self.rq_head = (self.rq_head + RUN_QUEUE_CAPACITY - 1) % RUN_QUEUE_CAPACITY;
-            self.rq[self.rq_head] = thread;
-            self.rq_len += 1;
-            self.total_len += 1;
-            return;
+        if self.rq_len == RUN_QUEUE_CAPACITY {
+            // The last ring entry becomes the first overflow entry.
+            self.rq_len -= 1;
+            let last = self.rq[(self.rq_head + self.rq_len) % RUN_QUEUE_CAPACITY];
+            unsafe {
+                (*last).next = self.rq_overflow_head;
+            }
+            self.rq_overflow_head = last;
+            if self.rq_overflow_tail.is_null() {
+                self.rq_overflow_tail = last;
+            }
         }
 
-        unsafe {
-            (*thread).next = self.rq_overflow_head;
-        }
-        self.rq_overflow_head = thread;
-        if self.rq_overflow_tail.is_null() {
-            self.rq_overflow_tail = thread;
-        }
+        self.rq_head = (self.rq_head + RUN_QUEUE_CAPACITY - 1) % RUN_QUEUE_CAPACITY;
+        self.rq[self.rq_head] = thread;
+        self.rq_len += 1;
         self.total_len += 1;
     }
 
@@ -768,10 +770,7 @@ impl RunQueue {
 
     fn dequeue(&mut self) -> Option<*mut Thread> {
         if self.rq_len == 0 {
-            self.refill_from_overflow();
-            if self.rq_len == 0 {
-                return None;
-            }
+            return None;
         }
 
         let thread = self.rq[self.rq_head];
@@ -782,6 +781,10 @@ impl RunQueue {
         self.rq_head = (self.rq_head + 1) % RUN_QUEUE_CAPACITY;
         self.rq_len -= 1;
         self.total_len -= 1;
+        // Fill the slot now. If the next enqueue took it, that thread would run
+        // before the ones in the overflow list, and with more yielding threads
+        // than slots those would never run.
+        self.refill_from_overflow();
         unsafe {
             (*thread).queued.store(false, Ordering::Release);
         }
@@ -863,30 +866,22 @@ impl RunQueue {
         if self.rq_len > 0 {
             self.rq[self.rq_head]
         } else {
-            self.rq_overflow_head
+            ptr::null_mut()
         }
     }
 
     /// Return the `runnable_tsc` of the thread at the dequeue-next position.
     ///
-    /// O(1): peeks at `rq[rq_head]` first (the circular-buffer head); falls
-    /// back to `rq_overflow_head` when the ring is momentarily empty but
-    /// overflow still holds work (this transient state can exist between two
-    /// dequeues — the next dequeue's `refill_from_overflow` closes it). Zero
-    /// allocation, no queue walking.
+    /// O(1): reads `rq[rq_head]`. The ring is empty only if the overflow list is.
     ///
     /// Returns `None` only when the queue is fully empty.
     pub(crate) fn head_ready_tsc(&self) -> Option<u64> {
-        if self.rq_len > 0 {
-            let thread = self.rq[self.rq_head];
-            if !thread.is_null() {
-                return Some(unsafe { (*thread).runnable_tsc });
-            }
+        let head = self.head();
+        if head.is_null() {
+            None
+        } else {
+            Some(unsafe { (*head).runnable_tsc })
         }
-        if !self.rq_overflow_head.is_null() {
-            return Some(unsafe { (*self.rq_overflow_head).runnable_tsc });
-        }
-        None
     }
 }
 
@@ -4616,6 +4611,7 @@ mod sched_oldest_ready_tests {
         ThreadResumeKind, ThreadState,
     };
     use alloc::boxed::Box;
+    use alloc::vec::Vec;
     use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 
     fn mk_thread(runnable_tsc: u64, placement: ThreadPlacement) -> *mut Thread {
@@ -4660,6 +4656,42 @@ mod sched_oldest_ready_tests {
         let m = movable.head_ready_tsc().unwrap_or(u64::MAX);
         let p = pinned.head_ready_tsc().unwrap_or(u64::MAX);
         m.min(p)
+    }
+
+    fn drain_order(queue: &mut RunQueue) -> Vec<u64> {
+        core::iter::from_fn(|| queue.dequeue())
+            .map(|thread| unsafe { (*thread).runnable_tsc })
+            .collect()
+    }
+
+    #[test]
+    fn yielding_threads_take_turns_when_the_ring_overflows() {
+        let threads = RUN_QUEUE_CAPACITY as u64 * 3;
+        let mut queue = RunQueue::new();
+        for tsc in 0..threads {
+            queue.enqueue_preserving_timestamp(mk_thread(tsc, ThreadPlacement::Movable));
+        }
+        for turn in 0..threads * 4 {
+            let thread = queue.dequeue().unwrap();
+            assert_eq!(unsafe { (*thread).runnable_tsc }, turn % threads);
+            queue.enqueue_preserving_timestamp(thread);
+        }
+        assert_eq!(queue.len() as u64, threads);
+    }
+
+    #[test]
+    fn enqueue_front_goes_first_when_the_ring_is_full() {
+        for extra in [0, 1, 5] {
+            let threads = RUN_QUEUE_CAPACITY as u64 + extra;
+            let mut queue = RunQueue::new();
+            for tsc in 1..=threads {
+                queue.enqueue_preserving_timestamp(mk_thread(tsc, ThreadPlacement::Movable));
+            }
+            queue.enqueue_front_preserving_timestamp(mk_thread(0, ThreadPlacement::Movable));
+            assert_eq!(queue.head_ready_tsc(), Some(0));
+            assert_eq!(drain_order(&mut queue), (0..=threads).collect::<Vec<_>>());
+            assert!(queue.is_empty());
+        }
     }
 
     #[test]

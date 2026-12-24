@@ -877,6 +877,20 @@ fn test_fluxos_exited_threads_are_reused_safely() {
     }
 }
 
+/// Threads that yield must not keep other ready threads from running.
+#[test]
+fn test_fluxos_yielding_threads_all_get_turns() {
+    init_tracing();
+
+    let binary = load_guest_app_binary("yield_fairness_probe");
+    let output = run_polling_vm(&binary, 1);
+    assert!(
+        output.serial_output.contains("yield_fairness_probe: ok"),
+        "serial: '{}'",
+        output.serial_output
+    );
+}
+
 #[test]
 fn test_vm_run_returns_when_polling_vcpus_never_halt() {
     init_tracing();

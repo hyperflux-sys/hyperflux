@@ -82,6 +82,7 @@ const GUEST_APPS_EXAMPLES: &[&str] = &[
     "remote_wake_sleep_probe",
     "join_completion_probe",
     "thread_reuse_stress",
+    "yield_fairness_probe",
     "contention_probe",
     "heap_cross_vcpu_mixed_pressure",
     "heap_slab_live_reuse_integrity",
