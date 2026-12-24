@@ -103,10 +103,6 @@ impl TransferProbe {
     }
 }
 
-const _: () = assert!(TRANSFER_PROBE_ADDR >= crate::layout::BOOT_INFO_ADDR + 4096);
-const _: () = assert!(TRANSFER_PROBE_ADDR + 4096 <= crate::layout::METRICS_BASE);
-const _: () = assert!(core::mem::size_of::<TransferProbe>() <= 4096);
-
 #[cfg(test)]
 mod tests {
     use super::*;

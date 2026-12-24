@@ -21,7 +21,11 @@
 //!                     │ (mapped, unused)                           │
 //!         0x0008_6000 ├────────────────────────────────────────────┤ ← BOOT_INFO_ADDR
 //!                     │ BootInfo (memory_size, stack_start, etc.)  │ 4 KB
-//!         0x0008_8000 ├────────────────────────────────────────────┤
+//!         0x0008_7000 ├────────────────────────────────────────────┤ ← TRANSFER_PROBE_ADDR
+//!                     │ Cross-VM transfer probe (benchmarks only)  │ 2 KB
+//!         0x0008_7800 ├────────────────────────────────────────────┤ ← runtime_transfer::BASE
+//!                     │ Runtime-resume probe (64 vCPUs × 32 B)     │ 2 KB
+//!         0x0008_8000 ├────────────────────────────────────────────┤ ← METRICS_BASE
 //!                     │ Metrics region (64 × 4 KB blocks)          │
 //!                     │ Addresses below are const-computed from    │
 //!                     │ VCPU_ARCHITECTURAL_CAP.                    │
@@ -280,6 +284,15 @@ const _: () = assert!(
 // Boot info page fits in the gap between PT_END and GDT_ADDR
 const _: () = assert!(BOOT_INFO_ADDR >= PT_END);
 const _: () = assert!(BOOT_INFO_ADDR + PAGE_SIZE as u64 <= GDT_ADDR);
+// The two transfer probes share the page between BootInfo and the metrics.
+const _: () =
+    assert!(crate::transfer_probe::TRANSFER_PROBE_ADDR >= BOOT_INFO_ADDR + PAGE_SIZE as u64);
+const _: () = assert!(
+    crate::transfer_probe::TRANSFER_PROBE_ADDR
+        + size_of::<crate::transfer_probe::TransferProbe>() as u64
+        <= crate::runtime_transfer::BASE
+);
+const _: () = assert!(crate::runtime_transfer::address(MAX_SUPPORTED_VCPUS) <= METRICS_BASE);
 const _: () = assert!(METRICS_REGION_END == GDT_ADDR);
 const _: () = assert!(GDT_ADDR + GDT_SIZE as u64 <= BOOT_CONFIG_BASE);
 const _: () = assert!(crate::control::RUNTIME_CAPACITY_BASE >= GDT_ADDR + GDT_SIZE as u64);
@@ -309,6 +322,11 @@ const _: () = assert!(crate::control::RUNTIME_YIELD_BASE.is_multiple_of(64));
 const _: () = assert!(
     crate::control::RUNTIME_YIELD_BASE + crate::control::RUNTIME_YIELD_BLOCK_SIZE as u64
         <= crate::attached_dir::ATTACHED_DIR_BLOCK_BASE
+);
+const _: () = assert!(
+    crate::attached_dir::ATTACHED_DIR_BLOCK_BASE
+        + crate::attached_dir::ATTACHED_DIR_BLOCK_SIZE as u64
+        <= crate::control::CONTROL_PLANE_BASE
 );
 const _: () = assert!(max_vcpus_for_default_layout() >= 64);
 const _: () = assert!(max_vcpus_for_default_layout() >= VCPU_ARCHITECTURAL_CAP);
@@ -1497,17 +1515,6 @@ mod tests {
             value_len: 7,
         };
         assert_eq!(BootConfigEnvEntry::from_bytes(&env.to_bytes()), env);
-    }
-
-    #[test]
-    fn test_boot_config_region_fits_before_control_plane() {
-        assert!(BOOT_CONFIG_BASE >= GDT_ADDR + GDT_SIZE as u64);
-        assert!(
-            crate::control::RUNTIME_PROGRESS_LANE_BASE
-                + crate::control::RUNTIME_PROGRESS_LANE_BLOCK_SIZE as u64
-                <= BOOT_CONFIG_BASE
-        );
-        assert!(BOOT_CONFIG_BASE + BOOT_CONFIG_SIZE as u64 <= crate::control::CONTROL_PLANE_BASE);
     }
 
     #[test]
