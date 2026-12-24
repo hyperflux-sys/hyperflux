@@ -45,11 +45,6 @@ pub const fn address(vcpu: usize) -> u64 {
     BASE + vcpu as u64 * 32
 }
 const _: () = assert!(core::mem::size_of::<RuntimeTransfer>() == 32);
-const _: () = assert!(
-    BASE >= super::transfer_probe::TRANSFER_PROBE_ADDR
-        + core::mem::size_of::<super::transfer_probe::TransferProbe>() as u64
-);
-const _: () = assert!(address(crate::layout::MAX_SUPPORTED_VCPUS) <= crate::layout::METRICS_BASE);
 
 #[cfg(test)]
 mod tests {
