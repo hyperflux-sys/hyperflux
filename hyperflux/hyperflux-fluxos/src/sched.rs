@@ -54,7 +54,6 @@ const ASYNC_SAVED_GPR_COUNT: u64 = 15;
 const THREAD_REGISTRY_CAPACITY: usize = 8192;
 #[cfg(feature = "stack-diag")]
 const STACK_DIAG_RING_LEN: usize = 128;
-const DEAD_THREAD_QUARANTINE_LEN: usize = 8;
 #[cfg(feature = "stack-diag")]
 const STACK_GUARD_PROVENANCE_LEN: usize = 4096;
 const HLT_YIELD_NOTIFY_UNINIT: u8 = 0;
@@ -71,6 +70,13 @@ static EXTERNAL_IO_YIELD_WITH_SLEEPERS: AtomicU8 = AtomicU8::new(HLT_YIELD_NOTIF
 static RUNTIME_YIELD_GEN: AtomicU8 = AtomicU8::new(HLT_YIELD_NOTIFY_UNINIT);
 #[unsafe(link_section = ".data.fluxos_read_mostly")]
 static LOCAL_HANDOFF_QUEUE: AtomicU8 = AtomicU8::new(HLT_YIELD_NOTIFY_UNINIT);
+/// Counts the times a vCPU ran out of stacks. Each vCPU compares it with the
+/// value it last answered whenever it enters its scheduler.
+#[unsafe(link_section = ".data.fluxos_read_mostly")]
+static STACK_REQUESTS: AtomicUsize = AtomicUsize::new(0);
+/// How long a spawn waits for other vCPUs to share their cached stacks. A vCPU
+/// answers when its current thread next stops, which can take this long.
+const STACK_WAIT_MS: u64 = 1;
 static INITIAL_STACK_POOL_CLEAN: AtomicBool = AtomicBool::new(false);
 #[cfg(feature = "stack-diag")]
 #[unsafe(link_section = ".data.fluxos_read_mostly")]
@@ -231,6 +237,18 @@ impl Drop for SchedulerPreemptGuard {
 enum SpawnJoinMode {
     Joinable,
     Detached,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CreateThreadError {
+    /// No free stack within reach. Running vCPUs may have some in their caches.
+    NoStack,
+    Failed,
+}
+
+/// Whether `answered` is `request` or a later one. The counter may wrap.
+fn stack_request_reached(answered: usize, request: usize) -> bool {
+    answered.wrapping_sub(request) as isize >= 0
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1238,19 +1256,6 @@ impl SchedulerMetricsState {
     }
 }
 
-#[derive(Clone, Copy)]
-struct DeadThreadQuarantineEntry {
-    thread: *mut Thread,
-}
-
-impl DeadThreadQuarantineEntry {
-    const fn empty() -> Self {
-        Self {
-            thread: ptr::null_mut(),
-        }
-    }
-}
-
 #[repr(C)]
 pub struct Scheduler {
     vcpu_id: usize,
@@ -1285,9 +1290,9 @@ pub struct Scheduler {
     resident_accounted: bool,
     runtime_yield_generation: u64,
     tsc_khz: u64,
-    dead_quarantine: [DeadThreadQuarantineEntry; DEAD_THREAD_QUARANTINE_LEN],
-    dead_quarantine_next: usize,
-    dead_quarantine_len: usize,
+    // The last `STACK_REQUESTS` value this vCPU answered. A vCPU that waits
+    // for stacks reads it.
+    answered_stack_request: AtomicUsize,
     #[cfg(feature = "stack-diag")]
     stack_diag: StackDiagRing,
 }
@@ -1336,9 +1341,7 @@ impl Scheduler {
             resident_accounted: false,
             runtime_yield_generation: 1,
             tsc_khz: 0,
-            dead_quarantine: [DeadThreadQuarantineEntry::empty(); DEAD_THREAD_QUARANTINE_LEN],
-            dead_quarantine_next: 0,
-            dead_quarantine_len: 0,
+            answered_stack_request: AtomicUsize::new(0),
             #[cfg(feature = "stack-diag")]
             stack_diag: StackDiagRing::new(),
         }
@@ -1865,13 +1868,7 @@ impl Scheduler {
 
     fn reset_for_reentry(&mut self) {
         #[cfg(feature = "stack-diag")]
-        self.diagnose_stack_tcache_local(
-            "reentry_before_release",
-            &get_percpu().stack_tcache_local,
-        );
-        self.release_dead_quarantine();
-        #[cfg(feature = "stack-diag")]
-        self.diagnose_stack_tcache_local("reentry_after_release", &get_percpu().stack_tcache_local);
+        self.diagnose_stack_tcache_local("reentry", &get_percpu().stack_tcache_local);
         self.current = ptr::null_mut();
         self.post_switch_current = ptr::null_mut();
         self.movable_run_queue = CachePadded::new(SampledRunQueue::new(self.vcpu_id));
@@ -2232,13 +2229,16 @@ impl Scheduler {
         result
     }
 
-    fn get_or_create_thread(&mut self, join_mode: SpawnJoinMode) -> Result<*mut Thread, ()> {
+    fn get_or_create_thread(
+        &mut self,
+        join_mode: SpawnJoinMode,
+    ) -> Result<*mut Thread, CreateThreadError> {
         let percpu_ptr = rdgsbase();
 
         let thread = if percpu_ptr.is_null() {
             let ptr = slab_alloc(size_of::<Thread>());
             if ptr.is_null() {
-                return Err(());
+                return Err(CreateThreadError::Failed);
             }
             ptr.cast::<Thread>()
         } else {
@@ -2246,33 +2246,33 @@ impl Scheduler {
             let thread_tc = make_thread_tcache();
             let ptr = tcache_alloc_preempt_disabled(&thread_tc, &mut percpu.thread_tcache_local);
             if ptr.is_null() {
-                return Err(());
+                return Err(CreateThreadError::Failed);
             }
             ptr
         };
 
         let (stack_base, _stack_source) = if percpu_ptr.is_null() {
-            let stack_layout =
-                Layout::from_size_align(THREAD_STACK_SIZE, PAGE_SIZE).map_err(|_| ())?;
+            let stack_layout = Layout::from_size_align(THREAD_STACK_SIZE, PAGE_SIZE)
+                .map_err(|_| CreateThreadError::Failed)?;
             let ptr = STACK_ALLOCATOR.alloc_stack(stack_layout);
             if ptr.is_null() {
                 slab_free(thread.cast::<u8>(), size_of::<Thread>());
-                return Err(());
+                return Err(CreateThreadError::Failed);
             }
             (ptr, 1u8)
         } else {
             let percpu = unsafe { &mut *percpu_ptr };
-            let stack_tc = crate::stack_pool::make_stack_tcache();
             #[cfg(feature = "stack-diag")]
             self.diagnose_stack_tcache_local("before_stack_alloc", &percpu.stack_tcache_local);
-            let usable = tcache_alloc_preempt_disabled(&stack_tc, &mut percpu.stack_tcache_local);
+            let usable =
+                crate::stack_pool::alloc_stack(percpu.vcpu_id, &mut percpu.stack_tcache_local);
             if usable.is_null() {
                 tcache_free_preempt_disabled(
                     &make_thread_tcache(),
                     &mut percpu.thread_tcache_local,
                     thread,
                 );
-                return Err(());
+                return Err(CreateThreadError::NoStack);
             }
             #[cfg(feature = "stack-diag")]
             self.diagnose_stack_tcache_local("after_stack_alloc", &percpu.stack_tcache_local);
@@ -2315,7 +2315,7 @@ impl Scheduler {
                     thread,
                 );
             }
-            return Err(());
+            return Err(CreateThreadError::Failed);
         }
 
         unsafe {
@@ -2548,6 +2548,7 @@ impl Scheduler {
             return;
         }
         self.increment_yield_count();
+        Self::share_cached_stacks();
         // A yielded vCPU is inactive from the host's point of view. If movable
         // work is later enqueued here, active sibling schedulers must drain it
         // even when they are not locally idle; otherwise barrier-style movable
@@ -2666,6 +2667,7 @@ impl Scheduler {
         self.release_resident_for_forced_parking();
         self.flush_local_handoffs();
         self.make_movable_sleepers_stealable();
+        Self::share_cached_stacks();
         self.set_parked_draining(true);
         self.refresh_metrics();
         #[cfg(feature = "core-transfer-probe")]
@@ -2876,32 +2878,40 @@ impl Scheduler {
         }
     }
 
-    fn quarantine_dead_thread(&mut self, thread: *mut Thread) {
-        if thread.is_null() {
-            return;
-        }
-
-        #[cfg(feature = "stack-diag")]
-        self.record_stack_diag("quarantine_dead", thread, Self::current_rsp());
-        let slot = self.dead_quarantine_next;
-        if self.dead_quarantine_len == DEAD_THREAD_QUARANTINE_LEN {
-            self.release_dead_thread(self.dead_quarantine[slot].thread);
-        } else {
-            self.dead_quarantine_len += 1;
-        }
-
-        self.dead_quarantine[slot] = DeadThreadQuarantineEntry { thread };
-        self.dead_quarantine_next = (slot + 1) % DEAD_THREAD_QUARANTINE_LEN;
+    /// Lets the other vCPUs use the stacks this one has cached.
+    fn share_cached_stacks() {
+        let _guard = SchedulerPreemptGuard::new();
+        let percpu = get_percpu();
+        crate::stack_pool::share_cached_stacks(percpu.vcpu_id, &mut percpu.stack_tcache_local);
     }
 
-    fn release_dead_quarantine(&mut self) {
-        for idx in 0..DEAD_THREAD_QUARANTINE_LEN {
-            let thread = self.dead_quarantine[idx].thread;
-            self.dead_quarantine[idx] = DeadThreadQuarantineEntry::empty();
-            self.release_dead_thread(thread);
+    /// Shares the cached stacks if a vCPU has run out since the last answer.
+    #[inline]
+    fn answer_stack_request(&self) {
+        let request = STACK_REQUESTS.load(Ordering::Acquire);
+        if self.answered_stack_request.load(Ordering::Relaxed) != request {
+            Self::share_cached_stacks();
+            self.answered_stack_request
+                .store(request, Ordering::Release);
         }
-        self.dead_quarantine_next = 0;
-        self.dead_quarantine_len = 0;
+    }
+
+    /// Whether every vCPU has shared its cached stacks since `request`.
+    fn stack_request_answered(request: usize) -> bool {
+        SCHEDULERS
+            .iter()
+            .take(num_configured_vcpus())
+            .map(|slot| slot.load(Ordering::Acquire))
+            .filter(|percpu| !percpu.is_null())
+            .all(|percpu| {
+                let sched = unsafe { &(*percpu).scheduler };
+                // A vCPU shares its stacks before it shows as draining.
+                sched.is_parked_draining()
+                    || stack_request_reached(
+                        sched.answered_stack_request.load(Ordering::Acquire),
+                        request,
+                    )
+            })
     }
 
     #[cfg(any(feature = "debug", feature = "stack-diag"))]
@@ -2984,7 +2994,6 @@ impl Scheduler {
             "switch_return" => 6,
             "deferred_preempt_noncurrent" => 7,
             "deferred_preempt_scheduler_stack" => 8,
-            "quarantine_dead" => 9,
             "release_dead" => 10,
             _ => 0,
         }
@@ -3109,14 +3118,6 @@ impl Scheduler {
                 sched.post_switch_current,
                 rsp,
             );
-            for idx in 0..DEAD_THREAD_QUARANTINE_LEN {
-                Self::dump_stack_owner_candidate(
-                    "dead_quarantine",
-                    vcpu,
-                    sched.dead_quarantine[idx].thread,
-                    rsp,
-                );
-            }
         }
     }
 
@@ -3293,7 +3294,7 @@ impl Scheduler {
                         (*current).join_state = ptr::null_mut();
                     }
 
-                    self.quarantine_dead_thread(current);
+                    self.release_dead_thread(current);
                 }
                 ThreadState::Ready => {
                     let ready_work_waiting =
@@ -3694,6 +3695,7 @@ impl Scheduler {
             Self::mark_preempt_owner_scheduler();
             self.mark_resident();
             self.handle_control_plane();
+            self.answer_stack_request();
             let _ = self.service_timeouts();
             crate::net::packet_softirq_ensure_lane_worker(self.vcpu_id);
             if crate::net::packet_softirq_needed(self.vcpu_id) {
@@ -4428,22 +4430,70 @@ unsafe fn prepare_thread_context(
     }
 }
 
+/// Creates a thread for a spawn. The guard keeps the caller on this vCPU until
+/// it has queued the thread.
+///
+/// Free stacks can sit in the caches of running vCPUs. When there are none
+/// anywhere else, it asks those vCPUs to share theirs and keeps trying
+/// for `STACK_WAIT_MS`. The calling thread yields meanwhile, so threads on this
+/// vCPU can also exit. A caller that cannot yield fails at once, but its request
+/// still helps the next spawn.
+fn create_thread(
+    join_mode: SpawnJoinMode,
+) -> Result<(SchedulerPreemptGuard, *mut Thread), SpawnError> {
+    let mut deadline = None;
+    let mut request = 0;
+    loop {
+        let guard = SchedulerPreemptGuard::new();
+        let percpu = get_percpu();
+        if percpu.vcpu_id >= MAX_SUPPORTED_VCPUS {
+            return Err(SpawnError::ResourceExhausted);
+        }
+
+        // Read before the attempt, so that the attempt sees the stacks that
+        // these answers shared.
+        let answered = deadline.is_some() && Scheduler::stack_request_answered(request);
+        match percpu.scheduler.get_or_create_thread(join_mode) {
+            Ok(thread) => {
+                if deadline.is_some() {
+                    // The refill can take more than one of the few stacks
+                    // left, and others may be waiting for them.
+                    Scheduler::share_cached_stacks();
+                }
+                return Ok((guard, thread));
+            }
+            Err(CreateThreadError::NoStack) => {}
+            Err(CreateThreadError::Failed) => return Err(SpawnError::ResourceExhausted),
+        }
+
+        // Another vCPU may have taken the shared stacks into its cache, so
+        // ask again once everyone has answered.
+        if deadline.is_none() || answered {
+            request = STACK_REQUESTS
+                .fetch_add(1, Ordering::AcqRel)
+                .wrapping_add(1);
+        }
+        let can_yield =
+            !percpu.scheduler.current.is_null() && crate::percpu::preempt_count_of(percpu) == 1;
+        let now = read_tsc();
+        let limit = STACK_WAIT_MS * percpu.scheduler.tsc_khz;
+        if !can_yield || now >= *deadline.get_or_insert(now.saturating_add(limit)) {
+            return Err(SpawnError::ResourceExhausted);
+        }
+        drop(guard);
+        yield_now();
+    }
+}
+
 fn spawn_thread_with_placement(
     entry: fn(),
     placement: ThreadPlacement,
     enqueue_front: bool,
     join_mode: SpawnJoinMode,
 ) -> Result<*mut JoinState, SpawnError> {
-    let _guard = SchedulerPreemptGuard::new();
+    let (_guard, thread) = create_thread(join_mode)?;
     let vcpu_id = this_vcpu_id();
-    if vcpu_id >= MAX_SUPPORTED_VCPUS {
-        return Err(SpawnError::ResourceExhausted);
-    }
-
     let sched = &mut get_percpu().scheduler;
-    let thread = sched
-        .get_or_create_thread(join_mode)
-        .map_err(|_| SpawnError::ResourceExhausted)?;
 
     unsafe {
         prepare_thread_context(
@@ -4539,16 +4589,9 @@ fn spawn_closure_with_placement(
     f: Box<dyn FnOnce()>,
     placement: ThreadPlacement,
 ) -> Result<JoinHandle, SpawnError> {
-    let _guard = SchedulerPreemptGuard::new();
+    let (_guard, thread) = create_thread(SpawnJoinMode::Joinable)?;
     let vcpu_id = this_vcpu_id();
-    if vcpu_id >= MAX_SUPPORTED_VCPUS {
-        return Err(SpawnError::ResourceExhausted);
-    }
-
     let sched = &mut get_percpu().scheduler;
-    let thread = sched
-        .get_or_create_thread(SpawnJoinMode::Joinable)
-        .map_err(|_| SpawnError::ResourceExhausted)?;
 
     unsafe {
         // Double-box to get a thin pointer: Box<Box<dyn FnOnce()>>
@@ -5225,6 +5268,15 @@ mod sched_oldest_ready_tests {
             idle_wait_action_for_reason(IdleWaitReason::BlockedThreads, 0),
             IdleWaitAction::VoluntaryYield
         );
+    }
+
+    #[test]
+    fn stack_request_answers_survive_counter_wrap() {
+        assert!(stack_request_reached(5, 5));
+        assert!(stack_request_reached(6, 5));
+        assert!(!stack_request_reached(4, 5));
+        assert!(stack_request_reached(0, usize::MAX));
+        assert!(!stack_request_reached(usize::MAX, 0));
     }
 
     #[test]

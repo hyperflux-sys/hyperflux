@@ -865,7 +865,7 @@ fn test_fluxos_exited_threads_are_reused_safely() {
     init_tracing();
 
     let binary = load_guest_app_binary("thread_reuse_stress");
-    for num_vcpus in [1, 4] {
+    for num_vcpus in [1, 4, 8] {
         let output = run_polling_vm(&binary, num_vcpus);
         assert!(
             output
@@ -889,6 +889,22 @@ fn test_fluxos_yielding_threads_all_get_turns() {
         "serial: '{}'",
         output.serial_output
     );
+}
+
+/// A vCPU that runs out of stacks gets the ones that running vCPUs cache.
+#[test]
+fn test_fluxos_cached_stacks_are_shared() {
+    init_tracing();
+
+    let binary = load_guest_app_binary("stack_reclaim_probe");
+    for num_vcpus in [1, 4, 8] {
+        let output = run_polling_vm(&binary, num_vcpus);
+        assert!(
+            output.serial_output.contains("stack_reclaim_probe: ok"),
+            "{num_vcpus} vCPUs, serial: '{}'",
+            output.serial_output
+        );
+    }
 }
 
 #[test]

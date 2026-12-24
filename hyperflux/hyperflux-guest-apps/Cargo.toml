@@ -246,6 +246,10 @@ name = "yield_fairness_probe"
 path = "examples/yield_fairness_probe.rs"
 
 [[example]]
+name = "stack_reclaim_probe"
+path = "examples/stack_reclaim_probe.rs"
+
+[[example]]
 name = "contention_probe"
 path = "examples/contention_probe.rs"
 
