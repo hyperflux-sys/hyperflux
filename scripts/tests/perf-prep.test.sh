@@ -95,10 +95,16 @@ PERFPREP_CPU_SYSFS="$CPUSYS" MEASURE_CORES="10-11" HOUSEKEEP_CORES="0-10,12-55" 
 assert_eq "overlapping topology rejected" "1" "$ASSERT_FAILS"
 
 # --- Phase 2 scalar knobs (dry-run) ---
-out="$(PERFPREP_DRYRUN=1 FREQ_LOCK=1 THP_MODE=never enforce_scalars 2>&1)"
+# A made-up CPU folder, because virtual machines have no frequency controls.
+mkdir -p "$CPUSYS/cpu0/cpufreq" "$CPUSYS/intel_pstate"
+printf 'powersave' > "$CPUSYS/cpu0/cpufreq/scaling_governor"
+printf '800000' > "$CPUSYS/cpu0/cpufreq/scaling_min_freq"
+printf '3000000' > "$CPUSYS/cpu0/cpufreq/scaling_max_freq"
+printf '0' > "$CPUSYS/intel_pstate/no_turbo"
+out="$(PERFPREP_CPU_SYSFS="$CPUSYS" PERFPREP_DRYRUN=1 FREQ_LOCK=1 THP_MODE=never enforce_scalars 2>&1)"
 assert_contains "enforce governor"   "$out" "scaling_governor = performance"
 assert_contains "enforce no_turbo"   "$out" "no_turbo = 1"
-assert_contains "enforce freq lock"  "$out" "scaling_min_freq"
+assert_contains "enforce freq lock"  "$out" "scaling_min_freq = 3000000"
 assert_contains "enforce watchdog"   "$out" "nmi_watchdog = 0"
 assert_contains "enforce numa_bal"   "$out" "numa_balancing = 0"
 assert_contains "enforce thp never"  "$out" "transparent_hugepage/enabled = never"

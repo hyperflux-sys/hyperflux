@@ -269,7 +269,7 @@ phase_assert() {
 # --- Phase 2: enforce runtime knobs ----------------------------------------
 enforce_governor() {
   local cpu gov
-  for gov in /sys/devices/system/cpu/cpu[0-9]*/cpufreq/scaling_governor; do
+  for gov in "${PERFPREP_CPU_SYSFS}"/cpu[0-9]*/cpufreq/scaling_governor; do
     [[ -e "$gov" ]] || continue
     cpu="${gov%/cpufreq/scaling_governor}"; cpu="${cpu##*/cpu}"
     set_knob "governor cpu${cpu}" "$gov" "performance"
@@ -277,7 +277,7 @@ enforce_governor() {
 }
 
 enforce_turbo() {
-  local p=/sys/devices/system/cpu/intel_pstate/no_turbo
+  local p="${PERFPREP_CPU_SYSFS}/intel_pstate/no_turbo"
   if [[ -e "$p" ]]; then set_knob "turbo (no_turbo)" "$p" "1"
   else warn "intel_pstate/no_turbo not present"; fi
 }
@@ -285,7 +285,7 @@ enforce_turbo() {
 enforce_freq_lock() {
   [[ "$FREQ_LOCK" == "1" ]] || { note "frequency lock disabled (--no-freq-lock)"; return 0; }
   local minf maxf base
-  for minf in /sys/devices/system/cpu/cpu[0-9]*/cpufreq/scaling_min_freq; do
+  for minf in "${PERFPREP_CPU_SYSFS}"/cpu[0-9]*/cpufreq/scaling_min_freq; do
     [[ -e "$minf" ]] || continue
     base="${minf%/scaling_min_freq}"; maxf="${base}/scaling_max_freq"
     [[ -r "$maxf" ]] || continue
@@ -467,9 +467,9 @@ do_report() {
     printf -- '- Kernel: %s\n' "$(uname -r)"
     printf -- '- %s\n' "$(lscpu 2>/dev/null | grep -m1 'Model name' | sed 's/  */ /g')"
     printf -- '- Microcode: %s\n' "$(grep -m1 microcode /proc/cpuinfo 2>/dev/null | awk '{print $3}')"
-    printf -- '- governor(cpu0): %s\n' "$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null)"
-    printf -- '- no_turbo: %s\n' "$(cat /sys/devices/system/cpu/intel_pstate/no_turbo 2>/dev/null)"
-    printf -- '- SMT: %s\n' "$(cat /sys/devices/system/cpu/smt/control 2>/dev/null)"
+    printf -- '- governor(cpu0): %s\n' "$(cat "${PERFPREP_CPU_SYSFS}/cpu0/cpufreq/scaling_governor" 2>/dev/null)"
+    printf -- '- no_turbo: %s\n' "$(cat "${PERFPREP_CPU_SYSFS}/intel_pstate/no_turbo" 2>/dev/null)"
+    printf -- '- SMT: %s\n' "$(cat "${PERFPREP_CPU_SYSFS}/smt/control" 2>/dev/null)"
     printf -- '- NUMA node0: %s | node1: %s\n' "$(cat /sys/devices/system/node/node0/cpulist 2>/dev/null)" "$(cat /sys/devices/system/node/node1/cpulist 2>/dev/null)"
     printf -- '- isolcpus: %s\n' "$(current_isolcpus)"
     printf -- '- THP: %s\n' "$(cat /sys/kernel/mm/transparent_hugepage/enabled 2>/dev/null)"
