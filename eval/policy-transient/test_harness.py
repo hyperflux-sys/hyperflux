@@ -25,9 +25,18 @@ accounting=module('accounting')
 runtime=module('runtime')
 cleanup=module('cleanup_owned')
 
+# A plan needs 10 physical cores for Fluxion and one for the drivers. This fixed
+# placement lets the tests make plans on a machine that has fewer.
+PLACEMENT={'COLOCATION_ALLOWED_CORES':'0,1,2,3,4,5,6,7,8,9','COLOCATION_HOST_CORES':'10,11'}
+RUN=[sys.executable,'-c',f'import sys; sys.path.insert(0,{str(HERE)!r}); import run; '
+     f'run.placement=lambda: {PLACEMENT!r}; sys.exit(run.main())']
+
 def setUpModule():
     # Runs must write below results/, which a fresh checkout does not have.
     (runner.REPO/'results').mkdir(exist_ok=True)
+    fixed=patch.object(runner,'placement',return_value=PLACEMENT)
+    fixed.start()
+    unittest.addModuleCleanup(fixed.stop)
 
 class HarnessTests(unittest.TestCase):
     def test_full_default_coverage_and_random_order(self):
@@ -97,11 +106,11 @@ class HarnessTests(unittest.TestCase):
     def test_resume_dry_run_preserves_attempts_and_rejects_overwrite(self):
         with tempfile.TemporaryDirectory(dir=runner.REPO/'results') as tmp:
             root=Path(tmp)/'run'
-            cmd=[sys.executable,str(HERE/'run.py'),'--quick','--dry-run','--skip-plot','--out-root',str(root)]
+            cmd=RUN+['--quick','--dry-run','--skip-plot','--out-root',str(root)]
             first=subprocess.run(cmd,capture_output=True,text=True)
             self.assertEqual(first.returncode,0,first.stderr)
             before={str(p):p.read_bytes() for p in root.glob('raw/*/attempt-*/*') if p.is_file()}
-            resumed=subprocess.run([sys.executable,str(HERE/'run.py'),'--resume','--out-root',str(root)],capture_output=True,text=True)
+            resumed=subprocess.run(RUN+['--resume','--out-root',str(root)],capture_output=True,text=True)
             self.assertEqual(resumed.returncode,0,resumed.stderr)
             self.assertEqual(before,{str(p):p.read_bytes() for p in root.glob('raw/*/attempt-*/*') if p.is_file()})
             self.assertNotEqual(subprocess.run(cmd,capture_output=True).returncode,0)
