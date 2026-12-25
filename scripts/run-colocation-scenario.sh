@@ -290,14 +290,6 @@ COLOCATION_PACKET_HOST_CIDR="${COLOCATION_PACKET_HOST_CIDR:-10.77.0.1/24}"
 COLOCATION_PACKET_BASE_OCTET="${COLOCATION_PACKET_BASE_OCTET:-40}"
 COLOCATION_SNAPSHOT_ROOT="${COLOCATION_SNAPSHOT_ROOT:-${EVAL_RUN_DIR:-}}"
 COLOCATION_SUMMARY_ROOT="${COLOCATION_SUMMARY_ROOT:-${EVAL_RUN_DIR:-}}"
-# Retired knob: benchmarks never run a TEST_MODE kFlux. 0 is accepted so older
-# wrappers that set it keep working.
-case "${COLOCATION_KFLUX_TEST_MODE:-0}" in
-  0) ;;
-  *)
-    die "COLOCATION_KFLUX_TEST_MODE was removed; kflux cells always use the production module"
-    ;;
-esac
 COLOCATION_SKIP_BUILD="${COLOCATION_SKIP_BUILD:-0}"
 case "$COLOCATION_SKIP_BUILD" in
   0|1) ;;

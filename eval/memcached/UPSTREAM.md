@@ -20,7 +20,6 @@ off.
 - `eval/memcached/scripts/build-upstream.sh` copies the source and builds the
   copy, so `deps/memcached` stays clean.
 - The result is dynamically linked. The VM images include the libraries it needs.
-  `build-upstream-static.sh` is an old name for the same script.
 
 Build command:
 

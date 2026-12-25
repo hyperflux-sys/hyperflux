@@ -82,7 +82,6 @@ def parser():
     p.add_argument('--phase-sec', type=int, default=2)
     p.add_argument('--warmup', type=int, default=4)
     p.add_argument('--cycles', type=int, default=3)
-    p.add_argument('--bucket-ms', type=int, default=100, help='Legacy option; quantiles use raw request windows')
     p.add_argument('--webserver-bin-sec', type=int, choices=[1], default=1)
     for workload, high in [('memcached', 60000), ('webserver', 50000)]:
         p.add_argument('--'+workload+'-low', type=int, default=10000)

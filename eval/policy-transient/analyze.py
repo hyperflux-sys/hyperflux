@@ -173,7 +173,6 @@ MEDIAN_FIELDS = [
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", required=True, type=Path)
-    parser.add_argument("--bucket-ms", type=int, default=100)
     return parser.parse_args()
 
 
