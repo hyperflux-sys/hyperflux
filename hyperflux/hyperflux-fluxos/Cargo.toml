@@ -31,9 +31,8 @@ debug = []
 stack-diag = ["hyperflux-common/diagnostics"]
 # No-op: allows `--features testing` passed globally by rust-analyzer without error.
 testing = []
-# Cooperative-only ablation. When active, the forced-preempt
-# IDT vector is installed with an inert iretq-only naked stub instead of the
-# real async interrupt handler. Functional disable — ABI stable, no guest
-# code ever enters the scheduling path via this vector.
+# Cooperative-only build, for comparison. The forced-preempt IDT vector gets an
+# inert iretq-only naked stub instead of the real async interrupt handler. The
+# ABI stays the same, and no guest code enters the scheduler via this vector.
 # See `docs/reference/cooperative-only-ablation.md` §3.3.
 cooperative-only = []

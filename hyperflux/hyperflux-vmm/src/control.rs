@@ -804,9 +804,8 @@ impl ControlPlane {
                     // Activate: FluxOS publishes Running with a fast shared
                     // memory store, so the host may observe runtime readiness
                     // before a VMExit gives it a chance to clear the command.
-                    // The narrow supersede API below remains reserved for
-                    // parked-wake epochs with explicit stale-status
-                    // tolerance.
+                    // The narrow supersede API below is only for parked-wake
+                    // epochs with explicit stale-status tolerance.
                     return Err(Self::illegal_transition(
                         VcpuState::Active(core_id),
                         LifecycleOp::RequestPark,
@@ -887,17 +886,17 @@ impl ControlPlane {
             && self.compare_exchange_state(vcpu_id, current, VcpuState::Stopped)
     }
 
-    /// Activate a vCPU without core tracking (legacy API).
+    /// Activate a vCPU without core tracking.
     pub fn activate(&self, vcpu_id: usize) {
         if let Err(error) = self.publish_wake_on_core(vcpu_id, 0) {
-            warn!(vcpu_id, ?error, "legacy activate rejected");
+            warn!(vcpu_id, ?error, "activate rejected");
         }
     }
 
     /// Activate a vCPU and record which physical core it is assigned to.
     pub fn activate_on_core(&self, vcpu_id: usize, core_id: usize) {
         if let Err(error) = self.publish_wake_on_core(vcpu_id, core_id) {
-            warn!(vcpu_id, core_id, ?error, "legacy activate_on_core rejected");
+            warn!(vcpu_id, core_id, ?error, "activate_on_core rejected");
         }
     }
 

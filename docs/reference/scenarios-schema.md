@@ -16,7 +16,7 @@ A scenario JSON describes one invocation of a multi-VM colocation experiment: wo
 | `description` | string | yes | Free-text rationale. Appears in `manifest.json` under `experiment_config`. Write this for the reader who inherits this scenario a year later. |
 | `duration_s` | integer | yes | Wall-clock seconds for workload driving. Should equal `t_low_pre_s + t_burst_s + t_low_post_s + t_tail_s` when load shape is `step_function`. Scenario runner enforces this. |
 | `actuation_mode` | `"affinity"` \| `"kflux"` | yes | Default actuation mode. Overridable on the command line via `--actuation`. |
-| `lc_pattern` | `"a"` \| `"b"` \| `"c"` | yes | Default LC workload pattern. `a` = spawn-per-request, `b` = worker-pool, `c` = pipelined spawn-per-request. Overridable via `--lc-pattern`. |
+| `lc_pattern` | `"a"` \| `"b"` \| `"c"` | yes | Default LC workload pattern. `a` = one worker thread per connection, `b` = worker pool, `c` = pipelined spawn-per-request. Overridable via `--lc-pattern`. |
 | `snapshot_root` | string path | yes | Directory under which the snapshot subdirectory is created. Relative to repo root. |
 | `vms` | array of VmConfig | yes | One entry per VM. Length ≥ 1. No duplicate `id`s. |
 | `telemetry` | TelemetryConfig | yes | Output file conventions. |
@@ -37,7 +37,7 @@ Shared fields (all VMs):
 | `guest_elf` | string path | no | Static guest ELF for this VM. Relative paths resolve from the repo root. Mutually exclusive with `hyperflux_config` and `guest_elf_by_lc_pattern`. |
 | `guest_elf_by_lc_pattern` | object map `{ "a"|"b"|"c": string path }` | no | Pattern-selected guest ELF map for LC benchmarks whose guest binary changes with `--lc-pattern`. Canonical LC microservice scenarios include all three entries so matrix overrides cannot boot the wrong guest. |
 | `attached_dirs` | array of `{label, host_path}` | no | Static host directories attached to the guest. Relative paths resolve from the repo root. Dynamic workload attachments, such as TPC-H data, may still be supplied by the adapter and are merged at boot. |
-| `env` | object map `{ string: string }` | no | Guest boot environment for this VM. Packet benchmark runs automatically use `HYPERFLUX_PACKET_SOFTIRQ_WORKERS=1` and `HYPERFLUX_PACKET_APP_MISS_KICKS=0`. Use this field only for explicit runtime gates or diagnostic opt-outs such as the legacy inline polling fallback. The external runner also supports `COLOCATION_GUEST_ENV=KEY=VALUE,...` for temporary A/B overlays. |
+| `env` | object map `{ string: string }` | no | Guest boot environment for this VM. Packet benchmark runs automatically use `HYPERFLUX_PACKET_SOFTIRQ_WORKERS=1` and `HYPERFLUX_PACKET_APP_MISS_KICKS=0`. Use this field only for explicit runtime gates or diagnostic opt-outs such as the inline polling fallback. The external runner also supports `COLOCATION_GUEST_ENV=KEY=VALUE,...` for temporary A/B overlays. |
 | `hyperflux_config` | string path | no | Explicit opt-in import of a HyperFlux VM TOML for ad hoc runs. Mutually exclusive with `guest_elf`, `guest_elf_by_lc_pattern`, and `attached_dirs`; imported values are checked against `role`, `vcpus_max`, `memory_mb`, and `guaranteed_cores` before boot. |
 | `workload` | `"lc_microservice"` \| `"memcached_lc"` \| `"webserver_lc"` \| `"tpch_continuous"` \| `"x264_be"` \| `"adversarial_donor"` | yes | Workload discriminator. Each has its own adapter under `eval/scenarios/src/workloads/`. |
 
@@ -68,7 +68,7 @@ Shared fields (all VMs):
 | Field | Type | Required | Description |
 |---|---|---|---|
 | `mode` | `"partition_scan"` \| `"query_barrier"` | no | Continuous Q1 guest shape. Omitted defaults to `partition_scan` (`tpch_q1_continuous`, one metric per completed worker partition scan). `query_barrier` selects `tpch_q1_continuous_query`, which emits one metric only after all Q1 worker partitions finish and worker 0 merges the full query result. |
-| `queries` | array of `"q1"` \| `"q6"` | yes | Which queries to run. Non-empty. Mode B self-loop runs them back-to-back. |
+| `queries` | array of `"q1"` \| `"q6"` | yes | Which queries to run. Non-empty. |
 | `sf` | float | yes | TPC-H scale factor. Canonical values: `1.0` (SF-1, ~228 MB), `0.01` (SF-0.01, ~10 MB for short variants). |
 | `dataset_dir_override` | string path or `null` | yes | Override for `TPCH_DATASET_DIR`. `null` = read environment. |
 
@@ -165,8 +165,10 @@ Records emitted by the runner:
 5. `vms` is non-empty, `vms[*].id` is unique
 6. At least one `latency_critical` VM per scenario
 7. All VM memory sizes are multiples of 2 MB (aligns with hybrid PT geometry above the 4 MB boundary)
-8. For `tpch_continuous`: `sf` is in `{0.01, 0.1, 1.0}` (only these three dataset directories exist pre-generated in `eval/tpch/dataset/`)
+8. For `tpch_continuous`: `sf` is in `{0.01, 0.1, 1.0}` (the datasets that `eval/tpch/scripts/gen-dataset.sh` writes to `eval/tpch/dataset/`)
 9. `tpch_continuous` and `x264_be` are best-effort-only closed-loop donor workloads.
+10. `guaranteed_cores`, when set, is at most `vcpus_max`
+11. The guaranteed cores of all VMs together fit in the managed cores
 
 Violations exit the runner nonzero with a specific error pointing at the offending JSON key path.
 
@@ -177,4 +179,4 @@ Violations exit the runner nonzero with a specific error pointing at the offendi
 - `eval/scenarios/colocation-canonical.json` — canonical colocation scenario, 120s, Pattern A default.
 - `eval/scenarios/colocation-canonical-short.json` — short variant for `just test-all-live` regression, 30s.
 - `eval/scenarios/colocation-canonical-short-query.json` — short variant using the experimental semantic Q1 query-barrier donor.
-- `eval/scenarios/tpch-smoke.json` — legacy single-VM TPC-H driver config (pre-v1 schema; consumed only by the standalone `tpch-driver` binary, not by the scenario runner).
+- `eval/scenarios/tpch-smoke.json` — single-VM config for the standalone `tpch-driver` binary. It does not use this schema.

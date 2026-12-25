@@ -31,9 +31,8 @@ pub const DEFAULT_SOCKET_PATH: &str = "/var/run/fluxion.sock";
 
 /// Unambiguous external reference to one VM.
 ///
-/// Structured selectors are the canonical wire representation. The legacy
-/// string form remains readable so clients from the name-only API transition
-/// can continue to operate while migrating to explicit selectors.
+/// Structured selectors are the canonical wire representation. A plain string
+/// is also accepted and names a VM.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
 pub enum VmSelector {
@@ -94,7 +93,7 @@ pub enum ApiCommand {
         /// when omitted. Names remain unique among managed VMs.
         #[serde(default)]
         name: Option<String>,
-        /// Optional persistent identity supplied by restore/migration tooling.
+        /// Optional persistent identity supplied by the caller.
         /// Normal creates omit this and let Fluxion generate a UUIDv4.
         #[serde(default)]
         uuid: Option<Uuid>,

@@ -243,14 +243,14 @@ generate_configs() {
     die "GUEST_NET_PROFILE=${GUEST_NET_PROFILE} is unsupported; use 0 or 1"
   fi
   if [[ -n "${GUEST_PACKET_SOFTIRQ_WORKERS:-}" ]]; then
-    # Legacy diagnostic knob only. Canonical Packet runs keep softirq workers on.
+    # For diagnostics only; Packet runs normally keep softirq workers on.
     case "${GUEST_PACKET_SOFTIRQ_WORKERS}" in
       0|1) guest_env_entries+=("[\"HYPERFLUX_PACKET_SOFTIRQ_WORKERS\", \"${GUEST_PACKET_SOFTIRQ_WORKERS}\"]") ;;
       *) die "GUEST_PACKET_SOFTIRQ_WORKERS=${GUEST_PACKET_SOFTIRQ_WORKERS} is unsupported; use 0 or 1" ;;
     esac
   fi
   if [[ -n "${GUEST_PACKET_APP_MISS_KICKS:-}" ]]; then
-    # Legacy diagnostic knob only. Canonical Packet runs keep app-miss kicks off.
+    # For diagnostics only; Packet runs normally keep app-miss kicks off.
     case "${GUEST_PACKET_APP_MISS_KICKS}" in
       0|1) guest_env_entries+=("[\"HYPERFLUX_PACKET_APP_MISS_KICKS\", \"${GUEST_PACKET_APP_MISS_KICKS}\"]") ;;
       *) die "GUEST_PACKET_APP_MISS_KICKS=${GUEST_PACKET_APP_MISS_KICKS} is unsupported; use 0 or 1" ;;
@@ -258,7 +258,7 @@ generate_configs() {
   fi
   if [[ -n "${GUEST_PACKET_IDLE_POLL_US:-}" ]]; then
     [[ "${ALLOW_PACKET_IDLE_POLL_OVERRIDE:-0}" == "1" ]] \
-      || die "canonical local-switch experiments use the FluxOS default HYPERFLUX_PACKET_IDLE_POLL_US; set ALLOW_PACKET_IDLE_POLL_OVERRIDE=1 only for labeled sensitivity A/B runs"
+      || die "HYPERFLUX_PACKET_IDLE_POLL_US is left at the FluxOS default; set ALLOW_PACKET_IDLE_POLL_OVERRIDE=1 to change it for a sensitivity comparison"
     [[ "${GUEST_PACKET_IDLE_POLL_US}" =~ ^[0-9]+$ ]] \
       || die "GUEST_PACKET_IDLE_POLL_US=${GUEST_PACKET_IDLE_POLL_US} must be an integer"
     guest_env_entries+=("[\"HYPERFLUX_PACKET_IDLE_POLL_US\", \"${GUEST_PACKET_IDLE_POLL_US}\"]")

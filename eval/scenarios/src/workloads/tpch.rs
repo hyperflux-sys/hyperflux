@@ -13,13 +13,12 @@
 //! ## Q1+Q6 handling — Q1 only
 //!
 //! The canonical scenario config lists `queries: ["q1", "q6"]` for the
-//! BE slot.  This adapter runs **Q1 only**.  Q6 parallel execution is
-//! deferred to a future enhancement.  If the config contains more than
-//! one query, a warning is logged.
+//! BE slot.  This adapter runs **Q1 only**.  If the config contains
+//! more than one query, a warning is logged.
 //!
-//! ## Run loop (drain schema v2)
+//! ## Run loop
 //!
-//! Single boot, single drain. The host is now in control of when the
+//! Single boot, single drain. The host is in control of when the
 //! guest stops:
 //!
 //! 1. [`TpchWorkload::attached_dirs`] exposes only the dataset dir.
@@ -90,8 +89,7 @@ impl TpchWorkload {
     /// Construct from scenario config fields.
     ///
     /// Called by [`crate::workloads::DefaultFactory`].  The `sf` field
-    /// is accepted but not validated here — callers may pass it for
-    /// future use.
+    /// is accepted but not validated here.
     pub fn new(
         queries: &[TpchQuery],
         _sf: f64,
@@ -165,7 +163,7 @@ impl Workload for TpchWorkload {
         };
 
         // The guest binary runs forever and stops on
-        // STOP_DRAIN_OPCODE — no more `run.cfg`, so no `config` dir.
+        // STOP_DRAIN_OPCODE, so it needs no `config` dir.
         Ok(vec![AttachedDirSpec {
             label: "data".into(),
             host_path: dataset_dir,
@@ -182,7 +180,7 @@ impl Workload for TpchWorkload {
             return Ok(());
         };
 
-        // Drain schema v2: the guest listener binds 9093 at boot and
+        // The guest listener binds 9093 at boot and
         // blocks on accept() for the entire scenario. Host owns the
         // stop decision: the orchestrator raises `ctx.stop_flag` after the
         // measured window and after any post-run drain-capacity guard has run.
@@ -206,7 +204,7 @@ impl Workload for TpchWorkload {
             Some(mut stream) => {
                 stream.set_read_timeout(Some(DRAIN_READ_TIMEOUT)).ok();
 
-                // v2 control plane: send stop opcode BEFORE reading the
+                // Send the stop opcode BEFORE reading the
                 // drain header. The guest listener recv_exact's 1 byte,
                 // sets its internal `stop_flag`, hands the stream to
                 // worker_0, which then writes the DrainHeader (schema=2)
@@ -379,8 +377,8 @@ fn drain_idle(ctx: &WorkloadContext) -> Result<(), WorkloadError> {
 /// Emit one `WorkloadMetric` per drain record through the
 /// orchestrator's shared [`WorkloadMetricSink`].
 ///
-/// The on-disk bytes are byte-identical to the serde-backed format
-/// emitted by the legacy `selfloop_driver` binary.
+/// The on-disk bytes are identical to the serde-backed format emitted by
+/// the `selfloop_driver` binary.
 fn emit_metrics(
     sink: &Arc<dyn WorkloadMetricSink>,
     drain: &DrainResult,

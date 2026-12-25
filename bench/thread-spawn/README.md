@@ -133,7 +133,7 @@ The suite-level `aggregated.csv` schema is:
 environment,runtime,config,metric,min,p50,p90,p99,max,baseline_overhead,unit
 ```
 
-Leaf `aggregated.csv` files keep the older schema:
+Leaf `aggregated.csv` files use a shorter schema:
 
 ```text
 config,metric,min,p50,p90,p99,max,baseline_overhead
@@ -181,9 +181,8 @@ bench/thread-spawn/compare-hyperflux.sh \
 ```
 
 If the HyperFlux `metadata.env` contains `TSC_KHZ` or `HOST_TSC_KHZ`, the
-comparison script uses it automatically. Fresh `hyperflux/run.sh` results write
-that metadata automatically. For older cycle-valued results without metadata,
-pass `--tsc-khz`.
+comparison script uses it automatically; `hyperflux/run.sh` writes it. For
+cycle-valued results without that metadata, pass `--tsc-khz`.
 
 The merged `comparison.csv` includes a `spawn_kind` column; non-HyperFlux rows
 use `native`, while HyperFlux rows use `joinable` or `detached`.

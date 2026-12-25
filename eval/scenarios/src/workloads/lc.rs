@@ -7,16 +7,9 @@
 //!
 //! ## Persistent connections
 //!
-//! Prior design: each request opened a fresh TCP connection
-//! (`connect → write → read → close`). That meant N driver threads with
-//! M requests/s each contributed M × N `connect` syscalls per second and
-//! — critically — serialized on the guest-side TCP accept layer,
-//! preventing the FluxOS runqueue from observing concurrent uThreads.
-//! Observed `avg_queue_delay_ns` stayed at 0 even under a 8× burst, so
-//! the harvest policy never saw LC as a needer.
-//!
-//! Current design: each driver thread opens ONE persistent TCP
-//! connection for the duration of the scenario. The Pattern A/B driver
+//! Each driver thread opens ONE persistent TCP connection for the
+//! duration of the scenario, so that load reaches the FluxOS runqueue
+//! instead of queueing at the guest's TCP accept layer. The Pattern A/B driver
 //! pipelines request/response over its connection in closed-loop fashion
 //! (one in-flight per thread). Aggregate concurrency = `driver_concurrency`
 //! long-lived host connections matched by `driver_concurrency`
@@ -26,7 +19,7 @@
 //!
 //! The Pattern A/B guest binaries match this:
 //! they spawn a long-lived connection-reader uThread per accepted
-//! connection. Pattern C is a later benchmark variant with exactly four
+//! connection. Pattern C is a variant with exactly four
 //! persistent connections, per-connection pipelining, and one short-lived
 //! worker uThread per request.
 //!
@@ -44,11 +37,8 @@
 //!   worker-start TSC; `exec_end_tsc` = `compute_end_tsc`;
 //!   `reply_tsc` = `reply_done_tsc`.
 //!
-//! The guest's `accept_tsc` is now recorded per-request (when
-//! the reader receives the header) rather than once per connection.
-//! This is a strict improvement for downstream analysis — the
-//! `exec_start - submit` delta more tightly tracks scheduling latency —
-//! and the TSC domain rules (host vs guest) are unchanged.
+//! The guest records `accept_tsc` per request, when the reader receives
+//! the header.
 //!
 //! `snapshot-derive` keys on these semantics; drift here is a silent
 //! analysis hazard — do NOT modify without updating the deriver.
@@ -649,9 +639,8 @@ impl Workload for LcWorkload {
         if path.exists() {
             Some(path)
         } else {
-            // Matches legacy `load_guest_app_binary` opt-out behavior in
-            // `tests/common/mod.rs` — the orchestrator skips VM boot
-            // and `run` will no-op when the binary isn't built.
+            // The orchestrator skips VM boot and `run` is a no-op when the
+            // binary isn't built.
             eprintln!(
                 "[lc] guest binary {:?} not found at {}; skipping VM boot",
                 bin,
@@ -1292,12 +1281,9 @@ fn pattern_c_reader(
 }
 
 /// Send one request/reply exchange over an already-connected persistent
-/// stream. Wire framing is identical to the legacy
-/// `lc_pattern_{a,b}_driver.rs::send_one_request*` helpers (8-byte
-/// request header, 40-byte Pattern A reply or 56-byte Pattern B reply);
-/// the only difference is that `stream` is reused across calls and we
-/// do NOT drain a trailing FIN byte (the guest keeps the connection
-/// open for the next request).
+/// stream: an 8-byte request header, then a 40-byte Pattern A reply or a
+/// 56-byte Pattern B reply. The guest keeps the connection open for the
+/// next request.
 fn send_request_on_stream(
     pattern: LcPattern,
     stream: &mut TcpStream,
@@ -1371,7 +1357,7 @@ fn send_request_on_stream(
             // WorkloadMetric fields: enqueue -> submit, dequeue ->
             // exec_start, compute_end -> exec_end. The true
             // compute_start_tsc is present in the wire reply but not
-            // representable in the v1 WorkloadMetric schema.
+            // representable in the WorkloadMetric schema.
             RequestSample {
                 request_id: rid,
                 accept_tsc: enqueue_tsc,

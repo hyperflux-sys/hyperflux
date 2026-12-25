@@ -10,7 +10,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 
 # `perf-prep.sh prepare` runs as root, but the probe build should use the
-# invoking user's Rust toolchain. On this host, sudo's secure_path can resolve
+# invoking user's Rust toolchain. On some hosts, sudo's secure_path resolves
 # an older distro Cargo that cannot parse edition 2024 manifests.
 if [[ "$(id -u)" -eq 0 && -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" && "${HF_RDTSC_PROBE_AS_USER:-0}" != "1" ]]; then
     USER_HOME="$(getent passwd "${SUDO_USER}" | cut -d: -f6)"

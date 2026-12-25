@@ -70,12 +70,13 @@ pub struct Manifest {
     /// because CLI flags (`--actuation`) override the scenario JSON.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub actuation_mode: Option<String>,
-    /// Runner-effective LC pattern (`"a"` | `"b"`), if finalized.
+    /// Runner-effective LC pattern (`"a"`, `"b"` or `"c"`; see `docs/reference/scenarios-schema.md`), if
+    /// finalized.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lc_pattern: Option<String>,
     /// Observed post-boot mapping from scenario VM id to the runtime
     /// vm id assigned by the Fluxion daemon. Slots whose workload
-    /// adapter opted out of daemon boot (TPC-H Mode B, noop) get
+    /// adapter opted out of daemon boot (for example a noop workload) get
     /// `daemon_vm_id = null`. Populated by [`finalize_manifest`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vm_ids: Option<Vec<VmIdMapping>>,
@@ -90,7 +91,7 @@ pub struct Manifest {
     pub telemetry_summary: Option<std::collections::BTreeMap<String, u64>>,
     /// Runner-effective phase windows in host-TSC time. Warmup phases are
     /// retained here and in raw artifacts, while analyses use `measured`
-    /// to choose headline windows.
+    /// to choose their windows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub phase_windows: Option<Vec<PhaseWindow>>,
     /// Fluxion core-pool metadata for this run. Scenario JSON captures VM
@@ -107,7 +108,7 @@ pub struct Manifest {
 
 /// Post-boot mapping from the scenario-level VM id to the daemon-assigned
 /// VM id. `daemon_vm_id` is `None` for slots that skipped daemon boot
-/// (TPC-H Mode B or a noop stub).
+/// (for example a noop stub).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VmIdMapping {
     pub scenario_id: String,

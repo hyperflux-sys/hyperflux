@@ -11,9 +11,9 @@ A `runtime_transfer` record measures transfer actuation entry in `begin_harvest`
 through the ordered timestamp written by a fresh recipient FluxOS resume marker.
 The guest marker runs after consuming `Activate`, restoring residency, and
 publishing `Running`. It proves guest-runtime execution on the target vCPU;
-it is not application progress or a first-instruction measurement. Existing
-`harvest_event` host timing remains available unchanged. `host_end_tsc` in the
-new record is sampled immediately before that legacy success emission.
+it is not application progress or a first-instruction measurement. The
+`harvest_event` record keeps its own host timing. `host_end_tsc` in the
+`runtime_transfer` record is sampled immediately before `harvest_event` is emitted.
 
 Schema 2 uses `guest_resume_host_tsc - start_tsc` for the primary latency.
 FluxOS takes an ordered timestamp at the marker and publishes it with the token.
@@ -23,7 +23,7 @@ The VMM obtains this exact offset from KVM's `KVM_VCPU_TSC_OFFSET` attribute at
 vCPU creation; it does not enable TSC scaling or rewrite guest TSC afterward.
 No ioctl or clock calibration is added to the transfer dataplane. A changed
 clock model, VM migration, or guest TSC writes would require renewed validation.
-The marker capability is version 2; older guests are explicitly unsupported.
+The marker capability is version 2; guests with another version are not supported.
 
 `guest_clock_status` is `valid` only when the mapped marker is between actuation
 start and host observation. Out-of-range timestamps remain in raw records with
@@ -39,7 +39,7 @@ last negative read, or actuation start if there was none. The interval through
 polling overhead. Observation may occur before host completion. The guest timestamp
 can precede the last negative read because timestamping precedes acknowledgement
 publication. Host frequency calibration alone does not establish the offset;
-the separate KVM mapping does. Legacy schema-1 records without this mapping remain
+the separate KVM mapping does. Schema-1 records have no such mapping and are
 observation-only, with `missing_clock_mapping` in guest timestamp outcomes.
 
 ## Correlation and lifetime
@@ -65,7 +65,7 @@ Different vCPUs can have concurrent requests. A subsequent wake of a pending
 vCPU supersedes the old request; VM removal and teardown close pending attempts.
 A successful sample requires both actual recipient-transfer host completion and
 matching guest evidence. Failed actuation disarms the request permanently.
-Donor restoration never completes a runtime-transfer record, even when a legacy
+Donor restoration never completes a runtime-transfer record, even when a
 harvest record reuses its ID and reports a positive core count.
 
 ## Records and exclusions
@@ -87,7 +87,7 @@ python3 eval/scenarios/scripts/summarize-runtime-transfers.py raw/telemetry.json
 ```
 
 The reporter uses `runtime_transfer_analysis.py` for identity, clock checks, and
-nearest-rank percentile definitions shared with campaign analysis. It ignores
+nearest-rank percentile definitions shared with the other analysis scripts. It ignores
 donor-restoration records, excludes duplicate terminals and
 invalid timing, and reports all outcome counts. Host timing is reported both
 for observed resumes and for all terminal attempts with host completion, including

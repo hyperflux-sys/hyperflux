@@ -1,4 +1,4 @@
-//! Regression tests: free-core pool for parked cores.
+//! Free-core pool for parked cores.
 //!
 //! The free-core pool has its own reallocation event kind — **pool activation** — that is
 //! semantically distinct from a harvest:
@@ -64,8 +64,8 @@ fn lc_needer(vm_id: usize) -> VmMetrics {
     )
 }
 
-/// BE donor above its `guaranteed_cores` floor — drainable under the
-/// regime (`guaranteed_cores` is the only floor).
+/// BE donor above its `guaranteed_cores` floor, so it can be drained down to
+/// that floor.
 fn be_donor(
     vm_id: usize,
     num_vcpus: usize,
@@ -310,7 +310,7 @@ fn pool_activation_respects_num_vcpus_ceiling() {
 /// Test 7: round-trip the pool through the bitmap repr.
 /// Insert several cores via `return_core_to_pool`, drain them fully via
 /// `try_take_core_from_pool`, and verify every inserted bit came back out
-/// exactly once and the pool ends empty. Pins the BitSet upgrade's set/clear
+/// exactly once and the pool ends empty. Pins the set/clear
 /// primitives and duplicate-insert idempotency.
 #[test]
 fn test_free_core_pool_bitset_roundtrip() {

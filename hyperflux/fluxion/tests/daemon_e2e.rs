@@ -145,7 +145,7 @@ fn ensure_kflux_loaded_once() {
 // Test helpers (handle-agnostic)
 // ---------------------------------------------------------------------------
 //
-// `FluxionDaemonHandle` + `SendableDataplane` now live in
+// `FluxionDaemonHandle` + `SendableDataplane` live in
 // `fluxion::testing` so the scenario runner can reuse them.
 
 struct ShutdownSnapshotIntervalGuard;

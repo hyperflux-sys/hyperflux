@@ -31,7 +31,7 @@ reject_packet_idle_poll_override() {
   local raw="${1:-}"
   if [[ "${raw}" == *"HYPERFLUX_PACKET_IDLE_POLL_US="* \
         && "${ALLOW_PACKET_IDLE_POLL_OVERRIDE:-0}" != "1" ]]; then
-    die "canonical memcached experiments use the FluxOS default HYPERFLUX_PACKET_IDLE_POLL_US; set ALLOW_PACKET_IDLE_POLL_OVERRIDE=1 only for labeled sensitivity A/B runs"
+    die "HYPERFLUX_PACKET_IDLE_POLL_US is left at the FluxOS default; set ALLOW_PACKET_IDLE_POLL_OVERRIDE=1 to change it for a sensitivity comparison"
   fi
 }
 

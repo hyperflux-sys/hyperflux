@@ -9,7 +9,7 @@ generator.
 This lane builds the local `deps/memcached` checkout through
 `eval/memcached/scripts/build-upstream.sh`, packages the resulting host-linked
 binary plus dynamic libraries into an ext4 rootfs, and boots Firecracker with
-TAP networking. `run.sh` is the legacy one-server-VM lane driven from the host;
+TAP networking. `run.sh` is the one-server-VM lane driven from the host;
 `run-two-vm.sh` is the VM-to-VM lane.
 
 The Firecracker scripts enable `MEMCACHED_BINARY_RESPONSE_TIMING=1` by default
@@ -28,9 +28,9 @@ the guest-kernel read-ready wakeup point instead of at userspace handler entry.
 The runner builds `bench/firecracker-assets/vmlinux-memcached-timing` on demand
 with `bench/firecracker-assets/build-memcached-timing-kernel.sh`.
 
-Set `SERVER_TIMING_RX_SOURCE=event` to use the older libevent-delivery
-diagnostic, or `SERVER_TIMING_RX_SOURCE=socket` to restore the legacy post-read
-`SIOCGSTAMPNS` packet timestamp path.
+For diagnostics, `SERVER_TIMING_RX_SOURCE=event` stamps the request at libevent
+delivery, and `SERVER_TIMING_RX_SOURCE=socket` reads the `SIOCGSTAMPNS` packet
+timestamp after the read.
 
 Firecracker reports these fields as nanoseconds by passing
 `--server-tsc-khz 1000000` to the driver. Set `SERVER_TIMING=0` to disable the

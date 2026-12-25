@@ -35,7 +35,7 @@ use hyperflux_common::attached_dir::{
 };
 use hyperflux_common::layout::{net_region_base, stack_pd_boundary};
 
-/// Labels reserved at `VmConfig` construction; reserved for future semantics.
+/// Labels an attachment may not use; `VmConfig` rejects them.
 pub const RESERVED_LABELS: &[&str] = &["host", "system", "boot", "self", "root"];
 
 // ── Configuration types (public API for VmConfig builders) ──────────────────
@@ -583,9 +583,8 @@ fn validate_gpa(
 
 /// Map `std::io::Error` → `AttachedDirError`.
 ///
-/// `EMFILE` and `ENFILE` both map to `HostOutOfFds`:
-/// `HostOutOfFds` is a superset even if a future handler wants process- vs
-/// system-wide distinction.
+/// `EMFILE` and `ENFILE` both map to `HostOutOfFds`, which covers the
+/// per-process and the system-wide limit.
 fn map_io_error(err: io::Error) -> AttachedDirError {
     use io::ErrorKind::*;
     match err.kind() {

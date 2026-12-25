@@ -385,7 +385,7 @@ def main() -> int:
         default=None,
         help=(
             "same-host Packet VM voluntary-yield spin floor; capped at the "
-            "case's vCPU count. Defaults to each case's vCPU count to match "
+            "case's vCPU count. Defaults to each case's vCPU count, as in "
             "a Caladan LC runtime"
         ),
     )
@@ -403,8 +403,8 @@ def main() -> int:
         choices=("latency-critical", "best-effort"),
         default="latency-critical",
         help=(
-            "same-host Packet VM scheduler priority. A Caladan LC runtime "
-            "uses runtime_priority=lc."
+            "same-host Packet VM scheduler priority. latency-critical "
+            "corresponds to Caladan's runtime_priority=lc."
         ),
     )
     parser.add_argument("--packet-mtu", type=int, default=None)

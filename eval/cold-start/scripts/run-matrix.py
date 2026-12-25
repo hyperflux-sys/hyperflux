@@ -779,7 +779,7 @@ MEASUREMENT_AUDIT: dict[str, dict[str, str]] = {
         "boundary": "eval-local Dandelion KVM runner fresh KVM engine start to EngineEnd for an uncached hello function",
         "includes": "Dandelion KVM engine thread start, Kvm::new, create_vm, create_vcpu, function parse, context load, KVM memory attach/vCPU init/run, and KVM engine completion",
         "excludes": "Dandelion HTTP frontend, BSON deserialization, dispatcher channel, response serialization, server startup, reusable KVM memory-domain pool setup, build time, and post-completion shutdown",
-        "caveat": "Dandelion creates VmFd/VcpuFd inside its KVM engine thread initialization, so the corrected cold boundary includes the fresh engine-thread start needed to reach that VM creation path. Samples retain parse_to_engine_end_ns, queue_roundtrip_ns, and engine_ns as secondary columns.",
+        "caveat": "Dandelion creates VmFd/VcpuFd inside its KVM engine thread initialization, so the cold boundary includes the fresh engine-thread start needed to reach that VM creation path. Samples retain parse_to_engine_end_ns, queue_roundtrip_ns, and engine_ns as secondary columns.",
     },
     "unikraft-qemu": {
         "boundary": "qemu-system-x86_64 TCG per-VM launch to Unikraft hello marker",

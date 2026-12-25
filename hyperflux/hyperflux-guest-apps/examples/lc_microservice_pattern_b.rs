@@ -15,19 +15,11 @@
 //!
 //! ## Persistent connections
 //!
-//! Prior design: accept loop did `accept → read_header → push_to_channel`
-//! itself, which meant one TCP connection = one request. Host drivers
-//! paid `connect` overhead per request and the guest runqueue never
-//! saw more than `≤ 2` concurrent uThreads alive at once, making
-//! `avg_queue_delay_ns` stay at 0.
-//!
-//! Current design: accept spawns a connection_reader per connection,
-//! and the reader reads unbounded requests. Workers remain ephemeral
-//! per-request inside the shared worker pool. With `driver_concurrency`
-//! persistent host connections, `driver_concurrency` reader uThreads
-//! stay alive throughout the scenario, each pushing onto the shared
-//! pool channel. The worker pool dispatch produces the queue-delay
-//! signal as before.
+//! The accept loop spawns a connection_reader per connection, and the reader
+//! reads unbounded requests. With `driver_concurrency` persistent host
+//! connections, `driver_concurrency` reader uThreads stay alive throughout
+//! the scenario, each pushing onto the shared pool channel. The worker pool
+//! dispatch produces the queue-delay signal.
 //!
 //! A one-shot client also works: it opens a connection, sends one request,
 //! reads the reply, and closes. The reader processes that single request,
@@ -67,8 +59,6 @@
 //! - Reply (56 bytes LE): 7 × u64 in order:
 //!   1. `request_id_u64`
 //!   2. `accept_tsc`         — TSC at reader receipt of this request header
-//!      (was: listener.accept() return — same under one-shot connections,
-//!      now per-request under persistent connections)
 //!   3. `enqueue_tsc`        — TSC immediately before channel push
 //!   4. `dequeue_tsc`        — TSC immediately after channel pop
 //!   5. `compute_start_tsc`  — TSC immediately before synthetic_compute
@@ -96,18 +86,16 @@ use hyperflux_fluxos::{serial_println, spawn_closure, yield_now};
 hyperflux_fluxos::entry!(main);
 
 const LISTEN_PORTS: [u16; 4] = [32401, 32411, 32421, 32431];
-/// Listener accept-queue depth per port. Bumped from 8 → 4096 after
-/// measurement showed the original value absorbed burst
-/// pressure at the TCP layer (preventing FluxOS runqueue from observing
-/// it). Per-port × 4 ports = 16 k total; well within memory budget, and
-/// lets a sustained 8 kQPS × 100 µs burst actually saturate the guest.
+/// Listener accept-queue depth per port. It is deep, so that a burst reaches
+/// the FluxOS runqueue instead of being absorbed at the TCP layer. 4 ports
+/// make 16 k in total, well within the memory budget.
 const LISTEN_BACKLOG: u32 = 4096;
 
 /// Upper bound on accepted connections. With the persistent-connection
 /// design, `served` counts distinct TCP connections (not requests), so
 /// the envelope scales with `driver_concurrency + retries` rather than
-/// the full request volume. Legacy one-shot drivers still use one
-/// connection per request, so the cap remains generous.
+/// the full request volume. One-shot clients use one connection per
+/// request, so the cap is generous.
 const MAX_REQUESTS: u32 = 10_000_000;
 
 /// Workers per active vCPU. Pool size = active_vcpus × WORKERS_PER_VCPU.
@@ -350,7 +338,7 @@ fn supervisor_loop(
 /// Terminates on:
 ///
 ///   - `recv` returning `Ok(0)` (peer closed — normal termination for
-///     legacy one-shot drivers and for persistent drivers at scenario end).
+///     one-shot clients and for persistent drivers at scenario end).
 ///   - `recv` returning an error.
 ///   - `iterations == 0` sentinel (sets `shutdown` so the main accept
 ///     loop exits).
@@ -615,8 +603,7 @@ fn main() {
 fn worker_loop(receiver: Arc<mpsc::Receiver<Request>>, worker_id: usize, drain: CancellationToken) {
     // A send wakes `recv_timeout` right away, so the poll interval only bounds
     // how long an idle worker takes to notice its drain token.
-    // `recv_cancelable` would avoid the polling. This stays as it is so that
-    // results remain comparable with earlier runs.
+    // `recv_cancelable` would avoid the polling.
     let poll_timeout = Duration::from_millis(WORKER_POLL_MS);
     loop {
         if drain.is_cancelled() {

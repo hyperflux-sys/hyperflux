@@ -61,10 +61,9 @@ hints from FluxOS Packet TX descriptors. The hint is default-on and only replace
 host frame parsing for target lookup: Fluxion still uses its host-owned IP
 registry, rejects self-targets, and validates that the frame destination MAC
 matches the registered target VM MAC before treating the packet as same-host.
-Malformed frames or bad hints fall back to normal MAC/external routing. The
-older default-off local IPv4 frame-parsing classifier was removed after
-measurement; do not reintroduce frame-parsing target classification without a
-new guarded 2x2/4x4 matrix.
+Malformed frames or bad hints fall back to normal MAC/external routing. Do not
+add frame-parsing target classification without measuring it with the 2x2/4x4
+matrix.
 Same-host local switching groups frames by target VM during the first
 classification pass, preserving flow-hash hints for RX lane steering and
 avoiding per-target rescans of mixed-target batches. The active-hint local path
@@ -101,15 +100,12 @@ taking the source backend mutex because `drain_packet_tx_borrowed_active_hints()
 would return the same empty result; nonzero or invalid masks still enter the
 VMM drain path. Do not replace this with active-source-set pruning: Caladan
 polls active runtime threads and cheaply checks queues, it does not let a
-volatile nonempty bit become source-set authority. Rejected staged TX handoff
-diagnostics should stay removed: per-VM source-tail leasing and literal global
-staged routing proved the Caladan ownership gap but either delayed ring-backed
-ACK/control source refill or fragmented high-concurrency batches. The current
-borrowable surface is retained-source leasing plus retained-control
-host-release tokens. Future attempts should reduce route/classification fixed
-cost or target-publication fragmentation while preserving the default path's
-high-concurrency batch size and not reducing useful Packet work to one global
-64-frame slice per VM scheduler loop.
+volatile nonempty bit become source-set authority. The borrowable surface is
+retained-source leasing plus retained-control host-release tokens. Do not replace
+it with per-VM source-tail leasing or one global staged TX route: these delay
+ring-backed ACK/control source refill or fragment high-concurrency batches. Keep
+the default path's high-concurrency batch size, and do not reduce useful Packet
+work to one global 64-frame slice per VM scheduler loop.
 `FLUXION_PACKET_FRAME_MIX_COUNTERS=1` is profiling-only; use it to
 distinguish data-burst fragmentation from pure ACK/control traffic before
 changing batching or reverting a Caladan-aligned queue-handoff optimization.

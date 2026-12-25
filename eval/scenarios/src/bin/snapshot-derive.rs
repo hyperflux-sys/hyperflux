@@ -2,8 +2,8 @@
 //!
 //! Reads a snapshot directory, loads `raw/telemetry.jsonl`, and writes
 //! `derived/harvest-enriched.jsonl` with driver throughput fields and
-//! post-release recovery anchors that Fluxion's dataplane deliberately leaves
-//! out to stay small, plus the per-phase summary in
+//! post-release recovery anchors that Fluxion's dataplane leaves out to keep
+//! its control loop small, plus the per-phase summary in
 //! `derived/phase-summary.json`. Run once per snapshot.
 //!
 //! # Usage

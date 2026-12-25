@@ -1,4 +1,4 @@
-//! TPC-H Q6 guest binary — guest self-loop Mode B.
+//! TPC-H Q6 guest binary that loops on its own (self-loop).
 //!
 //! Loads the lineitem dataset once, then runs `execute_q6` in a tight loop for
 //! up to `queries` iterations OR `duration_ms` milliseconds (whichever fires

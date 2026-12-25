@@ -16,7 +16,7 @@
  * - Per-CPU state is accessed only from the local CPU.
  * - Cross-CPU communication happens exclusively through shared memory
  * (kflux_shm).
- * - No cross-CPU per_cpu_ptr() writes (violated in prior version, now fixed).
+ * - No cross-CPU per_cpu_ptr() writes.
  */
 
 #include <asm/io.h>
@@ -409,7 +409,7 @@ static void kflux_clear_parked_waiter(pid_t tid) {
 /*
  * kflux_do_activate - Pin a task to this core and wake it
  *
- * This is the core actuation function, replacing the userspace
+ * This is the core actuation function. It does the work of the userspace
  * sched_setaffinity syscall with direct kernel API calls:
  * - cpumask_of(core) for zero-alloc pinning (no GFP_KERNEL)
  * - wake_up_process() if the task is sleeping
@@ -417,8 +417,8 @@ static void kflux_clear_parked_waiter(pid_t tid) {
  *
  * Latency: <1μs vs ~5μs for sched_setaffinity syscall
  *
- * NOTE: Unlike the prior version, this does NOT write to remote per-CPU
- * state. A bound worker calls this on the local core.
+ * NOTE: This does NOT write to remote per-CPU state. A bound worker calls
+ * this on the local core.
  * The ioctl path also calls this but per-CPU state is only updated
  * from the target CPU worker.
  */
@@ -506,8 +506,8 @@ static int kflux_do_activate(struct kflux_shm_core *shm, struct kflux_percpu *p,
  * Resets the task's CPU affinity to all online CPUs, effectively
  * releasing the core. Sends SIGUSR1 to trigger VMExit.
  *
- * NOTE: Unlike the prior version, this does NOT iterate over all CPUs'
- * per-CPU data. It only sends the signal and resets affinity.
+ * NOTE: This does NOT iterate over all CPUs' per-CPU data. It only sends the
+ * signal and resets affinity.
  * Local per-CPU cleanup happens in kflux_cleanup_core() when the
  * target CPU worker processes the next command.
  */
@@ -541,9 +541,8 @@ static int kflux_do_deactivate(struct kflux_shm_core *shm,
    * Skip the signal when the target is already parked inside kFlux. Such a
    * task is not in KVM_RUN, so there is no guest entry to break out of. The
    * signal would only wake the waiter, which then re-checks its ownership
-   * marker and sleeps again in an uninterruptible state, and before the
-   * waiter contract was tightened it could strand an accepted pending grant
-   * outright. Caladan's ksched applies the same rule in
+   * marker and sleeps again in an uninterruptible state. Caladan's ksched
+   * applies the same rule in
    * ksched_deliver_signal(): "if core is already idle, don't bother
    * delivering signals".
    *

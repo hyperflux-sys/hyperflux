@@ -65,8 +65,7 @@ fn main() {
         samples.sort_unstable();
         let min_cycles = samples[0];
         // 100 samples -> median = samples[49] (lower of the two middle
-        // values), the
-        // standard lower-median convention.
+        // values).
         let p50_cycles = samples[SAMPLES_PER_POINT / 2 - 1];
         let max_cycles = samples[SAMPLES_PER_POINT - 1];
 

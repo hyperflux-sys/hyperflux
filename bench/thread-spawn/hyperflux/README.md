@@ -16,9 +16,6 @@ Each spawn kind has two explicit scenarios:
   separate VM, so `spawn_call`, `spawn_to_entry`, and `spawn_join_roundtrip`
   each start from their own post-boot guest state.
 
-The previous three-cache-state surface is retired because the probe's internal
-warmup made those rows converge and easy to misinterpret.
-
 ## What it measures
 
 Each scenario reports 1000 measured samples, summarized as percentiles:

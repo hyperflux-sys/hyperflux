@@ -1,7 +1,7 @@
 # HyperFlux cross-VM core transfer
 
 This benchmark alternates one physical core between two prepared single-vCPU
-VMs through HyperFlux's existing `core_transfer` actuation path. Each transfer
+VMs through HyperFlux's `core_transfer` actuation path. Each transfer
 starts with a running donor and a recipient parked with ParkAck. It measures
 from the dataplane's transfer-request start through observation of fresh
 **recipient application progress**, rather than stopping at host activation.
@@ -18,11 +18,11 @@ WORKLOAD=yielding just bench-core-transfer-hyperflux
 
 The default is `WORKLOAD=non-yielding ACTUATION_BACKEND=kflux`. Each invocation
 gets a separate output directory. The two workloads are never pooled.
-`ACTUATION_BACKEND=affinity` explicitly selects upstream's affinity fallback
+`ACTUATION_BACKEND=affinity` explicitly selects the `sched_setaffinity` fallback
 for a software diagnostic; it cannot silently replace kFlux. The response's
 actual backend must match the requested backend.
 
-The launcher uses the repository's existing build, setup and cleanup helpers.
+The launcher uses the build, setup and cleanup helpers in `bench/lib/common.sh`.
 Loading kFlux changes host scheduling; use the documented prepared-host scope
 in `hyperflux/kflux/AGENTS.md`. `SKIP_BUILD=1 SKIP_SETUP=1` uses an already-built
 probe and a prepared daemon. The daemon must have no existing VMs and must

@@ -1,4 +1,4 @@
-//! tpch-selfloop-driver — host-side Mode B (guest self-loop) telemetry collector.
+//! tpch-selfloop-driver — host-side telemetry collector for guest self-loop runs.
 //!
 //! Writes a `run.cfg` to a temp directory, waits for the self-loop guest VM
 //! to finish its query loop and connect to the drain port, reads the binary
@@ -86,7 +86,7 @@ struct Args {
 }
 
 fn print_usage() {
-    eprintln!("tpch-selfloop-driver — Mode B drain collector and telemetry emitter");
+    eprintln!("tpch-selfloop-driver — self-loop drain collector and telemetry emitter");
     eprintln!();
     eprintln!("USAGE:");
     eprintln!("  tpch-selfloop-driver --query {{q1|q6}} [OPTIONS]");

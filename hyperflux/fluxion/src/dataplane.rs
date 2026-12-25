@@ -398,9 +398,9 @@ fn policy_snapshot_from_counters(counters: PolicyCounters) -> PolicySnapshot {
 ///
 /// - feature off (default): every harvest is driven by forced
 ///   preemption, so we stamp [`HarvestMechanism::Preemption`].
-/// - feature on (legacy ablation): the donation surface is recompiled in,
-///   so we stamp [`HarvestMechanism::Donation`] for offline analysis to
-///   bucket the records correctly in preemption vs donation comparisons.
+/// - feature on: the donation mechanism is compiled in, so we stamp
+///   [`HarvestMechanism::Donation`] for offline analysis to bucket the records
+///   correctly in preemption vs donation comparisons.
 #[cfg(feature = "harvest-mechanism-donation")]
 const HARVEST_MECHANISM: HarvestMechanism = HarvestMechanism::Donation;
 #[cfg(not(feature = "harvest-mechanism-donation"))]
@@ -733,7 +733,7 @@ pub struct Dataplane {
     /// slow-pass reallocation policy does not emit automatic core moves.
     pub policy_paused: bool,
     /// Diagnostic-only TPC-H allocation profile logging. Enabled by
-    /// `HF_TPCH_ALLOC_PROFILE=1`; canonical runs leave this disabled.
+    /// `HF_TPCH_ALLOC_PROFILE=1`; off by default.
     pub tpch_alloc_profile_enabled: bool,
     /// Slow-pass interval for diagnostic TPC-H allocation profile lines.
     pub tpch_alloc_profile_every: u64,
@@ -751,8 +751,7 @@ pub struct Dataplane {
     ///
     /// `None` means emission is disabled (the default — existing constructors
     /// and tests stay unchanged). Set via [`Dataplane::set_harvest_sink`].
-    /// Arc-wrapped so the sink can be shared across threads that
-    /// emit.
+    /// Arc-wrapped so the sink can be shared across threads.
     pub harvest_sink: Option<Arc<dyn HarvestSink>>,
     #[doc(hidden)]
     pub runtime_transfers: Option<RuntimeTransfers>,
@@ -765,8 +764,8 @@ pub struct Dataplane {
     /// Number of TSC cycles between slow-pass firings.
     /// Derived once at construction from `OrchestratorConfig::poll_interval_us`
     /// and the calibrated `host_tsc_khz`. A value of `0` disables the gate
-    /// (every `run_loop` iteration runs the slow pass), preserving the
-    /// pre-gate behavior for A/B comparisons and eval kill-switch use.
+    /// (every `run_loop` iteration runs the slow pass), for A/B
+    /// comparisons.
     pub slow_pass_cycles: u64,
     /// Number of times the slow pass has run. Wraps on overflow.
     pub slow_pass_executions: u64,
@@ -1665,7 +1664,7 @@ impl Dataplane {
                         );
                     } else {
                         // Rebuild the orchestrator's free-core pool from live
-                        // VM state before policy. Zero-core stranded VMs now
+                        // VM state before policy. Zero-core stranded VMs
                         // compete inside plan_reallocations instead of
                         // bypassing LC congestion handling.
                         // Any core not pinned to an Active/Parking vCPU of a
@@ -1744,9 +1743,8 @@ impl Dataplane {
                 }
             }
 
-            // Yield to avoid consuming 100% CPU when there are no VMs
-            // In production, this should be removed for true busy-polling.
-            // Orthogonal to the slow-pass gate (idle-CPU guard only).
+            // Yield to avoid consuming 100% CPU when there are no VMs. This is
+            // only an idle-CPU guard, independent of the slow-pass gate.
             if self.vms.is_empty() {
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
@@ -5570,7 +5568,7 @@ impl Dataplane {
         // A waiter is a guest thread blocked on packet readiness. It tells the
         // packet service to wake the VM when a frame or TX space arrives, and is
         // not work by itself: an idle server always has one, so counting it
-        // kept re-waking a VM that had nothing to do.
+        // would keep re-waking a VM that has nothing to do.
         if pressure.rx_occupancy > 0 {
             signal.add_executor_source(
                 RUNTIME_CONGESTION_SOURCE_PACKET_RX,
@@ -7015,10 +7013,9 @@ impl Dataplane {
 
     /// Detect 0-core VMs with stranded work and auto-wake an inactive vCPU.
     ///
-    /// Legacy test/helper entry point. Production admission now routes
-    /// zero-core work through `plan_reallocations` so LC pressure is handled
-    /// before BE/ADV recovery. This helper remains for direct wake protocol
-    /// coverage.
+    /// Test entry point for the wake protocol. The control loop itself routes
+    /// zero-core work through `plan_reallocations`, so LC pressure is handled
+    /// before BE/ADV recovery.
     #[doc(hidden)]
     pub fn wake_stranded_vms(&mut self, metrics: &[VmMetrics]) {
         let mut stranded_vms: Vec<&VmMetrics> = metrics

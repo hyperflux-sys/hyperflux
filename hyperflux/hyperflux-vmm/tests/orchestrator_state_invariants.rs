@@ -11,8 +11,8 @@
 //! | I2 | `∑ VM.active + free_core_pool.count_ones() == managed_host_cores` | `test_core_conservation_invariant` |
 //! | I3 | `vm_i.reserved ∩ vm_j.reserved == ∅` for i≠j | `test_reserved_cores_disjoint_across_vms` |
 //! | I4 | per-VM reserved ⊆ orchestrator-global `ias_reserved_cores` | `test_reserved_subset_of_managed` |
-//! | I5 | BitSet set/clear/count semantics survive multi-cycle return/take sequences | `test_bitset_upgrade_preserves_semantics` |
-//! | I6 | `HarvestEvent` 128-B/64-B-aligned layout after adding `mechanism: u8` | `test_harvest_event_layout_invariant` |
+//! | I5 | BitSet set/clear/count semantics survive multi-cycle return/take sequences | `test_free_core_pool_bitset_semantics` |
+//! | I6 | `HarvestEvent` is 128 B, 64-B aligned, with `mechanism` at offset 89 | `test_harvest_event_layout_invariant` |
 
 use hyperflux_vmm::control::VcpuState;
 use hyperflux_vmm::orchestrator::{
@@ -80,8 +80,8 @@ fn lc_needer(vm_id: usize) -> VmMetrics {
 /// BE donor with configurable `(num_vcpus, guaranteed_cores, active_count)`.
 ///
 /// Active vCPUs have `queue_delay_ns = 100` (10× below the 1 µs reclaim
-/// threshold) so `can_donate`'s delay predicate is satisfied and the floor
-/// check (`active > guaranteed`) is the only gate under test. Core IDs start
+/// threshold), so the floor check (`active > guaranteed`) is the only gate
+/// under test. Core IDs start
 /// at 20 to avoid collisions with pool-core and needer-active-core IDs.
 fn be_donor(
     vm_id: usize,
@@ -119,8 +119,6 @@ fn be_donor(
 ///   (`active − 1`) must remain `≥ guaranteed_cores`.
 /// - **Negative case (cycle 3):** when `active == guaranteed` (zero surplus)
 ///   no harvest decision is emitted — the floor is never breached.
-///
-/// A core in the donor VM's reserved set is never preemptable.
 #[test]
 fn test_active_never_drops_below_guaranteed_across_cycles() {
     let orch = Orchestrator::new(cfg_no_cooldown());
@@ -300,8 +298,8 @@ fn test_core_conservation_invariant() {
 /// **I3 — Reserved-set disjointness** across multiple VMs, including a
 /// release (detach) and re-reservation cycle.
 ///
-/// Extends the thin smoke test (`fluxion/tests/reserved_cores_attach.rs`
-/// `test_reserved_cores_distinct_across_vms`) with:
+/// Goes beyond `test_reserved_cores_distinct_across_vms` in
+/// `fluxion/tests/reserved_cores_attach.rs` with:
 ///
 /// - Three simultaneous VMs (pairwise intersection checks for all 3 pairs).
 /// - Detach of one VM (`release_reserved_cores`) and verification that its
@@ -536,22 +534,21 @@ fn test_reserved_subset_of_managed() {
 
 /// **I5 — BitSet semantics consistency** across composite return/take cycles.
 ///
-/// `free_core_pool` is a `FixedBitSet`; it used to be a `Vec<usize>`. This test
-/// exercises the full primitive surface (`return_core_to_pool`,
+/// `free_core_pool` is a `FixedBitSet`. This test exercises the full primitive surface (`return_core_to_pool`,
 /// `try_take_core_from_pool`, `set_free_pool`, `free_core_pool_len`) across
 /// four sequential rounds that together demonstrate:
 ///
 /// - Monotone growth: each new unique core increases `len` by 1.
 /// - Idempotent insert: re-inserting an existing core is a no-op on `len`.
 /// - Draining order: `try_take_core_from_pool` returns the lowest set bit
-///   first (deterministic; not `Vec::pop` LIFO).
+///   first (deterministic).
 /// - `set_free_pool` **replaces** (not unions) the current set.
 /// - Re-insertion after complete drain restores `len` to 1.
 ///
 /// Complements the thinner per-primitive round-trip tests in
 /// `orchestrator_free_pool_tests.rs`.
 #[test]
-fn test_bitset_upgrade_preserves_semantics() {
+fn test_free_core_pool_bitset_semantics() {
     let orch = Orchestrator::new(cfg_no_cooldown());
 
     // ── Round 1: insert {0, 1, 2} ─────────────────────────────────────────────
@@ -654,19 +651,16 @@ fn test_bitset_upgrade_preserves_semantics() {
     );
 }
 
-// ── I6 (deferred) ────────────────────────────────────────────────────────────
+// ── I6 ───────────────────────────────────────────────────────────────────────
 
-/// **I6 — `HarvestEvent` layout** after adding `mechanism: u8` at offset 89.
+/// **I6 — `HarvestEvent` layout**, with `mechanism: u8` at offset 89.
 ///
-/// The `HarvestMechanism` enum, the schema-version bump
-/// (`TELEMETRY_SCHEMA_VERSION 1 → 2`), and the compile-time asserts live in
-/// `hyperflux-common/src/telemetry.rs`. This invariant guards the on-wire
+/// The compile-time asserts live in `hyperflux-common/src/telemetry.rs`. This invariant guards the on-wire
 /// shape from the orchestrator's perspective: a careless field reorder or
 /// reserved-padding mistake in `hyperflux-common::telemetry` must trip
 /// either the compile-time pin in that crate **or** this test.
 ///
-/// Total size and alignment are unchanged (128 B / 64 B-aligned). The mechanism byte
-/// sits at offset 89 between `cores_transferred` (offset 88) and `reserved`
+/// The struct is 128 B and 64-B aligned. The mechanism byte sits at offset 89 between `cores_transferred` (offset 88) and `reserved`
 /// (offset 90), and `HarvestEvent::default()` must stamp `Preemption` (= 1)
 /// — the default mechanism.
 #[test]

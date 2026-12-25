@@ -351,7 +351,7 @@ fn maybe_wait_on_pre_kvm_run_gate() {
 /// it outlives it. **Do not reorder these fields.**
 pub struct ManagedVm {
     pub id: VmId,
-    /// Persistent identity retained across future save/restore and migration.
+    /// Persistent identity.
     pub uuid: Uuid,
     /// Unique operator-facing alias within this daemon.
     pub name: String,
@@ -385,8 +385,8 @@ pub struct ManagedVm {
     /// Per-vCPU host-side readiness bit for the kFlux waiter path.
     ///
     /// Fluxion may publish an ACTIVATE only after the target host thread has
-    /// actually entered the blocking kFlux wait boundary. It intentionally
-    /// avoids the old hot-path `is_parked_tid` ioctl probe.
+    /// actually entered the blocking kFlux wait boundary. Reading this bit
+    /// avoids an `is_parked_tid` ioctl on the hot path.
     kflux_waiter_ready: Vec<Arc<AtomicBool>>,
     /// Optional benchmark-only host timestamps for cold vCPU admission setup.
     startup_admission_profile_enabled: bool,
@@ -439,8 +439,8 @@ pub struct ManagedVm {
     pub(crate) reserved_cores: FixedBitSet,
     /// Optional per-VM placement constraint over physical core IDs.
     ///
-    /// `None` preserves the historical behavior: Fluxion may place this VM on
-    /// any core in the daemon-wide VM core pool. `Some(bits)` caps all future
+    /// With `None`, Fluxion may place this VM on any core in the daemon-wide VM
+    /// core pool. `Some(bits)` caps all future
     /// active placement to the set bits.
     pub(crate) allowed_cores: Option<FixedBitSet>,
 }

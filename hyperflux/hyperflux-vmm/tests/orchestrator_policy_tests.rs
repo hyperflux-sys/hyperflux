@@ -1,6 +1,6 @@
 //! Policy-timing regression tests.
 //!
-//! Asserts that the needer-warmup grace filter added to
+//! Asserts that the needer-warmup grace filter in
 //! `Orchestrator::plan_reallocations` behaves in BOTH directions:
 //! - A VM tagged `is_warming_up = true` is suppressed from the needers set
 //!   (no decisions emitted), even under queue-delay pressure that would
@@ -101,7 +101,7 @@ fn warmup_grace_suppresses_needer_decision() {
 
 /// The SAME metrics without the warming-up tag must produce
 /// exactly one adv→lc decision. This guards against the filter being stuck
-/// closed (suppress-everything) — the regression's "other direction".
+/// closed (suppress-everything).
 #[test]
 fn no_warmup_emits_exactly_one_decision() {
     let orch = Orchestrator::new(OrchestratorConfig::default());

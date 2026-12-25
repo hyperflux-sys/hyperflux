@@ -23,19 +23,15 @@ allocator init, and scheduler init.
 
 ## Canonical cold path
 
-`vm-startup` now measures the canonical cold path on top of the default
-`lazy-mem` build while explicitly disabling warm-pool reuse with
-`HF_DISABLE_WARM_POOL=1`. That means the cold benchmark still exercises fresh
-VM construction and thread startup, but it no longer conflates “cold” with the
-older eager-allocation mode.
+`vm-startup` measures the cold path of the default `lazy-mem` build, with
+warm-pool reuse disabled by `HF_DISABLE_WARM_POOL=1`. Each iteration therefore
+constructs a fresh VM and starts its threads.
 
-If a Fluxion daemon is already running, the script now checks that the daemon
-also has warm-pool reuse disabled and fails closed on mismatch instead of
-reusing the wrong process.
+If a Fluxion daemon is already running, the script checks that the daemon also
+has warm-pool reuse disabled, and fails on a mismatch.
 
-If you still need the eager-allocation path for comparison, build and run
-Fluxion with `--no-default-features`; that mode is no longer the benchmark
-default.
+To measure eager allocation instead, build and run Fluxion with
+`--no-default-features`.
 
 ## Running
 

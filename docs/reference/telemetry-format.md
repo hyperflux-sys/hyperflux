@@ -44,7 +44,7 @@ Serialization tracks the `HarvestEvent` C-ABI struct in `hyperflux-common/src/te
 | `harvest_start_tsc` | integer | `u64` | `rdtscp` at `actuate()` entry. |
 | `harvest_end_tsc` | integer | `u64` | `rdtscp` when the control loop sees that the transfer completed or failed. This is one pass after the recipient got the core. |
 | `recovery_point_tsc` | integer | `u64` | Offline-derived post-release recovery point. Sentinel `u64::MAX` = `HARVEST_RECOVERY_PENDING` / not observed / not applicable yet. It is not a failure while the donor is still intentionally loaning cores. |
-| `donor_vm_id` | integer | `u32` | Donor VM. `u32::MAX` is reserved for legacy/no-donor records; current free-pool wake/admission churn does not emit `harvest_event`. |
+| `donor_vm_id` | integer | `u32` | Donor VM. `u32::MAX` means no donor; a wake from the free pool emits no `harvest_event`. |
 | `recipient_vm_id` | integer | `u32` | Recipient VM. |
 | `donor_throughput_pre` | integer | `u32` | Pre-harvest throughput baseline (domain-specific unit). |
 | `donor_throughput_post` | integer | `u32` | Post-harvest throughput sample. |
@@ -128,7 +128,7 @@ Periodic host-side VM allocation residency sample emitted by Fluxion's dataplane
 | `parked_vcpu_count` | integer | vCPUs parked after host reclaim acknowledgement. |
 | `parking_vcpu_count` | integer | vCPUs in the in-flight parking transition. |
 | `total_runqueue_depth` | integer | Sum of guest-published runqueue depth across vCPUs. |
-| `avg_queue_delay_ns` | integer | Legacy active-vCPU averaged queue-delay signal. |
+| `avg_queue_delay_ns` | integer | Queue-delay signal averaged over active vCPUs. |
 | `max_queue_delay_ns` | integer | Current oldest-ready max queue-delay signal across active vCPUs. |
 | `max_inactive_queue_delay_ns` | integer or null | Maximum coherent inactive delay; null when any vCPU timing sample is unavailable. Scheduling uses independent queue signals when timing is unavailable. |
 

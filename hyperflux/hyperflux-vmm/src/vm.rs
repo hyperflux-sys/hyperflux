@@ -1316,10 +1316,8 @@ impl Vm {
     /// the new table atomically from the host side. The VM's memory,
     /// net backend, control plane, and vCPU fds are all preserved.
     ///
-    /// Used by the Fluxion daemon to thread `ApiCommand::Boot`-supplied
-    /// `attached_dirs` into an already-created VM — this
-    /// keeps the daemon's Create-then-Boot two-step lifecycle intact
-    /// without forcing the operator to wire attached dirs into Create.
+    /// The Fluxion daemon uses this to add the `attached_dirs` of an
+    /// `ApiCommand::Boot` to an already-created VM.
     pub fn set_attached_dirs(&mut self, specs: Vec<AttachedDirSpec>) -> Result<()> {
         self.config.attached_dirs = specs;
         self.config.validate_attached_dirs()?;

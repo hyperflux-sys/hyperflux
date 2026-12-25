@@ -15,7 +15,7 @@
 #
 #   same-host (default)  Load generators share the server. HyperFlux uses a
 #                        veth pair; baselines put the host address on each
-#                        TAP. This is the historical path and is unchanged.
+#                        TAP.
 #   <name> | <path>      A two-host profile, eval/common/testbeds/<name>.env or
 #                        an explicit .env path. The VMs run on the server (the
 #                        host running the harness), load generators run on the
@@ -29,9 +29,8 @@
 #
 # Host preparation (addresses, bridge, hugepages) is an explicit, separate
 # step: scripts/testbed-host.sh derives it from the profile, and
-# eval/common/testbeds/README.md documents it. This file only checks it. The
-# objects a harness always created per run (TAPs, the Fluxion process, the
-# clock responder) are still created per run.
+# eval/common/testbeds/README.md documents it. This file only checks it. Each
+# harness creates its own TAPs, Fluxion process and clock responder per run.
 
 _TESTBED_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TESTBED_REPO_ROOT="$(cd "${_TESTBED_DIR}/.." && pwd)"
@@ -269,8 +268,8 @@ testbed_require_no_server_address_in() {
 # Interrupt coalescing that holds packets back, from `ethtool -c` output on
 # stdin, as "NAME WANTED CURRENT" lines in `ethtool -C` terms: adaptive
 # moderation off, no wait in microseconds, an interrupt from the first frame.
-# Settings the driver lacks (n/a) are skipped. Adaptive moderation doubled to
-# tripled p99 latency on another testbed; a static wait adds to every packet.
+# Settings the driver lacks (n/a) are skipped. Adaptive moderation can
+# double or triple p99 latency; a static wait adds to every packet.
 testbed_coalescing_changes() {
   awk '
     /^Adaptive RX:/ { if ($3 == "on") print "adaptive-rx off on"; if ($5 == "on") print "adaptive-tx off on" }
@@ -432,7 +431,7 @@ testbed_stop_clock() {
 # ── Firecracker / Cloud Hypervisor ─────────────────────────────────────
 
 # Replaces the host address a runner put on its TAP. Same-host: the address
-# goes on the TAP, as before. Two-host: the TAP joins the bridge; the address
+# goes on the TAP. Two-host: the TAP joins the bridge; the address
 # lives on the client (checked by testbed_preflight_kernel_net).
 testbed_attach_tap() {
   local tap="$1" host_ip="$2" prefix="$3"

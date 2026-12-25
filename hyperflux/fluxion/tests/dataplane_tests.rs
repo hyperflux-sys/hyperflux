@@ -409,8 +409,8 @@ fn test_dataplane_with_optional_kflux(
         runtime_transfers: None,
         next_harvest_id: 0,
         last_allocation_snapshot_emit: None,
-        // Opt out of the slow-pass gate for legacy integration tests so they
-        // continue to see every-iter cadence. The dedicated slow-pass gate
+        // Turn the slow-pass gate off so these tests see the policy run on
+        // every iteration. The dedicated slow-pass gate
         // tests construct their own Dataplane with a non-zero value.
         slow_pass_cycles: 0,
         slow_pass_executions: 0,
@@ -2329,8 +2329,7 @@ fn test_live_kflux_owner_interrupt_does_not_dispatch_prepublished_recipient() {
     recipient.shutdown();
 }
 
-/// Undoing a handoff relies on this: one command both withdraws the staged
-/// recipient and wakes the donor.
+/// One command both withdraws the staged recipient and wakes the donor.
 #[test]
 fn test_live_kflux_donor_wake_replaces_the_staged_recipient() {
     install_sigusr1_handler();
@@ -2591,8 +2590,7 @@ fn test_live_kflux_deactivate_leaves_parked_waiter_asleep() {
     );
 
     // The VMExit nudge must have been suppressed. A delivered SIGUSR1 either
-    // pops the waiter out of the park ioctl (pre-waiter-contract behaviour,
-    // observed as a wake event) or drives it into the uninterruptible
+    // pops the waiter out of the park ioctl (observed as a wake event) or drives it into the uninterruptible
     // re-sleep loop, observed as state `D`. Neither may happen here.
     let settle = Instant::now() + Duration::from_millis(250);
     while Instant::now() < settle {
@@ -6511,7 +6509,7 @@ fn test_packet_congestion_leaves_a_busy_lane_to_its_running_owner() {
 }
 
 // A thread blocked in `accept` or `recv` only asks to be woken when a frame
-// arrives. Counted as work, it kept a parked server waking up with nothing to do.
+// arrives. Counted as work, it would keep waking a parked server that has nothing to do.
 #[test]
 fn test_packet_waiters_without_queued_frames_are_not_work() {
     let packet = test_packet_vm_with_vcpus(1, 202, 2);
@@ -7467,9 +7465,7 @@ fn test_cmd_create_rejects_vcpus_exceeding_layout_limit() {
 //       guarantee, which the
 //       cooperative-donor fixture is expected to satisfy trivially because
 //       no guest work is enqueued in the test harness.
-//   (c) Every record carries the pinned `schema_version:2` field
-//       (bumped from 1 to 2 when adding the
-//       `mechanism: u8` byte at offset 89).
+//   (c) Every record carries the pinned `schema_version:2` field.
 //   (d) Running the same test twice back-to-back yields the same shape.
 //
 // Scope note: this regression covers the success-path emission site.
@@ -7560,8 +7556,7 @@ fn assert_harvest_event_regression_invariants(lines: &[String], expected_n: usiz
             line.contains("\"stall_count\":0"),
             "expected stall_count:0 in every harvest event. Offending line: {line}",
         );
-        // (c) schema_version pinned at 2 (bumped for
-        //     `HarvestEvent::mechanism: u8`).
+        // (c) schema_version pinned at 2.
         assert!(
             line.contains("\"schema_version\":2"),
             "expected schema_version:2 in every harvest event. Offending line: {line}",
@@ -7790,8 +7785,8 @@ fn test_zero_core_pool_admission_does_not_emit_harvest_event() {
 // `park_wait_result` so the cooperative-only failure is recorded at the park
 // deadline instead of hanging on a guest that never cooperatively yields.
 //
-// Runbook:
-//   A, C (full):             cargo test --features fluxion/testing -- \
+// To run them:
+//   A, C (default):            cargo test --features fluxion/testing -- \
 //                            test_adversarial_donor_.*_hyperflux_full
 //   B, D (cooperative-only): cargo test \
 //                            --features fluxion/testing,fluxion/cooperative-only \
@@ -7799,11 +7794,9 @@ fn test_zero_core_pool_admission_does_not_emit_harvest_event() {
 //
 // stall_count observation: in this mocked harness the pre-park
 // scheduler-queue snapshot is empty, so `stall_count` is 0 across all four
-// cells. Live measurements populate this from a live-guest
-// runqueue snapshot (see `docs/reference/cooperative-only-ablation.md` §3.1);
-// wiring that plumbing is a future extension of the harvest context.
-// This test suite asserts on the deterministic, non-zero-cost invariants
-// available today: presence of the failure record, correct sentinel values,
+// cells. Runs with real guests take it from the guest's
+// runqueue snapshot (see `docs/reference/cooperative-only-ablation.md` §3.1).
+// These tests assert on what is deterministic here: presence of the failure record, correct sentinel values,
 // and no hang.
 // =============================================================================
 
@@ -7898,7 +7891,6 @@ fn test_adversarial_donor_compute_hyperflux_full() {
         "compute-bound × full must report stall_count:0 (no-stranded-work \
          guarantee). Got: {event}"
     );
-    // schema_version bumped 1 → 2 for `mechanism: u8`.
     assert!(event.contains("\"schema_version\":2"));
 }
 
@@ -7933,7 +7925,6 @@ fn test_adversarial_donor_lock_holding_hyperflux_full() {
         "lock-holding × full must report stall_count:0 (ACK-boundary steal \
          keeps stall_count at 0 even under lock contention). Got: {event}"
     );
-    // schema_version bumped 1 → 2 for `mechanism: u8`.
     assert!(event.contains("\"schema_version\":2"));
 }
 
@@ -7975,7 +7966,6 @@ fn test_adversarial_donor_compute_cooperative_only() {
         "compute-bound × cooperative-only must stamp recovery_point_tsc \
          with the HARVEST_RECOVERY_PENDING sentinel. Got: {event}"
     );
-    // schema_version bumped 1 → 2 for `mechanism: u8`.
     assert!(event.contains("\"schema_version\":2"));
 }
 
@@ -8016,7 +8006,6 @@ fn test_adversarial_donor_lock_holding_cooperative_only() {
         "lock-holding × cooperative-only must stamp recovery_point_tsc \
          with the HARVEST_RECOVERY_PENDING sentinel. Got: {event}"
     );
-    // schema_version bumped 1 → 2 for `mechanism: u8`.
     assert!(event.contains("\"schema_version\":2"));
 }
 

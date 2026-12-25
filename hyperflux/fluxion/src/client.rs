@@ -10,8 +10,7 @@
 //! production-safe and has no test-only dependencies. The in-process
 //! [`crate::testing::FluxionDaemonHandle::send_cmd`] keeps its own
 //! panic-on-error implementation so test failures surface as panics
-//! at the call site (legacy semantics from `tests/daemon_e2e.rs`); the
-//! external-daemon path uses [`send_command`] below for graceful
+//! at the call site; the external-daemon path uses [`send_command`] below for graceful
 //! `Result`-based error reporting.
 
 use std::io::{BufRead, BufReader, Write};

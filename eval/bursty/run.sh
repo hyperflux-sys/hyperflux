@@ -279,7 +279,7 @@ selected_cases() {
 }
 
 if [[ "${BE_APP}" == "tpch" && "${CASE}" != "all" && "${CASE}" != "hyperflux-colocated" ]]; then
-  die "--be tpch is currently supported only for --case hyperflux-colocated; FC/CH TPC-H BE runners are not implemented"
+  die "--be tpch is supported only for --case hyperflux-colocated"
 fi
 
 json_quote() {
@@ -1128,7 +1128,7 @@ run_paired_colocation_case() {
   local rep_dir
   rep_dir="$(printf '%02d' "${rep}")"
   local case_root="${OUT_ROOT}/rep-${rep_dir}/${case_name}"
-  [[ "${BE_APP}" == "x264" ]] || die "paired FC/CH colocated cases currently support --be x264 only"
+  [[ "${BE_APP}" == "x264" ]] || die "paired FC/CH colocated cases support --be x264 only"
   local barrier_dir="${case_root}/barrier"
   local lc_root="${case_root}/lc-memcached"
   local be_root="${case_root}/be-x264"

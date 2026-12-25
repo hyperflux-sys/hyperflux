@@ -100,8 +100,8 @@ pub struct KfluxShmCore {
     // Core-addressed signal request. Written by userspace, cleared by the
     // kernel's KFLUX_IOC_INTR handler on the target core. `sig` holds the
     // command generation the request was stamped with, or 0 when no request
-    // is armed. These occupy what used to be reserved padding, so the slot
-    // stays exactly one 64-byte cache line.
+    // is armed. With these two fields the slot is still exactly one 64-byte
+    // cache line.
     pub sig: AtomicU32,
     pub signum: AtomicU32,
 
@@ -472,7 +472,7 @@ impl KfluxHandle {
     /// Interrupt the owner named by an immutable core-owner token.
     ///
     /// This signal-only ioctl is distinct from the generic batched IPI and its
-    /// staged compatibility request. If the core changed owners after capture,
+    /// staged request. If the core changed owners after capture,
     /// kFlux returns `ESTALE` without signalling the new owner.
     pub fn interrupt_core_owner(&self, owner: KfluxCoreOwner) -> Result<()> {
         let request = KfluxCoreSignalReq {
@@ -619,8 +619,8 @@ impl KfluxHandle {
 
     /// Shared-memory parked-waiter check.
     ///
-    /// This is the fast-path replacement for the diagnostic
-    /// `KFLUX_IOC_IS_PARKED` ioctl. kFlux publishes `parked_tid` only after
+    /// This is the fast path; the `KFLUX_IOC_IS_PARKED` ioctl is only for
+    /// diagnostics. kFlux publishes `parked_tid` only after
     /// the target thread has crossed the kernel `mark_task_parked()` boundary.
     /// kFlux stores this in a TID-keyed waiter table spread across the core
     /// slots because several vCPU threads can enter park/start on the same
@@ -880,8 +880,8 @@ mod tests {
 
     #[test]
     fn test_shm_core_signal_fields_occupy_reserved_tail() {
-        // The kernel header lays these out at fixed offsets inside what used
-        // to be `rsv[2]`. If either side moves, the slot silently
+        // The kernel header lays these out at fixed offsets. If either
+        // side moves, the slot silently
         // misinterprets the other's writes, so pin the offsets here.
         assert_eq!(std::mem::offset_of!(KfluxShmCore, sig), 44);
         assert_eq!(std::mem::offset_of!(KfluxShmCore, signum), 48);

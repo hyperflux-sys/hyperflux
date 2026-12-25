@@ -109,15 +109,12 @@ pub fn local_irq_enable() {
 }
 
 pub fn init_interrupts() {
-    // Cooperative-only ablation: under the
-    // `cooperative-only` feature the forced-preempt IDT vector is installed
-    // with an inert naked-asm stub that does nothing but `iretq`. This is
-    // the *functional disable* variant from
-    // `docs/reference/cooperative-only-ablation.md` §3.3 — the vector stays in
-    // the IDT so the ABI is stable and a stray IPI will not crash FluxOS,
-    // but the handler never dispatches into the scheduler. In practice the
-    // IPI is also never injected by Fluxion, so the inert
-    // handler is belt-and-braces.
+    // Under the `cooperative-only` feature the forced-preempt IDT vector is
+    // installed with an inert naked-asm stub that does nothing but `iretq`
+    // (`docs/reference/cooperative-only-ablation.md` §3.3). The vector stays in
+    // the IDT so the ABI is stable and a stray IPI will not crash FluxOS, but
+    // the handler never dispatches into the scheduler. Fluxion does not inject
+    // the IPI in this build either.
     #[cfg(not(feature = "cooperative-only"))]
     let handler_addr = forced_preempt_handler_entry as *const () as usize;
     #[cfg(feature = "cooperative-only")]

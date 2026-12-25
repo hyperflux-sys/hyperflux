@@ -20,12 +20,12 @@ from runtime_transfer_analysis import (
 def stats(values):
     result = distribution(values)
     result["n"] = result.pop("count")
-    result.pop("median_us")  # Campaign percentiles use nearest rank, not midpoint.
+    result.pop("median_us")  # Percentiles use nearest rank, not midpoint.
     return result
 
 
 def harvest_key(row):
-    # Legacy harvest records lack daemon UUIDs. Start TSC disambiguates reused
+    # Harvest records carry no daemon UUID. Start TSC disambiguates reused
     # harvest IDs across daemon lifetimes without treating restoration as success.
     return row["harvest_id"], row.get("harvest_start_tsc", row.get("start_tsc"))
 

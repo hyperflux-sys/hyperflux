@@ -295,8 +295,8 @@ fn hlt_yield_notify_enabled_from_env(
         return value.eq_ignore_ascii_case("hlt");
     }
     // Fluxion and the unmanaged VMM runner both handle a shared-memory Yield
-    // status observed on the subsequent HLT. Default to that one-exit path and
-    // keep the older control-port notification as an opt-out fallback.
+    // status observed on the subsequent HLT. Default to that one-exit path; the
+    // control-port notification is an opt-out fallback.
     true
 }
 
@@ -527,8 +527,7 @@ fn should_yield_for_external_io_waiters_policy(
     // scheduler has no runnable work and no local Packet work to drain, staying
     // guest-Running in HLT can hide the lane from Fluxion's Packet wake path.
     // The sleeper guard remains the default for generic guest timers, but the
-    // diagnostic switch lets us test whether Packet TCP timer sleepers are the
-    // source of hidden-HLT tail latency.
+    // diagnostic switch also exposes Packet TCP timer sleepers to that path.
     blocked_threads > 0
         && external_io_blocked > 0
         && (!has_sleepers || yield_with_sleepers)

@@ -1,8 +1,8 @@
 //! TPC-H Q6 library — forecasting revenue change.
 //!
 //! Exposes the pure scan kernel (`q6_scan_range`), dataset type, loader, and
-//! fan-out executor so both the host-driven Mode A binary (`tpch_q6`) and the
-//! forthcoming guest self-loop binary (`tpch_q6_selfloop`) can share identical
+//! fan-out executor so both the host-driven binary (`tpch_q6`) and the
+//! guest self-loop binary (`tpch_q6_selfloop`) can share identical
 //! logic with zero duplication.
 //!
 //! ## no_std compatibility

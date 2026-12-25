@@ -16,7 +16,6 @@ use hyperflux_common::telemetry::{
 
 #[test]
 fn schema_version_is_pinned() {
-    // v2 added `HarvestEvent::mechanism: u8` at offset 89.
     assert_eq!(TELEMETRY_SCHEMA_VERSION, 2);
 }
 
@@ -59,8 +58,7 @@ fn harvest_event_field_offsets_are_pinned() {
     assert_eq!(offset_of!(HarvestEvent, donor_throughput_during), 56);
 
     // u8 tail fields + reserved padding that pads the struct to 128 B.
-    // Schema v2 inserts `mechanism: u8` between
-    // `cores_transferred` and `reserved`; total / alignment unchanged.
+    // `mechanism` sits between `cores_transferred` and `reserved`.
     assert_eq!(offset_of!(HarvestEvent, cores_transferred), 88);
     assert_eq!(offset_of!(HarvestEvent, mechanism), 89);
     assert_eq!(offset_of!(HarvestEvent, reserved), 90);
@@ -84,8 +82,7 @@ fn harvest_event_default_sets_schema_version() {
         event.donor_throughput_during,
         [0u32; HARVEST_THROUGHPUT_SAMPLE_COUNT],
     );
-    // Schema v2: `mechanism` defaults to `Preemption` (1); `reserved` shrunk to 38 bytes to absorb the new field
-    // without changing total size / alignment.
+    // `mechanism` defaults to `Preemption` (1).
     assert_eq!(event.mechanism, HarvestMechanism::Preemption as u8);
     assert_eq!(event.reserved, [0u8; 38]);
 }

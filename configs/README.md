@@ -1,7 +1,6 @@
 # Experiment Configs
 
-This directory is the canonical home for experiment configuration checked into
-the repo.
+This directory holds the experiment configuration checked into the repository.
 
 - `hyperflux/`: Fluxion / `hf-ctl` VM launch TOMLs.
 - `memcached/`: memcached guest/server configuration consumed through

@@ -58,11 +58,11 @@ static PACKET_RETRANSMIT_TRACE_LIMIT: AtomicU64 = AtomicU64::new(0);
 static PACKET_RETRANSMIT_TRACE_COUNT: AtomicU64 = AtomicU64::new(0);
 
 /// Parked Packet softirq worker path. This is the canonical Packet progress
-/// mechanism for benchmarks; `HYPERFLUX_PACKET_SOFTIRQ_WORKERS=0` is a legacy
+/// mechanism for benchmarks; `HYPERFLUX_PACKET_SOFTIRQ_WORKERS=0` is a
 /// diagnostic fallback to inline scheduler polling.
 #[unsafe(link_section = ".data.fluxos_read_mostly")]
 static PACKET_SOFTIRQ_WORKERS_ENABLED: AtomicU8 = AtomicU8::new(0);
-/// Legacy app-miss worker kick gate. Keep disabled for benchmark runs: host
+/// App-miss worker kick gate. Keep disabled for benchmark runs: host
 /// RX/timer progress plus scheduler-owned softirq workers are the canonical
 /// path, while app-miss kicks add redundant wake traffic.
 #[unsafe(link_section = ".data.fluxos_read_mostly")]
@@ -620,8 +620,8 @@ const PACKET_STACK_POLL_BUDGET: usize = 64;
 
 /// Scheduler poll window before a vCPU with only Packet waiters yields to the
 /// host. This bound is calibrated to the VM park/wake cost so near-arrival
-/// network progress is handled in-guest instead of falling off the open-loop
-/// service-rate cliff.
+/// network progress is handled in the guest instead of costing a park and a
+/// wake.
 const PACKET_IDLE_POLL_US: u64 = 10;
 
 /// Resident-hold window before a vCPU with only Packet waiters yields to the
@@ -4033,8 +4033,8 @@ fn packet_idle_poll_us_from_boot_env() -> u64 {
 fn packet_resident_hold_us_from_boot_env() -> u64 {
     crate::fluxos::runtime::internal_env_var("HYPERFLUX_PACKET_RESIDENT_HOLD_US")
         .and_then(|value| value.parse::<u64>().ok())
-        // Keep runaway values from pinning a vCPU indefinitely, but allow the
-        // host benchmark policy to test millisecond-scale post-progress holds.
+        // Keep runaway values from pinning a vCPU indefinitely, but allow
+        // millisecond-scale post-progress holds.
         .map(|value| value.min(10_000))
         .unwrap_or(PACKET_RESIDENT_HOLD_US)
 }
@@ -4542,7 +4542,7 @@ fn packet_softirq_schedule_listener_if_pending(
 }
 
 fn packet_softirq_schedule_target_lane_after_app_miss(vcpu_id: usize) -> bool {
-    // Legacy diagnostic only. Benchmark defaults keep app-miss kicks disabled:
+    // Diagnostic only. Benchmark defaults keep app-miss kicks disabled:
     // the app should park and let host-published Packet progress wake the
     // runtime through the normal softirq path, keeping blocking application
     // code separate from runtime network progress.

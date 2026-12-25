@@ -7,17 +7,19 @@
 //! - Wire-size constants [`Q1_REQUEST_LEN`], [`Q1_REPLY_LEN`], [`Q6_REQUEST_LEN`],
 //!   [`Q6_REPLY_LEN`] — byte sizes for sanity assertions and test coverage.
 //!
-//! ## Mode B drain protocol (schema v2 — continuous BE)
+//! ## Self-loop drain protocol
+//!
+//! A self-loop guest runs queries on its own and hands its metrics to the host
+//! once, when the host asks for them.
 //!
 //! - [`Q1_SELFLOOP_DRAIN_PORT`] / [`Q6_SELFLOOP_DRAIN_PORT`]: drain listener ports.
 //! - [`QUERY_KIND_Q1`] / [`QUERY_KIND_Q6`]: `query_kind` discriminants in [`DrainHeader`].
 //! - [`SELFLOOP_DRAIN_MAGIC`] / [`SELFLOOP_DRAIN_SCHEMA_VERSION`]: header magic bytes.
 //! - [`STOP_DRAIN_OPCODE`]: 1-byte host→guest control opcode written *before* the
-//!   guest emits its `DrainHeader`. v2 protocol only — guests running v1 do not
-//!   consume any prefix byte.
+//!   guest emits its `DrainHeader`.
 //! - [`PerQueryMetric`]: per-query timing record (32 bytes, `#[repr(C, packed)]`).
 //! - [`DrainHeader`]: drain packet header (32 bytes, `#[repr(C, packed)]`).
-//!   Wire layout (v2): host sends 1-byte opcode → guest writes `DrainHeader`
+//!   Wire layout: host sends 1-byte opcode → guest writes `DrainHeader`
 //!   followed by `record_count × PerQueryMetric` → host sends 1-byte ACK →
 //!   guest closes stream.
 //!
@@ -50,7 +52,7 @@
 
 #![cfg_attr(not(test), no_std)]
 
-// ── Mode A constants ──────────────────────────────────────────────────────────
+// ── Host-driven query constants ──────────────────────────────────────────────────────────
 
 /// `query_id` value that triggers graceful shutdown in all TPC-H query accept loops.
 pub const SHUTDOWN_SENTINEL: u32 = 0xFFFF;
@@ -67,7 +69,7 @@ pub const Q6_REQUEST_LEN: usize = 8;
 /// Q6 reply size in bytes: 6 × u64 = 48.
 pub const Q6_REPLY_LEN: usize = 48;
 
-// ── Mode B drain protocol constants ──────────────────────────────────────────
+// ── Self-loop drain protocol constants ──────────────────────────────────────────
 
 /// TCP port on which the Q1 self-loop guest opens its drain listener.
 pub const Q1_SELFLOOP_DRAIN_PORT: u16 = 9093;
@@ -86,11 +88,7 @@ pub const SELFLOOP_DRAIN_MAGIC: [u8; 8] = *b"SELFLOOP";
 
 /// Schema version embedded in [`DrainHeader::schema_version`].
 ///
-/// **v2**: introduces the host→guest 1-byte opcode prefix
-/// ([`STOP_DRAIN_OPCODE`]) on the drain TCP stream. Guest binaries built
-/// against v2 read the opcode *before* writing the [`DrainHeader`].
-/// No backwards compatibility with v1 — the host parser must reject any
-/// header whose `schema_version != 2`.
+/// The host parser must reject any other value.
 pub const SELFLOOP_DRAIN_SCHEMA_VERSION: u32 = 2;
 
 /// Host→guest control opcode: stop workers and drain accumulated metrics.
@@ -98,8 +96,7 @@ pub const SELFLOOP_DRAIN_SCHEMA_VERSION: u32 = 2;
 /// Sent as a 1-byte prefix on the drain TCP stream (port
 /// [`Q1_SELFLOOP_DRAIN_PORT`] / [`Q6_SELFLOOP_DRAIN_PORT`]) by the host
 /// driver, consumed by the guest's listener uThread *before* the guest
-/// writes the [`DrainHeader`]. v2 protocol only
-/// (`SELFLOOP_DRAIN_SCHEMA_VERSION == 2`).
+/// writes the [`DrainHeader`].
 pub const STOP_DRAIN_OPCODE: u8 = 0x01;
 
 /// Host→guest acknowledgement opcode sent after the host has read the complete
@@ -107,7 +104,7 @@ pub const STOP_DRAIN_OPCODE: u8 = 0x01;
 /// stream so large drains are not truncated by a close with queued data.
 pub const DRAIN_ACK_OPCODE: u8 = 0x02;
 
-// ── Mode B wire types ─────────────────────────────────────────────────────────
+// ── Self-loop wire types ─────────────────────────────────────────────────────────
 
 /// Per-query timing record accumulated during a self-loop run (32 bytes).
 ///
@@ -155,7 +152,7 @@ pub struct PerQueryMetric {
 pub struct DrainHeader {
     /// Must equal [`SELFLOOP_DRAIN_MAGIC`] (`b"SELFLOOP"`).
     pub magic: [u8; 8],
-    /// Must equal [`SELFLOOP_DRAIN_SCHEMA_VERSION`] (`1`).
+    /// Must equal [`SELFLOOP_DRAIN_SCHEMA_VERSION`].
     pub schema_version: u32,
     /// [`QUERY_KIND_Q1`] or [`QUERY_KIND_Q6`].
     pub query_kind: u32,
@@ -169,7 +166,7 @@ pub struct DrainHeader {
 
 // ── Run-config types + parser ─────────────────────────────────────────────────
 
-/// Parsed representation of `/run.cfg` — controls a Mode B self-loop run.
+/// Parsed representation of `/run.cfg` — controls a self-loop run.
 ///
 /// Defaults: `queries = 1000`, `duration_ms = 30_000`.
 /// The self-loop terminates when *either* limit is reached (whichever comes first).
@@ -268,13 +265,13 @@ pub fn recv_exact(stream: &hyperflux_fluxos::net::TcpStream, buf: &mut [u8]) -> 
 mod tests {
     use super::*;
 
-    // ── Existing Mode A constant / layout assertions ───────────────────────────
+    // ── Host-driven query constant / layout assertions ───────────────────────────
 
     #[test]
     fn shutdown_sentinel_value() {
         assert_eq!(
             SHUTDOWN_SENTINEL, 0xFFFF_u32,
-            "shutdown sentinel must be 0xFFFF per wire-protocol spec"
+            "shutdown sentinel must be 0xFFFF"
         );
     }
 

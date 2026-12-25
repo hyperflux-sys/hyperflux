@@ -7,7 +7,7 @@
 //! This module:
 //!   * Defines strongly-typed Rust analogues of every schema field.
 //!   * Parses a JSON file via [`Scenario::load`].
-//!   * Enforces the eight validation rules from the schema doc's
+//!   * Enforces the validation rules from the schema doc's
 //!     "Validation rules" section. Violations surface as
 //!     [`ScenarioError`] pointing at the offending JSON key path.
 
@@ -133,7 +133,7 @@ pub enum WorkloadKind {
     },
     TpchContinuous {
         /// Continuous guest implementation. Optional in JSON; defaults to
-        /// `partition_scan`, the original continuous mode.
+        /// `partition_scan`.
         #[serde(default)]
         mode: TpchContinuousMode,
         queries: Vec<TpchQuery>,
@@ -973,7 +973,7 @@ impl Scenario {
         Ok(scenario)
     }
 
-    /// Enforce the eight validation rules from
+    /// Enforce the validation rules from
     /// `docs/reference/scenarios-schema.md` §"Validation rules".
     pub fn validate(&self) -> Result<(), ScenarioError> {
         // Rule 1: schema_version == SUPPORTED_SCHEMA_VERSION
@@ -1424,7 +1424,7 @@ impl Scenario {
         }
         self.validate_lc_phase_alignment()?;
 
-        // Rule 9: per-VM `guaranteed_cores` ≤ `vcpus_max`.
+        // Rule 10: per-VM `guaranteed_cores` ≤ `vcpus_max`.
         // Only enforced when the field is explicit; `None` falls back to
         // priority-based defaults which satisfy the bound by construction
         // (LC: = vcpus_max; BE: = 0).
@@ -1453,7 +1453,7 @@ impl Scenario {
             }
         }
 
-        // Rule 10: ∑ effective guaranteed_cores ≤
+        // Rule 11: ∑ effective guaranteed_cores ≤
         // `MANAGED_CORE_LIMIT_DEFAULT`. The effective value mirrors the
         // orchestrator plumbing: explicit `Some(n)` honored,
         // otherwise LC → vcpus_max, BE → 0. Surfaces a misconfiguration
@@ -1482,9 +1482,6 @@ impl Scenario {
     }
 }
 
-// Replace the placeholder `thiserror` import by the real crate. We
-// don't actually depend on thiserror (the eval-scenarios Cargo.toml is
-// minimal); hand-roll Display + Error to avoid the dependency.
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2468,7 +2465,7 @@ mod tests {
     }
 
     /// `guaranteed_cores > vcpus_max` → `ScenarioError::Validation`
-    /// (rule 9). Caught before the daemon's first-start reserve.
+    /// (rule 10). Caught before the daemon's first-start reserve.
     #[test]
     fn test_vmspec_guaranteed_cores_validation_rejects_overflow() {
         let mut s: Scenario = serde_json::from_str(SHORT).expect("short parses");
@@ -2484,7 +2481,7 @@ mod tests {
         }
     }
 
-    /// Additional Rule 10 guard: ∑ guaranteed_cores > managed-core limit
+    /// Rule 11: ∑ guaranteed_cores > managed-core limit
     /// is rejected. Uses explicit overrides to keep the trigger tight.
     #[test]
     fn test_vmspec_guaranteed_cores_validation_rejects_sum_overflow() {
@@ -2500,9 +2497,8 @@ mod tests {
         s.vms[1].guaranteed_cores = Some(4);
         s.vms[0].guaranteed_cores = Some(8);
         s.vms[2].guaranteed_cores = Some(2);
-        // Combined with a synthetic 4th LC-sized override surrogate: we
-        // instead just raise one VM past what vcpus_max allows to hit the
-        // per-VM rule first. The sum-rule fires when we expand vcpus_max.
+        // Raise vcpus_max as well, so that the per-VM rule passes and the
+        // sum rule is the one that fires.
         s.vms[0].vcpus_max = 16;
         s.vms[0].guaranteed_cores = Some(16);
         s.vms[1].vcpus_max = 4;

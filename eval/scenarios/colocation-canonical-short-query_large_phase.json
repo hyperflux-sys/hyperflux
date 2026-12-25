@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "name": "colocation-canonical-short-query",
-  "description": "Short colocation variant using the semantic TPC-H Q1 continuous query-barrier donor. 12s warmup + 30s measured (10s baseline + 10s burst + 10s baseline), SF-0.01, Q1 only. This keeps the current partition-scan workload available while exercising movable barrier participants under configured_vcpus > initial active vCPUs.",
+  "description": "Short colocation variant using the semantic TPC-H Q1 continuous query-barrier donor. 12s warmup + 30s measured (10s baseline + 10s burst + 10s baseline), SF-0.01, Q1 only. It exercises movable barrier participants under configured_vcpus > initial active vCPUs.",
   "duration_s": 42,
   "actuation_mode": "kflux",
   "lc_pattern": "a",

@@ -323,13 +323,13 @@ impl TelemetrySink for WorkloadMetricFileSink {
     }
 }
 
-// ── Mode B drain helpers ──────────────────────────────────────────────────────
+// ── Self-loop drain helpers ──────────────────────────────────────────────────────
 //
 // Extracted from `eval/tpch/src/bin/selfloop_driver.rs` so that the scenario
 // adapter (`eval/scenarios/src/workloads/tpch.rs`) and the standalone
 // `tpch-selfloop-driver` binary share one implementation.
 
-/// One parsed `PerQueryMetric` record extracted from a Mode B drain packet.
+/// One parsed `PerQueryMetric` record extracted from a self-loop drain packet.
 ///
 /// Mirrors the guest's `tpch_common::PerQueryMetric` layout but on the host
 /// side where it is deserialized from the binary TCP stream.
@@ -345,7 +345,7 @@ pub struct DrainRecord {
     pub exec_end_tsc: u64,
 }
 
-/// Result of a complete Mode B drain operation (one guest self-loop run).
+/// Result of a complete drain operation (one guest self-loop run).
 #[derive(Debug)]
 pub struct DrainResult {
     /// `QUERY_KIND_Q1` (1) or `QUERY_KIND_Q6` (2).
@@ -357,8 +357,8 @@ pub struct DrainResult {
 }
 
 // Internal constants — mirror `tpch_common` and `selfloop_driver.rs`.
-// Schema v2 adds a mandatory 1-byte host→guest `STOP_DRAIN_OPCODE`
-// prefix sent before the guest writes the DrainHeader.
+// The host sends a 1-byte `STOP_DRAIN_OPCODE` before the guest writes the
+// DrainHeader.
 const SELFLOOP_DRAIN_MAGIC: &[u8] = b"SELFLOOP";
 const SELFLOOP_DRAIN_SCHEMA_VERSION: u32 = 2;
 
@@ -386,7 +386,7 @@ pub fn connect_drain(port: u16, timeout: std::time::Duration) -> Option<std::net
     }
 }
 
-/// Parse a complete Mode B drain packet from an already-connected `TcpStream`.
+/// Parse a complete self-loop drain packet from an already-connected `TcpStream`.
 ///
 /// Reads the 32-byte `DrainHeader`, verifies magic + schema version, then
 /// reads `record_count × 32-byte PerQueryMetric` records.

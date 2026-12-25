@@ -1,26 +1,23 @@
 //! TPC-H Q1 guest binary — **continuous parallel mode**.
 //!
-//! Replaces the old `tpch_q1_selfloop` "loop-for-N-queries-then-drain" model
-//! with a *run-forever* design: N long-lived movable worker uThreads partition
+//! Runs until the host stops it: N long-lived movable worker uThreads partition
 //! the in-memory lineitem dataset and scan independently. Each completed
 //! partition scan emits one [`PerQueryMetric`]. The loop only stops when the
 //! host sends [`STOP_DRAIN_OPCODE`] on the drain port; on stop, the listener
-//! writes the v2 [`DrainHeader`] + metric log, then workers finish their local
+//! writes the [`DrainHeader`] + metric log, then workers finish their local
 //! exit path and `main()` returns (VM halts).
 //!
-//! The drain v2 wire contract is documented in `tpch_common`. An earlier
-//! barrier-round design was replaced because fixed-size barriers are fragile under elastic vCPU activation and shutdown.
+//! The drain wire contract is documented in `tpch_common`. There is no global
+//! barrier between scans: a fixed-size barrier is fragile when vCPUs come and go.
 //!
-//! ## Why this exists
+//! ## Why the workers stay resident
 //!
-//! Under the old selfloop model, between back-to-back `execute_q1` calls all
-//! vCPUs except the main thread went idle. Orchestrator boot-harvest then
-//! parked them, leaving `active_core_count == guaranteed_cores` at policy
-//! tick time → no donation possible → harvest signal never fired. By
-//! keeping N workers permanently resident as movable runnable work, the vCPUs
-//! stay owned by uThreads and the harvest signal becomes actionable.
+//! If all workers finished between two queries, every vCPU but the main thread's
+//! would go idle and be parked, and the VM would have no surplus core to give
+//! up. N resident workers keep movable work runnable on every vCPU, so the host
+//! can take a core at any time.
 //!
-//! ## Wire contract (drain v2)
+//! ## Wire contract
 //!
 //! ```text
 //!   HOST                                  GUEST
@@ -137,7 +134,7 @@ impl SharedState {
     }
 }
 
-// ── Drain serialization helpers (lifted from selfloop binary) ─────────────────
+// ── Drain serialization helpers ─────────────────
 
 /// Serialize a [`DrainHeader`] to a 32-byte LE byte array without forming
 /// an unaligned reference into a `#[repr(C, packed)]` field.

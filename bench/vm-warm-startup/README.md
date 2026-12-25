@@ -24,7 +24,7 @@ scheduler tick. The difference is *how* the VM is created and booted:
 
 ## How it works
 
-1. **Build** — fluxion and hf-ctl are built with default features, which now
+1. **Build** — fluxion and hf-ctl are built with default features, which
    include `lazy-mem`.
 2. **Pool priming** — before any timed iteration, `POOL_PRIME` create→boot→destroy
    cycles run. The destroy path calls `vm.take_warm_shell()` and
@@ -34,7 +34,7 @@ scheduler tick. The difference is *how* the VM is created and booted:
    `hf-ctl bench-metrics --vm <id>`, and destroys the VM (returning the shell
    to the pool).
 
-If a Fluxion daemon is already running, the script now checks that warm-pool
+If a Fluxion daemon is already running, the script checks that warm-pool
 reuse is enabled and fails closed on mismatch instead of silently reusing a
 daemon configured for cold-path startup.
 
@@ -72,10 +72,10 @@ Run both benchmarks on the same machine and compare:
 ./bench/vm-warm-startup/run.sh
 ```
 
-> **Important:** The cold and warm scripts now default to separate Cargo target
-> directories for host binaries, so the warm build no longer overwrites the
-> cold `fluxion`/`hf-ctl` artifacts. You can still override the target
-> directory explicitly with `BENCH_CARGO_TARGET_DIR=...`.
+> **Important:** The cold and warm scripts use separate Cargo target
+> directories for host binaries, so neither build overwrites the other's
+> `fluxion`/`hf-ctl` artifacts. Set `BENCH_CARGO_TARGET_DIR=...` to use another
+> directory.
 
 The warm path should show measurably lower p50 and p99, primarily from:
 - Eliminated KVM first-entry overhead (~6.4 ms on cold EPT)

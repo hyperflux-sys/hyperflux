@@ -220,8 +220,8 @@ pub struct WorkloadContext {
     /// even if `stop_flag` is not yet raised.
     pub duration: Duration,
     /// Runner-effective phase timeline shared by every workload. Warmup
-    /// phases are real workload time but analyses use `measured` for
-    /// headline summaries.
+    /// phases are real workload time but analyses use `measured` for their
+    /// summaries.
     pub phase_plan: EffectivePhasePlan,
     /// Common host wall-clock anchor for phase offset zero. Workloads should
     /// schedule sends and drains relative to this, not thread spawn time.

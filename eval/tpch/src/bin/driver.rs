@@ -1,6 +1,6 @@
 //! tpch-driver: host-side TPC-H query load generator.
 //!
-//! Supports the original fixed-iteration mode and an open-loop target-rate
+//! Supports a fixed-iteration mode and an open-loop target-rate
 //! mode. In target-rate mode one producer samples aggregate inter-arrivals
 //! from an exponential distribution and dispatches to persistent connection
 //! workers.

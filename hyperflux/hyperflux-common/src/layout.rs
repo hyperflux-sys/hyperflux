@@ -1121,8 +1121,8 @@ mod tests {
 
     #[test]
     fn test_256mb_memory_validates() {
-        // This was the original failure — 256MB required 128 PT pages with 4KB-only,
-        // overflowing GUEST_CODE_START. With 2MB huge pages it's fine.
+        // With 4 KB pages only, 256 MB would need 128 PT pages and overflow
+        // GUEST_CODE_START. 2 MB huge pages keep the page tables small.
         let layout = MemoryLayout::validate(4, 0x10000000, VCPU_BOOT_STACK_SIZE).unwrap();
         assert_eq!(layout.pt_end, PT_END);
         assert!(GUEST_CODE_START > layout.pt_end);

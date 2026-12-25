@@ -1,9 +1,8 @@
 # core-realloc benchmarks
 
 Measures the latency of conventional CPU hotplug paths used by commodity VM
-and VM-backed-container stacks. These numbers motivate why HyperFlux measures
-core reallocation in microseconds instead of treating guest-ACPI hotplug as the
-allocation primitive.
+and VM-backed-container stacks. They are the baseline for HyperFlux's
+core reallocation, which does not go through guest ACPI hotplug.
 
 This directory contains the conventional hotplug baselines plus the HyperFlux
 mechanism lane:
@@ -111,13 +110,13 @@ results/core-realloc/hyperflux-<backend>-<workload>-<timestamp>/
 Both `samples.csv` and `summary.csv` include a `workload` column. Summaries
 group by backend, workload, operation, and metric, even when `BACKEND_LABEL`
 is overridden to the same value for both workloads. Warmup and failed rows
-are excluded. Historical files and CH/Kata files without a workload column
-retain their original summary format. Use a separate output directory for
+are excluded. Files without a workload column, such as those of
+CH and Kata, keep a summary format without it. Use a separate output directory for
 each run.
 
 ### Measurement contract and limits
 
-`host-schedule-deschedule-v1` preserves the existing Fluxion endpoints:
+`host-schedule-deschedule-v1` uses these Fluxion endpoints:
 
 - `remove`: host request start through ParkAck and reclaim-safe host release.
 - `add`: host wake request through completed host activation.

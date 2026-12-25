@@ -407,7 +407,7 @@ def lp_phase_progress(case_root):
 def phase_counts(records, phase, sent=None, available=True):
     """Submit cohorts use [start,end); window throughput uses completion time.
 
-    Historical raw CSV contains completed replies only. Missing offered requests
+    The raw CSV contains completed replies only. Missing offered requests
     cannot be split into unsent and sent-but-incomplete without phase accounting.
     Keep that unknown explicit instead of inventing a sent count.
     """

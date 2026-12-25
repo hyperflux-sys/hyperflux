@@ -15,7 +15,7 @@
 #   scripts/run-colocation-scenario.sh [short|short-query|large-phase-query|pattern-c|full|memcached-short|memcached-full|webserver-short|webserver-full]
 #
 #     short — runs eval/scenarios/colocation-canonical-short.json
-#             (2 × 30 s with kFlux, used for smoke + acceptance)
+#             (2 × 30 s with kFlux, a quick check)
 #     short-query — runs eval/scenarios/colocation-canonical-short-query.json
 #             (same duration, but BE uses tpch_q1_continuous_query)
 #     large-phase-query — runs eval/scenarios/colocation-canonical-short-query_large_phase.json
@@ -23,15 +23,15 @@
 #     pattern-c — runs eval/scenarios/colocation-canonical-short-query_large_phase_pattern_c.json
 #             (single kflux:c run by default, used for Packet/Pattern-C validation)
 #     full  — runs eval/scenarios/colocation-canonical.json
-#             (2 × 120 s with kFlux, used for the full gate)
+#             (2 × 120 s with kFlux, the full run)
 #     memcached-short — runs eval/scenarios/memcached-canonical-short.json
 #             (4 × 30 s = ~3–4 min, HyperFlux-native memcached LC smoke)
 #     memcached-full — runs eval/scenarios/memcached-canonical.json
-#             (4 × 120 s = ~10–12 min, HyperFlux-native memcached LC gate)
+#             (4 × 120 s = ~10–12 min, HyperFlux-native memcached LC, full run)
 #     webserver-short — runs eval/scenarios/webserver-canonical-short.json
 #             (4 × 30 s = ~3–4 min, HyperFlux-native HTTP/1.1 LC smoke)
 #     webserver-full — runs eval/scenarios/webserver-canonical.json
-#             (4 × 120 s = ~10–12 min, HyperFlux-native HTTP/1.1 LC gate)
+#             (4 × 120 s = ~10–12 min, HyperFlux-native HTTP/1.1 LC, full run)
 #
 # Testbed (scripts/testbed.sh):
 #   HF_TESTBED=same-host (default) runs the load generators, Fluxion and the
@@ -61,17 +61,11 @@
 #   COLOCATION_GUEST_ENV=HYPERFLUX_PACKET_SOFTIRQ_WORKERS=0 \
 #   COLOCATION_RUN_MATRIX=kflux:a scripts/run-colocation-scenario.sh memcached-short
 #             overlays comma-separated KEY=VALUE guest boot env on every VM.
-#             Packet benchmarks already run with softirq workers enabled,
-#             app-miss kicks disabled, broad active RX kicks disabled, and
-#             legacy halted-lane RX kicks disabled. Fluxion's legacy same-core
-#             Packet resume is disabled by default; no-spin Packet progress
-#             uses explicit Yield boundaries plus scheduler-owned softirq work.
-#             This override is only for legacy diagnostic A/B probes such as
-#             the inline Packet polling fallback.
-#             Canonical experiments must leave HYPERFLUX_PACKET_IDLE_POLL_US
-#             unset and use the FluxOS source default; set
-#             COLOCATION_ALLOW_PACKET_IDLE_POLL_OVERRIDE=1 only for a run
-#             explicitly labeled as an idle-poll sensitivity A/B.
+#             Packet runs enable softirq workers and disable app-miss kicks.
+#             Use this override only for diagnostics, such as the inline
+#             Packet polling fallback. HYPERFLUX_PACKET_IDLE_POLL_US keeps the
+#             FluxOS default unless COLOCATION_ALLOW_PACKET_IDLE_POLL_OVERRIDE=1
+#             is set, for example for a sensitivity comparison.
 #
 #   COLOCATION_HOST_CORES=14-31 scripts/run-colocation-scenario.sh memcached-short
 #             pins host-side helper work such as the scenario runner and client
@@ -142,7 +136,7 @@ reject_packet_idle_poll_override() {
   local raw="${1:-}"
   if [[ "${raw}" == *"HYPERFLUX_PACKET_IDLE_POLL_US="* \
         && "${COLOCATION_ALLOW_PACKET_IDLE_POLL_OVERRIDE:-0}" != "1" ]]; then
-    die "canonical colocation experiments use the FluxOS default HYPERFLUX_PACKET_IDLE_POLL_US; set COLOCATION_ALLOW_PACKET_IDLE_POLL_OVERRIDE=1 only for labeled sensitivity A/B runs"
+    die "HYPERFLUX_PACKET_IDLE_POLL_US is left at the FluxOS default; set COLOCATION_ALLOW_PACKET_IDLE_POLL_OVERRIDE=1 to change it for a sensitivity comparison"
   fi
 }
 
@@ -265,9 +259,9 @@ SOCKET_DIR="$(mktemp -d -t fluxion-colocation.XXXXXX)"
 # Colocation runs measure contention: Fluxion must manage a bounded core pool so LC
 # pressure has to harvest BE/ADV surplus instead of draining an oversized
 # host-wide free pool. The default pool leaves 11 VM cores after Fluxion's
-# control and dataplane reservations. Startup admission is now
-# scheduler-owned, so the query-barrier variant uses the same bounded pool
-# instead of needing extra boot cores. Operators can override this for
+# control and dataplane reservations. The scheduler
+# admits VMs at startup, so the query-barrier variant uses the same bounded
+# pool. Operators can override this for
 # nonstandard hosts.
 COLOCATION_CORE_POLICY="${COLOCATION_CORE_POLICY:-bounded}"
 COLOCATION_BOUNDED_CORES="${COLOCATION_BOUNDED_CORES:-13}"
@@ -645,9 +639,8 @@ ensure_colocation_tsc_freq_from_fluxion() {
 }
 
 # Lifecycle bookkeeping — only tear down what we started. Fluxion is
-# now restarted per run, so FLUXION_PID is set/cleared inside
-# `run_one` and the cleanup handler just reaps whatever is currently
-# alive.
+# restarted per run, so FLUXION_PID is set/cleared inside `run_one` and
+# the cleanup handler reaps whatever is currently alive.
 WE_LOADED_KFLUX=0
 FLUXION_PID=0
 FLUXION_SOCKET_PATH=""

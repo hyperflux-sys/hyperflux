@@ -148,8 +148,7 @@ pub struct Orchestrator {
     /// External fluxion daemon socket. When `Some`, the
     /// orchestrator connects to an already-running fluxion process at
     /// this socket path instead of spawning a daemon in-process.
-    /// `None` = legacy in-process spawn via [`FluxionDaemonHandle`]
-    /// (preserved verbatim for the CI regression).
+    /// `None` = in-process spawn via [`FluxionDaemonHandle`].
     external_daemon_socket: Option<PathBuf>,
     /// Optional Packet-network workload gate configuration. When set,
     /// scenario VMs are created with Packet identities and host-side
@@ -182,7 +181,7 @@ const PACKET_WORKLOAD_NETMASK: u32 = 0xffff_ff00;
 const PACKET_WORKLOAD_GATEWAY: u32 = 0;
 const DEFAULT_PACKET_WORKLOAD_BASE_OCTET: u8 = 40;
 const PACKET_WORKLOAD_MIN_MEMORY_MB: usize = 128;
-// Canonical Packet benchmark runtime: softirq workers on, legacy app-miss
+// Canonical Packet benchmark runtime: softirq workers on, app-miss
 // kicks off. Per-run guest env overlays remain available only for diagnostics.
 const PACKET_CANONICAL_GUEST_ENV: [(&str, &str); 2] = [
     ("HYPERFLUX_PACKET_SOFTIRQ_WORKERS", "1"),
@@ -2444,7 +2443,7 @@ fn packet_vm_profile_stat(info: &serde_json::Value, key: &str) -> u64 {
 ///
 /// * [`DaemonTransport::InProcess`] — owns a [`FluxionDaemonHandle`]
 ///   spawned via [`FluxionDaemonHandle::spawn_with_harvest_sink`].
-///   This is the legacy in-process path used by the CI regression
+///   This is the in-process path used by the CI regression
 ///   (`just test-colocation-short`); the orchestrator can wire its
 ///   shared `HarvestSink` into the daemon's dataplane.
 /// * [`DaemonTransport::External`] — connects to an already-running

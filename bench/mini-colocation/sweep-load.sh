@@ -50,7 +50,7 @@ Options are forwarded to run.sh where possible:
   --dry-run                    Generate delegated manifests without running workloads
 
 For fc-alone, each rate is passed as --rate and run.sh expands it into the
-same phase shape used by the selected mode: legacy warmup/pre/burst/post or
+same phase shape used by the selected mode: warmup/pre/burst/post or
 clean prime/drain/measure/cooldown.
 For hyperflux, fc-static, and ch-static, each rate is passed as --rate-high by default.
 With --constant-rate, each rate is passed as both --rate-low and --rate-high.

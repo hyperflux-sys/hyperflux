@@ -93,8 +93,8 @@ struct Cli {
 
     /// Select host-side vCPU actuation.
     ///
-    /// `auto` preserves historical behavior. The colocation run script passes
-    /// `affinity` or `kflux` explicitly so run labels cannot hide fallback.
+    /// `auto` uses kFlux when it is available and falls back to affinity. Pass
+    /// `affinity` or `kflux` to rule out a silent fallback.
     #[arg(long, value_enum, default_value_t = ActuationBackendArg::Auto)]
     actuation_backend: ActuationBackendArg,
 
@@ -444,10 +444,8 @@ fn main() {
     //   FLUXION_POLL_US              — poll_interval_us (u64, microseconds).
     //                                  Gates the dataplane slow pass (metric
     //                                  collection + policy + actuation).
-    //                                  Setting `0`
-    //                                  disables the gate entirely (every-iter
-    //                                  policy — eval kill switch for A/B
-    //                                  against pre-gate behavior).
+    //                                  Setting `0` disables the gate, so the
+    //                                  policy runs on every iteration.
     //   FLUXION_GRANT_THRESHOLD_NS   — queue_delay_grant_threshold_ns (u64, ns)
     //   FLUXION_WARMUP_GRACE_MS      — needer_warmup_grace_ms (u64, ms)
     //   FLUXION_MIN_HOLD_US          — min_hold_time (u64, microseconds)

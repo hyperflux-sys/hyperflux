@@ -246,10 +246,10 @@ case "${MODE}" in
 esac
 CH_NET_MODE="$(canonical_ch_net_mode "${CH_NET_MODE}")"
 if [[ "${MODE}" == "ch-alone" && "${LC_APP}" != "memcached" ]]; then
-  die "ch-alone currently supports --lc memcached only; add the Cloud Hypervisor Linux runner for ${LC_APP} before enabling this combination"
+  die "ch-alone supports --lc memcached only"
 fi
 if [[ "${MODE}" == "ch-static" && ( "${LC_APP}" != "memcached" || "${BE_APP}" != "x264" ) ]]; then
-  die "ch-static currently supports --lc memcached --be x264 only"
+  die "ch-static supports --lc memcached --be x264 only"
 fi
 case "${ACTUATION}" in
   affinity|kflux) ;;
@@ -1018,7 +1018,7 @@ run_fc_alone() {
       "${REPO_ROOT}/bench/fc-webserver/run.sh"
       ;;
     tpch)
-      die "Firecracker-alone tpch LC is not routed through mini-colocation yet; use bench/tpch-open-loop/sweep.sh for standalone TPC-H"
+      die "fc-alone does not support --lc tpch; use bench/tpch-open-loop/sweep.sh"
       ;;
   esac
 }
@@ -1065,10 +1065,10 @@ run_ch_alone() {
       "${REPO_ROOT}/bench/ch-memcached/run.sh"
       ;;
     webserver)
-      die "Cloud-Hypervisor-alone webserver is not routed through mini-colocation yet; add bench/ch-webserver/run.sh before enabling this combination"
+      die "ch-alone does not support --lc webserver"
       ;;
     tpch)
-      die "Cloud-Hypervisor-alone tpch LC is not routed through mini-colocation yet; use the standalone TPC-H harness until a Linux/Cloud-Hypervisor TPC-H runner lands"
+      die "ch-alone does not support --lc tpch"
       ;;
   esac
 }
@@ -1076,13 +1076,13 @@ run_ch_alone() {
 run_fc_static() {
   case "${BE_APP}" in
     tpch)
-      die "fc-static with BE=tpch is scaffolded but not runnable yet: this repo has no Firecracker/Linux TPC-H BE runner. Add bench/fc-tpch/run.sh and wire it here."
+      die "fc-static does not support --be tpch"
       ;;
     x264) ;;
   esac
 
   if ! is_memcached_family "${LC_APP}"; then
-    die "fc-static with BE=x264 currently supports --lc memcached only; add a barrier to the ${LC_APP} Firecracker runner before enabling this combination"
+    die "fc-static supports --lc memcached only"
   fi
 
   phase_split
@@ -1230,13 +1230,13 @@ run_fc_static() {
 run_ch_static() {
   case "${BE_APP}" in
     tpch)
-      die "ch-static with BE=tpch is scaffolded but not runnable yet: this repo has no Cloud Hypervisor/Linux TPC-H BE runner. Add bench/ch-tpch/run.sh and wire it here."
+      die "ch-static does not support --be tpch"
       ;;
     x264) ;;
   esac
 
   if ! is_memcached_family "${LC_APP}"; then
-    die "ch-static with BE=x264 currently supports --lc memcached only; add a barrier to the ${LC_APP} Cloud Hypervisor runner before enabling this combination"
+    die "ch-static supports --lc memcached only"
   fi
 
   phase_split

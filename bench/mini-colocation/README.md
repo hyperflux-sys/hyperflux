@@ -15,14 +15,10 @@ This folder contains a small wrapper harness for one-LC/one-BE comparisons.
 
 `tpch` and the common typo `tcph` are accepted as app names. As LC, TPC-H uses
 the open-loop `tpch_lc` Q1 adapter and the host target-rate driver shape. As
-BE, TPC-H uses the existing closed-loop/saturating `tpch_continuous` donor.
-Firecracker TPC-H is recognized but intentionally fails with an explicit
-message until the Linux TPC-H payload and runner land. Firecracker static
-colocation currently supports the memcached+x264 comparison lane; webserver+x264
-needs the same start-barrier hook added to `bench/fc-webserver/run.sh`.
-Cloud Hypervisor alone mode currently supports memcached only. Cloud Hypervisor
-static colocation currently supports memcached+x264 only. Webserver and TPC-H
-need separate Linux guest payload runners before they can be enabled.
+BE, TPC-H uses the closed-loop/saturating `tpch_continuous` donor.
+Firecracker alone mode supports memcached and webserver, and Cloud Hypervisor
+alone mode supports memcached. Static colocation supports memcached+x264 on
+both. The script rejects the other combinations.
 
 ## Load model
 
@@ -41,7 +37,7 @@ need separate Linux guest payload runners before they can be enabled.
   waits until both TCP endpoints are ready, then releases both host drivers
   through a shared start barrier. The LC and BE host drivers use separate
   physical-core groups by default.
-- `--clean-window` replaces the legacy step shape with
+- `--clean-window` replaces the step shape with
   `prime -> drain -> measure -> cooldown`. `prime` sends unmeasured LC traffic
   at `--prime-rate`, `drain` sends zero LC traffic so earlier backlog can clear,
   `measure` is the only measured LC phase, and `cooldown` sends zero LC traffic
@@ -50,14 +46,14 @@ need separate Linux guest payload runners before they can be enabled.
 - Firecracker host drivers are pinned away from the VM app-core mask by default
   while staying in the same NUMA node as the VM cores. If the host exposes SMT
   sibling topology, the default also avoids sibling logical CPUs of the VM app
-  cores. For example, with VM cores `0-7` on the current 64-CPU host, the
+  cores. For example, with VM cores `0-7` on a host with 64 logical CPUs, the
   loadgen default resolves to the pool `8-15,40-47`; `fc-static` then splits
   that pool into LC `8-11,40-43` and BE `12-15,44-47`.
 
 ## Examples
 
 Run LC alone on Firecracker with 8 LC cores. The wrapper expands `--rate`
-into the selected phase shape; for legacy runs that is warmup/pre/burst/post,
+into the selected phase shape; by default that is warmup/pre/burst/post,
 and for clean-window runs that is prime/drain/measure/cooldown.
 
 ```bash
@@ -220,8 +216,8 @@ bench/mini-colocation/run-memcached-x264-matrix.sh \
 - `bench/mini-colocation/sweep-load.sh --constant-rate` for HyperFlux and
   `fc-static` sweeps where every swept value should be used as both
   `--rate-low` and `--rate-high`.
-- `--actuation kflux|affinity` for HyperFlux runs. `kflux` is the evaluation
-  default; `affinity` is only for fallback/debug on machines without kFlux.
+- `--actuation kflux|affinity` for HyperFlux runs. `kflux` is the
+  default; `affinity` is a fallback for debugging on machines without kFlux.
 - `--hf-lc-max-cores`, `--hf-lc-guaranteed-cores`, and
   `--hf-lc-spinning-vcpus` control HyperFlux LC shape for both
   `hyperflux-alone` and `hyperflux` modes.
@@ -309,7 +305,7 @@ execution, request completion, or first-instruction latency. It also does not
 prove that execution stayed on the originally selected physical core thereafter.
 Schema 2 reports the ordered FluxOS timestamp mapped through the per-vCPU KVM
 TSC offset as the primary endpoint. Host observation delay is reported separately;
-it does not inflate guest-stamped latency. Legacy schema-1 records remain
+it does not inflate guest-stamped latency. Schema-1 records are
 observation-only.
 
 See [the measurement contract](../../docs/reference/runtime-transfer-telemetry.md) for

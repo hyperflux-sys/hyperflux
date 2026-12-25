@@ -268,9 +268,9 @@ def flatten_core_summary(
     for vm_id, stats in core_summary.items():
         meta = vm_map.get(vm_id, {})
         prefix = "lc" if meta.get("role") == "latency_critical" else "be"
-        # One-LC/one-BE sweeps have one VM per prefix. If a future run adds
-        # more, keep the first columns stable and leave raw core_usage.csv as
-        # the authoritative per-VM record.
+        # One-LC/one-BE sweeps have one VM per prefix. With more VMs,
+        # these columns hold the first one, and raw core_usage.csv is the
+        # authoritative per-VM record.
         if f"{prefix}_avg_active_cores" in out:
             continue
         out[f"{prefix}_vm"] = meta.get("scenario_id", str(vm_id))

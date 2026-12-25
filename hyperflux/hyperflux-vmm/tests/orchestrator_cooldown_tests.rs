@@ -1,6 +1,6 @@
 //! Pair-level cooldown regression tests.
 //!
-//! Asserts that the (donor_vm, recipient_vm) pair cooldown added to
+//! Asserts that the (donor_vm, recipient_vm) pair cooldown in
 //! `Orchestrator::plan_reallocations` fires in BOTH directions:
 //!
 //! - **Within cooldown window:** a second `plan_reallocations` call for the

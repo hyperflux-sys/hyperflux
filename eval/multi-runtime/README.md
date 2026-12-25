@@ -91,8 +91,8 @@ eval/multi-runtime/run.sh --repetitions 3
 HF_TESTBED=chameleon eval/multi-runtime/run.sh
 ```
 
-`HF_TESTBED` selects the testbed for every row; the default `same-host` is the
-historical setup. Prepare both hosts first, as described in
+`HF_TESTBED` selects the testbed for every row; the default `same-host` runs the
+load generators on the server. Prepare both hosts first, as described in
 [eval/common/testbeds](../common/testbeds/README.md).
 
 The runner writes:

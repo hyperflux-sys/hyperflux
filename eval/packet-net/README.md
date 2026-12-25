@@ -52,9 +52,8 @@ demand, and DPDK burst counters.
 
 Throughput chunks default to Caladan's `TCP_WIN` (`0x1ffff` bytes) and are capped
 there so the standard same-host comparison exercises Caladan-sized TCP
-window-budget sends. The guest peers keep RTT payloads on the old 16 KiB
-stack-buffer path, and callers can still pass `--chunk-size 16384` when they
-intentionally want the legacy chunk-shape diagnostic.
+window-budget sends. The guest peers send RTT payloads from a 16 KiB stack
+buffer; pass `--chunk-size 16384` to use that chunk size for throughput too.
 
 Summaries include a compact `bottleneck_verdict`:
 
@@ -106,7 +105,7 @@ idle-poll windows.
 
 Packet same-host runs use Fluxion's Caladan-style TX active-lane hints by
 default, so the host drains only lanes that FluxOS marked after publishing TX
-descriptors. The older full-lane-scan A/B switch has been removed.
+descriptors.
 
 Pass `--profile` directly, or use the `*-profile-repeat` Just targets, to
 enable guest-side Packet progress counters. Profiling is opt-in because it
@@ -247,14 +246,17 @@ HF_PACKET_HOST_IFACE=enp111s0f1 \
 just bench-packet-mlx5-live-profile-gate
 ```
 
-To check Packet networking under a bounded colocation workload, run:
+To check Packet networking under a colocation workload with a bounded core pool,
+run:
 
 ```bash
 just run-colocation-pattern-c
 just run-colocation-pattern-a-packet-gate
 ```
 
-That wrapper starts an external Fluxion with AF_PACKET, boots the short
+The first recipe runs LC Pattern C and the second Pattern A; see
+[the scenario schema](../../docs/reference/scenarios-schema.md) for the patterns.
+Each starts an external Fluxion with AF_PACKET, boots the short
 colocation workload with Packet VM IPs (`10.77.0.40+` by default), enables guest
 Packet profiling, runs `snapshot-derive`, and writes
 `derived/packet-net-workload-verdict.json` into the scenario snapshot.
@@ -263,7 +265,7 @@ The workload gate uses a bounded core pool by default
 so LC burst pressure has to exercise real core transfers instead of absorbing
 idle host-wide cores. Set `COLOCATION_CORE_POLICY=host-wide` or provide
 `COLOCATION_ALLOWED_CORES` explicitly for exploratory runs.
-`run-colocation-pattern-a-packet-gate` does the same with LC Pattern A. It runs
+`run-colocation-pattern-a-packet-gate` runs
 the `affinity:a` short scenario through the same external AF_PACKET path and
 then validates `summary.json` with
 `eval/scenarios/scripts/check-colocation-packet-gate.py`. That gate requires the

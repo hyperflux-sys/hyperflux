@@ -77,12 +77,12 @@ A guest thread blocked on packet readiness (an RX or TX waiter) is wake interest
 not work: the packet service wakes the VM when a frame or TX space arrives. Only
 queued RX frames, due timers, and pending external wakes ask for a core; a TX
 waiter behind queued frames only protects its VM's cores. Counting waiters as work
-kept idle servers waking up with nothing to do.
+would keep waking idle servers that have nothing to do.
 
 A busy RX lane whose progress owner is running asks for no vCPU of its own: the
 owner drains it, and queued-frame age requests more cores like any other work.
 Only a VM with no running vCPU flags its busy lanes for a wake; waking one vCPU
-per busy lane spread LC over cores it did not need.
+per busy lane would spread LC over cores it does not need.
 
 Where another VM has a vCPU waiting for a core, re-wake a yielded vCPU only for
 demand that no running vCPU of its VM will take, and pick the VM's most recently

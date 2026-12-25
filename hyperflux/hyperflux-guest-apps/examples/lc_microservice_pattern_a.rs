@@ -10,16 +10,9 @@
 //!
 //! ## Persistent connections
 //!
-//! Prior design: one-shot connections — each request was a fresh
-//! `connect → write → read → close` cycle on the host, and the guest
-//! accept loop read the header itself then spawned a per-request worker
-//! uThread that died after replying. That pattern absorbed burst
-//! pressure at the TCP accept layer and never let the FluxOS runqueue
-//! observe concurrent uThreads (≤ 2 alive at any moment), so
-//! `avg_queue_delay_ns` stayed at 0 and the harvest policy never saw LC
-//! as a needer.
+//! Clients keep their connections open, so that burst pressure reaches the
+//! FluxOS runqueue instead of being absorbed at the TCP accept layer:
 //!
-//! Current design:
 //!   - Accept loop spawns ONE long-lived `connection_reader_loop` uThread
 //!     per accepted connection.
 //!   - Each reader uThread owns its `TcpStream` and loops:
@@ -39,13 +32,10 @@
 //! - Request (8 bytes LE): `iterations: u32` + `request_id: u32`.
 //! - Reply (40 bytes LE): 5 × u64 in order:
 //!   `[request_id, accept_tsc, compute_start_tsc, compute_end_tsc, reply_done_tsc]`
-//!   where `accept_tsc` is now captured per-request when the reader
-//!   observes the header (not when the connection was accepted — see
-//!   docstring on `connection_reader_loop`). Downstream consumers use
-//!   `reply_done - accept_tsc` as end-to-end latency; the semantic shift
-//!   for persistent connections is: "per-request exec_start" rather
-//!   than "per-connection accept", which is the more useful latency
-//!   breakdown anyway.
+//!   where `accept_tsc` is captured per request when the reader
+//!   observes the header, not when the connection was accepted (see
+//!   `connection_reader_loop`). Downstream consumers use
+//!   `reply_done - accept_tsc` as end-to-end latency.
 
 #![no_std]
 #![no_main]
@@ -65,18 +55,16 @@ use hyperflux_fluxos::{serial_println, spawn_closure, yield_now};
 hyperflux_fluxos::entry!(main);
 
 const LISTEN_PORTS: [u16; 4] = [32301, 32311, 32321, 32331];
-/// Listener accept-queue depth per port. Bumped from 8 → 4096 after
-/// measurement showed the original value absorbed burst
-/// pressure at the TCP layer (preventing FluxOS runqueue from observing
-/// it). Per-port × 4 ports = 16 k total; well within memory budget, and
-/// lets a sustained 8 kQPS × 100 µs burst actually saturate the guest.
+/// Listener accept-queue depth per port. It is deep, so that a burst reaches
+/// the FluxOS runqueue instead of being absorbed at the TCP layer. 4 ports
+/// make 16 k in total, well within the memory budget.
 const LISTEN_BACKLOG: u32 = 4096;
 
 /// Upper bound on accepted connections. With the persistent-connection
 /// design, `served` counts distinct TCP connections (not requests), so
 /// the envelope scales with `driver_concurrency + retries` rather than
-/// the full request volume. Legacy one-shot drivers still use one
-/// connection per request, so the cap remains generous.
+/// the full request volume. One-shot clients use one connection per
+/// request, so the cap is generous.
 const MAX_REQUESTS: u32 = 10_000_000;
 
 /// Drain completed connection-reader handles when the pending vec reaches
@@ -103,8 +91,8 @@ fn drain_finished_handles(handles: &mut Vec<JoinHandle>) {
 
 /// `synthetic_compute` is intentionally yield-free to match the
 /// calibration binary and to avoid amplifying the cooperative
-/// scheduler's per-yield cost on 1-vCPU legacy-smoke runs (which has
-/// no siblings to transfer to). Under the persistent-connection
+/// scheduler's per-yield cost on 1-vCPU runs (which have no siblings to
+/// transfer to). Under the persistent-connection
 /// load on 1 active vCPU, FluxOS's preemption timer is what rotates
 /// between the `driver_concurrency` long-lived reader uThreads;
 /// additional voluntary yields during compute would shorten each
@@ -127,7 +115,7 @@ fn synthetic_compute(iterations: u32) -> u64 {
 /// before looping back for the next header. Terminates on:
 ///
 ///   - `recv` returning `Ok(0)` (peer closed — normal termination for
-///     legacy one-shot drivers and for persistent drivers at scenario end).
+///     one-shot clients and for persistent drivers at scenario end).
 ///   - `recv` returning an error (propagated to the serial log).
 ///   - `iterations == 0` shutdown sentinel (signals `shutdown` so the
 ///     main accept loop exits too).
@@ -138,7 +126,7 @@ fn synthetic_compute(iterations: u32) -> u64 {
 /// is fully read**, not at connection accept time. Under persistent-
 /// connection load, the scheduling latency that matters for latency
 /// percentiles is "header arrived at kernel → compute starts", which
-/// this point captures. For legacy one-shot callers the distinction
+/// this point captures. For one-shot callers the distinction
 /// is microseconds (negligible against the smoke tests' generous
 /// sanity bounds of 5 M–10 M cycles).
 fn connection_reader_loop(stream: TcpStream, shutdown: Arc<AtomicBool>) {
@@ -149,7 +137,7 @@ fn connection_reader_loop(stream: TcpStream, shutdown: Arc<AtomicBool>) {
         // Read exactly one request header. Persistent scenario drivers keep
         // the stream open between requests, so timing out here would turn
         // ordinary low-load gaps into reconnect churn and can leave stale
-        // headers behind if a connection id is reused. Legacy one-shot tests
+        // headers behind if a connection id is reused. One-shot tests
         // half-close their write side after sending the header, so the next
         // loop observes EOF immediately after the reply.
         let mut header = [0u8; 8];
@@ -253,8 +241,8 @@ fn main() {
     let shutdown: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
 
     // `served` counts accepted connections, not requests. With persistent
-    // connections that's typically `driver_concurrency`; with legacy
-    // one-shot drivers it matches the per-request connection count.
+    // connections that's typically `driver_concurrency`; with
+    // one-shot clients it matches the per-request connection count.
     let mut served: u32 = 0;
     let mut handles: Vec<JoinHandle> = Vec::new();
 

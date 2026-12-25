@@ -5,8 +5,7 @@ edition = "2024"
 description = "Arrival times and the per-request sample of the LC scenario workload (eval/scenarios/src/workloads/lc.rs)."
 
 # Standalone crate — NOT a member of the hyperflux/ workspace so eval
-# tooling stays insulated from the KVM/system dependency surface. Same
-# precedent as eval/snapshots/, eval/tpch/, eval/scenarios/.
+# tooling stays insulated from the KVM/system dependency surface.
 #
 # Build:  cargo build --manifest-path eval/lc-common/Cargo.toml
 # Test:   cargo test  --manifest-path eval/lc-common/Cargo.toml

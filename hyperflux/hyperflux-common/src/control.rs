@@ -1126,8 +1126,8 @@ impl VcpuControlBlock {
     /// Volatile-read the guest-published `oldest_ready_tsc` (raw guest TSC of
     /// the oldest runnable thread on this vCPU).
     ///
-    /// Returns `u64::MAX` when the vCPU's runqueue is empty (a sentinel:
-    /// host callers must short-circuit on this value).
+    /// Returns `u64::MAX` when the vCPU's runqueue is empty. This is a sentinel:
+    /// host callers must short-circuit on it.
     ///
     /// The value is a single 8-byte aligned word at block offset 56 and is
     /// atomic under x86-64 semantics (SDM Vol 3A §8.1.1); `Relaxed` ordering is

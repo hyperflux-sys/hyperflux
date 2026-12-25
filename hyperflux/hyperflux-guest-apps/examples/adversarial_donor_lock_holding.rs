@@ -14,9 +14,8 @@
 //!     never voluntarily yields between acquire and release; the
 //!     contender-side `park_current()` cooperatively sleeps but the
 //!     VMM-issued park-request against the lock-holder cannot complete.
-//!     THIS STALL/DEADLOCK IS EXPECTED — it shows that
-//!     cooperative-only systems cannot harvest from
-//!     lock-holding donors. **Do NOT attempt to fix it.**
+//!     This stall is expected: it shows that cooperative-only systems
+//!     cannot harvest from lock-holding donors.
 //!
 //! **Yield hygiene (strictly enforced):**
 //!   The critical section contains ONLY stack-allocated integer arithmetic

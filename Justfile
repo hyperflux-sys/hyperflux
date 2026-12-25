@@ -479,7 +479,7 @@ test-full-matrix-live:
 
 # Colocation short-variant smoke regression through the live Packet path.
 #
-# Packet is the default workload network now, so this recipe must not invoke
+# Packet is the default workload network, so this recipe must not invoke
 # colocation-runner directly in-process. The scenario script starts Fluxion with
 # AF_PACKET, passes --fluxion-socket, builds the required guest ELFs, and runs
 # the same external-daemon path used by workload Packet evaluations.

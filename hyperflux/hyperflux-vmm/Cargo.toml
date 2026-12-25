@@ -12,19 +12,17 @@ default = ["lazy-mem"]
 # Reduces startup latency (pages committed on first access) at the cost
 # of potential EPT faults during early guest execution.
 lazy-mem = []
-# Cooperative-only ablation. Disables the forced-preempt
+# Cooperative-only build, for comparison. Disables the forced-preempt
 # dispatch path in the park handler and propagates the feature to the
 # bundled hyperflux-fluxos sub-build via build.rs (using
 # CARGO_FEATURE_COOPERATIVE_ONLY). See `docs/reference/cooperative-only-ablation.md` §3.
 cooperative-only = []
-# Resurrect the legacy donation-mechanism surface
+# Compile in the donation mechanism
 # (`VmMetrics::can_donate`, `Orchestrator::can_vm_donate`, and the
 # `harvest_mechanism == HarvestMechanism::Donation` dispatch branch in
 # `Orchestrator::plan_reallocations_with_reserved`). Default builds compile
 # these out entirely and run only the preempt-mode policy.
-# Enable this feature for A/B comparison against the earlier donation
-# mechanism or to keep the historical-contract audit tests in scope
-# (see `tests/fluxos_core_reallocation.rs :: test_vm_with_work_not_selected_as_donor_at_high_delay`).
+# Enable this feature to compare the two mechanisms.
 harvest-mechanism-donation = []
 # Compile guest page-table snapshots for KVM shutdown forensics. Runtime use is
 # still env-gated, but default builds omit the walker and extra shutdown path.

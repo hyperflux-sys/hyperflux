@@ -33,12 +33,12 @@ Default cases:
 | `ch-cgroup-vhost-colocated` | paired host cgroup v2 `cpu.max` changes | Two Cloud Hypervisor VMs, boot 8 vCPUs, 16 `vhost-user-net` queues; LC quota 2/6, BE quota 6/2; vhost backends on service cores |
 | `ch-hotplug-vhost-colocated` | paired Cloud Hypervisor `/vm.resize` | Two Cloud Hypervisor VMs, boot 8 vCPUs with 16 queues; initial resize LC/BE to 2/6, high/peak resize to 6/2; vhost backends on service cores |
 
-`--be tpch` currently runs only `hyperflux-colocated`, because this repo does
-not yet include Firecracker or Cloud Hypervisor Linux TPC-H BE runners. The
+`--be tpch` runs only `hyperflux-colocated`; the Firecracker and Cloud
+Hypervisor cases support x264 only. The
 TPC-H BE is the same in-guest `tpch_q1_continuous` workload used by the
 colocation sweep.
 
-Legacy Memcached-alone cases remain callable by name for comparison:
+Memcached-alone cases run only when named:
 `hyperflux-elastic`, `fc-cgroup`, `ch-cgroup-vhost`, and `ch-hotplug-vhost`.
 
 ## Run

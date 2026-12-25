@@ -12,8 +12,8 @@
 //! is stable across host and guest.
 //!
 //! The fields answer four questions about each harvest:
-//! - Stranded work: `stall_count` should be 0 under HyperFlux full and is
-//!   non-zero under the cooperative-only ablation.
+//! - Stranded work: `stall_count` should be 0 in default builds and can be
+//!   non-zero in a cooperative-only build.
 //! - Donor throughput during the harvest: `donor_throughput_pre` vs
 //!   `donor_throughput_during`.
 //! - Donor recovery time: `recovery_point_tsc` vs `harvest_end_tsc`.
@@ -38,11 +38,6 @@ pub const HARVEST_THROUGHPUT_SAMPLE_COUNT: usize = 8;
 /// Bump this whenever any field is added, removed, or changes size.
 /// Downstream telemetry consumers MUST refuse to parse records whose
 /// `schema_version` differs from this constant.
-///
-/// History:
-/// - v1: original layout.
-/// - v2: added `HarvestEvent::mechanism: u8` at offset 89,
-///   shrunk `reserved` to 38 bytes. Layout total/alignment unchanged.
 pub const TELEMETRY_SCHEMA_VERSION: u32 = 2;
 
 /// Sentinel value used in [`HarvestEvent::recovery_point_tsc`] when donor
@@ -56,12 +51,11 @@ pub const HARVEST_RECOVERY_PENDING: u64 = u64::MAX;
 /// can attribute donor harm to the specific reallocation pathway:
 ///
 /// - `Preemption` (default): the actuator drives the donor vCPU off
-///   its core via an IPI-based forced preempt. Used by all production
-///   builds in this release.
-/// - `Donation` (legacy, ablation only): the actuator waits for the donor
-///   vCPU to cooperatively park itself before claiming the core. Retained
-///   behind the `harvest-mechanism-donation` Cargo feature on
-///   `hyperflux-vmm` for A/B comparison against the earlier mechanism.
+///   its core via an IPI-based forced preempt. Used by all default builds.
+/// - `Donation`: the actuator waits for the donor vCPU to cooperatively park
+///   itself before claiming the core. Compiled in only with the
+///   `harvest-mechanism-donation` Cargo feature on `hyperflux-vmm`, for A/B
+///   comparison.
 ///
 /// The repr is `u8` so the discriminant matches the byte stored in
 /// [`HarvestEvent::mechanism`]. Adding a variant is a schema-breaking change
@@ -69,7 +63,7 @@ pub const HARVEST_RECOVERY_PENDING: u64 = u64::MAX;
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum HarvestMechanism {
-    /// Cooperative donation pathway (legacy / ablation).
+    /// Cooperative donation pathway (opt-in, for comparison).
     Donation = 0,
     /// Forced-preempt pathway (default).
     #[default]
@@ -110,7 +104,7 @@ impl HarvestMechanism {
 /// - Offset  52: `schema_version`          (u32)
 /// - Offset  56: `donor_throughput_during` ([u32; 8])
 /// - Offset  88: `cores_transferred`       (u8)
-/// - Offset  89: `mechanism`               (u8)         — schema v2
+/// - Offset  89: `mechanism`               (u8)
 /// - Offset  90: `reserved`                ([u8; 38])
 #[repr(C, align(64))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -137,8 +131,7 @@ pub struct HarvestEvent {
     pub donor_throughput_post: u32,
     /// Count of runnable uThreads stranded by the harvest.
     ///
-    /// Must be 0 under HyperFlux full; expected non-zero under the
-    /// cooperative-only ablation.
+    /// Must be 0 in default builds; a cooperative-only build can strand work.
     pub stall_count: u32,
     /// Schema version; initialized to [`TELEMETRY_SCHEMA_VERSION`].
     pub schema_version: u32,
@@ -149,8 +142,8 @@ pub struct HarvestEvent {
     /// Number of cores transferred in this harvest event.
     pub cores_transferred: u8,
     /// Mechanism used by the actuator to free this core from the donor.
-    /// Discriminant of [`HarvestMechanism`]: `0` = `Donation` (legacy
-    /// ablation), `1` = `Preemption` (default). Stamped by the
+    /// Discriminant of [`HarvestMechanism`]: `0` = `Donation`
+    /// (opt-in), `1` = `Preemption` (default). Stamped by the
     /// dataplane actuator at emission time
     /// (the policy layer never sets this field).
     pub mechanism: u8,
@@ -180,9 +173,8 @@ impl HarvestEvent {
             schema_version: TELEMETRY_SCHEMA_VERSION,
             donor_throughput_during: [0u32; HARVEST_THROUGHPUT_SAMPLE_COUNT],
             cores_transferred: 0,
-            // Default to the production mechanism (Preemption = 1). The dataplane
-            // actuator overrides this under the `harvest-mechanism-donation`
-            // ablation feature.
+            // Default to Preemption (= 1). The dataplane actuator overrides this
+            // under the `harvest-mechanism-donation` feature.
             mechanism: HarvestMechanism::Preemption as u8,
             reserved: [0u8; 38],
         }
@@ -219,7 +211,7 @@ const _: () = assert!(core::mem::offset_of!(HarvestEvent, reserved) == 90);
 // of that doc).
 //
 // Thread-safety: emission happens from many call-sites on the dataplane
-// thread today and potentially from other threads in the future. The sink
+// thread, and other threads may use it too. The sink
 // wraps its writer in a `Mutex` so the trait object is `Send + Sync` by
 // construction.
 // ---------------------------------------------------------------------------
@@ -233,9 +225,8 @@ const _: () = assert!(core::mem::offset_of!(HarvestEvent, reserved) == 90);
 /// In practice the Fluxion dataplane passes `host_tsc_now_fence()` at the
 /// point of emission.
 ///
-/// Emits a single `schema_version` key per record (per the format doc §6)
-/// — the outer common field and the struct's inner field
-/// collapse to one value, which must always equal
+/// Emits a single `schema_version` key per record: the outer common field and
+/// the struct's inner field collapse to one value, which must always equal
 /// [`TELEMETRY_SCHEMA_VERSION`].
 ///
 /// `failure_reason` is present only on records of failed transfers.
@@ -810,8 +801,8 @@ impl WorkloadMetricSink for JsonlSink {
 // TimingPoint stub.
 //
 // Emission is not wired yet. The struct shape and the closed `phase` enum are
-// frozen here so emission can be added without changing the format. The stub is gated behind the `timing-emit` Cargo feature,
-// defaulted off in this release.
+// fixed here so emission can be added without changing the format. The stub is
+// gated behind the `timing-emit` Cargo feature, which is off by default.
 //
 // See `docs/reference/telemetry-format.md` §3.2 for the shape contract.
 // ---------------------------------------------------------------------------
@@ -836,10 +827,9 @@ pub enum TimingPhase {
 
 /// Reserved timing-point record shape.
 ///
-/// TODO: populate emission at the 8 phases enumerated by
-/// [`TimingPhase`]. This struct is the authoritative Rust-side shape; any
-/// rename here propagates to `docs/reference/telemetry-format.md` §3.2 in the
-/// same commit.
+/// Nothing emits these records yet. This struct is the authoritative Rust-side
+/// shape for the 8 phases of [`TimingPhase`]; keep
+/// `docs/reference/telemetry-format.md` §3.2 in step with it.
 #[cfg(feature = "timing-emit")]
 #[derive(Debug, Clone, Copy)]
 pub struct TimingPoint {
@@ -954,7 +944,7 @@ mod emitter_tests {
             line.contains("\"donor_throughput_during\":[9600,9420,9380,9410,9500,9540,9610,9650]")
         );
         assert!(line.contains("\"cores_transferred\":2"));
-        // schema v2: `HarvestEvent::default` (called by `new()`) stamps
+        // `HarvestEvent::default` (called by `new()`) stamps
         // Preemption (1), so the snake_case label is "preemption".
         assert!(line.contains("\"mechanism\":\"preemption\""));
 

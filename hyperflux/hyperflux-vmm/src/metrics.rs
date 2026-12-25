@@ -759,9 +759,9 @@ mod tests {
     }
 
     /// Program a known offset through `KVM_SET_DEVICE_ATTR` and require the
-    /// capture to return exactly its negation. The previous MSR-plus-`rdtsc`
-    /// estimate fails this for a programmed zero: it returns the cost of the
-    /// ioctl it used to take the sample.
+    /// capture to return exactly its negation. An MSR-plus-`rdtsc` estimate
+    /// fails this for a programmed zero: it returns the cost of the ioctl that
+    /// takes the sample.
     #[test]
     #[ignore = "requires /dev/kvm and the x86 vCPU TSC offset attribute"]
     fn captured_tsc_offset_matches_programmed_offset_exactly() {

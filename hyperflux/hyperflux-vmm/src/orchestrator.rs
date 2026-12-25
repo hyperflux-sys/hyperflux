@@ -103,19 +103,18 @@ impl FromStr for VmPriorityClass {
 /// the host; this enum only toggles which one the policy entry points
 /// (`needs_cores`, `can_donate`, `grant_pressure_ns`) read.
 ///
-/// `Avg` is the legacy `VmMetrics::avg_queue_delay_ns` derived from FluxOS
+/// `Avg` is `VmMetrics::avg_queue_delay_ns` derived from FluxOS
 /// `metric_snapshot`; it averages across runnable threads and dilutes
-/// single-worker head-of-queue pressure. `OldestReadyMax` is the new
+/// single-worker head-of-queue pressure. `OldestReadyMax` is
 /// `VmMetrics::max_queue_delay_ns` derived from per-vCPU `oldest_ready_tsc`
 /// with MAX aggregation across active vCPUs. Default is `OldestReadyMax`;
-/// the `Avg` variant is kept as an A/B bridge and will be dropped at the
-/// next ABI bump.
+/// `Avg` is there for A/B comparison.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum QueueDelaySignal {
-    /// Legacy averaged signal. Kept for A/B comparison only.
+    /// Averaged signal, for A/B comparison only.
     Avg,
-    /// New default: MAX across active vCPUs of per-vCPU oldest-ready TSC delay.
+    /// Default: MAX across active vCPUs of per-vCPU oldest-ready TSC delay.
     OldestReadyMax,
 }
 
@@ -147,8 +146,7 @@ pub struct OrchestratorConfig {
     /// polling) continues to run every dataplane iteration.
     ///
     /// Lower = more responsive but higher CPU cost on the dataplane core.
-    /// `0` disables the gate (every-iteration policy, eval kill switch for
-    /// A/B comparison against pre-gate behavior).
+    /// `0` disables the gate: the policy runs on every iteration.
     pub poll_interval_us: u64,
 
     /// Queue delay threshold (ns) above which a VM needs more cores.
@@ -172,7 +170,7 @@ pub struct OrchestratorConfig {
     /// Grace period after a VM transitions to Running during which it is NOT
     /// eligible to be selected as a needer. Suppresses boot-transient harvests
     /// that would otherwise fire on the first policy tick after guest admit.
-    /// Default chosen to cover observed ~1 s boot pressure window with safety margin.
+    /// The default covers guest boot with a safety margin.
     pub needer_warmup_grace_ms: u64,
 
     /// Pair-level cooldown after a completed harvest or reclaim.
@@ -215,14 +213,13 @@ pub struct OrchestratorConfig {
 
     /// Donation/Preemption A/B switch. When
     /// [`HarvestMechanism::Preemption`] (default), Phase 3 of
-    /// [`Orchestrator::plan_reallocations_with_reserved`] uses the new
+    /// [`Orchestrator::plan_reallocations_with_reserved`] uses the
     /// `select_donor_for_needer` preempt path: donor eligibility is purely
     /// structural (`donatable_cores > 0`) and the delay signal is a sort
     /// tiebreaker only — NOT a gate. When [`HarvestMechanism::Donation`]
-    /// (feature-gated behind `harvest-mechanism-donation`, ablation only),
-    /// Phase 3 falls back to the legacy `can_donate` path which also
-    /// requires the donor's own queue-delay to be below
-    /// `queue_delay_reclaim_threshold_ns`.
+    /// (feature-gated behind `harvest-mechanism-donation`, for comparison
+    /// only), Phase 3 uses the `can_donate` path, which also requires the
+    /// donor's own queue-delay to be below `queue_delay_reclaim_threshold_ns`.
     pub harvest_mechanism: HarvestMechanism,
 }
 
@@ -272,7 +269,7 @@ pub struct VcpuMetrics {
     /// Host-computed queue delay derived from the guest-published
     /// `oldest_ready_tsc` (raw guest TSC of the head-of-queue thread) via
     /// [`crate::metrics::vcpu_queue_delay_ns`]. Populated by
-    /// [`Orchestrator::read_vm_metrics`]. Distinct from the legacy averaged
+    /// [`Orchestrator::read_vm_metrics`]. Distinct from the averaged
     /// `queue_delay_ns` so both signals can coexist for A/B comparison.
     pub queue_delay_ns_oldest: u64,
 }
@@ -596,9 +593,8 @@ impl VmMetrics {
     /// elastic-fill path: once a VM has no active vCPU, runnable work cannot
     /// reliably age its queue-delay signal, so one recovery core is allowed
     /// for positive stranded work. The active branch dispatches on `signal`
-    /// `OldestReadyMax` reads the new `max_queue_delay_ns`,
-    /// `Avg` preserves the legacy `avg_queue_delay_ns` behaviour for
-    /// one-release A/B comparison.
+    /// (`OldestReadyMax` reads `max_queue_delay_ns`, `Avg` reads
+    /// `avg_queue_delay_ns`).
     pub fn needs_cores(&self, threshold_ns: u64, signal: QueueDelaySignal) -> bool {
         if self.startup_pending {
             return self.active_core_count == 0;
@@ -667,12 +663,12 @@ impl VmMetrics {
     /// by default — so a single stuck worker on a donor-VM blocks donation
     /// even when the average looks calm.
     ///
-    /// Retired from the default build. The preempt-mode policy
+    /// Not part of the default build. The preempt-mode policy
     /// uses [`Self::is_eligible_donor`] / [`Self::donatable_cores`]
     /// and consults the delay signal only as a sort tiebreaker inside
     /// [`Orchestrator::select_donor_for_needer`]. This method is compiled in
-    /// only under the `harvest-mechanism-donation` feature so the legacy
-    /// donation branch remains buildable for preemption vs donation comparisons.
+    /// only under the `harvest-mechanism-donation` feature, for preemption vs
+    /// donation comparisons.
     #[cfg(feature = "harvest-mechanism-donation")]
     pub fn can_donate(&self, threshold_ns: u64, signal: QueueDelaySignal) -> bool {
         self.committed_core_count() > self.guaranteed_cores
@@ -766,9 +762,8 @@ pub struct ReallocationDecision {
     pub core_id: usize,
     /// When `true`, this is a pool activation: the core came from the
     /// orchestrator's free-core pool, and `donor_vm`/`donor_vcpu` are
-    /// [`POOL_ACTIVATION_SENTINEL`] placeholders. Defaults to `false` so
-    /// legacy harvest construction sites stay correct (see
-    /// `ReallocationDecision::harvest`).
+    /// [`POOL_ACTIVATION_SENTINEL`] placeholders. `false` for a
+    /// harvest (see `ReallocationDecision::harvest`).
     pub from_pool: bool,
 }
 
@@ -1095,8 +1090,8 @@ pub(crate) struct CoreAllocation {
 
 /// The core reallocation orchestrator.
 ///
-/// This operates on a single VM's vCPUs (vertical scaling).
-/// Multi-VM support adds cross-VM core movement.
+/// Plans which vCPUs of the attached VMs get the managed cores, including moves
+/// of a core from one VM to another.
 pub struct Orchestrator {
     config: OrchestratorConfig,
     /// Track when each core was last assigned (for hysteresis)
@@ -1255,7 +1250,7 @@ impl Orchestrator {
     }
 
     /// Feature-gated alongside [`VmMetrics::can_donate`]. The only
-    /// caller is the `HarvestMechanism::Donation` legacy branch of
+    /// caller is the `HarvestMechanism::Donation` branch of
     /// [`Self::plan_reallocations_with_reserved`], which is itself gated
     /// behind `harvest-mechanism-donation`.
     #[cfg(feature = "harvest-mechanism-donation")]
@@ -1397,8 +1392,8 @@ impl Orchestrator {
     /// mechanism. Eligibility is purely structural: any VM with
     /// `donatable_cores > 0` whose priority permits preemption and whose
     /// directed pair with the needer is not in cooldown. The donor's own
-    /// queue-delay does NOT gate eligibility — that was the `can_donate`
-    /// conjunct that prevented BE from donating under the donation mechanism.
+    /// queue-delay does NOT gate eligibility: a congested BE VM with surplus
+    /// cores can still give one up.
     ///
     /// Sort order: primary `grant_pressure_ns` ascending
     /// (least-congested donor first — smaller disruption cost), tiebreak on
@@ -1408,11 +1403,10 @@ impl Orchestrator {
     ///
     /// `used_donors` carries the donor `vm_id`s already consumed on the
     /// current tick so a single donor can contribute at most one core per
-    /// tick (matches the legacy `donor_idx += 1` semantics). The function
+    /// tick. The function
     /// also enforces `min_hold_time` on the donor's selected core; a failed
     /// hold-time check returns `None` rather than probing the next-best
-    /// donor — matches the legacy Phase 3 shape where the policy yields
-    /// this tick and retries next tick.
+    /// donor: the policy yields this tick and retries next tick.
     ///
     /// LC protection: an LC recipient with current grant-threshold pressure
     /// bypasses the full directed pair cooldown when reclaiming surplus BE
@@ -1499,10 +1493,8 @@ impl Orchestrator {
     /// is empty (i.e. every managed core is currently owned by some VM's
     /// Active/Parking vCPU).
     ///
-    /// Returns the lowest set bit (deterministic core-id order). The old
-    /// `Vec::pop` LIFO behaviour is not observable externally — callers
-    /// treat the pool as a set, and the in-tree `orchestrator_free_pool_tests`
-    /// suite does not assume any particular draining order.
+    /// Returns the lowest set bit (deterministic core-id order). Callers treat
+    /// the pool as a set and must not rely on the order.
     pub fn try_take_core_from_pool(&self) -> Option<usize> {
         let mut pool = self.free_core_pool.borrow_mut();
         let first = pool.ones().next()?;
@@ -1786,7 +1778,7 @@ impl Orchestrator {
             return decisions;
         }
 
-        // The `donors` Vec is ONLY consumed by the legacy donation
+        // The `donors` Vec is ONLY consumed by the donation
         // branch (`harvest_mechanism == HarvestMechanism::Donation`, gated
         // behind `harvest-mechanism-donation`). Under the default preempt-mode build
         // the donor-hunt loop calls `select_donor_for_needer` which filters
@@ -1955,16 +1947,14 @@ impl Orchestrator {
         // ── Phase 3: Match donors to (remaining) needers ──
         //
         // The default build runs ONLY the preempt path.
-        // The legacy donation branch is feature-gated behind
+        // The donation branch is feature-gated behind
         // `harvest-mechanism-donation` and is reached only when the operator
         // explicitly sets `harvest_mechanism = HarvestMechanism::Donation`
-        // under that feature — kept for preemption vs donation comparisons.
+        // under that feature, for preemption vs donation comparisons.
         #[cfg(feature = "harvest-mechanism-donation")]
         if matches!(self.config.harvest_mechanism, HarvestMechanism::Donation) {
-            // Legacy donation path. The earlier Phase 3: iterate over
-            // `can_donate`-filtered donors sorted by donor_sort_order and
-            // match them greedily to needers. Retained verbatim (modulo
-            // formatting) for A/B evaluation against the new preempt path.
+            // Donation path: iterate over `can_donate`-filtered donors sorted
+            // by donor_sort_order and match them greedily to needers.
             let mut donor_idx = 0;
             for needer in &needers {
                 let granted = consumed_dormant
@@ -2302,9 +2292,8 @@ mod tests {
             inactive_queue_delay_ns: Some(queue_delay),
             yield_count: 0,
             steal_count: 0,
-            // Seed the oldest-ready delay identically so older tests that
-            // encoded queue pressure through `queue_delay` continue to exercise
-            // the new default signal (`OldestReadyMax`).
+            // Seed the oldest-ready delay identically, so `queue_delay` drives
+            // the default signal (`OldestReadyMax`) as well.
             queue_delay_ns_oldest: queue_delay,
         }
     }
@@ -2787,7 +2776,7 @@ mod tests {
     // ───────────────────────────────────────────────────────────────
 
     /// Builds a VcpuMetrics whose oldest-ready delay is independent of the
-    /// legacy `queue_delay_ns`. Used by these tests to probe the MAX
+    /// averaged `queue_delay_ns`. Used by these tests to probe the MAX
     /// aggregation without leaking the averaged-signal semantics.
     fn make_active_vcpu_oldest(
         id: usize,
@@ -2886,14 +2875,13 @@ mod tests {
         assert!(!metrics.needs_cores(10_000, QueueDelaySignal::OldestReadyMax));
     }
 
-    /// one bad worker at 20 µs blocks donation even when the VM's
-    /// other vCPUs are calm — this is the key regression the averaged signal
-    /// introduced (a stuck worker was invisible to `can_donate`).
+    /// One bad worker at 20 µs blocks donation even when the VM's
+    /// other vCPUs are calm. The averaged signal would hide it from
+    /// `can_donate`.
     ///
-    /// Gated with `can_donate`. The preempt path does not consult
-    /// the delay signal for eligibility, so this regression surface is moot
-    /// under the default mechanism and the test only runs when the legacy
-    /// donation surface is reintroduced via `harvest-mechanism-donation`.
+    /// Gated with `can_donate`: the preempt path does not consult the delay
+    /// signal for eligibility, so this applies only to
+    /// `harvest-mechanism-donation` builds.
     #[cfg(feature = "harvest-mechanism-donation")]
     #[test]
     fn test_can_donate_blocked_by_high_max() {
@@ -2967,7 +2955,7 @@ mod tests {
     /// one at 500 µs, the others at 0 — per-VM MAX must be 500 µs (proves
     /// MAX not mean, so one slow vCPU is not diluted).
     ///
-    /// Uses `make_active_vcpu` which seeds both the legacy `queue_delay_ns`
+    /// Uses `make_active_vcpu` which seeds both `queue_delay_ns`
     /// and the `queue_delay_ns_oldest` identically, so we can directly
     /// compare MAX vs AVG on the same input set.
     #[test]
@@ -2988,9 +2976,8 @@ mod tests {
     // ───────────────────────────────────────────────────────────────
     // distribute_idle_cores + score_vm_for_core
     //
-    // Pins Phase 2 of `plan_reallocations` (the NEW idle-distribution
-    // pass) against its contract. Each test
-    // exercises a distinct decision branch:
+    // Pins Phase 2 of `plan_reallocations` (the idle-distribution pass)
+    // against its contract. Each test exercises a distinct decision branch:
     //
     //   - LC beats BE when both want more (priority term)
     //   - reserved affinity beats priority (reservation term)
@@ -3605,10 +3592,8 @@ mod tests {
     }
 
     /// An LC VM with 4 dormant vCPUs and 4 free-pool cores receives
-    /// all 4 pool cores in a single tick. Verifies that the old
-    /// one-pool-core-per-VM-per-tick limit is gone and that the
-    /// consumed-dormant tracking avoids the `pick_dormant_vcpu` aliasing bug
-    /// that motivated that limit.
+    /// all 4 pool cores in a single tick. The consumed-dormant tracking must
+    /// give each core its own vCPU.
     #[test]
     fn test_distribute_multiple_cores_to_same_lc_in_one_tick() {
         let orch = Orchestrator::new(OrchestratorConfig {
@@ -4373,8 +4358,7 @@ mod tests {
     // Pins `select_donor_for_needer`
     // against the behavioural contract:
     //
-    //   - congested donor with surplus is still eligible (the
-    //     `can_donate` self-congestion conjunct is gone)
+    //   - congested donor with surplus is still eligible
     //   - BE needer cannot preempt an LC donor (priority gate)
     //   - disruption-cost order — lower `grant_pressure_ns` wins
     //   - surplus-desc tiebreak at equal pressure
@@ -4429,10 +4413,7 @@ mod tests {
 
     /// Under preemption, a donor with `active > guaranteed` is
     /// eligible EVEN IF its own queue_delay exceeds
-    /// `queue_delay_reclaim_threshold_ns`. This is the whole point of
-    /// The old `can_donate` path would have rejected this donor
-    /// via its self-congestion conjunct; the new preempt path picks it
-    /// because donatable_cores > 0.
+    /// `queue_delay_reclaim_threshold_ns`: `donatable_cores > 0` is enough.
     #[test]
     fn test_preempt_selects_donor_with_surplus_regardless_of_own_queue_delay() {
         let orch = Orchestrator::new(OrchestratorConfig {
@@ -4457,11 +4438,9 @@ mod tests {
     }
 
     /// `can_receive_preempted_core_from` must block a BE needer
-    /// from taking cores off an LC donor — the priority gate is the only
-    /// eligibility check the preempt path preserves from the Donation
-    /// era. `LatencyCritical.can_preempt(BestEffort)` is true; the
-    /// reverse is false (see `VmPriorityClass::can_preempt` at
-    /// `orchestrator.rs:53–55`).
+    /// from taking cores off an LC donor — the preempt path checks
+    /// priorities as well as surplus. `LatencyCritical.can_preempt(BestEffort)`
+    /// is true; the reverse is false (see `VmPriorityClass::can_preempt`).
     #[test]
     fn test_preempt_respects_priority_gate() {
         let orch = Orchestrator::new(OrchestratorConfig {

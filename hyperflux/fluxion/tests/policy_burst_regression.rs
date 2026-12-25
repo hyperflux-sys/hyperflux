@@ -80,8 +80,8 @@ impl HarvestSink for CaptureSink {
 
 // ── helpers ──────────────────────────────────────────────────────────────────
 
-/// A real harvest has a donor VM. `u32::MAX` remains a defensive legacy
-/// sentinel, but free-pool wake churn no longer emits `harvest_event`.
+/// A real harvest has a donor VM. `u32::MAX` remains a defensive
+/// sentinel; a wake from the free pool emits no `harvest_event`.
 fn is_real_harvest(ev: &HarvestEvent) -> bool {
     ev.donor_vm_id != u32::MAX
 }
@@ -122,8 +122,7 @@ fn warmup_grace_blocks_boot_harvests() {
         // the assertion strong: even a hair-trigger orchestrator must not
         // fire during the grace window.
         queue_delay_grant_threshold_ns: 5_000,
-        // Default warmup grace (2 s with 1 s safety margin over
-        // the observed ~1 s boot transient).
+        // Default warmup grace.
         needer_warmup_grace_ms: 2_000,
         ..OrchestratorConfig::default()
     };
@@ -207,23 +206,12 @@ fn warmup_grace_blocks_boot_harvests() {
 /// `queue_delay_grant_threshold_ns`, the orchestrator never classifies the
 /// LC VM as a needer and no harvest is attempted.
 ///
-/// Additionally, **Pattern A 30s
-/// short-variant consistently produces 0 real harvests** — the 30-second
-/// window does not give the LC VM enough time to accumulate queue pressure
-/// post-warmup-grace.  **Pattern B 30s produces 1 real harvest** consistently,
-/// but that also requires the full scenario runner infrastructure.
-///
-/// **Authoritative burst regression**: `./scripts/run-colocation-scenario.sh full`
-/// (4 × 120-second canonical runs) is where a
-/// harvest at the burst is checked.
-///
-/// Re-enable this test once an in-process burst workload driver is available,
-/// such as a dedicated micro-benchmark guest ELF.
+/// To see harvests under a real burst, run
+/// `./scripts/run-colocation-scenario.sh full`.
 #[test]
 #[ignore = "requires lc_microservice + adversarial_donor ELF workloads from eval/scenarios/; \
             bare FluxionDaemonHandle cannot drive the step-function LC burst pattern. \
-            The full gate (scripts/run-colocation-scenario.sh full) is the authoritative burst regression. \
-            See policy_burst_regression.rs doc comment for full rationale."]
+            Use scripts/run-colocation-scenario.sh full for a real burst; see the doc comment."]
 fn burst_window_fires_at_least_one_harvest() {
     // Intended scenario when re-enabled:
     //

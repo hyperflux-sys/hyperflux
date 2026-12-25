@@ -1,4 +1,4 @@
-//! Regression tests: `guaranteed_cores` is the only policy floor.
+//! `guaranteed_cores` is the only policy floor.
 //!
 //! The per-VM `guaranteed_cores` contract is the only floor enforced by
 //! `Orchestrator::plan_reallocations`:
@@ -6,10 +6,8 @@
 //!   *A donor can give up a core iff doing so keeps `active_core_count` at or
 //!   above `guaranteed_cores` (i.e. `active_core_count > guaranteed_cores`).*
 //!
-//! The donor throughput bound `τ_during ≥ ((N − C)/N) × τ_baseline − ε`
-//! is a **measured** property of HyperFlux's policy, checked offline from
-//! telemetry. It is NOT a runtime guard the policy must enforce on every
-//! harvest decision.
+//! The policy does not bound how much throughput a donor loses. That is
+//! measured from telemetry, not checked on every harvest decision.
 //!
 //! These tests pin that behavior: a BE VM with
 //! `guaranteed_cores = 0` is fully harvestable down to zero active cores, and
@@ -58,9 +56,8 @@ fn dormant(vcpu_id: usize) -> VcpuMetrics {
 /// trigger any additional fraction-based floor, so the test fails if one is
 /// introduced.
 ///
-/// `queue_delay_ns = 100` (well below the 1 µs reclaim threshold) keeps
-/// `can_donate` returning true on the per-vCPU side; the
-/// `active_core_count > guaranteed_cores` check is the only remaining floor.
+/// `queue_delay_ns = 100` is well below the 1 µs reclaim threshold, so the
+/// `active_core_count > guaranteed_cores` check is the only floor.
 fn donor(
     vm_id: usize,
     num_vcpus: usize,
@@ -198,7 +195,7 @@ fn packet_pressured_zero_guarantee_be_remains_harvestable_for_zero_core_lc() {
 
     assert!(
         be.has_packet_donor_protection_pressure(1_000),
-        "test must exercise the Packet donor-pressure predicate that used to block harvest"
+        "test must exercise the Packet donor-pressure predicate"
     );
 
     let dec = orch.plan_reallocations(&[be, zero_core_packet_lc_needer()]);

@@ -42,7 +42,7 @@ struct Cli {
     config: PathBuf,
 
     /// Override the scenario's `actuation_mode` field. kFlux is the
-    /// evaluation default; affinity is fallback/debug only.
+    /// default; affinity is for fallback and debugging.
     #[arg(long, value_enum)]
     actuation: Option<ActuationModeArg>,
 
@@ -73,9 +73,9 @@ struct Cli {
     /// Note: in external-daemon mode the runner cannot wire its
     /// `HarvestSink` into the daemon's dataplane (the dataplane lives
     /// in another process). Workload-metric records still land in
-    /// `telemetry.jsonl`; harvest-event records emitted by the
-    /// daemon process are not captured into the snapshot until the
-    /// daemon gains a `--telemetry-output <path>` flag.
+    /// `telemetry.jsonl`; the daemon writes harvest-event records to
+    /// its own `--telemetry-output <path>` file, which
+    /// `scripts/run-colocation-scenario.sh` appends to the snapshot.
     #[arg(long, value_name = "PATH")]
     fluxion_socket: Option<PathBuf>,
 

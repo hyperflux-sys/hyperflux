@@ -1,7 +1,7 @@
 //! Warm VM pool with watermark-based allocation.
 //!
 //! Pre-creates KVM VM structures and reuses them across VM lifecycle
-//! operations to eliminate the ~6.4ms KVM first-entry overhead.
+//! operations to avoid the multi-millisecond KVM first-entry overhead.
 //!
 //! Works with both guest-memory allocation strategies. In `lazy-mem` mode the
 //! shell reset path uses `MADV_DONTNEED`; in eager mode it falls back to an
@@ -549,7 +549,7 @@ impl WarmVmShell {
             hyperflux_common::STACK_TOP,
         ));
 
-        // Wake thread — the wake path now waits for the thread's own wake
+        // Wake thread — the wake path waits for the thread's own wake
         // acknowledgement instead of guessing with a fixed sleep before
         // issuing kFlux ACTIVATE.
         thread.wake(warmup_core, "warm pool EPT pre-warm")?;

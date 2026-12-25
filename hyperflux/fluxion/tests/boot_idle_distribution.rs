@@ -15,7 +15,7 @@
 //!    three free cores to it through the LC scoring bias.
 //!
 //! 2. `test_e2e_idle_lc_below_floor_does_not_preempt_be_demand` — LC has
-//!    `active < guaranteed` and zero runqueue depth; guarantees no longer
+//!    `active < guaranteed` and zero runqueue depth; guarantees do not
 //!    cause eager idle fill, so the BE VM with real runqueue demand receives
 //!    the free cores.
 //!
@@ -59,7 +59,7 @@ fn reserved(cores: &[usize]) -> FixedBitSet {
 
 /// Active vCPU with the given queue delay (ns) and runqueue depth.
 /// `queue_delay_ns_oldest` mirrors `queue_delay_ns` so the OldestReadyMax
-/// signal matches the legacy Avg signal — both stay on the same side of the
+/// signal matches the Avg signal — both stay on the same side of the
 /// grant threshold under test control.
 fn active(vcpu_id: usize, core_id: usize, queue_delay_ns: u64, depth: u32) -> VcpuMetrics {
     VcpuMetrics {

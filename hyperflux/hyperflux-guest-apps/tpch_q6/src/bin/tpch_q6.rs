@@ -1,4 +1,4 @@
-//! TPC-H Q6 guest binary — host-driven Mode A.
+//! TPC-H Q6 guest binary, driven by requests from the host.
 //!
 //! Thin wrapper around `tpch_q6` lib: loads dataset once, then services
 //! query requests on TCP port 9092 until the `0xFFFF` shutdown sentinel.
@@ -63,7 +63,7 @@ fn main() {
 
     // ── Accept loop ──────────────────────────────────────────────────────────
     // Each accepted stream services all requests until EOF or shutdown sentinel
-    // (persistent-connection mode A driver).
+    // (persistent-connection driver).
     'accept: loop {
         let stream = match listener.accept() {
             Ok(s) => s,

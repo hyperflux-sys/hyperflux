@@ -89,8 +89,7 @@ struct kflux_shm_core {
    * core's occupant at a point in time, so a request that no longer matches
    * is discarded rather than deferred to an arbitrary later IPI.
    *
-   * These occupy what used to be reserved padding, so the slot stays exactly
-   * one 64-byte cache line.
+   * With these two fields the slot is still exactly one 64-byte cache line.
    */
   unsigned int sig;    /* Generation the signal request was stamped with */
   unsigned int signum; /* Signal number to deliver (e.g. SIGUSR1) */

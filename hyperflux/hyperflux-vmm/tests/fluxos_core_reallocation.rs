@@ -362,7 +362,7 @@ fn test_control_block_metrics_layout() {
     assert_eq!(block.abi_version, CONTROL_PLANE_ABI_VERSION);
     assert_eq!(block.metrics(), VcpuControlMetrics::default());
 
-    // Still 64 bytes, cache-line aligned
+    // 64 bytes, cache-line aligned
     assert_eq!(core::mem::size_of::<VcpuControlBlock>(), 64);
     assert_eq!(core::mem::align_of::<VcpuControlBlock>(), 64);
 }
@@ -410,13 +410,7 @@ fn test_orchestrator_config_is_configurable() {
 // ─── Zero-Core Preemption Tests ─────────────────────────────────────
 
 /// An idle VM (1 active core, no work) can be preempted to 0 cores
-/// when another VM needs cores. Default min_cores_per_vm is now 0.
-///
-/// The inner sanity assertion previously used
-/// `VmMetrics::can_donate` which is gated behind `harvest-mechanism-donation`;
-/// the preempt-mechanism equivalent is `VmMetrics::is_eligible_donor`
-/// (structural `donatable_cores > 0` check). Same truth value for this
-/// VM shape (active=1, guaranteed=0, low delay), so no behavioural change.
+/// when another VM needs cores. The default min_cores_per_vm is 0.
 #[test]
 fn test_vm_can_be_preempted_to_zero_cores_when_idle() {
     let orch = Orchestrator::with_defaults();
@@ -436,18 +430,14 @@ fn test_vm_can_be_preempted_to_zero_cores_when_idle() {
     assert_eq!(decisions[0].core_id, 0); // VM 0's only core
 }
 
-/// [LEGACY DONATION MECHANISM]: A VM with pending work (non-zero runqueue)
+/// With the donation mechanism, a VM with pending work (non-zero runqueue)
 /// should not be selected as a donor even with low measured delay, because
 /// the ACK-based donation protocol means the guest won't ACK park if busy.
 ///
-/// This preserves the earlier donation-mechanism contract as
-/// documentary evidence. Under the default preempt mechanism
-/// the donor's own queue delay is a sort tiebreaker only — NOT a gate — so
-/// a busy VM with `donatable_cores > 0` IS structurally eligible. The new
-/// contract is pinned by [`test_busy_vm_eligible_as_donor_under_preemption`]
-/// below. This test is only reachable when the legacy surface is revived
-/// via the `harvest-mechanism-donation` feature AND `harvest_mechanism` is
-/// set to `HarvestMechanism::Donation` at runtime.
+/// Needs the `harvest-mechanism-donation` feature and
+/// `HarvestMechanism::Donation` at runtime. With the default preempt mechanism
+/// the donor's own queue delay is a sort tiebreaker only; see
+/// [`test_busy_vm_eligible_as_donor_under_preemption`].
 #[cfg(feature = "harvest-mechanism-donation")]
 #[test]
 fn test_vm_with_work_not_selected_as_donor_at_high_delay() {
@@ -467,19 +457,15 @@ fn test_vm_with_work_not_selected_as_donor_at_high_delay() {
     assert_eq!(
         decisions.len(),
         0,
-        "Busy VM should not be selected as donor under legacy donation mechanism"
+        "Busy VM should not be selected as donor under the donation mechanism"
     );
 }
 
-/// [DEFAULT PREEMPT MECHANISM]: rebaselines the legacy busy-donor contract
-/// above for the new preempt mechanism. A VM with pending work and
+/// With the default preempt mechanism, a VM with pending work and
 /// HIGH queue delay has `donatable_cores = active_core_count - guaranteed > 0`
 /// and so IS structurally eligible as a donor. Its own delay only sorts
 /// candidates (higher delay → later preference), not gates them. When the
 /// busy VM is the only structural donor available, preempt picks it.
-///
-/// This is the counterpart of
-/// [`test_vm_with_work_not_selected_as_donor_at_high_delay`] above.
 #[test]
 fn test_busy_vm_eligible_as_donor_under_preemption() {
     // Default config ⇒ `harvest_mechanism = Preemption` ⇒ preempt path active.

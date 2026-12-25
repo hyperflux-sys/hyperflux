@@ -41,7 +41,7 @@ impl TestPageAllocator {
         }
     }
 
-    /// Mirrors the new `init()` — just stores total_pages, no phantom marking.
+    /// Mirrors `init()` — just stores total_pages, no phantom marking.
     fn init(&self, base: usize, heap_end: usize) {
         let pages = (heap_end - base) / PAGE_SIZE;
         self.heap_base.store(base, Ordering::Release);
