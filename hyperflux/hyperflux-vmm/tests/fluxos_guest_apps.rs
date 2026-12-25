@@ -261,9 +261,8 @@ fn test_guest_app_condvar_coordination() {
 ///
 /// Boots `lc_microservice_calibrate`, parses the `CAL iter=...` serial
 /// lines emitted by the guest for each of the 7 logspace iteration
-/// sweep points, validates the ordering and sanity bounds, and writes
-/// a committable `eval/lc/calibration.json` artifact derived from the
-/// observed cycles-per-iteration statistics.
+/// sweep points, validates the ordering and sanity bounds, and writes the
+/// cycles-per-iteration statistics to `results/lc/calibration.json`.
 #[test]
 fn lc_microservice_calibrate_smoke() {
     use std::path::PathBuf;
@@ -370,8 +369,7 @@ fn lc_microservice_calibrate_smoke() {
         );
     }
 
-    // Default to the committable repository artifact, while allowing evidence
-    // harnesses to isolate generated output from the source worktree.
+    // `HF_EVAL_ARTIFACT_DIR` overrides the output folder.
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let repo_root = manifest_dir
         .parent()
@@ -379,7 +377,7 @@ fn lc_microservice_calibrate_smoke() {
         .expect("resolve repo root from CARGO_MANIFEST_DIR");
     let out_dir = std::env::var_os("HF_EVAL_ARTIFACT_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(|| repo_root.join("eval").join("lc"));
+        .unwrap_or_else(|| repo_root.join("results").join("lc"));
     std::fs::create_dir_all(&out_dir)
         .unwrap_or_else(|e| panic!("create_dir_all({}) failed: {}", out_dir.display(), e));
     let out_path = out_dir.join("calibration.json");
@@ -419,7 +417,7 @@ fn lc_microservice_calibrate_smoke() {
         ));
     }
     json.push_str("  ],\n");
-    json.push_str("  \"note\": \"Cycles from read_tsc_serialized on the eval host. Convert to microseconds by dividing by the calibrated host TSC frequency exported by HyperFlux (`COLOCATION_TSC_FREQ_HZ`) or recorded in the snapshot manifest. Target: for an N-\\u03bcs compute budget on this host, pick iterations \\u2248 (N \\u00d7 TSC_MHz) / cycles_per_iter_p50.\"\n");
+    json.push_str("  \"note\": \"Cycles from read_tsc_serialized on the host that ran the test. Convert to microseconds by dividing by its TSC frequency. For an N-\\u03bcs compute budget, pick iterations \\u2248 (N \\u00d7 TSC_MHz) / cycles_per_iter_p50.\"\n");
     json.push_str("}\n");
 
     std::fs::write(&out_path, &json)
@@ -427,7 +425,7 @@ fn lc_microservice_calibrate_smoke() {
     info!(
         path = %out_path.display(),
         bytes = json.len(),
-        "wrote eval/lc/calibration.json"
+        "wrote calibration.json"
     );
 }
 
@@ -435,16 +433,9 @@ fn lc_microservice_calibrate_smoke() {
 ///
 /// Boots `lc_spawn_cost_probe`, parses the `SPAWN_COST n_trivial=...` serial
 /// lines emitted by the guest for each of the 3 trivial-work sweep points
-/// (N=0, 100, 1000), validates ordering and sanity bounds, and writes a
-/// committable `eval/lc/spawn_cost.json` artifact.
-///
-/// The p99 at N=0 (pure spawn+join overhead) is used to apply the Pattern A/B
-/// selection rule. Realistic LC-service workloads run for N = 500 μs to
-/// 5 ms per request; at N_min = 500 μs the 10% threshold is 50 μs, or
-/// ≈ 120k cycles @ 2.4 GHz / 150k cycles @ 3 GHz. We call Pattern A
-/// canonical if p99 < 100k cycles (comfortably under 10% at any frequency
-/// in 2.4–3.0 GHz), Pattern B if p99 > 200k cycles (comfortably over),
-/// undecided-noise otherwise.
+/// (N=0, 100, 1000), validates ordering and sanity bounds, and writes the
+/// statistics to `results/lc/spawn_cost.json`. The row for N=0 is the pure
+/// spawn+join overhead.
 #[test]
 fn lc_spawn_cost_smoke() {
     use std::path::PathBuf;
@@ -567,38 +558,7 @@ fn lc_spawn_cost_smoke() {
         );
     }
 
-    // Derive verdict from n_trivial=0 p99 using the selection rule,
-    // evaluated against realistic LC workload minimum N_min = 500 μs.
-    // Threshold at 10% of N_min = 50 μs ≈ 120k cycles @ 2.4 GHz /
-    // 150k cycles @ 3 GHz. Bands: < 100k (A), > 200k (B), else noise.
-    let p99_pure = entries[0].p99;
-    let verdict = if p99_pure < 100_000 {
-        "Pattern A"
-    } else if p99_pure > 200_000 {
-        "Pattern B"
-    } else {
-        "undecided-noise"
-    };
-    let rationale = format!(
-        "Realistic LC workload N_min = 500 μs; 10% threshold = 50 μs ≈ 120k cycles @ 2.4 GHz / 150k cycles @ 3 GHz. Observed p99 at n_trivial=0: {} cycles. Verdict: {} ({}).",
-        p99_pure,
-        verdict,
-        if p99_pure < 100_000 {
-            "< 100k well under 10% of 500 μs at any freq in 2.4–3.0 GHz"
-        } else if p99_pure > 200_000 {
-            "> 200k clearly above 10% at 3 GHz"
-        } else {
-            "in 100k–200k band, frequency-sensitive — inconclusive"
-        }
-    );
-
-    info!(
-        p99_pure_cycles = p99_pure,
-        verdict, "spawn-cost selection rule applied"
-    );
-
-    // Default to the committable repository artifact, while allowing evidence
-    // harnesses to isolate generated output from the source worktree.
+    // `HF_EVAL_ARTIFACT_DIR` overrides the output folder.
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let repo_root = manifest_dir
         .parent()
@@ -606,7 +566,7 @@ fn lc_spawn_cost_smoke() {
         .expect("resolve repo root from CARGO_MANIFEST_DIR");
     let out_dir = std::env::var_os("HF_EVAL_ARTIFACT_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(|| repo_root.join("eval").join("lc"));
+        .unwrap_or_else(|| repo_root.join("results").join("lc"));
     std::fs::create_dir_all(&out_dir)
         .unwrap_or_else(|e| panic!("create_dir_all({}) failed: {}", out_dir.display(), e));
     let out_path = out_dir.join("spawn_cost.json");
@@ -645,16 +605,7 @@ fn lc_spawn_cost_smoke() {
         ));
     }
     json.push_str("  ],\n");
-    json.push_str("  \"selection_rule\": {\n");
-    json.push_str("    \"source\": \"LC spawn-pattern selection rule\",\n");
-    json.push_str("    \"rule_text\": \"Pattern A canonical if p99 spawn cost \u{2264} 10% of realistic LC workload N (N_min = 500 \u{03bc}s, N_max = 5 ms). At N_min, 10% = 50 \u{03bc}s \u{2248} 120k cycles @ 2.4 GHz / 150k cycles @ 3 GHz. Decision bands: p99 < 100k cycles \u{2192} Pattern A canonical; p99 > 200k \u{2192} Pattern B canonical; otherwise undecided-noise.\",\n");
-    json.push_str(&format!("    \"verdict\": \"{}\",\n", verdict));
-    json.push_str(&format!(
-        "    \"rationale\": \"{}\"\n",
-        rationale.replace('"', "\\\"")
-    ));
-    json.push_str("  },\n");
-    json.push_str("  \"note\": \"Cycles from read_tsc_serialized on the eval host. Convert to microseconds by dividing by the host TSC frequency (see eval/lc/calibration.json note). Selection-rule N range (500 \u{03bc}s\u{2013}5 ms) reflects realistic LC service times. Verdict bands (< 100k / > 200k cycles) are robust across 2.4\u{2013}3.0 GHz at N_min = 500 \u{03bc}s.\"\n");
+    json.push_str("  \"note\": \"Cycles from read_tsc_serialized on the host that ran the test. Convert to microseconds by dividing by its TSC frequency.\"\n");
     json.push_str("}\n");
 
     std::fs::write(&out_path, &json)
@@ -662,7 +613,6 @@ fn lc_spawn_cost_smoke() {
     info!(
         path = %out_path.display(),
         bytes = json.len(),
-        verdict,
-        "wrote eval/lc/spawn_cost.json"
+        "wrote spawn_cost.json"
     );
 }
