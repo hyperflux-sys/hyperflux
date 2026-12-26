@@ -287,6 +287,7 @@ def main():
     p.add_argument('--testbed',default=os.environ.get('HF_TESTBED','same-host'),help='same-host, or an eval/common/testbeds profile name or path')
     p.add_argument('--peer-core',help='two-host: client CPU for peer-host (default: first client core)')
     a=p.parse_args()
+    if a.mode=='sweep' and not a.manifest: p.error('--manifest is required for sweep')
     if a.guest_binaries:BINS=a.guest_binaries.resolve()
     if a.host_binary:HOST=a.host_binary.resolve()
     signal.signal(signal.SIGTERM,lambda *_:sys.exit(143))
@@ -376,7 +377,6 @@ def run_locked(a,out,stamp,topology,storage):
     save(out/'binary-sha256.json',{p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in (out/'binaries').iterdir()})
     (out/'command.txt').write_text(shlex.join(sys.argv)+'\n')
     if a.mode=='sweep':
-        if not a.manifest: p.error('--manifest is required for sweep')
         plan=json.loads(a.manifest.read_text());cells=plan['trials']
     else:
         cells=[dict(configuration=a.config,rounds=a.rounds,wait_us=a.wait_us,seconds=a.seconds,trace=not a.no_trace,kernel_trace=a.kernel_trace)]
