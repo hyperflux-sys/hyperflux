@@ -69,6 +69,26 @@ jobs:
             echo "::endgroup::"
           done
 
+  vm:
+    name: VM tests
+    if: vars.CI_FAST_ONLY != 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Get access to KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' |
+            sudo tee /etc/udev/rules.d/99-kvm.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm --settle
+      - name: Install the pinned toolchain
+        run: rustup toolchain install --no-self-update
+      - name: Run the tests in VMs
+        run: scripts/vm-tests.sh
+
   build:
     name: Build
     if: vars.CI_FAST_ONLY != 'true'
