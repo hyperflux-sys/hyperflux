@@ -84,7 +84,9 @@ assert_eq "map_server_cpus renames set variables only" "6,8|" "$( ( source "${RO
 kargs() { ( source "${ROOT}/scripts/testbed-host.sh"; kernel_args "$@" ) 2>&1; }
 assert_contains "kernel_args isolates the measurement CPUs but the boot CPU" "$(kargs 2-3,0 1)" "isolcpus=managed_irq,2-3 nohz_full=2-3 rcu_nocbs=2-3 "
 nohz="$(kargs 0-3 4 | sed -nE 's/.* nohz_full=([^ ]*) .*/\1/p')"
-assert_eq "kernel_args keeps the boot CPU and its sibling ticking (cpu0 siblings: $(cat /sys/devices/system/cpu/cpu0/topology/thread_siblings_list))" "1-3" "${nohz}"
+siblings="$(cat /sys/devices/system/cpu/cpu0/topology/thread_siblings_list)" # "0,32" or "0-1"
+assert_eq "kernel_args keeps the boot CPU and its sibling ticking (cpu0 siblings: ${siblings})" \
+  "$(cpus testbed_cpu_minus "" 0-3 "${siblings}")" "${nohz}"
 assert_contains "kernel_args steers IRQs to housekeeping" "$(kargs 2-3 0-1,4)" "irqaffinity=0-1,4 processor.max_cstate=1 intel_idle.max_cstate=0"
 assert_eq "kernel_args without CPU sets" "" "$(kargs "" "")"
 assert_eq "kernel_args keeps scheduler balancing (no domain flag)" "" "$(kargs 0-3 4 | grep -o domain)"
