@@ -87,7 +87,8 @@ if [[ "${EUID}" -ne 0 ]]; then
 fi
 
 install_apt_baseline() {
-  local headers_pkg="linux-headers-$(uname -r)"
+  local headers_pkg
+  headers_pkg="linux-headers-$(uname -r)"
   local packages=(
     build-essential
     clang

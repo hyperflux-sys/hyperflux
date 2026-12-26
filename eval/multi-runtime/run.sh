@@ -263,7 +263,8 @@ case_args() {
 run_case() {
   local rep="$1"
   local case_name="$2"
-  local rep_root="${OUT_ROOT}/rep-$(printf '%02d' "${rep}")"
+  local rep_root
+  rep_root="${OUT_ROOT}/rep-$(printf '%02d' "${rep}")"
   local case_root="${rep_root}/${case_name}"
   local -a specific_args=()
   mapfile -t specific_args < <(case_args "${case_name}")
@@ -291,6 +292,8 @@ run_case() {
   fi
 
   local rc=0
+  # Each *_VCPU_CORES default repeats the default of its *_CORES.
+  # shellcheck disable=SC2097,SC2098
   MINI_SWEEP_STRICT="${STRICT}" \
   FC_REBUILD_ROOTFS="${FC_REBUILD_ROOTFS:-0}" \
   CH_REBUILD_ROOTFS="${CH_REBUILD_ROOTFS:-0}" \

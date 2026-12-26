@@ -350,6 +350,7 @@ if [[ "${SKIP_SETUP}" -ne 1 ]]; then
   fi
 
   note "starting Fluxion: ${fluxion_cmd[*]}"
+  # shellcheck disable=SC2024 # the log belongs to the caller, not to root
   sudo --preserve-env=HF_DISABLE_WARM_POOL,FLUXION_VCPU_THREAD_STACK_KB,FLUXION_COLD_KFLUX_WAITER_TIMEOUT_MS,FLUXION_STARTUP_ADMISSION_PROFILE,RUST_LOG \
     "${fluxion_cmd[@]}" >"${fluxion_log}" 2>&1 &
   BENCH_FLUXION_PID=$!

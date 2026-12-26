@@ -357,7 +357,7 @@ ensure_kata_runtime_rs_rust_target() {
   local target_triple="$1"
   local toolchain_dir="$2"
 
-  if (cd "${toolchain_dir}" && rustup target list --installed 2>/dev/null) | grep -Fxq "${target_triple}"; then
+  if (cd "${toolchain_dir}" && rustup target list --installed 2>/dev/null) | grep -Fx "${target_triple}" >/dev/null; then
     return
   fi
 

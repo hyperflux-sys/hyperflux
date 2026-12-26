@@ -117,6 +117,7 @@ require_cmd() {
   command -v "$1" >/dev/null 2>&1 || die "$1 is required"
 }
 
+# shellcheck source=hyperflux/scripts/packet-mlx5-common.sh
 source "${MLX5_COMMON_SCRIPT}"
 source "${ROOT_DIR}/scripts/cargo-test-binary.sh"
 
@@ -192,7 +193,7 @@ remote_run_root() {
 remote_iface_has_cidr() {
   remote_run ip -4 -o addr show dev "${REMOTE_IFACE}" \
     | awk '{ print $4 }' \
-    | grep -Fxq "$1"
+    | grep -Fx "$1" >/dev/null
 }
 
 remote_first_iface_ipv4() {

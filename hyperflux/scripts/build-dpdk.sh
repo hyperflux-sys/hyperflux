@@ -111,11 +111,11 @@ check_build() {
   local enabled_drivers
   enabled_drivers="$(meson_driver_list "${DRIVERS}")"
   if [[ ",${enabled_drivers}," == *",net/af_packet,"* ]]; then
-    find "${DPDK_BUILD_DIR}" -name 'librte_net_af_packet.a' -type f -print -quit | grep -q . \
+    find "${DPDK_BUILD_DIR}" -name 'librte_net_af_packet.a' -type f -print -quit | grep . >/dev/null \
       || die "local DPDK build is missing net/af_packet; rerun: $(basename "$0") --build --drivers ${DRIVERS}"
   fi
   if [[ ",${enabled_drivers}," == *",net/mlx5,"* ]]; then
-    find "${DPDK_BUILD_DIR}" -name 'librte_net_mlx5.a' -type f -print -quit | grep -q . \
+    find "${DPDK_BUILD_DIR}" -name 'librte_net_mlx5.a' -type f -print -quit | grep . >/dev/null \
       || die "local DPDK build is missing net/mlx5; rerun: $(basename "$0") --build --drivers ${DRIVERS}"
   fi
   note "local DPDK ready: ${path}"

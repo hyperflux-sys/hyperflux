@@ -60,7 +60,7 @@ require_experiment_iface() {
   [[ "$(cat "/sys/class/net/${iface}/type")" == "1" ]] || die "${iface} is not an Ethernet interface"
   ! hf_packet_iface_is_default_route "${iface}" || die "${iface} carries the default route; use a dedicated interface"
   ssh_ip="$(awk '{print $3}' <<<"${SSH_CONNECTION:-}")"
-  [[ -z "${ssh_ip}" ]] || ! ip -4 -o addr show dev "${iface}" | awk '{print $4}' | cut -d/ -f1 | grep -Fxq "${ssh_ip}" \
+  [[ -z "${ssh_ip}" ]] || ! ip -4 -o addr show dev "${iface}" | awk '{print $4}' | cut -d/ -f1 | grep -Fx "${ssh_ip}" >/dev/null \
     || die "${iface} carries this SSH session; use a dedicated interface"
 }
 

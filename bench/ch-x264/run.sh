@@ -65,9 +65,8 @@ cleanup() {
 
 terminate_child() {
   local pid="$1"
-  local i
   kill "${pid}" >/dev/null 2>&1 || true
-  for i in {1..20}; do
+  for _ in {1..20}; do
     if ! kill -0 "${pid}" >/dev/null 2>&1; then
       wait "${pid}" >/dev/null 2>&1 || true
       return

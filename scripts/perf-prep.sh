@@ -465,7 +465,7 @@ do_report() {
     printf '# perf-prep machine state — %s\n\n' "$stamp"
     printf -- '- Git commit: %s\n' "$(git -C "$REPO_ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)"
     printf -- '- Kernel: %s\n' "$(uname -r)"
-    printf -- '- %s\n' "$(lscpu 2>/dev/null | grep -m1 'Model name' | sed 's/  */ /g')"
+    printf -- '- %s\n' "$(lscpu 2>/dev/null | awk '/Model name/ && !n++ {gsub(/  +/, " "); print}')"
     printf -- '- Microcode: %s\n' "$(grep -m1 microcode /proc/cpuinfo 2>/dev/null | awk '{print $3}')"
     printf -- '- governor(cpu0): %s\n' "$(cat "${PERFPREP_CPU_SYSFS}/cpu0/cpufreq/scaling_governor" 2>/dev/null)"
     printf -- '- no_turbo: %s\n' "$(cat "${PERFPREP_CPU_SYSFS}/intel_pstate/no_turbo" 2>/dev/null)"
