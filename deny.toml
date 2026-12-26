@@ -1,0 +1,27 @@
+# Rules for `cargo deny`, which CI runs on every lock file.
+
+[advisories]
+# Known vulnerabilities fail by default. A yanked version is only reported.
+yanked = "warn"
+
+[licenses]
+unused-allowed-license = "allow"
+# Licences that Apache-2.0 code can depend on.
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+
+[bans]
+multiple-versions = "allow"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

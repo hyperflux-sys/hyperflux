@@ -1,0 +1,46 @@
+name: Dependencies
+
+# Vulnerabilities become known without a change here, so this also runs weekly.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "23 5 * * 1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  deny:
+    name: Dependencies
+    if: vars.CI_FAST_ONLY != 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned toolchain
+        run: rustup toolchain install --no-self-update
+      - uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2.91.9
+        with:
+          tool: cargo-deny@0.22.3
+      - name: Check vulnerabilities, licences and sources
+        run: |
+          status=0
+          while IFS= read -r lock; do
+            dir="$(dirname "$lock")"
+            case "$dir" in
+              # these need a source checkout under deps/
+              */hyperlight-hello | */hyperlight-runner | */dandelion-kvm-runner) continue ;;
+            esac
+            echo "::group::$dir"
+            cargo deny --locked --manifest-path "$dir/Cargo.toml" --config deny.toml check || status=1
+            echo "::endgroup::"
+          done < <(git ls-files '*Cargo.lock' ':!deps')
+          exit "$status"
