@@ -355,6 +355,17 @@ static void kflux_cleanup_core(struct kflux_percpu *p) {
   }
 }
 
+/*
+ * kflux_core_occupied - Does a live task own this core?
+ *
+ * A task that exits without parking first leaves its running_task reference
+ * behind until the next command. Its core turns idle after exit_state is set,
+ * so the idle callback reports the core as free.
+ */
+static __always_inline bool kflux_core_occupied(const struct kflux_percpu *p) {
+  return p->running_task && !READ_ONCE(p->running_task->exit_state);
+}
+
 static unsigned int kflux_waiter_bucket(pid_t tid) {
   u32 h = (u32)tid * 2654435761U;
 
@@ -792,7 +803,7 @@ static void kflux_dispatch_workfn(struct work_struct *work) {
   if (gen != p->last_gen) {
     p->last_gen = gen;
     kflux_dispatch_cmd(s, p, cpu);
-    WRITE_ONCE(s->busy, p->running_task != NULL);
+    WRITE_ONCE(s->busy, kflux_core_occupied(p));
     smp_store_release(&s->last_gen, gen);
   }
 
@@ -872,6 +883,7 @@ static int __cpuidle kflux_idle(struct cpuidle_device *dev,
   struct kflux_percpu *p;
   struct kflux_shm_core *s;
   unsigned int gen, hint;
+  bool occupied;
   int cpu;
 
   /* This state manages RCU transitions around the wait itself. */
@@ -894,8 +906,9 @@ static int __cpuidle kflux_idle(struct cpuidle_device *dev,
     goto out;
   }
 
-  WRITE_ONCE(s->busy, p->running_task != NULL);
-  hint = p->running_task ? 0 : READ_ONCE(s->mwait_hint);
+  occupied = kflux_core_occupied(p);
+  WRITE_ONCE(s->busy, occupied);
+  hint = occupied ? 0 : READ_ONCE(s->mwait_hint);
   ct_cpuidle_enter();
   kflux_mwait_on_addr(&s->gen, hint, p->last_gen);
   ct_cpuidle_exit();

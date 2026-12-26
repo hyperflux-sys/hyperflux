@@ -25,6 +25,9 @@ Rust bindings live in [`kflux.rs`](../hyperflux-vmm/src/kflux.rs).
 - Deactivation resets affinity but skips the SIGUSR1 nudge for an already-parked
   waiter. Clearing `running_task` before sleeping prevents interrupts from
   targeting a waiter as a running occupant.
+- A thread that exits without parking keeps its `running_task` reference until the
+  next command, but no longer counts as an occupant: `busy` must drop, or Fluxion
+  never uses the core again.
 
 ## Interrupts and teardown
 
