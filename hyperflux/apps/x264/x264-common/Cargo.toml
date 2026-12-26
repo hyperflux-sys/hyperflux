@@ -2,6 +2,7 @@
 name = "x264-common"
 version = "0.1.0"
 edition = "2024"
+license = "Apache-2.0"
 description = "Shared no_std x264-like encode workload core and wire protocol"
 
 [lib]

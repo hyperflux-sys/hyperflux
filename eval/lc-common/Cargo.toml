@@ -2,6 +2,7 @@
 name = "eval-lc-common"
 version = "0.1.0"
 edition = "2024"
+license = "Apache-2.0"
 description = "Arrival times and the per-request sample of the LC scenario workload (eval/scenarios/src/workloads/lc.rs)."
 
 # Standalone crate — NOT a member of the hyperflux/ workspace so eval

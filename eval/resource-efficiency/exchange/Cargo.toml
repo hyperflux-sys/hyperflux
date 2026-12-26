@@ -2,4 +2,5 @@
 name = "resource-efficiency-exchange"
 version = "0.1.0"
 edition = "2024"
+license = "Apache-2.0"
 description = "Exchange constants, checks and record encoding shared by the guest VMs and the native peer."

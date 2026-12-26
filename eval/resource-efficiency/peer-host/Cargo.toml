@@ -2,6 +2,7 @@
 name = "resource-efficiency-peer-host"
 version = "0.1.0"
 edition = "2024"
+license = "Apache-2.0"
 description = "Two-host resource-efficiency peer: the guest peer's protocol, run natively on the testbed client."
 
 [[bin]]

@@ -2,6 +2,7 @@
 name = "eval-webserver"
 version = "0.1.0"
 edition = "2024"
+license = "Apache-2.0"
 description = "wrk2-backed driver for the shared HyperFlux HTTP LC workload"
 
 [lib]

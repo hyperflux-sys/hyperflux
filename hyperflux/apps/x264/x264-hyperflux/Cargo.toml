@@ -2,6 +2,7 @@
 name = "x264-hyperflux"
 version = "0.1.0"
 edition = "2024"
+license = "Apache-2.0"
 description = "FluxOS-native best-effort x264 encode benchmark server"
 build = "build.rs"
 

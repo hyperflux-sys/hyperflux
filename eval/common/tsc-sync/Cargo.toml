@@ -2,6 +2,7 @@
 name = "hf-tsc-sync"
 version = "0.1.0"
 edition = "2024"
+license = "Apache-2.0"
 description = "Client-to-server TSC mapping for two-host testbeds (eval/common/testbeds)."
 
 # Standalone crate shared by host-side load generators on the client of a

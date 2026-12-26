@@ -2,6 +2,7 @@
 name = "memcached-hyperflux"
 version = "0.1.0"
 edition = "2024"
+license = "Apache-2.0"
 description = "HyperFlux-native memcached-compatible benchmark guest"
 build = "build.rs"
 

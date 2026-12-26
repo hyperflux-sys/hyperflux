@@ -2,6 +2,7 @@
 name = "eval-memcached"
 version = "0.1.0"
 edition = "2024"
+license = "Apache-2.0"
 description = "Shared memcached workload generator for Linux and HyperFlux benchmark targets"
 
 [lib]

@@ -2,6 +2,7 @@
 name = "eval-scenarios"
 version = "0.1.0"
 edition = "2024"
+license = "Apache-2.0"
 description = "Colocation scenario runner: drives multi-VM colocation scenarios against an in-process Fluxion daemon and produces structurally-valid telemetry snapshots under eval/snapshots-compatible layout."
 
 # Standalone crate — not a member of the hyperflux/ workspace so that

@@ -2,6 +2,7 @@
 name = "eval-snapshots"
 version = "0.1.0"
 edition = "2024"
+license = "Apache-2.0"
 description = "Snapshot harness: creates results/<exp>/<YYYYMMDDTHHMMSSZ>/ with manifest.json"
 
 # Standalone crate — not a member of the hyperflux/ workspace so that eval

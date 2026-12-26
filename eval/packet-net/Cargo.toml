@@ -2,6 +2,7 @@
 name = "packet-net-bench"
 version = "0.1.0"
 edition = "2024"
+license = "Apache-2.0"
 description = "HyperFlux Packet networking performance harness"
 
 # Standalone eval crate. It is intentionally outside the hyperflux/ workspace

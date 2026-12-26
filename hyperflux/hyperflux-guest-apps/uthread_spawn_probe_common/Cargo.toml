@@ -2,6 +2,7 @@
 name = "uthread_spawn_probe_common"
 version = "0.1.0"
 edition = "2024"
+license = "Apache-2.0"
 
 [lib]
 name = "uthread_spawn_probe_common"

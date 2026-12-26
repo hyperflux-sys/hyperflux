@@ -2,6 +2,7 @@
 name = "tpch-dataset-gen"
 version = "0.1.0"
 edition = "2021"
+license = "Apache-2.0"
 description = "TPC-H lineitem column-binary dataset generator (dummy + dbgen wrapper)"
 
 # Standalone crate — eval/tpch/ is NOT a member of the hyperflux/ workspace.

@@ -2,6 +2,7 @@
 name = "rdtsc_trap_probe"
 version = "0.1.0"
 edition = "2024"
+license = "Apache-2.0"
 
 [[bin]]
 name = "rdtsc_trap_probe"
