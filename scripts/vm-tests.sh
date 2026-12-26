@@ -9,10 +9,9 @@ cd "$(dirname "${BASH_SOURCE[0]}")/../hyperflux"
 
 [[ -r /dev/kvm && -w /dev/kvm ]] || { echo "no access to /dev/kvm" >&2; exit 1; }
 
-# These expect a wait or a handoff to finish within milliseconds or seconds,
-# which a machine shared with others does not guarantee.
+# This one expects a handoff to finish within seconds, which a machine shared
+# with others does not guarantee.
 skip=(
-  test_api_time_plus_interval
   test_fluxos_barrier_waiter_takes_over_work_queued_behind_a_running_thread
 )
 # These need more CPUs than the machine has.

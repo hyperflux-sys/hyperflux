@@ -37,7 +37,10 @@ fn main() {
     );
     serial_println!("api_time_plus_interval: stage 2");
 
-    let mut ticker = time::interval(Duration::from_millis(10));
+    let period = Duration::from_millis(10);
+    let before_start = Instant::now();
+    let mut ticker = time::interval(period);
+    let after_start = Instant::now();
     let first = ticker.tick();
     let second = ticker.tick();
     assert!(second >= first, "interval ticks should remain monotonic");
@@ -57,15 +60,18 @@ fn main() {
     );
     serial_println!("api_time_plus_interval: stage 4");
 
-    let next_start = Instant::now();
     let next_tick = ticker.tick();
-    let next_wait = Instant::now().saturating_duration_since(next_start);
     assert!(
         next_tick >= late_tick,
         "subsequent interval ticks should stay monotonic"
     );
+    // Ticks keep the schedule the interval started with, so the next one belongs
+    // to a later period. The time spent waiting for it would also depend on how
+    // late this vCPU runs.
+    let periods =
+        |from, to: Instant| to.saturating_duration_since(from).as_nanos() / period.as_nanos();
     assert!(
-        next_wait >= Duration::from_millis(4),
+        periods(before_start, next_tick) > periods(after_start, late_tick),
         "after a coalesced late tick, the next interval tick should block again"
     );
     serial_println!("api_time_plus_interval: stage 5");
