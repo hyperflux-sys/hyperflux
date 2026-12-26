@@ -13,7 +13,6 @@ version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
 authors = ["HyperFlux Authors"]
-description = "Multi-vCPU KVM-based VMM for microsecond-scale VM core provisioning research"
 
 [workspace.dependencies]
 kvm-ioctls = "0.19"

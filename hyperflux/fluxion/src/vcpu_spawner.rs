@@ -49,7 +49,7 @@ impl VcpuThreadSpec {
         if let Some(stack_size) = stack_size {
             builder = builder.stack_size(stack_size);
         }
-        builder.spawn(move || job())
+        builder.spawn(job)
     }
 }
 

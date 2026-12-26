@@ -61,7 +61,7 @@ fn fragmented_first_fit_matches_page_reference() {
             let count = 1 + (rng as usize % 17);
             let alignment = PAGE_SIZE << ((rng >> 32) % 4);
             let expected = (0..=occupied.len() - count).find(|&start| {
-                (base + start * PAGE_SIZE) % alignment == 0
+                (base + start * PAGE_SIZE).is_multiple_of(alignment)
                     && !occupied[start..start + count].iter().any(|&used| used)
             });
             let actual = allocator.alloc_pages_aligned(count, alignment) as usize;

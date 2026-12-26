@@ -206,7 +206,7 @@ pub fn install_sigusr1_handler() -> Result<()> {
 
     match INSTALL_RESULT.get_or_init(|| unsafe {
         let mut action: libc::sigaction = std::mem::zeroed();
-        action.sa_sigaction = noop_sigusr1_handler as usize;
+        action.sa_sigaction = noop_sigusr1_handler as *const () as usize;
         action.sa_flags = 0;
         libc::sigemptyset(&mut action.sa_mask);
         if libc::sigaction(libc::SIGUSR1, &action, std::ptr::null_mut()) != 0 {

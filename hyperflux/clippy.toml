@@ -1,0 +1,5 @@
+# Clippy settings for everything below this folder. The limits fit the code:
+# fast paths pass their state as arguments, and protocol states differ in size.
+too-many-arguments-threshold = 10
+type-complexity-threshold = 500
+enum-variant-size-threshold = 512

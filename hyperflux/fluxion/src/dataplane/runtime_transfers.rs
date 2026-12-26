@@ -273,14 +273,13 @@ impl Dataplane {
     }
 
     pub(super) fn runtime_transfer_host_complete(&mut self, id: u64) {
-        if let Some(tracker) = self.runtime_transfers.as_mut() {
-            if let Some(p) = tracker
+        if let Some(tracker) = self.runtime_transfers.as_mut()
+            && let Some(p) = tracker
                 .pending
                 .iter_mut()
                 .find(|p| p.record.harvest_id == id)
-            {
-                p.record.host_end_tsc = Some(host_tsc_now_fence());
-            }
+        {
+            p.record.host_end_tsc = Some(host_tsc_now_fence());
         }
     }
 

@@ -163,7 +163,7 @@ impl PageAllocator {
             }
 
             let page_addr = base + start_page * PAGE_SIZE;
-            if align_bytes > PAGE_SIZE && page_addr % align_bytes != 0 {
+            if align_bytes > PAGE_SIZE && !page_addr.is_multiple_of(align_bytes) {
                 start_page += 1;
                 continue;
             }

@@ -44,7 +44,7 @@ impl PolicyTiming {
     }
 
     pub fn sampled(&self) -> bool {
-        self.enabled && self.calls % self.stride == 0
+        self.enabled && self.calls.is_multiple_of(self.stride)
     }
 
     pub fn record(&mut self, start: u64, end: Option<u64>) {

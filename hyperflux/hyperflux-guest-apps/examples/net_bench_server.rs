@@ -4,6 +4,7 @@
 extern crate alloc;
 
 use alloc::boxed::Box;
+use alloc::vec;
 use alloc::vec::Vec;
 use hyperflux_fluxos::fluxos::runtime;
 use hyperflux_fluxos::net::{TcpListener, TcpStream};
@@ -31,7 +32,7 @@ enum ThroughputPayloadMode {
 
 impl ThroughputPayloadMode {
     fn from_env() -> Self {
-        match runtime::env_var("HF_NET_BENCH_PAYLOAD_MODE").as_deref() {
+        match runtime::env_var("HF_NET_BENCH_PAYLOAD_MODE") {
             Some("zero") | Some("netperf") | Some("unchecked-zero") => Self::Zero,
             _ => Self::Pattern,
         }
@@ -159,7 +160,7 @@ fn recv_payload(
     payload_mode: ThroughputPayloadMode,
 ) {
     let mut offset = 0;
-    let chunk_size = chunk_size.min(THROUGHPUT_CHUNK_MAX).max(1);
+    let chunk_size = chunk_size.clamp(1, THROUGHPUT_CHUNK_MAX);
     let mut buf = Vec::new();
     let mut expected = Vec::new();
     buf.resize(chunk_size, 0);
@@ -191,9 +192,8 @@ fn send_payload(
     payload_mode: ThroughputPayloadMode,
 ) {
     let mut offset = 0;
-    let chunk_size = chunk_size.min(THROUGHPUT_CHUNK_MAX).max(1);
-    let mut buf = Vec::new();
-    buf.resize(chunk_size, 0);
+    let chunk_size = chunk_size.clamp(1, THROUGHPUT_CHUNK_MAX);
+    let mut buf = vec![0; chunk_size];
     while offset < total {
         let len = core::cmp::min(chunk_size, total - offset);
         if payload_mode == ThroughputPayloadMode::Pattern {

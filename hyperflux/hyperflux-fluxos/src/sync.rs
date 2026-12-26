@@ -702,7 +702,7 @@ impl Condvar {
                     false
                 } else {
                     (*current).set_wait_queue_waiting(true);
-                    unsafe { waiters.push(current) };
+                    waiters.push(current);
                     true
                 }
             }
@@ -736,7 +736,7 @@ impl Condvar {
                     false
                 } else {
                     (*current).set_wait_queue_waiting(true);
-                    unsafe { waiters.push(current) };
+                    waiters.push(current);
                     true
                 }
             }
@@ -773,7 +773,7 @@ impl Condvar {
                     false
                 } else {
                     (*current).set_wait_queue_waiting(true);
-                    unsafe { waiters.push(current) };
+                    waiters.push(current);
                     true
                 }
             }
@@ -813,7 +813,7 @@ impl Condvar {
                     false
                 } else {
                     (*current).set_wait_queue_waiting(true);
-                    unsafe { waiters.push(current) };
+                    waiters.push(current);
                     true
                 }
             }
@@ -859,7 +859,7 @@ impl Condvar {
                     false
                 } else {
                     (*current).set_wait_queue_waiting(true);
-                    unsafe { waiters.push(current) };
+                    waiters.push(current);
                     true
                 }
             }

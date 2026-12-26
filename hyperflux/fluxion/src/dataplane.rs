@@ -327,11 +327,9 @@ fn runtime_congestion_stats_json(stats: RuntimeCongestionStats) -> serde_json::V
 
 fn fast_pass_timing_json(stats: FastPassTimingStats, host_tsc_khz: u64) -> serde_json::Value {
     let avg_ns = |cycles: u64, samples: u64| -> u64 {
-        if samples == 0 {
-            0
-        } else {
-            tsc_to_ns(cycles / samples, host_tsc_khz)
-        }
+        cycles
+            .checked_div(samples)
+            .map_or(0, |mean| tsc_to_ns(mean, host_tsc_khz))
     };
     serde_json::json!({
         "enabled": stats.enabled,
@@ -1361,7 +1359,7 @@ impl Dataplane {
         }
 
         let tick = self.slow_pass_executions;
-        if tick > 20 && tick % self.tpch_alloc_profile_every != 0 {
+        if tick > 20 && !tick.is_multiple_of(self.tpch_alloc_profile_every) {
             return;
         }
 
@@ -1789,7 +1787,7 @@ impl Dataplane {
         self.last_slow_pass_log_tsc = cur_tsc;
         let fast = self.fast_pass_executions;
         let slow = self.slow_pass_executions;
-        let fast_per_slow = if slow > 0 { fast / slow } else { 0 };
+        let fast_per_slow = fast.checked_div(slow).unwrap_or(0);
         debug!(
             fast_pass_executions = fast,
             slow_pass_executions = slow,
@@ -3494,12 +3492,11 @@ impl Dataplane {
                 let pending_network_wakes = self
                     .pending_network_wakes
                     .iter()
-                    .filter_map(|((vm_id, lane), preferred_vcpu)| {
-                        (*vm_id == vm.id).then(|| {
-                            serde_json::json!({
-                                "lane": lane,
-                                "preferred_vcpu": preferred_vcpu,
-                            })
+                    .filter(|((vm_id, _), _)| *vm_id == vm.id)
+                    .map(|((_, lane), preferred_vcpu)| {
+                        serde_json::json!({
+                            "lane": lane,
+                            "preferred_vcpu": preferred_vcpu,
                         })
                     })
                     .collect::<Vec<_>>();
@@ -6674,7 +6671,6 @@ impl Dataplane {
             return;
         }
 
-        let started = std::time::Instant::now();
         debug!(
             donor_vm = decision.donor_vm,
             recipient_vm = decision.recipient_vm,

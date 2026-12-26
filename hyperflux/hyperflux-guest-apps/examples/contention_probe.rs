@@ -96,7 +96,7 @@ fn claim_vcpu() -> usize {
     }
 }
 
-fn alloc_rounds(size: usize, batch: usize, rounds: usize, slots: &mut Vec<*mut u8>) -> u64 {
+fn alloc_rounds(size: usize, batch: usize, rounds: usize, slots: &mut [*mut u8]) -> u64 {
     let layout = Layout::from_size_align(size, 8).unwrap();
     for _ in 0..rounds {
         for slot in slots.iter_mut().take(batch) {
@@ -274,7 +274,7 @@ fn report(workers: usize, phases: &[Phase], cycles: &[AtomicU64]) {
             placed,
             ops,
             span,
-            if ops == 0 { 0 } else { span * per_worker / ops }
+            (span * per_worker).checked_div(ops).unwrap_or(0)
         );
     }
     serial_println!("contention_probe: done");

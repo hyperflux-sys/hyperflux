@@ -1930,7 +1930,7 @@ impl PacketService {
             let Some(vm) = self.vms.get_mut(&vm_id) else {
                 continue;
             };
-            let lane_count = vm.lane_count.max(1).min(64);
+            let lane_count = vm.lane_count.clamp(1, 64);
             let Some(mut active_mask) =
                 Self::packet_tx_activity_mask_fast(vm.tx_activity_addr, lane_count)
             else {
@@ -2648,10 +2648,10 @@ impl PacketService {
             .collect();
 
         for (vm_id, lane, source_mask) in pending {
-            if self.publish_progress_inline(vm_id, source_mask, lane) {
-                if let Some(progress) = self.pending_progress.get_mut(&(vm_id, lane)) {
-                    progress.inline_published_mask |= source_mask;
-                }
+            if self.publish_progress_inline(vm_id, source_mask, lane)
+                && let Some(progress) = self.pending_progress.get_mut(&(vm_id, lane))
+            {
+                progress.inline_published_mask |= source_mask;
             }
         }
     }
@@ -4723,7 +4723,7 @@ impl PacketService {
                         vm_id,
                         lane,
                         PacketFrameView {
-                            data: *frame,
+                            data: frame,
                             rx_flags,
                             flow_hash_hint: None,
                         },

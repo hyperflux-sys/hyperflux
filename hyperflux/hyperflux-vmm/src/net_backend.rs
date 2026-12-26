@@ -122,9 +122,13 @@ impl GuestPacketLease {
 
     /// Reconstruct a borrowed frame from a retained Packet TX lease.
     ///
-    /// The caller must ensure the source retained slot has not been released
-    /// back to FluxOS yet. This is the host-side analogue of Caladan holding an
-    /// mbuf over runtime-owned packet memory until loopback/NIC completion.
+    /// This is the host-side analogue of Caladan holding an mbuf over
+    /// runtime-owned packet memory until loopback/NIC completion.
+    ///
+    /// # Safety
+    ///
+    /// The source retained slot must not have been released back to FluxOS, and
+    /// must not be released while the returned frame is in use.
     pub unsafe fn as_ref<'a>(&self) -> GuestPacketRef<'a> {
         GuestPacketRef {
             data: unsafe { std::slice::from_raw_parts(self.data_ptr, self.len) },
@@ -135,6 +139,7 @@ impl GuestPacketLease {
         }
     }
 
+    #[allow(clippy::len_without_is_empty)] // a leased frame is never empty
     pub fn len(&self) -> usize {
         self.len
     }
@@ -1090,12 +1095,11 @@ impl NetBackend {
                 continue;
             }
             let bitmap = self.packet_lane_tx_release_bitmap(meta);
-            for word_idx in 0..NET_PACKET_TX_RELEASE_BITMAP_WORDS {
-                let word = release_words[lane][word_idx];
+            for (word_idx, pending) in release_words[lane].iter_mut().enumerate() {
+                let word = core::mem::take(pending);
                 if word == 0 {
                     continue;
                 }
-                release_words[lane][word_idx] = 0;
                 frames = frames.saturating_add(word.count_ones() as u64);
                 unsafe {
                     let word_ptr =
@@ -1397,17 +1401,14 @@ impl NetBackend {
             stats.tail_commit_calls = stats.tail_commit_calls.saturating_add(1);
             stats.tail_commit_lanes = stats.tail_commit_lanes.saturating_add(1);
         }
-        if stats.invalid_desc == 0 {
-            if !saw_nonempty {
-                let outcome = self.clear_packet_tx_activity_lane_if_empty(lane, meta);
-                if outcome.cleared {
-                    stats.active_hint_cleared_lanes =
-                        stats.active_hint_cleared_lanes.saturating_add(1);
-                }
-                if outcome.reactivated {
-                    stats.active_hint_reactivated_lanes =
-                        stats.active_hint_reactivated_lanes.saturating_add(1);
-                }
+        if stats.invalid_desc == 0 && !saw_nonempty {
+            let outcome = self.clear_packet_tx_activity_lane_if_empty(lane, meta);
+            if outcome.cleared {
+                stats.active_hint_cleared_lanes = stats.active_hint_cleared_lanes.saturating_add(1);
+            }
+            if outcome.reactivated {
+                stats.active_hint_reactivated_lanes =
+                    stats.active_hint_reactivated_lanes.saturating_add(1);
             }
         }
 
@@ -1695,17 +1696,15 @@ impl NetBackend {
             } else {
                 aggregate.empty_lanes = aggregate.empty_lanes.saturating_add(1);
             }
-            if lane_invalid == 0 {
-                if !saw_nonempty {
-                    let outcome = self.clear_packet_tx_activity_lane_if_empty(lane, meta);
-                    if outcome.cleared {
-                        aggregate.active_hint_cleared_lanes =
-                            aggregate.active_hint_cleared_lanes.saturating_add(1);
-                    }
-                    if outcome.reactivated {
-                        aggregate.active_hint_reactivated_lanes =
-                            aggregate.active_hint_reactivated_lanes.saturating_add(1);
-                    }
+            if lane_invalid == 0 && !saw_nonempty {
+                let outcome = self.clear_packet_tx_activity_lane_if_empty(lane, meta);
+                if outcome.cleared {
+                    aggregate.active_hint_cleared_lanes =
+                        aggregate.active_hint_cleared_lanes.saturating_add(1);
+                }
+                if outcome.reactivated {
+                    aggregate.active_hint_reactivated_lanes =
+                        aggregate.active_hint_reactivated_lanes.saturating_add(1);
                 }
             }
         }
@@ -2014,17 +2013,15 @@ impl NetBackend {
             } else {
                 aggregate.empty_lanes = aggregate.empty_lanes.saturating_add(1);
             }
-            if lane_invalid == 0 {
-                if !saw_nonempty {
-                    let outcome = self.clear_packet_tx_activity_lane_if_empty(lane, meta);
-                    if outcome.cleared {
-                        aggregate.active_hint_cleared_lanes =
-                            aggregate.active_hint_cleared_lanes.saturating_add(1);
-                    }
-                    if outcome.reactivated {
-                        aggregate.active_hint_reactivated_lanes =
-                            aggregate.active_hint_reactivated_lanes.saturating_add(1);
-                    }
+            if lane_invalid == 0 && !saw_nonempty {
+                let outcome = self.clear_packet_tx_activity_lane_if_empty(lane, meta);
+                if outcome.cleared {
+                    aggregate.active_hint_cleared_lanes =
+                        aggregate.active_hint_cleared_lanes.saturating_add(1);
+                }
+                if outcome.reactivated {
+                    aggregate.active_hint_reactivated_lanes =
+                        aggregate.active_hint_reactivated_lanes.saturating_add(1);
                 }
             }
         }

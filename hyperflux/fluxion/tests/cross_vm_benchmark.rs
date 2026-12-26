@@ -93,12 +93,9 @@ fn cross_vm_benchmark_both_workloads_affinity() {
             .output().expect("run benchmark client");
         assert!(
             result.status.success(),
-            "{}\ndaemon log:\n{}",
-            format!(
-                "{}\nraw attempts: {}",
-                String::from_utf8_lossy(&result.stderr),
-                std::fs::read_to_string(out.join("samples.jsonl")).unwrap_or_default()
-            ),
+            "{}\nraw attempts: {}\ndaemon log:\n{}",
+            String::from_utf8_lossy(&result.stderr),
+            std::fs::read_to_string(out.join("samples.jsonl")).unwrap_or_default(),
             std::fs::read_to_string(temp.path().join("fluxion.log")).unwrap()
         );
         let summary: serde_json::Value =

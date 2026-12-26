@@ -205,15 +205,11 @@ fn effective_boot_env(config: &VmConfig) -> Vec<(String, String)> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(Default)]
 pub enum VmNetMode {
+    #[default]
     Disabled,
     Packet,
-}
-
-impl Default for VmNetMode {
-    fn default() -> Self {
-        Self::Disabled
-    }
 }
 
 impl From<VmNetMode> for hyperflux_common::net::NetMode {
@@ -691,7 +687,7 @@ impl Vm {
         let mut vcpus = Vec::with_capacity(config.num_vcpus);
         for i in 0..config.num_vcpus {
             let vcpu = VCpu::new(&vm_fd, i)?;
-            vcpu.vcpu_fd().set_cpuid2(&supported_cpuid)?;
+            vcpu.vcpu_fd().set_cpuid2(supported_cpuid)?;
             vcpus.push(vcpu);
         }
         startup_create_trace.after_vcpu_setup_tsc = host_tsc_now();

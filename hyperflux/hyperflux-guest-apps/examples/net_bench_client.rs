@@ -5,6 +5,7 @@ extern crate alloc;
 
 use alloc::boxed::Box;
 use alloc::sync::Arc;
+use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
@@ -44,7 +45,7 @@ enum ThroughputPayloadMode {
 
 impl ThroughputPayloadMode {
     fn from_env() -> Self {
-        match runtime::env_var("HF_NET_BENCH_PAYLOAD_MODE").as_deref() {
+        match runtime::env_var("HF_NET_BENCH_PAYLOAD_MODE") {
             Some("zero") | Some("netperf") | Some("unchecked-zero") => Self::Zero,
             _ => Self::Pattern,
         }
@@ -257,9 +258,8 @@ fn send_payload(
     payload_mode: ThroughputPayloadMode,
 ) {
     let mut offset = 0;
-    let chunk_size = chunk_size.min(THROUGHPUT_CHUNK_MAX).max(1);
-    let mut buf = Vec::new();
-    buf.resize(chunk_size, 0);
+    let chunk_size = chunk_size.clamp(1, THROUGHPUT_CHUNK_MAX);
+    let mut buf = vec![0; chunk_size];
     while offset < total {
         let len = core::cmp::min(chunk_size, total - offset);
         if payload_mode == ThroughputPayloadMode::Pattern {
@@ -283,7 +283,7 @@ fn recv_payload(
     payload_mode: ThroughputPayloadMode,
 ) {
     let mut offset = 0;
-    let chunk_size = chunk_size.min(THROUGHPUT_CHUNK_MAX).max(1);
+    let chunk_size = chunk_size.clamp(1, THROUGHPUT_CHUNK_MAX);
     let mut buf = Vec::new();
     let mut expected = Vec::new();
     buf.resize(chunk_size, 0);
@@ -486,9 +486,8 @@ fn main() {
     let peer = peer_ip();
     let addr = SocketAddrV4::new(peer, port);
     let bulk_bytes = env_usize("HF_NET_BENCH_BULK_BYTES", DEFAULT_BULK_BYTES);
-    let chunk_size = env_usize("HF_NET_BENCH_CHUNK_SIZE", DEFAULT_CHUNK_SIZE)
-        .min(THROUGHPUT_CHUNK_MAX)
-        .max(1);
+    let chunk_size =
+        env_usize("HF_NET_BENCH_CHUNK_SIZE", DEFAULT_CHUNK_SIZE).clamp(1, THROUGHPUT_CHUNK_MAX);
     let directions = throughput_directions();
     let connections = env_usize("HF_NET_BENCH_CONNECTIONS", DEFAULT_CONNECTIONS).max(1);
     let payload_mode = ThroughputPayloadMode::from_env();

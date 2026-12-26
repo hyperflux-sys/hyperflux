@@ -3,7 +3,6 @@ extern crate alloc;
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::sync::Arc;
-#[cfg(test)]
 use alloc::vec;
 use alloc::vec::Vec;
 use core::mem::MaybeUninit;
@@ -287,10 +286,8 @@ struct Mbuf {
 
 impl Mbuf {
     fn new(capacity: usize) -> Self {
-        let mut bytes = Vec::with_capacity(capacity);
-        bytes.resize(capacity, 0);
         Self {
-            bytes: bytes.into_boxed_slice(),
+            bytes: vec![0; capacity].into_boxed_slice(),
         }
     }
 }
@@ -3754,11 +3751,11 @@ fn checksum(data: &[u8]) -> u16 {
 }
 
 fn checksum_with_sum(data: &[u8], mut sum: u32) -> u16 {
-    let mut chunks = data.chunks_exact(2);
-    for chunk in &mut chunks {
-        add_word(&mut sum, read_u16(chunk));
+    let (words, rest) = data.as_chunks::<2>();
+    for word in words {
+        add_word(&mut sum, read_u16(word));
     }
-    if let Some(&last) = chunks.remainder().first() {
+    if let Some(&last) = rest.first() {
         add_word(&mut sum, (last as u16) << 8);
     }
     while sum >> 16 != 0 {

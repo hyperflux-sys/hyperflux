@@ -91,10 +91,10 @@ fn watchdog() {
         let now = ROUND.load(Ordering::Acquire);
         if now != round {
             (round, since) = (now, read_tsc_serialized());
-        } else if read_tsc_serialized() - since > STUCK_CYCLES {
-            if let Some(token) = TOKEN.lock().take() {
-                token.cancel();
-            }
+        } else if read_tsc_serialized() - since > STUCK_CYCLES
+            && let Some(token) = TOKEN.lock().take()
+        {
+            token.cancel();
         }
         core::hint::spin_loop();
     }

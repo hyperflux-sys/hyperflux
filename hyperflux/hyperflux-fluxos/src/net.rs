@@ -2368,7 +2368,7 @@ impl PacketRuntime {
                 shard_id,
             );
             let local_id = shard.connect(addr, local_port)?;
-            let key = Self::stream_flow_key_from_shard(&shard, local_id);
+            let key = Self::stream_flow_key_from_shard(shard, local_id);
             let signals = shard.poll_report().signals;
             (local_id, key, signals)
         };
@@ -2441,7 +2441,7 @@ impl PacketRuntime {
                 let shard = &self.shards[shard_id];
                 let (accepted, signals) = shard.try_accept(local_id)?;
                 let key = accepted.and_then(|local_stream_id| {
-                    Self::stream_flow_key_from_shard(&shard, local_stream_id)
+                    Self::stream_flow_key_from_shard(shard, local_stream_id)
                 });
                 (accepted, key, signals)
             };
@@ -2630,7 +2630,7 @@ impl PacketRuntime {
         if let Ok((shard_id, local_id)) = self.decode_handle(stream_id) {
             let (key, waiters, signals) = {
                 let shard = &self.shards[shard_id];
-                let key = Self::stream_flow_key_from_shard(&shard, local_id);
+                let key = Self::stream_flow_key_from_shard(shard, local_id);
                 let waiters = shard.close_stream(local_id);
                 let signals = shard.poll_report().signals;
                 (key, waiters, signals)
@@ -3119,7 +3119,7 @@ fn alloc_packet_tx_retained_slot(lane_id: usize, meta: NetPacketLane) -> Option<
         .get(lane_id)
         .map(|lane| lane.tx_retained_cursor.fetch_add(1, Ordering::Relaxed) as usize)
         .unwrap_or(0);
-    if cursor % count == 0 {
+    if cursor.is_multiple_of(count) {
         profile_packet_tx_retained_release_scan();
         drain_packet_tx_retained_releases_for_lane(lane_id, meta);
     }
@@ -4125,42 +4125,33 @@ fn packet_lane_progress_available_assigned(assigned: u64) -> bool {
 fn observe_packet_progress_assigned(assigned: u64) -> u64 {
     if assigned != 0 {
         let mut observed_mask = 0u64;
-        for logical_lane in 0..PACKET_MAX_SHARDS.min(RUNTIME_PROGRESS_LANE_COUNT) {
+        for (logical_lane, lane) in PACKET_LANES
+            .iter()
+            .enumerate()
+            .take(RUNTIME_PROGRESS_LANE_COUNT)
+        {
             if assigned & (1u64 << logical_lane) == 0 {
                 continue;
             }
             let Some(snapshot) = crate::runtime_progress::lane_snapshot(logical_lane) else {
                 continue;
             };
-            if snapshot.packet_rx_seq
-                != PACKET_LANES[logical_lane]
-                    .progress_rx_seq_seen
-                    .load(Ordering::Acquire)
-            {
-                PACKET_LANES[logical_lane]
-                    .progress_rx_seq_seen
+            if snapshot.packet_rx_seq != lane.progress_rx_seq_seen.load(Ordering::Acquire) {
+                lane.progress_rx_seq_seen
                     .store(snapshot.packet_rx_seq, Ordering::Release);
                 observed_mask |= RUNTIME_PROGRESS_SOURCE_PACKET_RX;
             }
             if snapshot.packet_tx_space_seq
-                != PACKET_LANES[logical_lane]
-                    .progress_tx_space_seq_seen
-                    .load(Ordering::Acquire)
+                != lane.progress_tx_space_seq_seen.load(Ordering::Acquire)
             {
-                PACKET_LANES[logical_lane]
-                    .progress_tx_space_seq_seen
+                lane.progress_tx_space_seq_seen
                     .store(snapshot.packet_tx_space_seq, Ordering::Release);
                 if packet_shard_tx_full(logical_lane) {
                     observed_mask |= RUNTIME_PROGRESS_SOURCE_PACKET_TX_SPACE;
                 }
             }
-            if snapshot.packet_timer_seq
-                != PACKET_LANES[logical_lane]
-                    .progress_timer_seq_seen
-                    .load(Ordering::Acquire)
-            {
-                PACKET_LANES[logical_lane]
-                    .progress_timer_seq_seen
+            if snapshot.packet_timer_seq != lane.progress_timer_seq_seen.load(Ordering::Acquire) {
+                lane.progress_timer_seq_seen
                     .store(snapshot.packet_timer_seq, Ordering::Release);
                 observed_mask |= RUNTIME_PROGRESS_SOURCE_PACKET_TIMER;
             }
@@ -4195,11 +4186,9 @@ fn record_packet_recent_progress(assigned_lane_mask: u64, observed_mask: u64) {
         return;
     }
     let now = crate::metrics::read_tsc_serialized();
-    for logical_lane in 0..PACKET_MAX_SHARDS {
+    for (logical_lane, lane) in PACKET_LANES.iter().enumerate() {
         if assigned_lane_mask & (1u64 << logical_lane) != 0 {
-            PACKET_LANES[logical_lane]
-                .recent_progress_tsc
-                .store(now, Ordering::Release);
+            lane.recent_progress_tsc.store(now, Ordering::Release);
         }
     }
 }
@@ -4219,38 +4208,29 @@ fn assigned_packet_progress_source_mask_changed_assigned(assigned: u64) -> u64 {
     };
 
     let mut mask = 0u64;
-    for logical_lane in 0..PACKET_MAX_SHARDS.min(RUNTIME_PROGRESS_LANE_COUNT) {
+    for (logical_lane, lane) in PACKET_LANES
+        .iter()
+        .enumerate()
+        .take(RUNTIME_PROGRESS_LANE_COUNT)
+    {
         if assigned & (1u64 << logical_lane) == 0 {
             continue;
         }
         let Some(snapshot) = crate::runtime_progress::lane_snapshot(logical_lane) else {
             continue;
         };
-        if snapshot.packet_rx_seq
-            != PACKET_LANES[logical_lane]
-                .progress_rx_seq_seen
-                .load(Ordering::Acquire)
-        {
+        if snapshot.packet_rx_seq != lane.progress_rx_seq_seen.load(Ordering::Acquire) {
             mask |= RUNTIME_PROGRESS_SOURCE_PACKET_RX;
         }
-        if snapshot.packet_tx_space_seq
-            != PACKET_LANES[logical_lane]
-                .progress_tx_space_seq_seen
-                .load(Ordering::Acquire)
-        {
+        if snapshot.packet_tx_space_seq != lane.progress_tx_space_seq_seen.load(Ordering::Acquire) {
             if packet_shard_tx_full(logical_lane) {
                 mask |= RUNTIME_PROGRESS_SOURCE_PACKET_TX_SPACE;
             } else {
-                PACKET_LANES[logical_lane]
-                    .progress_tx_space_seq_seen
+                lane.progress_tx_space_seq_seen
                     .store(snapshot.packet_tx_space_seq, Ordering::Release);
             }
         }
-        if snapshot.packet_timer_seq
-            != PACKET_LANES[logical_lane]
-                .progress_timer_seq_seen
-                .load(Ordering::Acquire)
-        {
+        if snapshot.packet_timer_seq != lane.progress_timer_seq_seen.load(Ordering::Acquire) {
             mask |= RUNTIME_PROGRESS_SOURCE_PACKET_TIMER;
         }
     }
@@ -4814,12 +4794,8 @@ pub(crate) fn packet_resident_hold_before_yield(vcpu_id: usize, tsc_khz: u64) ->
     }
 
     let mut last_progress = 0u64;
-    for logical_lane in 0..PACKET_MAX_SHARDS {
-        last_progress = last_progress.max(
-            PACKET_LANES[logical_lane]
-                .recent_progress_tsc
-                .load(Ordering::Acquire),
-        );
+    for lane in &PACKET_LANES {
+        last_progress = last_progress.max(lane.recent_progress_tsc.load(Ordering::Acquire));
     }
     if last_progress == 0 {
         return false;

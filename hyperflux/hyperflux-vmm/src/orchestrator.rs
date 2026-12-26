@@ -111,17 +111,13 @@ impl FromStr for VmPriorityClass {
 /// `Avg` is there for A/B comparison.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(Default)]
 pub enum QueueDelaySignal {
     /// Averaged signal, for A/B comparison only.
     Avg,
     /// Default: MAX across active vCPUs of per-vCPU oldest-ready TSC delay.
+    #[default]
     OldestReadyMax,
-}
-
-impl Default for QueueDelaySignal {
-    fn default() -> Self {
-        Self::OldestReadyMax
-    }
 }
 
 /// Host-side scheduling contract for a VM.

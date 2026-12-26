@@ -66,7 +66,7 @@ extern "C" fn noop_sigusr1_handler(_: i32) {}
 fn install_sigusr1_handler() {
     SIGUSR1_INIT.call_once(|| unsafe {
         let mut action: libc::sigaction = std::mem::zeroed();
-        action.sa_sigaction = noop_sigusr1_handler as usize;
+        action.sa_sigaction = noop_sigusr1_handler as *const () as usize;
         action.sa_flags = 0;
         libc::sigemptyset(&mut action.sa_mask);
         let rc = libc::sigaction(libc::SIGUSR1, &action, std::ptr::null_mut());
