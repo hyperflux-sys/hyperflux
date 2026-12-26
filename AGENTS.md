@@ -55,6 +55,10 @@ full automated coverage and the Fluxion testing feature. KVM tests must run
 serially; direct Cargo invocations belong in `hyperflux/` and use
 `-- --test-threads=1`.
 
+`scripts/lint.sh` checks formatting and lints for Rust, shell and Python with the
+versions CI uses. CI also builds everything and runs the tests that need neither
+kFlux nor special hardware; see [.github/workflows](.github/workflows).
+
 Continue through relevant validation and fixes within the requested scope.
 Documentation-only edits need link, instruction, and diff checks, not VM builds
 or benchmarks. Live kFlux and NIC tests are opt-in and can change kernel/network

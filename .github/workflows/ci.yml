@@ -10,45 +10,35 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  # Hosted runners cannot run the VM tests reliably. This job builds them, and
-  # runs the tests that do not use KVM. Run `just test-all` on a KVM host.
-  rust:
-    name: Rust
+  lint:
+    name: Lint
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check scripts and workflows
+        run: scripts/lint.sh scripts
       - name: Install the pinned toolchain
         run: rustup toolchain install --no-self-update
-      - name: Build the workspace and its tests
-        working-directory: hyperflux
-        run: cargo test --workspace --all-targets --features fluxion/testing --no-run
-      - name: Test the shared types and the CLI
-        working-directory: hyperflux
-        run: cargo test -p hyperflux-common -p hf-ctl --all-targets
-      - name: Test FluxOS on the host
-        working-directory: hyperflux
-        run: cargo test --manifest-path hyperflux-fluxos/Cargo.toml --target x86_64-unknown-linux-gnu --lib -- --test-threads=1
-      - name: Test the benchmark crates
-        run: |
-          for crate in lc-common snapshots tpch memcached webserver x264 scenarios common/tsc-sync; do
-            echo "::group::eval/$crate"
-            cargo test --manifest-path "eval/$crate/Cargo.toml"
-            echo "::endgroup::"
-          done
+      - name: Check Rust code
+        run: scripts/lint.sh rust
 
-  harness:
-    name: Benchmark scripts
+  test:
+    name: Fast tests
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - name: Check shell syntax
-        run: git ls-files -z '*.sh' ':!deps' | xargs -0 -n1 bash -n
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Test the Python scripts
         run: |
           for dir in eval/common eval/policy-transient eval/resource-efficiency \
@@ -57,14 +47,34 @@ jobs:
             python3 -m unittest discover -s "$dir" -p 'test_*.py'
             echo "::endgroup::"
           done
-      - name: Test the host tuning script
-        run: bash scripts/tests/perf-prep.test.sh
+      - name: Test the host setup scripts
+        run: |
+          bash scripts/tests/perf-prep.test.sh
+          sudo unshare --net --mount bash scripts/tests/testbed-host.test.sh
+      - name: Install the pinned toolchain
+        run: rustup toolchain install --no-self-update
+      - name: Test the shared types and the CLI
+        working-directory: hyperflux
+        run: cargo test --locked -p hyperflux-common -p hf-ctl --all-targets
+      - name: Test FluxOS on the host
+        working-directory: hyperflux/hyperflux-fluxos
+        run: cargo test --locked --target x86_64-unknown-linux-gnu --lib -- --test-threads=1
+      - name: Test the benchmark crates
+        run: |
+          for crate in lc-common snapshots tpch memcached webserver x264 scenarios common/tsc-sync packet-net; do
+            echo "::group::eval/$crate"
+            cargo test --locked --manifest-path "eval/$crate/Cargo.toml"
+            echo "::endgroup::"
+          done
 
   kflux:
     name: kFlux module
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Install kernel headers
         run: |
           sudo apt-get update
@@ -73,6 +83,7 @@ jobs:
         working-directory: hyperflux/kflux
         run: |
           KDIR="$(find /usr/src -maxdepth 1 -name 'linux-headers-*-generic' | sort -V | tail -n 1)"
+          echo "Kernel headers: $KDIR"
           make KDIR="$KDIR"
           make KDIR="$KDIR" clean
           make KDIR="$KDIR" TEST_MODE=1
