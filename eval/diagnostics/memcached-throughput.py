@@ -6,7 +6,6 @@ import json
 import os
 from pathlib import Path
 import subprocess
-import sys
 
 REPO = Path(__file__).resolve().parents[2]
 p = argparse.ArgumentParser(description=__doc__)

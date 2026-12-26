@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Derive metrics from measured guest records; never synthesize observations."""
-import argparse,csv,gzip,json,math,pathlib,statistics
+import argparse,csv,gzip,json,math,pathlib
 from codec import lines
 from functools import lru_cache
 

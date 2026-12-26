@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Summarize measured pilot bounds, censoring, and all preserved trial failures."""
-import argparse,json,pathlib,statistics
+import argparse,json,pathlib
 from analyze import percentile
 p=argparse.ArgumentParser();p.add_argument('root',type=pathlib.Path);p.add_argument('--calibration',type=pathlib.Path,required=True);p.add_argument('--history',type=pathlib.Path,required=True);a=p.parse_args()
 traces=[]

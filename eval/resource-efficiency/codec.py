@@ -13,7 +13,7 @@ def unpack(data,columns,count):
     if row or shift or seen!=count:raise ValueError(f'truncated records: {seen} != {count}')
 
 def lines(path):
-    mode=None;chunks=[];columns=count=0;done=False
+    mode=None;chunks=[];columns=count=0
     for line in path.read_text().splitlines():
         if line.startswith(('PACKED_HP,','PACKED_LP,')):
             if mode is not None:raise ValueError('nested packed stream')
@@ -31,6 +31,6 @@ def lines(path):
                     if columns==20:
                         for i in range(8):r[12+i*5]=row[12+i]
                     yield 'HP,'+','.join(map(str,row[:4]))+','+json.dumps(r)
-            mode=None;chunks=[];done=True
+            mode=None;chunks=[]
         else:yield line
     if mode is not None:raise ValueError('unfinished packed stream')

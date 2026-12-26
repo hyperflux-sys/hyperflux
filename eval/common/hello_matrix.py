@@ -748,7 +748,6 @@ def read_small(path: Path, limit: int = 65536) -> str:
 
 
 def collect_samples(subject: Subject, cfg: RunConfig, samples_path: Path) -> tuple[list[dict], set[int]]:
-    rows: list[dict] = []
     final_pids: set[int] = set()
     with samples_path.open("w") as f:
         for i in range(cfg.samples):

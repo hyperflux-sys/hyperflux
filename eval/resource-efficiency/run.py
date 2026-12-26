@@ -6,7 +6,7 @@ through its internal switch. Two-host (--testbed or HF_TESTBED naming an
 eval/common/testbeds profile): Fluxion drives the profile's mlx5 port and the
 peer is `peer-host` on the client, whose stamps arrive in the server's TSC
 domain (see peer-host/src/main.rs and eval/common/testbeds/README.md)."""
-import argparse, datetime, fcntl, hashlib, json, os, pathlib, random, shlex, shutil, signal, socket, subprocess, sys, time
+import argparse, datetime, fcntl, hashlib, json, os, pathlib, shlex, shutil, signal, socket, subprocess, sys, time
 ROOT=pathlib.Path(__file__).resolve().parents[2]
 HERE=pathlib.Path(__file__).resolve().parent
 HOST=ROOT/'hyperflux/target/release/fluxion'

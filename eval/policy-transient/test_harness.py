@@ -1,5 +1,4 @@
 """Offline contract tests; no KVM or network mutations."""
-import argparse
 import csv
 import importlib.util
 import json
