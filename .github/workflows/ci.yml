@@ -15,6 +15,8 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
 
+# A repository can set the variable CI_FAST_ONLY to `true` to run only the lints
+# and the fast tests, for example in a private copy with limited minutes.
 jobs:
   lint:
     name: Lint
@@ -67,18 +69,46 @@ jobs:
             echo "::endgroup::"
           done
 
+  build:
+    name: Build
+    if: vars.CI_FAST_ONLY != 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned toolchain
+        run: rustup toolchain install --no-self-update
+      - name: Build the workspace
+        working-directory: hyperflux
+        run: cargo build --locked --release --workspace
+      - name: Build everything outside the workspace
+        run: scripts/build-small-crates.sh
+
   kflux:
-    name: kFlux module
+    name: Kernel module (${{ matrix.kernel }})
+    if: vars.CI_FAST_ONLY != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - kernel: Ubuntu 24.04
+            headers: linux-headers-generic
+          - kernel: Ubuntu 24.04 HWE
+            headers: linux-headers-generic-hwe-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Install kernel headers
+        env:
+          HEADERS: ${{ matrix.headers }}
         run: |
           sudo apt-get update
-          sudo apt-get install -y linux-headers-generic
+          sudo apt-get install -y "$HEADERS"
       - name: Build the production and test modules
         working-directory: hyperflux/kflux
         run: |
