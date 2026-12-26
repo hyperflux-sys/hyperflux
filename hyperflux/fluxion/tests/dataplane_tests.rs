@@ -3093,6 +3093,109 @@ fn check_host_stops_a_guest_that_never_parks(
     );
 }
 
+/// Lets a guest stop its own VM while its other vCPUs run or wait, and expects
+/// every core back.
+fn check_vm_that_stops_itself_gives_back_its_cores(
+    cores: Vec<usize>,
+    kflux: Option<Arc<KfluxHandle>>,
+    guest: &str,
+    active_vcpus: usize,
+    last_words: &str,
+) {
+    // One more vCPU than ever gets a core, so one still waits for its first.
+    let config = VmConfig {
+        num_vcpus: active_vcpus + 1,
+        // Idle vCPUs poll for work instead of yielding their core.
+        spinning_vcpus: active_vcpus,
+        memory_size: HIGH_CONCURRENCY_GUEST_MEMORY_SIZE,
+        ..VmConfig::default()
+    };
+    let vm = boot_zero_core_vm(
+        0,
+        config,
+        VmPriorityClass::BestEffort,
+        &guest_app_path(guest),
+        kflux.clone(),
+    );
+    let mut dataplane = test_dataplane_with_optional_kflux(cores.clone(), vec![vm], kflux);
+    let admitted: Vec<_> = (0..active_vcpus).map(|vcpu| (vcpu, cores[vcpu])).collect();
+    admit_initial_vcpus(&mut dataplane, 0, &admitted);
+
+    assert!(
+        wait_until(Duration::from_secs(10), || !dataplane.vms[0].is_running()),
+        "{guest} did not stop its VM: '{}'",
+        serial_text(&dataplane.vms[0])
+    );
+    assert!(
+        serial_text(&dataplane.vms[0]).contains(last_words),
+        "unexpected output: '{}'",
+        serial_text(&dataplane.vms[0])
+    );
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            dataplane.cleanup_stopped_vms();
+            dataplane.vms[0].status == VmStatus::Stopped
+        }),
+        "{guest}: vCPU threads are still there: {:?}",
+        describe_vm_threads(&dataplane.vms[0])
+    );
+    // kFlux reports a core as free once it has turned idle.
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            dataplane.rebuild_free_core_pool();
+            cores
+                .iter()
+                .all(|&core| dataplane.free_core_scratch.contains(core))
+        }),
+        "{guest}: free cores {:?} of {cores:?}",
+        dataplane.free_core_scratch.ones().collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn test_vm_that_stops_itself_gives_back_its_cores() {
+    install_sigusr1_handler();
+    let cores = available_vm_cores(2);
+    // The guest runs on one vCPU and overflows a stack.
+    check_vm_that_stops_itself_gives_back_its_cores(
+        cores[..1].to_vec(),
+        None,
+        "stack_guard",
+        1,
+        "stack_guard: starting",
+    );
+    // The guest panics on one vCPU and keeps another busy.
+    check_vm_that_stops_itself_gives_back_its_cores(
+        cores,
+        None,
+        "panic_probe",
+        2,
+        "panic_probe: other vCPU busy: true",
+    );
+}
+
+#[test]
+fn test_live_kflux_vm_that_stops_itself_gives_back_its_cores() {
+    install_sigusr1_handler();
+    let Some(context) = live_kflux_context(2) else {
+        return;
+    };
+    check_vm_that_stops_itself_gives_back_its_cores(
+        context.cores[..1].to_vec(),
+        Some(context.kflux.clone()),
+        "stack_guard",
+        1,
+        "stack_guard: starting",
+    );
+    check_vm_that_stops_itself_gives_back_its_cores(
+        context.cores.clone(),
+        Some(context.kflux.clone()),
+        "panic_probe",
+        2,
+        "panic_probe: other vCPU busy: true",
+    );
+}
+
 // A `cooperative-only` build cannot stop a vCPU.
 #[cfg(not(feature = "cooperative-only"))]
 #[test]

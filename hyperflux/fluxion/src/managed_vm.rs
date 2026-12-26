@@ -64,6 +64,9 @@ const KFLUX_GRANT_CONSUME_TIMEOUT: Duration = Duration::from_secs(2);
 #[cfg(not(any(test, feature = "testing")))]
 const KFLUX_GRANT_CONSUME_TIMEOUT: Duration = KFLUX_GRANT_CONSUME_TIMEOUT_PRODUCTION;
 const DEFAULT_COLD_KFLUX_WAITER_READY_TIMEOUT: Duration = Duration::from_secs(1);
+/// How often to repeat the request to the vCPU threads of a stopping VM. The
+/// dataplane thread sends it, between forwarding packets for the other VMs.
+const SHUTDOWN_NUDGE_INTERVAL: Duration = Duration::from_millis(1);
 const COLD_KFLUX_WAITER_READY_SPINS: u32 = 256;
 // Use helper-based birth affinity only once the measured many-vCPU benefit
 // outweighs the helper handoff cost seen on narrow cold starts.
@@ -434,6 +437,7 @@ pub struct ManagedVm {
     /// Per-vCPU admission gates for cold affinity boots. These keep cold vCPU
     /// threads parked until the scheduler assigns their first physical core.
     cold_admission_gates: Vec<ColdAdmissionGate>,
+    last_shutdown_nudge: Option<Instant>,
     /// Host wall-clock instant at which this VM most recently transitioned to
     /// `VmStatus::Running`. Used by the orchestrator's needer-warmup grace
     /// filter to suppress boot-transient harvests.
@@ -789,6 +793,7 @@ impl ManagedVm {
             #[cfg(any(test, feature = "testing"))]
             shutdown_nudge_suppressions: AtomicU32::new(0),
             cold_admission_gates: Vec::new(),
+            last_shutdown_nudge: None,
             running_since: None,
             // Empty bitmap by default; the dataplane overwrites this at
             // attach time via `Orchestrator::acquire_reserved_cores`. Pre-sized to `RESERVED_CORES_CAPACITY` so the attach
@@ -894,6 +899,7 @@ impl ManagedVm {
             #[cfg(any(test, feature = "testing"))]
             shutdown_nudge_suppressions: AtomicU32::new(0),
             cold_admission_gates: Vec::new(),
+            last_shutdown_nudge: None,
             running_since: None,
             // Attach-time reservation is orchestrator-driven;
             // warm reattaches start with an empty set just like cold ones.
@@ -2705,6 +2711,23 @@ impl ManagedVm {
             return true;
         }
         false
+    }
+
+    /// Ask the vCPU threads that are left to exit, without waiting for them.
+    ///
+    /// A guest that stops its VM ends only the thread it did so on. The others
+    /// run guest code or wait for a core. Call this until they are gone: a
+    /// signal that lands just before `KVM_RUN` does not interrupt it.
+    pub(crate) fn nudge_shutdown(&mut self) {
+        if self
+            .last_shutdown_nudge
+            .is_some_and(|at| at.elapsed() < SHUTDOWN_NUDGE_INTERVAL)
+        {
+            return;
+        }
+        self.last_shutdown_nudge = Some(Instant::now());
+        self.request_shutdown();
+        self.nudge_vcpu_threads_for_shutdown();
     }
 
     /// Start fault shutdown without blocking the dataplane thread on joins.

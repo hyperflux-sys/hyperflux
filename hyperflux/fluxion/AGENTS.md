@@ -23,6 +23,9 @@ also enter scheduler-owned wake handling.
   waits for every vCPU thread to exit before joining. Warm teardown waits for all
   persistent threads to park before reuse; repeatedly abort kFlux waiters and
   signal threads until the shutdown boundary is reached.
+- A guest that stops its own VM (panic, KVM shutdown, vCPU error) ends only one vCPU
+  thread. `cleanup_stopped_vms()` ends the others from the slow pass without waiting
+  for them; the VM keeps its cores until the last one is gone.
 - SIGTERM and SIGINT request the same orderly teardown as the `shutdown`
   command; a second signal ends the process at once. Teardown resets every VM's
   memory and can take seconds, so stop tooling should wait for the daemon to

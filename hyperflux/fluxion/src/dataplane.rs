@@ -4881,20 +4881,42 @@ impl Dataplane {
     #[doc(hidden)]
     pub fn cleanup_stopped_vms(&mut self) {
         let mut unregister_ids = Vec::new();
+        let mut stopping_ids = Vec::new();
         for vm in &mut self.vms {
-            if vm.status == VmStatus::Running && !vm.is_running() {
-                if vm.try_reap_vcpu_threads() {
-                    unregister_ids.push(vm.id);
-                    vm.status = VmStatus::Stopped;
-                    debug!(vm_id = vm.id, "VM detected as stopped");
-                }
-            } else if vm.status == VmStatus::Faulted && vm.try_reap_vcpu_threads() {
-                unregister_ids.push(vm.id);
+            let stopped = vm.status == VmStatus::Running && !vm.is_running();
+            if !stopped && vm.status != VmStatus::Faulted {
+                continue;
+            }
+            if !vm.try_reap_vcpu_threads() {
+                stopping_ids.push(vm.id);
+                continue;
+            }
+            unregister_ids.push(vm.id);
+            if stopped {
+                vm.status = VmStatus::Stopped;
+                vm.running_since = None;
+                debug!(vm_id = vm.id, "VM detected as stopped");
+            } else {
                 debug!(vm_id = vm.id, "Faulted VM reaped after shutdown");
             }
         }
         for vm_id in unregister_ids {
             self.unregister_vm_network(vm_id);
+        }
+        for vm_id in stopping_ids {
+            self.stop_remaining_vcpus(vm_id);
+        }
+    }
+
+    /// The VM keeps its cores until its last vCPU thread has exited.
+    fn stop_remaining_vcpus(&mut self, vm_id: VmId) {
+        // Commands naming this VM's threads must retire before they exit.
+        self.stop_handoff_donors(Some(vm_id));
+        let in_handoff = self.pending_grants.iter().any(|grant| {
+            grant.vm_id == vm_id || grant.handoff.is_some_and(|h| h.donor.vm_id == vm_id)
+        });
+        if !in_handoff && let Some(vm) = self.vms.iter_mut().find(|vm| vm.id == vm_id) {
+            vm.nudge_shutdown();
         }
     }
 
@@ -6928,6 +6950,7 @@ impl Dataplane {
         for pending in &mut self.pending_grants {
             if let Some(handoff) = pending.handoff.as_mut()
                 && vm_id.is_none_or(|id| id == pending.vm_id || id == handoff.donor.vm_id)
+                && !handoff.donor.stop_now
             {
                 handoff.donor.stop_now = true;
                 handoff.donor.last_interrupt = None;
