@@ -230,8 +230,14 @@ pub const VCPU_BOOT_STACK_SIZE: u64 = 0x4000;
 pub const CONTROL_PORT: u16 = 0x510;
 
 /// I/O port for explicit VM shutdown (guest -> host).
-/// Guest writes to this port when main() returns to signal clean VM exit.
+/// The guest writes one of the `SHUTDOWN_CODE_*` bytes.
 pub const SHUTDOWN_PORT: u16 = 0x520;
+
+/// `main()` returned.
+pub const SHUTDOWN_CODE_OK: u8 = 0;
+
+/// The guest panicked. Its message is on the serial port.
+pub const SHUTDOWN_CODE_PANIC: u8 = 1;
 
 /// Guest-published metrics snapshot for a vCPU's control block.
 ///

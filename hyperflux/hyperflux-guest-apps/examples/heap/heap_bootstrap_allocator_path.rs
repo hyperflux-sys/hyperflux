@@ -12,10 +12,7 @@ use hyperflux_fluxos::serial_println;
 // Validates allocation before scheduler/per-vCPU initialization (bootstrap path).
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
-    serial_println!("heap_bootstrap_allocator_path: panic {}", info);
-    loop {
-        unsafe { asm!("hlt") }
-    }
+    hyperflux_fluxos::__fluxos_panic(info)
 }
 
 fn get_vcpu_id_from_rsp() -> usize {

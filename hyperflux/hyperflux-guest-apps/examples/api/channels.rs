@@ -30,8 +30,7 @@ fn act_later<T>(act: impl FnOnce() -> T + 'static) -> CancellationToken {
 
 /// The other end of a channel has to wake a wait that can be cancelled.
 ///
-/// Prints what failed instead of panicking: a panic halts the guest, and the
-/// host test would wait for it forever.
+/// Prints what failed instead of panicking, so one run reports every failure.
 fn cancelable_waits() -> bool {
     let mut passed = true;
     let mut check = |ok: bool, failure: &str| {

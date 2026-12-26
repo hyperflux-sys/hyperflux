@@ -43,6 +43,10 @@ name = "many_threads"
 path = "examples/many_threads.rs"
 
 [[example]]
+name = "panic_probe"
+path = "examples/panic_probe.rs"
+
+[[example]]
 name = "stack_guard"
 path = "examples/stack_guard.rs"
 

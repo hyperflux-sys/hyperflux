@@ -23,7 +23,7 @@ use hyperflux_common::{
     BOOT_INFO_FLAG_NET_REGION_HOST_INIT, BOOT_INFO_FLAG_STACK_POOL_CLEAN, BootConfigArgEntry,
     BootConfigEnvEntry, BootConfigHeader, CONTROL_PLANE_BASE, CONTROL_PORT, ControlStatus,
     DEFAULT_VM_MEMORY_SIZE, GDT_ADDR, GDT_SIZE, GUEST_CODE_START, MAX_SUPPORTED_MEMORY,
-    MemoryLayout, PML4_ADDR, SHUTDOWN_PORT, STACK_TOP, VCPU_BOOT_STACK_SIZE,
+    MemoryLayout, PML4_ADDR, SHUTDOWN_CODE_PANIC, SHUTDOWN_PORT, STACK_TOP, VCPU_BOOT_STACK_SIZE,
     attached_dir::ATTACHED_DIR_PORT,
     layout::{BootInfo, HUGE_PAGE_SIZE, binary_end_aligned, stack_pd_boundary, stack_pd_count},
     net::{
@@ -375,8 +375,10 @@ const SERIAL_PORT: u16 = 0x3f8;
 /// Reason why the VM stopped running.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ShutdownReason {
-    /// BSP (vCPU 0) executed HLT — normal guest exit.
+    /// The guest's `main()` returned.
     Halted,
+    /// The guest panicked. The serial output has the message.
+    Panicked,
     /// Guest triggered a shutdown (e.g., triple fault).
     Shutdown,
     /// A vCPU encountered an error during execution.
@@ -1041,7 +1043,12 @@ impl Vm {
                                 } else if port == SHUTDOWN_PORT {
                                     let mut reason = shutdown_reason.lock().unwrap();
                                     if reason.is_none() {
-                                        *reason = Some(ShutdownReason::Halted);
+                                        *reason =
+                                            Some(if data.first() == Some(&SHUTDOWN_CODE_PANIC) {
+                                                ShutdownReason::Panicked
+                                            } else {
+                                                ShutdownReason::Halted
+                                            });
                                     }
                                     shutdown.store(true, Ordering::Release);
                                     waiter.unpark();

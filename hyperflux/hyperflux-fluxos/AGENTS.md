@@ -52,7 +52,8 @@ early boot derives vCPU identity from the initial stack.
 ## Boot and memory
 
 `entry!(main)` clears BSS, initializes runtime state, and runs main as a uThread.
-Returning main signals VM shutdown. Applications using it must not define a second
+Returning main signals VM shutdown. A panic in any thread prints its message and
+stops the whole VM. Applications using it must not define a second
 `_start` or panic handler; see [guest apps](../hyperflux-guest-apps/AGENTS.md).
 
 [`fluxos.ld`](fluxos.ld) is the linker script for every guest. `build.rs` writes it

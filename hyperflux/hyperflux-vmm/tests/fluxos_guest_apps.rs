@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use hyperflux_vmm::ShutdownReason;
+use hyperflux_vmm::{ShutdownReason, Vm, VmConfig};
 use tracing::info;
 
 mod common;
@@ -120,6 +120,43 @@ fn test_parking_recovery_probe_smoke() {
         "parking_recovery_probe should complete as a standalone guest-app smoke test. Got: '{}'",
         output.serial_output
     );
+}
+
+#[test]
+fn test_guest_panic_stops_the_vm() {
+    let binary = load_guest_app_binary("panic_probe");
+
+    // Idle vCPUs poll for work instead of yielding, so the second one gets some.
+    let mut vm = Vm::new(VmConfig {
+        num_vcpus: 2,
+        spinning_vcpus: 2,
+        ..VmConfig::default()
+    })
+    .expect("Failed to create VM");
+    let loaded = vm.load_elf(&binary).expect("Failed to load ELF");
+    vm.setup_vcpus(loaded.entry_point)
+        .expect("Failed to setup vCPUs");
+    vm.activate_on_core(0, 0);
+    vm.activate_on_core(1, 1);
+    let output = vm.run().expect("Failed to run VM");
+
+    assert_eq!(
+        output.shutdown_reason,
+        ShutdownReason::Panicked,
+        "output: '{}'",
+        output.serial_output
+    );
+    for expected in [
+        "panic_probe: other vCPU busy: true",
+        "PANIC: panicked at examples/panic_probe.rs",
+        "panic_probe: on purpose",
+    ] {
+        assert!(
+            output.serial_output.contains(expected),
+            "missing '{expected}' in '{}'",
+            output.serial_output
+        );
+    }
 }
 
 #[test]

@@ -23,8 +23,8 @@ use fixedbitset::FixedBitSet;
 #[cfg(feature = "kvm-shutdown-pte-diag")]
 use hyperflux_common::PML4_ADDR;
 use hyperflux_common::{
-    CONTROL_PLANE_BASE, CONTROL_PORT, ControlCommand, ControlStatus,
-    attached_dir::ATTACHED_DIR_PORT, packet_progress_owner_for_logical_lane,
+    CONTROL_PLANE_BASE, CONTROL_PORT, ControlCommand, ControlStatus, SHUTDOWN_CODE_PANIC,
+    SHUTDOWN_PORT, attached_dir::ATTACHED_DIR_PORT, packet_progress_owner_for_logical_lane,
 };
 use hyperflux_vmm::control::{ControlPlane, GuestStatusAction, SupersedeParkResult, VcpuState};
 use hyperflux_vmm::host_tsc::host_tsc_now_fence;
@@ -91,6 +91,21 @@ pub enum VmStatus {
     Faulted,
     /// VM has stopped.
     Stopped,
+}
+
+/// The latest panic message in a guest's serial output, for the log. The guest
+/// controls the text, so log it escaped.
+fn last_panic_message(serial_output: &[u8]) -> String {
+    const MARKER: &[u8] = b"PANIC: ";
+    const MAX_LEN: usize = 1024;
+    let tail = &serial_output[serial_output.len().saturating_sub(MAX_LEN)..];
+    let start = tail
+        .windows(MARKER.len())
+        .rposition(|window| window == MARKER)
+        .map_or(tail.len(), |at| at + MARKER.len());
+    String::from_utf8_lossy(&tail[start..])
+        .trim_end()
+        .to_owned()
 }
 
 /// Host-detected fault details for API responses and operator debugging.
@@ -2048,6 +2063,13 @@ impl ManagedVm {
                         {
                             let _ = wait_for_wake(observed_seq);
                         }
+                    } else if port == SHUTDOWN_PORT && data.first() == Some(&SHUTDOWN_CODE_PANIC) {
+                        // Only a panic ends a managed VM. After `main()` returns it
+                        // idles until it is destroyed.
+                        let panic = last_panic_message(&serial_output.lock().unwrap());
+                        warn!(vm_id, vcpu_id, ?panic, "guest panicked; stopping the VM");
+                        shutdown.store(true, Ordering::Release);
+                        break;
                     } else if port == ATTACHED_DIR_PORT {
                         attached_dir.handle_doorbell();
                     }
@@ -3090,6 +3112,18 @@ mod tests {
                 as *mut VcpuControlBlock;
             std::ptr::write_volatile(std::ptr::addr_of_mut!((*block_ptr).status), status as u8);
         }
+    }
+
+    #[test]
+    fn last_panic_message_takes_the_end_of_the_output() {
+        assert_eq!(last_panic_message(b"no panic\n"), "");
+        assert_eq!(
+            last_panic_message(b"PANIC: first\nPANIC: second\nline two\n"),
+            "second\nline two"
+        );
+        let mut long = vec![b'x'; 5000];
+        long.extend_from_slice(b"\nPANIC: \xff!\n");
+        assert_eq!(last_panic_message(&long), "\u{fffd}!");
     }
 
     #[test]

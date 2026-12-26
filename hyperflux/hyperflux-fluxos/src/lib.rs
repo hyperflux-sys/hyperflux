@@ -60,6 +60,39 @@ pub fn __fluxos_halt_forever() -> ! {
     }
 }
 
+fn signal_shutdown(code: u8) {
+    unsafe {
+        core::arch::asm!(
+            "out dx, al",
+            in("dx") hyperflux_common::SHUTDOWN_PORT,
+            in("al") code,
+            options(nomem, nostack),
+        );
+    }
+}
+
+/// Prints the panic message and has the host stop the whole VM.
+#[doc(hidden)]
+pub fn __fluxos_panic(info: &core::panic::PanicInfo) -> ! {
+    /// Well under a second, and long enough to print a message.
+    const LATER_PANIC_SPINS: usize = 10_000_000;
+    static PANICKED: AtomicBool = AtomicBool::new(false);
+
+    // A preemption would set this thread aside and leave the VM running.
+    interrupts::local_irq_disable();
+    if !PANICKED.swap(true, Ordering::AcqRel) {
+        serial_println!("PANIC: {}", info);
+    } else {
+        // Stopping the VM now would cut off the first message. Do not wait for it
+        // forever: this can be a second panic from inside that message.
+        for _ in 0..LATER_PANIC_SPINS {
+            core::hint::spin_loop();
+        }
+    }
+    signal_shutdown(hyperflux_common::SHUTDOWN_CODE_PANIC);
+    __fluxos_halt_forever()
+}
+
 #[doc(hidden)]
 pub unsafe fn __fluxos_clear_bss() {
     unsafe extern "C" {
@@ -98,14 +131,7 @@ pub fn __fluxos_main_wrapper() {
     assert!(main_fn_ptr != 0, "main function pointer not initialized");
     let main_fn: fn() = unsafe { core::mem::transmute(main_fn_ptr) };
     main_fn();
-    unsafe {
-        core::arch::asm!(
-            "out dx, al",
-            in("dx") hyperflux_common::SHUTDOWN_PORT,
-            in("al") 0u8,
-            options(nomem, nostack),
-        );
-    }
+    signal_shutdown(hyperflux_common::SHUTDOWN_CODE_OK);
 }
 
 #[doc(hidden)]
@@ -245,7 +271,6 @@ pub fn __fluxos_entry(main_fn: fn()) -> ! {
 #[macro_export]
 macro_rules! entry {
     ($main_fn:ident) => {
-        use core::arch::asm;
         use core::panic::PanicInfo;
 
         #[unsafe(no_mangle)]
@@ -255,8 +280,7 @@ macro_rules! entry {
 
         #[panic_handler]
         fn panic(info: &PanicInfo) -> ! {
-            $crate::serial_println!("PANIC: {}", info);
-            $crate::__fluxos_halt_forever()
+            $crate::__fluxos_panic(info)
         }
     };
 }

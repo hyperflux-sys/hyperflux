@@ -27,8 +27,10 @@ the selected lane when valid, falling back to the global block only when unscope
 or unavailable. See [common ABI ownership](../hyperflux-common/AGENTS.md).
 
 Guest `HLT` is an idle yield, including on the BSP. Guest shutdown uses
-`SHUTDOWN_PORT`. Forced-preempt state in `vcpu.rs` stages the interrupt before
-re-entering `KVM_RUN` and handles interrupt-window readiness.
+`SHUTDOWN_PORT`, with a code that tells a returned `main()` from a panic.
+`Vm::run()` ends for both; Fluxion ends a VM only for a panic. Forced-preempt
+state in `vcpu.rs` stages the interrupt before re-entering `KVM_RUN` and handles
+interrupt-window readiness.
 
 ## Memory and boot
 
