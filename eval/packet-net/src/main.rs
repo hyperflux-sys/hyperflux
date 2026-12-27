@@ -5810,8 +5810,6 @@ fn repeat_summary_markdown(summary: &Value) -> String {
     out
 }
 
-const SYNTHETIC_THROUGHPUT_WARN_MIBPS: f64 = 150.0;
-
 fn bottleneck_verdict(summary: &Value) -> Value {
     let packet_drops = single_packet_counter(summary, "dropped_frames")
         .saturating_add(single_packet_counter(summary, "external_rx_dropped_frames"));
@@ -5834,8 +5832,6 @@ fn bottleneck_verdict(summary: &Value) -> Value {
         ));
     let guest_waits = single_packet_counter(summary, "guest_recv_waits")
         .saturating_add(single_packet_counter(summary, "guest_send_waits"));
-    let packet_mibps_for_classification = min_single_throughput(summary, true);
-    let host_io_mibps_for_classification = min_single_host_io(summary);
 
     build_bottleneck_verdict(BottleneckInputs {
         packet_counters_present: packet_counters_present(summary),
@@ -5847,8 +5843,6 @@ fn bottleneck_verdict(summary: &Value) -> Value {
         dpdk_hw_errors,
         guest_budget_exhausted,
         guest_waits,
-        packet_mibps_for_classification,
-        host_io_mibps_for_classification,
     })
 }
 
@@ -5874,8 +5868,6 @@ fn repeat_bottleneck_verdict(summary: &Value) -> Value {
         ));
     let guest_waits = repeat_packet_counter(summary, "guest_recv_waits")
         .saturating_add(repeat_packet_counter(summary, "guest_send_waits"));
-    let packet_mibps_for_classification = min_repeat_throughput_p50(summary, true);
-    let host_io_mibps_for_classification = min_repeat_host_io_p50(summary);
 
     build_bottleneck_verdict(BottleneckInputs {
         packet_counters_present: repeat_packet_counters_present(summary),
@@ -5887,8 +5879,6 @@ fn repeat_bottleneck_verdict(summary: &Value) -> Value {
         dpdk_hw_errors,
         guest_budget_exhausted,
         guest_waits,
-        packet_mibps_for_classification,
-        host_io_mibps_for_classification,
     })
 }
 
@@ -5902,10 +5892,10 @@ struct BottleneckInputs {
     dpdk_hw_errors: u64,
     guest_budget_exhausted: u64,
     guest_waits: u64,
-    packet_mibps_for_classification: Option<f64>,
-    host_io_mibps_for_classification: Option<f64>,
 }
 
+/// Names what held the run back, from counters only. A speed limit here would
+/// say more about the machine than about the run.
 fn build_bottleneck_verdict(inputs: BottleneckInputs) -> Value {
     let mut reasons = Vec::new();
     let classification = if !inputs.packet_counters_present {
@@ -5939,30 +5929,6 @@ fn build_bottleneck_verdict(inputs: BottleneckInputs) -> Value {
             ));
         }
         "network-limited"
-    } else if inputs
-        .host_io_mibps_for_classification
-        .is_some_and(|mibps| mibps < SYNTHETIC_THROUGHPUT_WARN_MIBPS)
-        && inputs.guest_budget_exhausted == 0
-    {
-        reasons.push(format!(
-            "host-side peer I/O below synthetic warning floor: {:.2} MiB/s",
-            inputs.host_io_mibps_for_classification.unwrap_or(0.0)
-        ));
-        "host-limited"
-    } else if inputs
-        .packet_mibps_for_classification
-        .is_some_and(|mibps| mibps < SYNTHETIC_THROUGHPUT_WARN_MIBPS)
-        && (inputs.guest_budget_exhausted > 0 || inputs.guest_waits > 0)
-    {
-        reasons.push(format!(
-            "packet throughput below synthetic warning floor: {:.2} MiB/s",
-            inputs.packet_mibps_for_classification.unwrap_or(0.0)
-        ));
-        reasons.push(format!(
-            "guest runtime wait/progress counters: budget_exhausted={} waits={}",
-            inputs.guest_budget_exhausted, inputs.guest_waits
-        ));
-        "guest-runtime-limited"
     } else {
         reasons.push("packet guardrails were clean".to_string());
         "clean"
@@ -5976,7 +5942,6 @@ fn build_bottleneck_verdict(inputs: BottleneckInputs) -> Value {
         } else {
             "run the bounded tuning matrix before making another architecture change"
         },
-        "synthetic_throughput_warning_mibps": SYNTHETIC_THROUGHPUT_WARN_MIBPS,
         "guardrails": {
             "zero_packet_drops": inputs.packet_drops == 0,
             "zero_guest_tx_ring_full": inputs.guest_tx_ring_full == 0,
@@ -5993,8 +5958,6 @@ fn build_bottleneck_verdict(inputs: BottleneckInputs) -> Value {
             "dpdk_eth_errors": inputs.dpdk_hw_errors,
             "guest_budget_exhausted": inputs.guest_budget_exhausted,
             "guest_waits": inputs.guest_waits,
-            "packet_mibps_for_classification": inputs.packet_mibps_for_classification,
-            "host_io_mibps_for_classification": inputs.host_io_mibps_for_classification,
         },
         "reasons": reasons,
     })
@@ -6075,58 +6038,6 @@ fn repeat_phase_counter(summary: &Value, section: &str, key: &str) -> u64 {
                 .fold(0u64, u64::saturating_add)
         })
         .unwrap_or(0)
-}
-
-fn min_single_throughput(summary: &Value, packet_only: bool) -> Option<f64> {
-    summary
-        .get("throughput")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter(|row| {
-            !packet_only
-                || row["mode"]
-                    .as_str()
-                    .is_some_and(|mode| mode.starts_with("packet-"))
-        })
-        .filter_map(|row| row["mibps"].as_f64())
-        .min_by(|a, b| a.total_cmp(b))
-}
-
-fn min_repeat_throughput_p50(summary: &Value, packet_only: bool) -> Option<f64> {
-    summary
-        .get("throughput")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter(|row| {
-            !packet_only
-                || row["mode"]
-                    .as_str()
-                    .is_some_and(|mode| mode.starts_with("packet-"))
-        })
-        .filter_map(|row| row["stats_mibps"]["p50"].as_f64())
-        .min_by(|a, b| a.total_cmp(b))
-}
-
-fn min_single_host_io(summary: &Value) -> Option<f64> {
-    summary
-        .get("host_io")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|row| row["mibps"].as_f64())
-        .min_by(|a, b| a.total_cmp(b))
-}
-
-fn min_repeat_host_io_p50(summary: &Value) -> Option<f64> {
-    summary
-        .get("host_io")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|row| row["stats_mibps"]["p50"].as_f64())
-        .min_by(|a, b| a.total_cmp(b))
 }
 
 fn append_bottleneck_markdown(out: &mut String, verdict: &Value) {

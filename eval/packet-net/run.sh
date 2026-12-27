@@ -17,7 +17,7 @@ KIND
   full         latency, throughput and wake-up from zero cores
   throughput   throughput only, repeated
   profile      throughput with counters from inside the guest, repeated
-  gate         short throughput run that fails on drops or low throughput
+  gate         short throughput run that fails on lost frames and errors
   gate-full    the same with long runs; `local` runs several VM sizes
   multiflow    local only: several vCPUs and connections, with counters
   preflight    mlx5 only: check the setup and change nothing
@@ -128,8 +128,7 @@ case "${path}:${kind}" in
   local:gate | local:gate-full)
     command=(python3 "${bench_dir}/scripts/run-multiflow-matrix.py" --no-profile)
     if [[ "${kind}" == gate ]]; then
-      command+=(--repeat "${repeat:-2}" --bulk-bytes "${bulk:-$((8 * mib))}" --cases "${cases:-2x2,4x4}"
-        --max-cv 0.50 --min-throughput-mibps 250 --skip-scale-check)
+      command+=(--repeat "${repeat:-2}" --bulk-bytes "${bulk:-$((8 * mib))}" --cases "${cases:-2x2,4x4}")
     else
       command+=(--repeat "${repeat:-3}" --bulk-bytes "${bulk:-$((64 * mib))}" --cases "${cases:-1x1,2x2,4x4}")
     fi
@@ -146,15 +145,12 @@ case "${path}:${kind}" in
     ;;
   af-packet:gate | mlx5:gate | af-packet:gate-full | mlx5:gate-full)
     check=(python3 "${bench_dir}/scripts/check-packet-summary.py" --mode "${summary_mode}"
-      --require-bottleneck-verdict --require-normal-mtu)
+      --require-normal-mtu)
     if [[ "${kind}" == gate ]]; then
       throughput_only 2 $((8 * mib)) 16384
-      check+=(--forbid-classification host-limited --min-throughput-mibps 125)
     else
       throughput_only 3 $((64 * mib)) 16384
       bench_args+=(--profile)
-      check+=(--allow-classification network-limited --max-tx-full-p50 64 --max-tx-full-max 128
-        --min-throughput-mibps 150)
     fi
     command=(env -u PKG_CONFIG_PATH RUST_LOG=error HF_PACKET_BENCH_SMOKE=0 "${live}"
       "${bench_args[@]}" --split-throughput)

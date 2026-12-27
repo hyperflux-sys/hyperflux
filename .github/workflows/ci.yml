@@ -44,7 +44,8 @@ jobs:
       - name: Test the Python scripts
         run: |
           for dir in eval/common eval/policy-transient eval/resource-efficiency \
-              eval/scenarios/scripts bench/core-realloc/tests bench/mini-colocation/tests; do
+              eval/scenarios/scripts eval/packet-net/scripts bench/core-realloc/tests \
+              bench/mini-colocation/tests; do
             echo "::group::$dir"
             python3 -m unittest discover -s "$dir" -p 'test_*.py'
             echo "::endgroup::"
@@ -53,6 +54,7 @@ jobs:
         run: |
           bash scripts/tests/perf-prep.test.sh
           sudo unshare --net --mount bash scripts/tests/testbed-host.test.sh
+          sudo unshare --net --mount bash scripts/tests/packet-firewall.test.sh
       - name: Install the pinned toolchain
         run: rustup toolchain install --no-self-update
       - name: Test the shared types and the CLI

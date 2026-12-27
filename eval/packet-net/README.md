@@ -16,7 +16,7 @@ of run:
 just bench packet                                  # short check between two VMs
 just bench packet local full                       # latency, throughput and wake-up
 just bench packet local throughput --repeat 5
-just bench packet af-packet gate                   # fails on drops or low throughput
+just bench packet af-packet gate                   # fails on lost frames and errors
 just bench packet local smoke -- --skip-zero-core
 just bench packet --help                           # all paths, kinds and options
 ```
@@ -47,16 +47,14 @@ there so the standard same-host comparison exercises Caladan-sized TCP
 window-budget sends. The guest peers send RTT payloads from a 16 KiB stack
 buffer; pass `--chunk-size 16384` to use that chunk size for throughput too.
 
+No kind of run judges speed. It depends on the processor, the kernel and the
+network card, so compare it only between runs on the same machine.
+
 Summaries include a compact `bottleneck_verdict`:
 
-- `clean`: Packet guardrails were clean; use the workload gate to decide whether
-  to stop optimizing.
+- `clean`: nothing below was seen.
 - `network-limited`: Packet drops, guest TX-ring-full, or DPDK partial/unsent TX
   were observed.
-- `host-limited`: host-side peer I/O is below the synthetic warning floor while
-  Packet/guest counters are clean.
-- `guest-runtime-limited`: Packet/DPDK counters are clean but guest Packet
-  progress counters point at runtime cadence.
 
 Pass `--split-throughput` to run upload and download as separate benchmark
 sessions. This is mainly for AF_PACKET profiling: it gives independent
@@ -79,10 +77,9 @@ and LC scheduler surface as the two gates.
 `matrix-summary.json` / `matrix-summary.md`, including whether guest Packet
 profiling was enabled. Production-mode matrices keep guest Packet profiling
 disabled so throughput is not distorted by diagnostic counter updates. The
-matrix fails on Packet drops, queued RX-dispatch fallback, excessive
-TX-ring-full p50/max, high throughput coefficient of variation, or severe
-non-monotonic scaling. `gate` is the faster version for regression runs and adds a
-conservative p50 throughput floor.
+matrix fails on Packet drops, queued RX-dispatch fallback, or a case without a
+result. It also lists the throughput, its variation and how often the TX ring was
+full. `gate` is the faster version for regression runs.
 
 The same-host matrix defaults to the settings of a Caladan LC runtime:
 `runtime_priority lc`, `runtime_guaranteed_kthreads=N`, and
@@ -140,19 +137,20 @@ regression gate, or `gate-full` for the full diagnostic AF_PACKET guardrail chec
 with guest profiling enabled. Both run split-throughput live
 benchmarks and then validate `repeat-summary.json` with
 `eval/packet-net/scripts/check-packet-summary.py`. The gate fails on Packet
-drops, direct-RX fallback (`guest_rx_dispatch_*`), DPDK partial/unsent TX,
-missing bottleneck verdicts, `network-limited` or `host-limited` classifications,
-missing/zero throughput rows, p50 throughput below 125 MiB/s, or Packet VM
-snapshots that are missing explicit normal-MTU evidence or report jumbo
-enabled/effective MTU above 1500. The benchmark driver also rejects default gate
-runs unless Fluxion reports `mtu=max_mtu=1500` and exactly one RX/TX queue;
-`summary.json` records the same proof in `dpdk_backends`, and the gate requires
-it. The fast smoke gate keeps guest profiling off and requires zero guest
-TX-ring-full events. The full 64 MiB live profile gate allows bounded TX-ring
-backpressure (`p50 <= 64`, `max <= 128`) because the single-lane Packet ABI
-currently has a 64-slot guest TX ring and keeps its stricter 150 MiB/s
-diagnostic throughput floor; it still reports the `network-limited` verdict in
-the generated gate summary.
+drops, direct-RX fallback (`guest_rx_dispatch_*`), DPDK partial/unsent TX or
+hardware errors, missing/zero throughput rows, or Packet VM snapshots that are
+missing explicit normal-MTU evidence or report jumbo enabled/effective MTU above
+1500. The benchmark driver also rejects default gate runs unless Fluxion reports
+`mtu=max_mtu=1500` and exactly one RX/TX queue; `summary.json` records the same
+proof in `dpdk_backends`, and the gate requires it. `gate` keeps guest profiling
+off. TX-ring-full events are reported only: the single-lane Packet ABI has a
+64-slot guest TX ring, and a full one means that the guest waited for the host.
+
+Guests connect to a TCP port of this host, 34100 in the benchmark and 34001 in
+`just test af-packet`. The live helpers open it in firewalld or in the
+`ip filter INPUT` chain until they end. If another firewall still blocks it, the
+AF_PACKET helpers say so before they start a VM. `HF_PACKET_SKIP_FIREWALL=1`
+leaves the firewall as it is.
 
 Jumbo MTU is opt-in on the same host-side/copy-based DPDK path, not a direct
 path. Set both `HF_PACKET_DPDK_MTU` and `HF_PACKET_VM_MTU` to the requested

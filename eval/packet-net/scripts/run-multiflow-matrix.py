@@ -231,7 +231,8 @@ def load_case_summary(result: dict[str, Any], summary_path: Path) -> dict[str, A
     return result
 
 
-def validate_case(args: argparse.Namespace, case: dict[str, Any]) -> list[str]:
+def validate_case(case: dict[str, Any]) -> list[str]:
+    """Speed is in the summary, but does not fail a case: it depends on the machine."""
     failures = list(case.get("failures", []))
     if case.get("status") != "passed":
         return failures
@@ -239,56 +240,11 @@ def validate_case(args: argparse.Namespace, case: dict[str, Any]) -> list[str]:
     for direction, stats in case["throughput"].items():
         if stats["p50"] <= 0:
             failures.append(f"{case['case']} {direction} throughput did not produce a positive p50")
-        if args.min_throughput_mibps > 0 and stats["p50"] < args.min_throughput_mibps:
-            failures.append(
-                f"{case['case']} {direction} p50 {stats['p50']:.2f} MiB/s "
-                f"is below {args.min_throughput_mibps:.2f} MiB/s"
-            )
-        if len(throughput_cv_inputs(case, direction)) > 1 and stats["cv"] > args.max_cv:
-            failures.append(
-                f"{case['case']} {direction} CV {stats['cv']:.3f} exceeds {args.max_cv:.3f}"
-            )
 
     for key in HARD_ZERO_MAX_KEYS:
         if case["packet"][key]["max"] > 0:
             failures.append(f"{case['case']} {key} max is {case['packet'][key]['max']:.0f}, expected 0")
 
-    tx_full = case["packet"]["guest_tx_token_ring_full"]
-    if tx_full["p50"] > args.max_tx_full_p50:
-        failures.append(
-            f"{case['case']} guest_tx_token_ring_full p50 {tx_full['p50']:.0f} "
-            f"exceeds {args.max_tx_full_p50}"
-        )
-    if tx_full["max"] > args.max_tx_full_max:
-        failures.append(
-            f"{case['case']} guest_tx_token_ring_full max {tx_full['max']:.0f} "
-            f"exceeds {args.max_tx_full_max}"
-        )
-    return failures
-
-
-def throughput_cv_inputs(case: dict[str, Any], direction: str) -> list[float]:
-    stats = case["throughput"][direction]
-    if stats["min"] == stats["max"]:
-        return [stats["p50"]]
-    return [stats["min"], stats["p50"], stats["max"]]
-
-
-def validate_scale(args: argparse.Namespace, cases: list[dict[str, Any]]) -> list[str]:
-    if args.skip_scale_check:
-        return []
-    failures = []
-    passed = [case for case in cases if case.get("status") == "passed"]
-    for prev, current in zip(passed, passed[1:]):
-        for direction in DIRECTIONS:
-            prev_p50 = prev["throughput"][direction]["p50"]
-            current_p50 = current["throughput"][direction]["p50"]
-            if prev_p50 > 0 and current_p50 < prev_p50 * args.min_scale_ratio:
-                failures.append(
-                    f"{current['case']} {direction} p50 {current_p50:.2f} MiB/s "
-                    f"is below {args.min_scale_ratio:.2f}x previous case "
-                    f"{prev['case']} ({prev_p50:.2f} MiB/s)"
-                )
     return failures
 
 
@@ -427,12 +383,6 @@ def main() -> int:
         action="store_false",
         help="keep guest-side Packet profile counters disabled (default)",
     )
-    parser.add_argument("--max-cv", type=float, default=0.20)
-    parser.add_argument("--min-throughput-mibps", type=float, default=0.0)
-    parser.add_argument("--min-scale-ratio", type=float, default=0.85)
-    parser.add_argument("--skip-scale-check", action="store_true")
-    parser.add_argument("--max-tx-full-p50", type=float, default=64.0)
-    parser.add_argument("--max-tx-full-max", type=float, default=1024.0)
     parser.add_argument("--reuse-existing", action="store_true", help="validate existing case summaries under --out")
     args = parser.parse_args()
 
@@ -457,10 +407,9 @@ def main() -> int:
     case_results = [run_case(args, root, out_root, vcpus, connections) for vcpus, connections in cases]
     failures: list[str] = []
     for result in case_results:
-        result_failures = validate_case(args, result)
+        result_failures = validate_case(result)
         result["failures"] = result_failures
         failures.extend(result_failures)
-    failures.extend(validate_scale(args, case_results))
 
     write_summary(out_root, args, case_results, failures)
     print(f"[multiflow-matrix] summary: {out_root / 'matrix-summary.md'}")

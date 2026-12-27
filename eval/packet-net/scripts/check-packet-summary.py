@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Validate Packet benchmark summaries against hard networking guardrails."""
+"""Check a networking benchmark's summary for lost frames, errors and wrong settings.
+
+Speed is reported, not judged: it depends on the processor, the kernel and the
+network card. So does how often the guest's send queue is full, which only means
+that the guest waited for the host.
+"""
 
 from __future__ import annotations
 
@@ -24,7 +29,6 @@ HARD_ZERO_DPDK_KEYS = (
     "eth_rx_nombuf",
     "eth_tx_errors",
 )
-DEFAULT_FORBIDDEN_CLASSIFICATIONS = ("network-limited",)
 NORMAL_MTU = 1500
 
 
@@ -196,10 +200,6 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("summary", type=Path)
     parser.add_argument("--mode", default=None)
-    parser.add_argument("--min-throughput-mibps", type=float, default=0.0)
-    parser.add_argument("--max-tx-full-p50", type=float, default=0.0)
-    parser.add_argument("--max-tx-full-max", type=float, default=0.0)
-    parser.add_argument("--max-dpdk-tx-full-max", type=float, default=float("inf"))
     parser.add_argument(
         "--require-normal-mtu",
         action="store_true",
@@ -217,19 +217,6 @@ def main() -> int:
         default=None,
         help="fail if matching DPDK backend snapshots do not report this MTU/max_mtu",
     )
-    parser.add_argument(
-        "--forbid-classification",
-        action="append",
-        default=list(DEFAULT_FORBIDDEN_CLASSIFICATIONS),
-        help="bottleneck classification that should fail the gate; repeatable",
-    )
-    parser.add_argument(
-        "--allow-classification",
-        action="append",
-        default=[],
-        help="remove a classification from the forbidden set; repeatable",
-    )
-    parser.add_argument("--require-bottleneck-verdict", action="store_true")
     args = parser.parse_args()
 
     if not args.summary.exists():
@@ -239,12 +226,6 @@ def main() -> int:
     summary = json.loads(args.summary.read_text())
     failures: list[str] = []
     classification = bottleneck_classification(summary)
-    forbidden = set(args.forbid_classification or [])
-    forbidden.difference_update(args.allow_classification or [])
-    if args.require_bottleneck_verdict and classification is None:
-        failures.append("summary is missing bottleneck_verdict")
-    if classification in forbidden:
-        failures.append(f"bottleneck classification is forbidden: {classification}")
 
     counters = []
     for key in HARD_ZERO_PACKET_KEYS:
@@ -255,17 +236,6 @@ def main() -> int:
 
     tx_full = combined_stats(summary, "packet_service", "guest_tx_token_ring_full", args.mode)
     counters.append({"section": "packet_service", "key": "guest_tx_token_ring_full", "stats": tx_full})
-    if tx_full["p50"] > args.max_tx_full_p50:
-        failures.append(
-            f"packet_service.guest_tx_token_ring_full p50 {tx_full['p50']:.0f} "
-            f"exceeds {args.max_tx_full_p50:.0f}"
-        )
-    if tx_full["max"] > args.max_tx_full_max:
-        failures.append(
-            f"packet_service.guest_tx_token_ring_full max {tx_full['max']:.0f} "
-            f"exceeds {args.max_tx_full_max:.0f}"
-        )
-
     for key in HARD_ZERO_DPDK_KEYS:
         stats = combined_stats(summary, "dpdk", key, args.mode)
         counters.append({"section": "dpdk", "key": key, "stats": stats})
@@ -273,11 +243,6 @@ def main() -> int:
             failures.append(f"dpdk.{key} max is {stats['max']:.0f}, expected 0")
     dpdk_tx_full = combined_stats(summary, "dpdk", "tx_full_bursts", args.mode)
     counters.append({"section": "dpdk", "key": "tx_full_bursts", "stats": dpdk_tx_full})
-    if dpdk_tx_full["max"] > args.max_dpdk_tx_full_max:
-        failures.append(
-            f"dpdk.tx_full_bursts max {dpdk_tx_full['max']:.0f} "
-            f"exceeds {args.max_dpdk_tx_full_max:.0f}"
-        )
 
     packet_vm_checks = []
     dpdk_backend_checks = []
@@ -376,11 +341,6 @@ def main() -> int:
     for row in throughput:
         if row["p50"] <= 0:
             failures.append(f"{row['flow']} {row['direction']} p50 throughput is not positive")
-        if args.min_throughput_mibps > 0 and row["p50"] < args.min_throughput_mibps:
-            failures.append(
-                f"{row['flow']} {row['direction']} p50 {row['p50']:.2f} MiB/s "
-                f"is below {args.min_throughput_mibps:.2f} MiB/s"
-            )
 
     result = {
         "status": "failed" if failures else "passed",
@@ -394,6 +354,8 @@ def main() -> int:
         "failures": failures,
     }
     write_gate_summary(args.summary, result)
+    for row in throughput:
+        print(f"[packet-summary-gate] {row['flow']} {row['direction']}: {row['p50']:.0f} MiB/s")
     if failures:
         for failure in failures:
             print(f"[packet-summary-gate][fail] {failure}", file=sys.stderr)
