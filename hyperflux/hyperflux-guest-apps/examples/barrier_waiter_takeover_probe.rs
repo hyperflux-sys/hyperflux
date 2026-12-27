@@ -1,8 +1,8 @@
 //! Two workers share vCPU0 while a barrier waiter occupies vCPU1.
 //!
 //! The waiter never goes idle, so vCPU1 does not reach the idle steal path.
-//! It has to take one of the workers over from its poll loop, or both run on
-//! vCPU0 at half speed until they finish.
+//! It has to take one of the workers over from its poll loop. The workers run
+//! until that happens, so the probe does not depend on the speed of the machine.
 
 #![no_std]
 #![no_main]
@@ -18,14 +18,11 @@ use hyperflux_fluxos::{serial_println, spawn_closure, yield_now};
 
 hyperflux_fluxos::entry!(main);
 
-const CHUNKS: usize = 400;
-const CHUNK_SPIN_ITERS: usize = 20_000;
 const NO_VCPU: usize = usize::MAX;
 
 static WAITER_VCPU: AtomicUsize = AtomicUsize::new(NO_VCPU);
 static WAITER_HOLDS: AtomicBool = AtomicBool::new(true);
-static CHUNKS_ON_BOOT_VCPU: AtomicUsize = AtomicUsize::new(0);
-static CHUNKS_ELSEWHERE: AtomicUsize = AtomicUsize::new(0);
+static TAKEN_OVER: AtomicBool = AtomicBool::new(false);
 
 fn main() {
     serial_println!("barrier_waiter_takeover_probe: starting");
@@ -60,23 +57,13 @@ fn main() {
     }
     waiter.join();
 
-    serial_println!(
-        "barrier_waiter_takeover_probe: chunks boot_vcpu={} elsewhere={}",
-        CHUNKS_ON_BOOT_VCPU.load(Ordering::Acquire),
-        CHUNKS_ELSEWHERE.load(Ordering::Acquire)
-    );
     serial_println!("barrier_waiter_takeover_probe: complete");
 }
 
 fn worker(boot_vcpu: usize, barrier: &Barrier) {
-    for _ in 0..CHUNKS {
-        for _ in 0..CHUNK_SPIN_ITERS {
-            core::hint::spin_loop();
-        }
-        if current_vcpu_id() == boot_vcpu {
-            CHUNKS_ON_BOOT_VCPU.fetch_add(1, Ordering::AcqRel);
-        } else {
-            CHUNKS_ELSEWHERE.fetch_add(1, Ordering::AcqRel);
+    while !TAKEN_OVER.load(Ordering::Acquire) {
+        if current_vcpu_id() != boot_vcpu {
+            TAKEN_OVER.store(true, Ordering::Release);
         }
         yield_now();
     }

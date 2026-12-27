@@ -9,11 +9,7 @@ cd "$(dirname "${BASH_SOURCE[0]}")/../hyperflux"
 
 [[ -r /dev/kvm && -w /dev/kvm ]] || { echo "no access to /dev/kvm" >&2; exit 1; }
 
-# This one expects a handoff to finish within seconds, which a machine shared
-# with others does not guarantee.
-skip=(
-  test_fluxos_barrier_waiter_takes_over_work_queued_behind_a_running_thread
-)
+skip=()
 # These need more CPUs than the machine has.
 cpus="$(nproc)"
 if ((cpus < 8)); then
@@ -35,8 +31,10 @@ if ((cpus < 4)); then
     test_two_vm_transfer_regression_uses_live_metrics_and_completes_guest_work
   )
 fi
-echo "${cpus} CPUs. Not run here:"
-printf '  %s\n' "${skip[@]}"
+if ((${#skip[@]})); then
+  echo "${cpus} CPUs. Not run here:"
+  printf '  %s\n' "${skip[@]}"
+fi
 
 args=()
 for name in "${skip[@]}"; do args+=(--skip "${name}"); done
