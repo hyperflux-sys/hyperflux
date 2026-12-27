@@ -875,19 +875,27 @@ fn test_fluxos_joins_wait_for_completion() {
 /// about 400 MiB before it finishes.
 #[test]
 fn test_fluxos_exited_threads_are_reused_safely() {
+    check_thread_reuse(1);
+    check_thread_reuse(4);
+}
+
+#[test]
+fn test_fluxos_exited_threads_are_reused_safely_on_8_vcpus() {
+    check_thread_reuse(8);
+}
+
+fn check_thread_reuse(num_vcpus: usize) {
     init_tracing();
 
     let binary = load_guest_app_binary("thread_reuse_stress");
-    for num_vcpus in [1, 4, 8] {
-        let output = run_polling_vm(&binary, num_vcpus);
-        assert!(
-            output
-                .serial_output
-                .contains("thread_reuse_stress: races ok"),
-            "{num_vcpus} vCPUs, serial: '{}'",
-            output.serial_output
-        );
-    }
+    let output = run_polling_vm(&binary, num_vcpus);
+    assert!(
+        output
+            .serial_output
+            .contains("thread_reuse_stress: races ok"),
+        "{num_vcpus} vCPUs, serial: '{}'",
+        output.serial_output
+    );
 }
 
 /// Threads that yield must not keep other ready threads from running.
