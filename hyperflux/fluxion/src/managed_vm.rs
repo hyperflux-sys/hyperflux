@@ -1012,8 +1012,8 @@ impl ManagedVm {
         let persistent_threads = std::mem::take(&mut self.persistent_threads);
 
         // Replace vm with a minimal dummy so the real Vm can be returned to
-        // the pool. The ManagedVm (holding the dummy) is dropped immediately
-        // after this call in cmd_destroy, so the dummy lifetime is very short.
+        // the pool. The recycler drops the ManagedVm (holding the dummy) right
+        // after this call, so the dummy lifetime is very short.
         let dummy_config = VmConfig {
             num_vcpus: 1,
             memory_size: 0x800000,

@@ -1023,8 +1023,7 @@ impl Dataplane {
             } else {
                 WarmPoolConfig::default_with_cores(config.vm_cores.len())
             };
-            let warmup_core = config.vm_cores.first().copied();
-            WarmPool::new_with_kflux(pool_config, host_tsc_khz, kflux.clone(), warmup_core)
+            WarmPool::new_with_kflux(pool_config, host_tsc_khz, kflux.clone(), Some(ctrl_core))
         };
 
         let max_vcpus_per_vm = config.vm_cores.len().min(MAX_SUPPORTED_VCPUS);
@@ -1885,6 +1884,7 @@ impl Dataplane {
 
     /// Handle a single API command.
     fn handle_command(&mut self, cmd: ApiCommand) -> ApiResponse {
+        self.warm_pool.collect_recycled();
         match cmd {
             ApiCommand::Create {
                 name,
@@ -3127,7 +3127,8 @@ impl Dataplane {
         inserted
     }
 
-    fn cmd_destroy(&mut self, vm_id: VmId) -> ApiResponse {
+    #[doc(hidden)]
+    pub fn cmd_destroy(&mut self, vm_id: VmId) -> ApiResponse {
         let pos = match self.vms.iter().position(|vm| vm.id == vm_id) {
             Some(pos) => pos,
             None => return ApiResponse::error(format!("VM {vm_id} not found")),
@@ -3149,11 +3150,8 @@ impl Dataplane {
         self.orchestrator.release_reserved_cores(&vm.reserved_cores);
         vm.wait_shutdown();
 
-        // Return the shell to the warm pool if this VM came from one.
-        if let Some((shell, served_size)) = vm.take_warm_shell() {
-            self.warm_pool.release(shell, served_size);
-            info!(vm_id, served_size, "VM shell returned to warm pool");
-        }
+        // Its threads are gone. Freeing it takes too long for this thread.
+        self.warm_pool.retire(vm);
 
         info!(vm_id, vm_uuid = %vm_uuid, vm_name = %vm_name, "VM destroyed");
         ApiResponse::ok_with_data(
@@ -4673,6 +4671,7 @@ impl Dataplane {
                 "kflux_available": self.kflux.is_some(),
                 "policy_paused": self.policy_paused,
                 "warm_pool_enabled": self.warm_pool.is_enabled(),
+                "warm_pool_ready": self.warm_pool.len(),
                 "fast_pass_executions": self.fast_pass_executions,
                 "slow_pass_executions": self.slow_pass_executions,
                 "slow_pass_cycles": self.slow_pass_cycles,
@@ -4686,6 +4685,7 @@ impl Dataplane {
                 "num_vm_cores": self.vm_cores.len(),
                 "vm_cores": self.vm_cores,
                 "num_vms": self.vms.len(),
+                "recycling_vms": self.warm_pool.recycling(),
                 "running_vms": self.vms.iter().filter(|vm| vm.status == VmStatus::Running).count(),
                 "boot_pending_vms": self.vms.iter().filter(|vm| vm.status == VmStatus::BootPending).count(),
                 "faulted_vms": self.vms.iter().filter(|vm| vm.status == VmStatus::Faulted).count(),
@@ -6543,10 +6543,7 @@ impl Dataplane {
 
         for mut vm in drained {
             vm.wait_shutdown();
-
-            if let Some((shell, served_size)) = vm.take_warm_shell() {
-                self.warm_pool.release(shell, served_size);
-            }
+            self.warm_pool.retire(vm);
         }
         true
     }

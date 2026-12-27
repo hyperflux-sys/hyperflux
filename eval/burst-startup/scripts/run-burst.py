@@ -136,6 +136,18 @@ def destroy_vm(args: argparse.Namespace, vm_name: str) -> None:
     )
 
 
+def wait_for_cleanup(args: argparse.Namespace) -> None:
+    """Wait until the warm pool has the destroyed VMs back; `destroy` returns before that."""
+    deadline = time.monotonic() + 60.0
+    while True:
+        info = fluxion_command(args, {"cmd": "info"}, timeout=max(args.command_timeout, 10.0))
+        if not (info.get("data") or {}).get("recycling_vms"):
+            return
+        if time.monotonic() >= deadline:
+            raise RuntimeError("Fluxion did not finish cleaning up destroyed VMs within 60 s")
+        time.sleep(0.02)
+
+
 def boot_vm(args: argparse.Namespace, vm_name: str) -> dict[str, Any]:
     return fluxion_command(
         args,
@@ -496,6 +508,7 @@ def prime_pool(args: argparse.Namespace) -> None:
     )
     for prime in range(1, args.pool_prime + 1):
         vm_name = ""
+        wait_for_cleanup(args)
         try:
             vm_name, _vm_id = create_vm(args)
             boot_response = boot_vm(args, vm_name)
@@ -520,6 +533,7 @@ def collect_warmup(
 
     while accepted < args.warmup and attempts < max_attempts:
         attempts += 1
+        wait_for_cleanup(args)
         row, metrics = run_one_start(
             args,
             attempt=attempts,
@@ -569,6 +583,7 @@ def collect_serial(
 
     while accepted < args.samples and attempts < max_attempts:
         attempts += 1
+        wait_for_cleanup(args)
         row, metrics = run_one_start(
             args,
             attempt=attempt_offset + attempts,
@@ -618,6 +633,7 @@ def collect_concurrent(
     accepted = 0
     concurrency = args.concurrency or args.samples
 
+    wait_for_cleanup(args)
     start_event = threading.Event()
     ready_cond = threading.Condition()
     ready_count = 0

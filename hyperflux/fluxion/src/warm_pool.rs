@@ -9,7 +9,7 @@
 
 use std::os::unix::thread::JoinHandleExt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Barrier, Condvar, Mutex};
+use std::sync::{Arc, Barrier, Condvar, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -22,10 +22,14 @@ use hyperflux_vmm::vm::{Vm, VmConfig};
 use hyperflux_vmm::{AttachedDirState, ForcedPreemption, HostTscKHz, HostTscSource};
 use tracing::{debug, info, warn};
 
-use crate::managed_vm::{ExplicitWakeTrace, ManagedVm, PacketSameCoreResumeEvent};
+use crate::managed_vm::{ExplicitWakeTrace, ManagedVm, PacketSameCoreResumeEvent, VmStatus};
+use crate::topology::set_thread_affinity_to_cores;
 
 const PERSISTENT_THREAD_WAKE_RETRY_SLICE: Duration = Duration::from_micros(25);
 const PERSISTENT_THREAD_WAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Pre-warm waiters sleep between checks: they share a CPU with the thread
+/// that does the work.
+const PREWARM_POLL_INTERVAL: Duration = Duration::from_micros(200);
 
 fn retry_until_generation_changes<Nudge>(
     generation: &AtomicU64,
@@ -144,7 +148,8 @@ pub struct PersistentVcpuThread {
     /// Register reset state for EPT re-warming. When the pool re-warms a
     /// shell during release, the persistent thread needs to reset vCPU
     /// registers before running the warmup guest. Set by warm_kvm_entry,
-    /// consumed by persistent_vcpu_loop.
+    /// consumed by persistent_vcpu_loop. While set, a wake without a core
+    /// grant runs the warmup guest.
     pub warmup_reset: Arc<Mutex<Option<(VcpuResetState, u64, u64)>>>,
 }
 
@@ -182,14 +187,46 @@ impl PersistentVcpuThread {
                 if let (Some(kflux), Some(core)) = (&self.kflux, core) {
                     kflux.activate(self.tid, core)
                 } else {
-                    self.wake_flag.store(true, Ordering::Release);
-                    let (lock, cvar) = &*self.wake_condvar;
-                    let _guard = lock.lock().unwrap();
-                    cvar.notify_one();
+                    self.notify_wake();
                     Ok(())
                 }
             },
         )
+    }
+
+    /// Wake this thread to run the warmup guest, without giving it a VM core.
+    ///
+    /// A kFlux activation needs a core, and every core kFlux manages may
+    /// belong to a running VM. Ending the wait without a grant does not touch
+    /// any core's command slot; the thread then runs on `housekeeping_core`.
+    fn wake_for_warmup(&self, context: &str) -> hyperflux_vmm::Result<()> {
+        let previous_generation = self.wake_generation.load(Ordering::Acquire);
+        retry_until_generation_changes(
+            self.wake_generation.as_ref(),
+            previous_generation,
+            PERSISTENT_THREAD_WAKE_RETRY_SLICE,
+            PERSISTENT_THREAD_WAKE_TIMEOUT,
+            context,
+            || {
+                if let Some(kflux) = &self.kflux {
+                    // False means it is not waiting yet; the caller retries.
+                    kflux.abort_park(self.tid).map(|_| ())
+                } else {
+                    self.notify_wake();
+                    Ok(())
+                }
+            },
+        )?;
+        // A nudge sent as the thread woke would wake it again later.
+        self.wake_flag.store(false, Ordering::Release);
+        Ok(())
+    }
+
+    fn notify_wake(&self) {
+        self.wake_flag.store(true, Ordering::Release);
+        let (lock, cvar) = &*self.wake_condvar;
+        let _guard = lock.lock().unwrap();
+        cvar.notify_one();
     }
 
     /// Signal this thread to exit KVM_RUN and return to park state.
@@ -203,19 +240,20 @@ impl PersistentVcpuThread {
         if let Some(kflux) = &self.kflux {
             let _ = kflux.abort_park(self.tid);
         } else {
-            self.wake_flag.store(true, Ordering::Release);
-            let (lock, cvar) = &*self.wake_condvar;
-            let _guard = lock.lock().unwrap();
-            cvar.notify_one();
+            self.notify_wake();
         }
     }
 
     /// Wait until the thread has reached a state where a subsequent wake is
     /// guaranteed to be actionable. In kFlux mode this requires both the
-    /// userspace quiescent marker and the kernel parked marker.
-    pub fn wait_until_ready_to_wake(&self, context: &str) -> hyperflux_vmm::Result<()> {
+    /// userspace quiescent marker and the kernel parked marker. Setting `stop`
+    /// ends the wait early with an error.
+    fn wait_until_ready_to_wake(
+        &self,
+        context: &str,
+        stop: &AtomicBool,
+    ) -> hyperflux_vmm::Result<()> {
         let deadline = Instant::now() + PERSISTENT_THREAD_WAKE_TIMEOUT;
-        let mut spins = 0u32;
 
         loop {
             let ready = if let Some(kflux) = &self.kflux {
@@ -233,13 +271,13 @@ impl PersistentVcpuThread {
                     "{context} timed out waiting for persistent vCPU thread to become wakeable"
                 )));
             }
-
-            if spins < 128 {
-                std::hint::spin_loop();
-            } else {
-                std::thread::yield_now();
+            if stop.load(Ordering::Acquire) {
+                return Err(hyperflux_vmm::Error::InvalidConfig(format!(
+                    "{context} stopped because the warm pool is shutting down"
+                )));
             }
-            spins = spins.saturating_add(1);
+
+            std::thread::sleep(PREWARM_POLL_INTERVAL);
         }
     }
 
@@ -312,6 +350,7 @@ fn persistent_vcpu_loop(
     loop {
         parked.store(true, Ordering::Release);
 
+        let mut core_granted = true;
         if let Some(ref kflux) = kflux {
             let _ready = KfluxWaiterReadyGuard::new(&kflux_waiter_ready);
             match kflux.park() {
@@ -320,11 +359,7 @@ fn persistent_vcpu_loop(
                     if thread_shutdown.load(Ordering::Acquire) {
                         break;
                     }
-                    // Spurious EINTR (e.g., SIGUSR1 from ManagedVm::signal_vcpu_threads
-                    // during normal VM shutdown). Not a pool-level shutdown — retry park
-                    // immediately. Do NOT fall through to wake_flag.store(true) which
-                    // would incorrectly signal "awake" and run stale vcpu_thread_main.
-                    continue;
+                    core_granted = false;
                 }
                 Err(error) => {
                     warn!(tid, error = %error, "persistent kFlux park failed; exiting warm-pool thread");
@@ -344,11 +379,42 @@ fn persistent_vcpu_loop(
             wake_flag.store(false, Ordering::Release);
         }
 
+        let warmup = warmup_reset.lock().unwrap().take();
+        if !core_granted && warmup.is_none() {
+            // Spurious EINTR (e.g., SIGUSR1 from ManagedVm::signal_vcpu_threads
+            // during normal VM shutdown). Not a pool-level shutdown — retry park
+            // immediately. Do NOT report a wake, which would run stale
+            // vcpu_thread_main.
+            continue;
+        }
+
         parked.store(false, Ordering::Release);
         wake_generation.fetch_add(1, Ordering::AcqRel);
 
         if thread_shutdown.load(Ordering::Acquire) {
             break;
+        }
+
+        // Warmup mode: simple KVM_RUN until HLT.
+        // The warmup guest reads one byte per 4KB page (triggering EPT
+        // population by KVM) then HLTs. No ControlPlane interaction.
+        if let Some((reset_state, entry_point, stack_top)) = warmup {
+            if let Err(e) = reset_state.apply(&vcpu, entry_point, stack_top) {
+                tracing::warn!(vcpu_id = vcpu.id(), error = %e, "warmup register reset failed");
+                continue;
+            }
+
+            while !thread_shutdown.load(Ordering::Acquire) {
+                match vcpu.run() {
+                    Ok(VcpuRunResult::Halt) => break,
+                    Ok(_) => continue,
+                    Err(e) => {
+                        tracing::error!(vcpu_id = vcpu.id(), error = %e, "warmup KVM_RUN error");
+                        break;
+                    }
+                }
+            }
+            continue;
         }
 
         // Read shared state populated by boot_warm.
@@ -415,27 +481,10 @@ fn persistent_vcpu_loop(
                 );
             }
             None => {
-                // Warmup mode: simple KVM_RUN until HLT.
-                // The warmup guest reads one byte per 4KB page (triggering EPT
-                // population by KVM) then HLTs. No ControlPlane interaction.
-                let warmup_state = warmup_reset.lock().unwrap().take();
-                if let Some((reset_state, entry_point, stack_top)) = warmup_state
-                    && let Err(e) = reset_state.apply(&vcpu, entry_point, stack_top)
-                {
-                    tracing::warn!(vcpu_id = vcpu.id(), error = %e, "warmup register reset failed");
-                    continue;
-                }
-
-                while !thread_shutdown.load(Ordering::Acquire) {
-                    match vcpu.run() {
-                        Ok(VcpuRunResult::Halt) => break,
-                        Ok(_) => continue,
-                        Err(e) => {
-                            tracing::error!(vcpu_id = vcpu.id(), error = %e, "warmup KVM_RUN error");
-                            break;
-                        }
-                    }
-                }
+                warn!(
+                    vcpu_id = vcpu.id(),
+                    "persistent vCPU thread woken with nothing to run"
+                );
             }
         }
     }
@@ -503,14 +552,16 @@ fn build_warmup_guest(warm_size: u64) -> Vec<u8> {
 /// Contains a live KVM VM with pre-created vCPUs and persistent threads.
 /// The VM is never destroyed while in the pool — only reset between uses.
 pub struct WarmVmShell {
+    /// Persistent vCPU threads, one per vCPU slot (parked when not in use).
+    /// Declared before `vm` so that they stop before its guest memory is
+    /// unmapped: a dropped shell may still be running its warmup guest.
+    pub persistent_threads: Vec<PersistentVcpuThread>,
     /// The KVM VM (alive, never destroyed while in pool).
     pub vm: Vm,
     /// Golden vCPU register state template.
     pub reset_state: VcpuResetState,
     /// Highest memory_size this shell has served (EPT populated up to here).
     pub warm_watermark: u64,
-    /// Persistent vCPU threads, one per vCPU slot (parked when not in use).
-    pub persistent_threads: Vec<PersistentVcpuThread>,
     /// Maximum vCPUs this shell supports (all pre-created).
     pub max_vcpus: usize,
 }
@@ -522,10 +573,15 @@ impl WarmVmShell {
     /// `warm_size`, triggering EPT violations that cause KVM to map each
     /// page. After completion, subsequent VM boots on this shell get warm
     /// EPT (~100µs VMRESUME) instead of cold EPT faults.
+    ///
+    /// The guest runs on `housekeeping_core`, never on a VM core: a VM may own
+    /// any of those. Drop the shell on error, because the warmup guest may
+    /// still be running in it.
     fn warm_kvm_entry(
         &mut self,
         warm_size: u64,
-        warmup_core: Option<usize>,
+        housekeeping_core: Option<usize>,
+        stop: &AtomicBool,
     ) -> hyperflux_vmm::Result<()> {
         if self.persistent_threads.is_empty() {
             return Err(hyperflux_vmm::Error::InvalidConfig(
@@ -539,8 +595,18 @@ impl WarmVmShell {
 
         let thread = &self.persistent_threads[0];
 
-        // Signal warmup mode: shared_state = None tells persistent_vcpu_loop
-        // to use the simple KVM_RUN-until-HLT path (no ControlPlane needed).
+        // Let it finish parking first. Until then a signal can end its wait,
+        // and it would start the warmup on the core its last VM ran on.
+        thread.wait_until_ready_to_wake("EPT warmup", stop)?;
+        if let Some(core) = housekeeping_core {
+            // The next activation pins the thread to its granted core again.
+            set_thread_affinity_to_cores(thread.tid, &[core]).map_err(|error| {
+                hyperflux_vmm::Error::InvalidConfig(format!(
+                    "failed to move the EPT warmup to core {core}: {error}"
+                ))
+            })?;
+        }
+
         *thread.shared_state.lock().unwrap() = None;
 
         *thread.warmup_reset.lock().unwrap() = Some((
@@ -549,15 +615,13 @@ impl WarmVmShell {
             hyperflux_common::STACK_TOP,
         ));
 
-        // Wake thread — the wake path waits for the thread's own wake
-        // acknowledgement instead of guessing with a fixed sleep before
-        // issuing kFlux ACTIVATE.
-        thread.wake(warmup_core, "warm pool EPT pre-warm")?;
+        // Returns once the thread itself acknowledges the wake.
+        thread.wake_for_warmup("warm pool EPT pre-warm")?;
 
         // Do not return the shell to the pool until the thread is actually
         // wakeable again. In kFlux mode that means the kernel parked marker
         // is visible, not just that userspace has re-entered the park loop.
-        thread.wait_until_ready_to_wake("EPT warmup")?;
+        thread.wait_until_ready_to_wake("EPT warmup", stop)?;
 
         self.warm_watermark = warm_size;
 
@@ -610,6 +674,157 @@ impl WarmPoolConfig {
     }
 }
 
+/// Work for the recycler thread.
+enum RecycleJob {
+    /// Take the shell out of a stopped VM, free the rest, recycle the shell.
+    Retire(OwnedVm),
+    /// Clean and re-warm a shell, then hand it back.
+    Recycle(OwnedShell),
+    /// Free a shell the pool has no room for.
+    Discard(OwnedShell),
+    /// Block the recycler until the other end is dropped.
+    #[cfg(any(test, feature = "testing"))]
+    Hold(mpsc::Receiver<()>),
+}
+
+/// A shell on its way to or from the recycler thread.
+struct OwnedShell(WarmVmShell);
+
+// SAFETY: `WarmVmShell` is not `Send` only because of raw pointers into its own
+// guest memory mapping. The shell owns that mapping, no VM uses the shell while
+// it is recycled, and its vCPU threads are parked. Moving it through a channel
+// moves all access to the receiving thread.
+unsafe impl Send for OwnedShell {}
+
+/// A stopped VM on its way to the recycler thread.
+struct OwnedVm(Box<ManagedVm>);
+
+// SAFETY: as for `OwnedShell`. `WarmPool::retire` takes only stopped VMs, whose
+// vCPU threads have exited or parked.
+unsafe impl Send for OwnedVm {}
+
+/// Thread that cleans up after destroyed VMs.
+///
+/// Scrubbing and re-warming guest memory takes time that grows with its size,
+/// and freeing a KVM VM takes tens of milliseconds. The dataplane thread
+/// schedules every VM and forwards their packets, so it only hands stopped VMs
+/// over and takes finished shells back.
+struct Recycler {
+    jobs: Option<mpsc::Sender<RecycleJob>>,
+    /// One result per `Retire` or `Recycle` job; `None` if no shell is left.
+    done: mpsc::Receiver<Option<OwnedShell>>,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Recycler {
+    fn spawn(host_tsc_khz: HostTscKHz, housekeeping_core: Option<usize>) -> Self {
+        let (jobs, job_rx) = mpsc::channel();
+        let (done_tx, done) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = stop.clone();
+        let thread = std::thread::Builder::new()
+            .name("warm-recycler".into())
+            .spawn(move || {
+                // The creating thread may be pinned to the dataplane core.
+                if let Some(core) = housekeeping_core
+                    && let Err(error) = set_thread_affinity_to_cores(0, &[core])
+                {
+                    warn!(%error, core, "cannot place warm pool recycler");
+                }
+                for job in job_rx {
+                    match job {
+                        RecycleJob::Retire(OwnedVm(mut vm)) => {
+                            let shell = vm.take_warm_shell().map(|(mut shell, served_size)| {
+                                shell.warm_watermark = served_size;
+                                shell
+                            });
+                            drop(vm);
+                            let shell = shell.and_then(|shell| {
+                                recycle_shell(shell, host_tsc_khz, housekeeping_core, &thread_stop)
+                            });
+                            let _ = done_tx.send(shell.map(OwnedShell));
+                        }
+                        RecycleJob::Recycle(OwnedShell(shell)) => {
+                            let shell =
+                                recycle_shell(shell, host_tsc_khz, housekeeping_core, &thread_stop);
+                            let _ = done_tx.send(shell.map(OwnedShell));
+                        }
+                        RecycleJob::Discard(shell) => drop(shell),
+                        #[cfg(any(test, feature = "testing"))]
+                        RecycleJob::Hold(release) => {
+                            let _ = release.recv();
+                        }
+                    }
+                }
+            })
+            .expect("failed to spawn warm pool recycler thread");
+        Self {
+            jobs: Some(jobs),
+            done,
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    fn send(&self, job: RecycleJob) -> bool {
+        self.jobs
+            .as_ref()
+            .is_some_and(|jobs| jobs.send(job).is_ok())
+    }
+}
+
+impl Drop for Recycler {
+    fn drop(&mut self) {
+        // Shells still queued are freed without being cleaned.
+        self.stop.store(true, Ordering::Release);
+        self.jobs.take();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// Make a used shell safe and fast to reuse. Returns `None` if it was dropped.
+fn recycle_shell(
+    mut shell: WarmVmShell,
+    host_tsc_khz: HostTscKHz,
+    housekeeping_core: Option<usize>,
+    stop: &AtomicBool,
+) -> Option<WarmVmShell> {
+    if stop.load(Ordering::Acquire) {
+        return None;
+    }
+
+    let reset_config = VmConfig {
+        num_vcpus: shell.max_vcpus,
+        memory_size: shell
+            .vm
+            .memory()
+            .memory_size
+            .min(hyperflux_common::MAX_SUPPORTED_MEMORY),
+        host_tsc: HostTscSource::Fixed(host_tsc_khz),
+        ..VmConfig::default()
+    };
+    // Full reset is the scrub point for warm reuse. A successful reset is
+    // also what lets the next real ELF boot consume the VMM's one-time
+    // clean-stack-pool assertion; failure drops the shell instead of
+    // returning uncertain guest memory to the pool.
+    if let Err(e) = shell.vm.reset(reset_config) {
+        warn!(error = %e, "warm pool: failed to reset shell, dropping");
+        return None;
+    }
+    if !shell.persistent_threads.is_empty()
+        && let Err(e) = shell.warm_kvm_entry(shell.warm_watermark, housekeeping_core, stop)
+    {
+        if !stop.load(Ordering::Acquire) {
+            warn!(error = %e, "warm pool: EPT re-warm failed, dropping shell");
+        }
+        return None;
+    }
+    Some(shell)
+}
+
 /// Pool of pre-warmed VM shells with watermark-based allocation.
 ///
 /// Shells are sorted by `warm_watermark` ascending for best-fit allocation.
@@ -624,7 +839,11 @@ pub struct WarmPool {
     /// Host TSC frequency for VmConfig creation.
     host_tsc_khz: HostTscKHz,
     kflux: Option<Arc<KfluxHandle>>,
-    warmup_core: Option<usize>,
+    /// Core for pre-warming and cleaning shells. Never a VM core.
+    housekeeping_core: Option<usize>,
+    /// Destroyed VMs and shells the recycler has not finished with.
+    recycling: usize,
+    recycler: Recycler,
 }
 
 impl WarmPool {
@@ -637,7 +856,7 @@ impl WarmPool {
         config: WarmPoolConfig,
         host_tsc_khz: HostTscKHz,
         kflux: Option<Arc<KfluxHandle>>,
-        warmup_core: Option<usize>,
+        housekeeping_core: Option<usize>,
     ) -> Self {
         let mut pool = Self {
             shells: Vec::with_capacity(config.max_shells),
@@ -645,7 +864,9 @@ impl WarmPool {
             max_vcpus_per_shell: config.max_vcpus_per_shell,
             host_tsc_khz,
             kflux,
-            warmup_core,
+            housekeeping_core,
+            recycling: 0,
+            recycler: Recycler::spawn(host_tsc_khz, housekeeping_core),
         };
 
         // Pre-warm shells
@@ -779,7 +1000,11 @@ impl WarmPool {
         // Populate EPT entries by running a minimal guest that touches
         // every page up to warm_memory_size. This converts cold EPT faults
         // (~6.4ms) into warm VMRESUME (~100µs) for the first real boot.
-        shell.warm_kvm_entry(warm_memory_size, self.warmup_core)?;
+        shell.warm_kvm_entry(
+            warm_memory_size,
+            self.housekeeping_core,
+            &AtomicBool::new(false),
+        )?;
 
         Ok(shell)
     }
@@ -789,7 +1014,11 @@ impl WarmPool {
     /// - **Tier 1**: Smallest watermark >= requested_size (zero additional EPT faults)
     /// - **Tier 2**: Largest watermark < requested_size (partial EPT coverage)
     /// - **Tier 3**: Returns None — caller must create a cold VM
+    ///
+    /// A shell that is still being recycled is not available, and this does not
+    /// wait for it.
     pub fn acquire(&mut self, requested_size: u64, requested_vcpus: usize) -> Option<WarmVmShell> {
+        self.collect_recycled();
         if self.shells.is_empty() {
             return None;
         }
@@ -833,39 +1062,77 @@ impl WarmPool {
         None
     }
 
-    /// Return a shell to the pool after VM destroy.
+    /// Clean up a VM whose vCPU threads have exited or parked.
     ///
-    /// Updates watermark and inserts sorted. Evicts lowest-watermark
-    /// shell if pool is full (high-watermark shells serve wider range).
+    /// The recycler thread frees the VM. If it came from the pool, its shell
+    /// becomes available again once it is scrubbed and re-warmed.
+    pub fn retire(&mut self, vm: ManagedVm) {
+        assert_eq!(vm.status, VmStatus::Stopped, "only a stopped VM can retire");
+        if self
+            .recycler
+            .send(RecycleJob::Retire(OwnedVm(Box::new(vm))))
+        {
+            self.recycling += 1;
+        } else {
+            warn!("warm pool recycler is gone, freed the VM in place");
+        }
+    }
+
+    /// Return a shell to the pool.
+    ///
+    /// Updates the watermark and hands the shell to the recycler thread, which
+    /// scrubs and re-warms it. It becomes available again only after that.
     pub fn release(&mut self, mut shell: WarmVmShell, served_size: u64) {
         // Watermark monotonically increases
         shell.warm_watermark = shell.warm_watermark.max(served_size);
-
-        let reset_config = VmConfig {
-            num_vcpus: shell.max_vcpus,
-            memory_size: shell
-                .vm
-                .memory()
-                .memory_size
-                .min(hyperflux_common::MAX_SUPPORTED_MEMORY),
-            host_tsc: HostTscSource::Fixed(self.host_tsc_khz),
-            ..VmConfig::default()
-        };
-        // Full reset is the scrub point for warm reuse. A successful reset is
-        // also what lets the next real ELF boot consume the VMM's one-time
-        // clean-stack-pool assertion; failure drops the shell instead of
-        // returning uncertain guest memory to the pool.
-        if let Err(e) = shell.vm.reset(reset_config) {
-            warn!(error = %e, "warm pool release: failed to reset shell, dropping");
-            return;
+        if self.recycler.send(RecycleJob::Recycle(OwnedShell(shell))) {
+            self.recycling += 1;
+        } else {
+            warn!("warm pool recycler is gone, dropped a shell");
         }
-        if !shell.persistent_threads.is_empty() {
-            let warm_size = shell.warm_watermark;
-            if let Err(e) = shell.warm_kvm_entry(warm_size, self.warmup_core) {
-                warn!(error = %e, "warm pool release: EPT re-warm failed, returning with cold EPT");
-            }
-        }
+    }
 
+    /// Take back the shells the recycler has finished, without waiting.
+    pub fn collect_recycled(&mut self) {
+        while let Ok(result) = self.recycler.done.try_recv() {
+            self.finish_recycle(result);
+        }
+    }
+
+    /// Wait until the recycler has finished with everything handed to it.
+    ///
+    /// This can take seconds. Never call it on a running dataplane.
+    pub fn wait_for_recycling(&mut self) {
+        while self.recycling > 0 {
+            let Ok(result) = self.recycler.done.recv() else {
+                warn!("warm pool recycler is gone, lost the shells it held");
+                self.recycling = 0;
+                return;
+            };
+            self.finish_recycle(result);
+        }
+    }
+
+    /// Keep the recycler from starting on new work until the returned sender
+    /// is dropped.
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn test_hold_recycler(&self) -> mpsc::Sender<()> {
+        let (release, held) = mpsc::channel();
+        assert!(self.recycler.send(RecycleJob::Hold(held)));
+        release
+    }
+
+    fn finish_recycle(&mut self, result: Option<OwnedShell>) {
+        self.recycling -= 1;
+        if let Some(OwnedShell(shell)) = result {
+            self.insert_or_evict(shell);
+        }
+    }
+
+    /// Insert a clean shell sorted. If the pool is full, evict the
+    /// lowest-watermark shell (high-watermark shells serve a wider range).
+    fn insert_or_evict(&mut self, shell: WarmVmShell) {
         // Evict lowest-watermark shell if at capacity
         if self.shells.len() >= self.max_shells
             && let Some(min_idx) = self
@@ -882,13 +1149,15 @@ impl WarmPool {
                     new_watermark = %format!("{:#x}", shell.warm_watermark),
                     "Evicting lowest-watermark shell to make room"
                 );
-                self.shells.remove(min_idx);
+                let evicted = self.shells.remove(min_idx);
+                self.recycler.send(RecycleJob::Discard(OwnedShell(evicted)));
             } else {
                 // Returning shell has lower watermark than everything in pool; drop it
                 debug!(
                     dropped_watermark = %format!("{:#x}", shell.warm_watermark),
                     "Dropping returned shell (pool full, lower watermark)"
                 );
+                self.recycler.send(RecycleJob::Discard(OwnedShell(shell)));
                 return;
             }
         }
@@ -903,6 +1172,11 @@ impl WarmPool {
             .binary_search_by_key(&shell.warm_watermark, |s| s.warm_watermark)
             .unwrap_or_else(|pos| pos);
         self.shells.insert(pos, shell);
+    }
+
+    /// Number of destroyed VMs and shells still being cleaned up.
+    pub fn recycling(&self) -> usize {
+        self.recycling
     }
 
     /// Number of shells currently in the pool.
@@ -976,12 +1250,14 @@ mod tests {
         let mut pool = mock_pool_with_watermarks(&[]);
         let shell = mock_shell(32 * MB);
         pool.release(shell, 64 * MB);
+        pool.wait_for_recycling();
         assert_eq!(pool.shells[0].warm_watermark, 64 * MB);
 
         let shell = pool.acquire(32 * MB, 1).unwrap();
         assert_eq!(shell.warm_watermark, 64 * MB);
         // Release with smaller served_size — watermark stays at 64MB
         pool.release(shell, 32 * MB);
+        pool.wait_for_recycling();
         assert_eq!(pool.shells[0].warm_watermark, 64 * MB);
     }
 
@@ -992,6 +1268,7 @@ mod tests {
         pool.max_shells = 2;
         let shell = mock_shell(128 * MB);
         pool.release(shell, 128 * MB);
+        pool.wait_for_recycling();
         // Should have evicted 32MB, kept 64MB and 128MB
         assert_eq!(pool.len(), 2);
         assert_eq!(pool.shells[0].warm_watermark, 64 * MB);
@@ -1005,6 +1282,7 @@ mod tests {
         pool.release(mock_shell(64 * MB), 64 * MB);
         pool.release(mock_shell(32 * MB), 32 * MB);
         pool.release(mock_shell(128 * MB), 128 * MB);
+        pool.wait_for_recycling();
         let watermarks: Vec<u64> = pool.shells.iter().map(|s| s.warm_watermark).collect();
         assert_eq!(watermarks, vec![32 * MB, 64 * MB, 128 * MB]);
     }
@@ -1042,7 +1320,9 @@ mod tests {
             max_vcpus_per_shell: 1,
             host_tsc_khz: HostTscKHz::new(TEST_TSC_KHZ).unwrap(),
             kflux: None,
-            warmup_core: None,
+            housekeeping_core: None,
+            recycling: 0,
+            recycler: Recycler::spawn(HostTscKHz::new(TEST_TSC_KHZ).unwrap(), None),
         };
         for &wm in watermarks {
             pool.insert_sorted(mock_shell(wm));

@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 
 use fixedbitset::FixedBitSet;
 use fluxion::dataplane::{
-    Dataplane, DataplaneTestHooks, FastPassTimingStats, PacketCoreLease, PendingGrant,
-    PendingGrantStage, RecentYield, RuntimeCongestionStats,
+    ActuationBackend, Dataplane, DataplaneConfig, DataplaneTestHooks, FastPassTimingStats,
+    PacketCoreLease, PendingGrant, PendingGrantStage, RecentYield, RuntimeCongestionStats,
 };
 use fluxion::managed_vm::{
     ExplicitWakeOutcome, ManagedVm, PacketSameCoreResumeEvent, RESERVED_CORES_CAPACITY,
@@ -897,6 +897,41 @@ fn boot_zero_core_vm(
     .expect("create managed vm");
     vm.boot(elf_path, kflux).expect("boot managed vm");
     vm
+}
+
+/// Create a one-vCPU VM from the warm pool and run `guest` on `core`.
+fn boot_warm_vm(dataplane: &mut Dataplane, guest: &str, core: usize) -> VmId {
+    let created = create_test_vm(
+        dataplane,
+        1,
+        32,
+        VmPriorityClass::BestEffort,
+        0,
+        0,
+        None,
+        None,
+    );
+    assert!(created.success, "create failed: {created:?}");
+    let data = created.data.expect("create returns data");
+    assert_eq!(data["warm"], true, "expected a warm create, got {data}");
+    let vm_id = data["vm_id"].as_u64().expect("create returns vm_id") as VmId;
+
+    let elf = guest_app_path(guest);
+    let booted = dataplane.cmd_boot(
+        vm_id,
+        elf.to_str().expect("guest path is UTF-8"),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    );
+    assert!(booted.success, "boot failed: {booted:?}");
+    let index = dataplane
+        .vms
+        .iter()
+        .position(|vm| vm.id == vm_id)
+        .expect("created VM is listed");
+    admit_initial_vcpus(dataplane, index, &[(0, core)]);
+    vm_id
 }
 
 fn boot_and_admit_single_vm(
@@ -4383,6 +4418,98 @@ fn test_cmd_wake_resumes_dormant_persistent_vcpu() {
         "late dormant wake must not restart guest main. Serial: '{}'",
         serial
     );
+}
+
+#[test]
+fn test_destroy_does_not_wait_for_the_shell_to_be_recycled() {
+    install_sigusr1_handler();
+    let cores = available_vm_cores(1);
+    let mut dataplane = test_dataplane_with_warm_pool(cores.clone(), 32 * 1024 * 1024, 1);
+    let vm_id = boot_warm_vm(&mut dataplane, "adversarial_donor_compute", cores[0]);
+
+    // The recycler does nothing until this is dropped, so a destroy that waits
+    // for it never returns.
+    let recycler_held = dataplane.warm_pool.test_hold_recycler();
+    let destroyed = dataplane.cmd_destroy(vm_id);
+    assert!(destroyed.success, "destroy failed: {destroyed:?}");
+    assert_eq!(dataplane.warm_pool.recycling(), 1);
+    assert!(
+        dataplane.warm_pool.acquire(32 * 1024 * 1024, 1).is_none(),
+        "a shell that still holds the last VM's memory was handed out"
+    );
+
+    drop(recycler_held);
+    dataplane.warm_pool.wait_for_recycling();
+    assert!(
+        dataplane.warm_pool.acquire(32 * 1024 * 1024, 1).is_some(),
+        "the shell did not come back to the pool"
+    );
+}
+
+/// Destroys a VM while another one computes on the first VM core, and expects
+/// the clean-up to stay off the VM cores.
+fn check_recycling_a_shell_leaves_vm_cores_alone(cores: &[usize], backend: ActuationBackend) {
+    let &[busy_core, freed_core, housekeeping_core] = cores else {
+        panic!("needs three cores, got {cores:?}");
+    };
+    let config = DataplaneConfig {
+        orchestrator_config: OrchestratorConfig::default(),
+        actuation_backend: backend,
+        vm_cores: vec![busy_core, freed_core],
+        #[cfg(feature = "dpdk-net")]
+        dpdk_backend: None,
+    };
+    let (_tx, rx) = mpsc::channel();
+    let mut dataplane =
+        Dataplane::new(config, rx, housekeeping_core, housekeeping_core).expect("start dataplane");
+    let shells = dataplane.warm_pool.len();
+    boot_warm_vm(&mut dataplane, "adversarial_donor_compute", busy_core);
+    let victim = boot_warm_vm(&mut dataplane, "adversarial_donor_compute", freed_core);
+
+    let commands = |dataplane: &Dataplane| {
+        dataplane
+            .kflux
+            .as_ref()
+            .map(|kflux| kflux.snapshot(busy_core).generation)
+    };
+    let commands_before = commands(&dataplane);
+    let destroyed = dataplane.cmd_destroy(victim);
+    assert!(destroyed.success, "destroy failed: {destroyed:?}");
+    dataplane.warm_pool.wait_for_recycling();
+
+    assert_eq!(
+        commands(&dataplane),
+        commands_before,
+        "recycling a shell sent kFlux commands to a core that another VM holds"
+    );
+    assert_eq!(
+        dataplane.warm_pool.len(),
+        shells - 1,
+        "the shell did not come back to the pool"
+    );
+    while let Some(shell) = dataplane.warm_pool.acquire(32 * 1024 * 1024, 1) {
+        assert_eq!(
+            get_thread_affinity(shell.persistent_threads[0].tid),
+            vec![housekeeping_core],
+            "a shell was pre-warmed on a VM core"
+        );
+    }
+}
+
+#[test]
+fn test_recycling_a_shell_leaves_vm_cores_alone() {
+    install_sigusr1_handler();
+    let cores = available_vm_cores(3);
+    check_recycling_a_shell_leaves_vm_cores_alone(&cores, ActuationBackend::Affinity);
+}
+
+#[test]
+fn test_live_kflux_recycling_a_shell_leaves_vm_cores_alone() {
+    install_sigusr1_handler();
+    let Some(context) = live_kflux_context(3) else {
+        return;
+    };
+    check_recycling_a_shell_leaves_vm_cores_alone(&context.cores, ActuationBackend::Kflux);
 }
 
 #[test]
