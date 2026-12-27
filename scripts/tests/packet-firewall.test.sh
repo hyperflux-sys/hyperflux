@@ -26,7 +26,7 @@ blocked() { local out; out="$(probe)" && return 1; [[ "${out}" == *"blocks conne
 rules() { nft list chain ip filter INPUT | grep -c "hyperflux-packet" || true; }
 no_rules() { [[ "$(rules)" == 0 ]]; }
 one_rule() { [[ "$(rules)" == 1 ]]; }
-guest_is_back() { ip link show guest0 >/dev/null && ! ip netns list | grep -q hf-pkt; }
+guest_is_back() { ip link show guest0 >/dev/null && [[ "$(ip netns list)" != *hf-pkt* ]]; }
 
 ip link set lo up
 ip link add host0 type veth peer name guest0
