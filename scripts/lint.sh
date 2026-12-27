@@ -30,6 +30,8 @@ lint_rust() {
     cargo clippy --target x86_64-unknown-none -- -D warnings)
   (cd hyperflux/hyperflux-guest-apps && cargo fmt --all --check &&
     cargo clippy --release --bins --examples -- -D warnings)
+  (cd toolings && cargo fmt --all --check &&
+    cargo clippy --locked --all-targets -- -D warnings)
   local manifest
   while IFS= read -r manifest; do
     cargo fmt --all --manifest-path "${manifest}" --check

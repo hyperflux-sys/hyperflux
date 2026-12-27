@@ -60,6 +60,9 @@ jobs:
       - name: Test the shared types and the CLI
         working-directory: hyperflux
         run: cargo test --locked -p hyperflux-common -p hf-ctl --all-targets
+      - name: Test the tools
+        working-directory: toolings
+        run: cargo test --locked
       - name: Test FluxOS on the host
         working-directory: hyperflux/hyperflux-fluxos
         run: cargo test --locked --target x86_64-unknown-linux-gnu --lib -- --test-threads=1

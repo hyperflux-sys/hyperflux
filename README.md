@@ -20,6 +20,7 @@ HyperFlux is under active development. Interfaces and configuration can change.
 | [`hyperflux/hyperflux-fluxos`](hyperflux/hyperflux-fluxos) | FluxOS, the guest runtime: threads, memory allocation and TCP/IP. |
 | [`hyperflux/kflux`](hyperflux/kflux) | kFlux, a Linux kernel module that assigns cores through shared memory. |
 | [`hyperflux/hf-ctl`](hyperflux/hf-ctl) | The command-line client for Fluxion. |
+| [`toolings/hf-cmon`](toolings/README.md#hf-cmon) | A live view, like htop, of how VMs share the cores. |
 | [`hyperflux/hyperflux-common`](hyperflux/hyperflux-common) | Types and memory layout shared by host and guest. |
 | [`hyperflux/apps`](hyperflux/apps) | Memcached-compatible server, web server and video encoder for FluxOS. |
 | [`hyperflux/hyperflux-guest-apps`](hyperflux/hyperflux-guest-apps) | Example guests and test programs. |
@@ -73,6 +74,13 @@ $ctl run --config configs/hyperflux/single-vm.toml
 $ctl serial-output --name example    # the guest's output ends with "many_threads final counter: 320"
 $ctl list
 $ctl destroy --name example
+```
+
+To watch the cores move between VMs, build and start the monitor:
+
+```bash
+cargo build --release --manifest-path toolings/Cargo.toml
+toolings/target/release/hf-cmon --socket /tmp/fluxion.sock
 ```
 
 Stop the daemon with Ctrl-C.

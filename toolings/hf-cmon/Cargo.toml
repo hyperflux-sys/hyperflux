@@ -1,0 +1,15 @@
+[package]
+name = "hf-cmon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "hf-cmon: live view of how VMs share the cores that Fluxion manages"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+hf-ctl.workspace = true
+libc = "0.2"
+# Only the crossterm backend: the other defaults are widgets and macros that are
+# not used here.
+ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
