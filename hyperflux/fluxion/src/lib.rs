@@ -9,6 +9,7 @@ pub mod dataplane;
 #[cfg(feature = "dpdk-net")]
 pub mod dpdk;
 pub mod managed_vm;
+pub mod monitor;
 pub mod packet_service;
 pub mod topology;
 pub mod vcpu_spawner;

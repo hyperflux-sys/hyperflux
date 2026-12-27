@@ -1,6 +1,6 @@
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering, compiler_fence};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use hyperflux_common::{
@@ -16,6 +16,8 @@ use hyperflux_common::{
     VcpuControlMetrics, VcpuControlTiming,
 };
 use tracing::warn;
+
+use crate::core_usage::CoreUsage;
 
 /// Default timeout for waiting for a ParkAck from the guest.
 pub const DEFAULT_PARK_ACK_TIMEOUT: Duration = Duration::from_micros(1_000);
@@ -186,6 +188,15 @@ impl VcpuState {
         }
     }
 
+    /// The core this vCPU runs on. A vCPU that is asked to park still runs, and
+    /// one that is being activated does not run yet.
+    fn running_core(self) -> Option<usize> {
+        match self {
+            VcpuState::Active(core) | VcpuState::Parking(core) => Some(core),
+            _ => None,
+        }
+    }
+
     pub fn quiesce_reason(self) -> Option<QuiesceReason> {
         match self {
             VcpuState::Parked => Some(QuiesceReason::ReclaimAcked),
@@ -227,6 +238,8 @@ impl VcpuState {
 pub struct ControlPlane {
     /// Per-vCPU lifecycle state, packed into AtomicU64.
     vcpu_states: Vec<AtomicU64>,
+    /// Run time per core, for monitoring. Outlives the VM while a reader has it.
+    core_usage: Arc<CoreUsage>,
     /// Host-owned wake completion epoch for each vCPU. Affinity-backed wait
     /// paths only resume guest execution after this advances.
     wake_completions: Vec<AtomicU64>,
@@ -307,6 +320,7 @@ impl ControlPlane {
 
         Self {
             vcpu_states,
+            core_usage: Arc::new(CoreUsage::new()),
             wake_completions,
             stale_park_status_budget,
             activate_supersede_allowed,
@@ -326,6 +340,7 @@ impl ControlPlane {
     pub fn empty() -> Self {
         Self {
             vcpu_states: Vec::new(),
+            core_usage: Arc::default(),
             wake_completions: Vec::new(),
             stale_park_status_budget: Vec::new(),
             activate_supersede_allowed: Vec::new(),
@@ -709,6 +724,8 @@ impl ControlPlane {
             )
             .is_ok();
         if updated {
+            self.core_usage
+                .record(current.running_core(), next.running_core());
             self.refresh_runtime_capacity();
         }
         updated
@@ -775,6 +792,11 @@ impl ControlPlane {
         self.write_status(vcpu_id, ControlStatus::Idle);
         self.write_command(vcpu_id, ControlCommand::ParkRequest);
         Ok(())
+    }
+
+    /// This VM's run time per core.
+    pub fn core_usage(&self) -> &Arc<CoreUsage> {
+        &self.core_usage
     }
 
     // --- Per-vCPU atomic state operations ---

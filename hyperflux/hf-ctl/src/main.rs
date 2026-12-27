@@ -7,20 +7,16 @@
 //! sending to the daemon.
 
 use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process;
-use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand};
+use hf_ctl::client::{Client, DEFAULT_SOCKET, DEFAULT_TIMEOUT};
+use hf_ctl::core_stats::CoreStats;
 use serde_json::json;
 use uuid::Uuid;
 
 mod config;
-
-/// Default socket path matching Fluxion's default.
-const DEFAULT_SOCKET: &str = "/var/run/fluxion.sock";
 
 #[derive(Clone, Copy, Debug, Default, clap::ValueEnum, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -527,6 +523,11 @@ enum Command {
     },
     /// Show Fluxion daemon status.
     Info,
+    /// Get each VM's run time per core and the core switching latency.
+    ///
+    /// The numbers are totals since the daemon or the VM started. Ask twice and
+    /// subtract to get a rate.
+    CoreStats,
     /// Print Fluxion's calibrated host TSC frequency in Hz.
     TscFreq,
     /// Request safe parking of a vCPU.
@@ -734,6 +735,7 @@ fn main() {
             json!({"cmd": "metrics", "vm": vm.wire_json()})
         }
         Command::Info => json!({"cmd": "info"}),
+        Command::CoreStats => CoreStats::command(),
         Command::TscFreq => json!({"cmd": "info"}),
         Command::Park { vm, vcpu } => {
             json!({"cmd": "park", "vm": vm.wire_json(), "vcpu_id": vcpu})
@@ -951,76 +953,14 @@ fn canonicalize_attached_dir_path(path: &Path) -> PathBuf {
     abs_path
 }
 
-/// Connect to the Fluxion daemon and send a JSON command.
-///
-/// Returns the response as a string.
-/// Connection timeout for the Fluxion daemon.
-const SOCKET_TIMEOUT: Duration = Duration::from_secs(5);
-
+/// Send a command to the Fluxion daemon and return its answer. Exits on failure.
 fn send_command(socket_path: &Path, cmd: &serde_json::Value) -> String {
-    let mut stream = match UnixStream::connect(socket_path) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!(
-                "Error: cannot connect to Fluxion daemon at '{}': {e}",
-                socket_path.display()
-            );
-            if e.kind() == std::io::ErrorKind::PermissionDenied {
-                eprintln!(
-                    "Only root, the user who started Fluxion, and the group given to it with \
-                     --socket-group may connect."
-                );
-            } else {
-                eprintln!(
-                    "Is Fluxion running? Start it with 'fluxion --socket {}', or use \
-                     'hf-ctl --socket PATH' if it runs with another socket.",
-                    socket_path.display()
-                );
-            }
+    Client::connect(socket_path, DEFAULT_TIMEOUT)
+        .and_then(|mut client| client.request(cmd))
+        .unwrap_or_else(|error| {
+            eprintln!("Error: {error}");
             process::exit(1);
-        }
-    };
-
-    // Set timeouts so hf-ctl doesn't hang if the daemon is unresponsive
-    let _ = stream.set_read_timeout(Some(SOCKET_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(SOCKET_TIMEOUT));
-
-    let cmd_str = serde_json::to_string(cmd).expect("Failed to serialize command");
-
-    if let Err(e) = writeln!(stream, "{cmd_str}") {
-        eprintln!("Error: failed to send command: {e}");
-        process::exit(1);
-    }
-
-    if let Err(e) = stream.flush() {
-        eprintln!("Error: failed to flush: {e}");
-        process::exit(1);
-    }
-
-    // Shut down write side to signal end of request
-    let _ = stream.shutdown(std::net::Shutdown::Write);
-
-    // Read response
-    let reader = BufReader::new(&stream);
-    let mut response = String::new();
-    if let Some(line) = reader.lines().next() {
-        match line {
-            Ok(line) => {
-                response = line;
-            }
-            Err(e) => {
-                eprintln!("Error: failed to read response: {e}");
-                process::exit(1);
-            }
-        }
-    }
-
-    if response.is_empty() {
-        eprintln!("Error: empty response from daemon");
-        process::exit(1);
-    }
-
-    response
+        })
 }
 
 /// Handle the unified `run` command: create → boot for each VM spec.

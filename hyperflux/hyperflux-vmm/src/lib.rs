@@ -1,5 +1,6 @@
 pub mod attached_dir;
 pub mod control;
+pub mod core_usage;
 pub mod host_tsc;
 pub mod kflux;
 pub mod kvm;

@@ -13,6 +13,7 @@ use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use crate::monitor::{MonitoredVm, PublishedStatus};
 use crate::topology::set_thread_affinity_to_cores;
 use crate::vcpu_spawner::{
     VcpuThreadSpawnError, VcpuThreadSpawnPartialError, VcpuThreadSpawner, VcpuThreadSpec,
@@ -379,7 +380,9 @@ pub struct ManagedVm {
     /// Lock-free control plane. All methods take `&self` — no Mutex needed.
     pub control: Arc<ControlPlane>,
     pub config: VmConfig,
+    /// Change it with [`Self::set_status`], which also tells monitoring.
     pub status: VmStatus,
+    published_status: Arc<PublishedStatus>,
     pub elf_path: Option<String>,
     /// TIDs of vCPU host threads (populated after boot).
     pub vcpu_tids: Vec<i32>,
@@ -756,6 +759,7 @@ impl ManagedVm {
             control,
             config,
             status: VmStatus::Created,
+            published_status: Arc::new(PublishedStatus::new(VmStatus::Created)),
             elf_path: None,
             vcpu_tids: Vec::new(),
             priority,
@@ -862,6 +866,7 @@ impl ManagedVm {
             control,
             config,
             status: VmStatus::Created,
+            published_status: Arc::new(PublishedStatus::new(VmStatus::Created)),
             elf_path: None,
             vcpu_tids: Vec::new(),
             priority,
@@ -1149,7 +1154,7 @@ impl ManagedVm {
         let guest_admit_tsc = match guest_admit_tsc {
             Ok(guest_admit_tsc) => guest_admit_tsc,
             Err(error) => {
-                self.status = VmStatus::Faulted;
+                self.set_status(VmStatus::Faulted);
                 return Err(error);
             }
         };
@@ -1158,7 +1163,7 @@ impl ManagedVm {
 
         if guest_admit_tsc == 0 {
             self.running_since = None;
-            self.status = VmStatus::BootPending;
+            self.set_status(VmStatus::BootPending);
             info!(
                 vm_id = self.id,
                 "VM boot armed; waiting for scheduler admission"
@@ -1168,7 +1173,7 @@ impl ManagedVm {
             // the status so that a reader observing `VmStatus::Running` never
             // sees a stale/None `running_since`.
             self.running_since = Some(Instant::now());
-            self.status = VmStatus::Running;
+            self.set_status(VmStatus::Running);
             info!(vm_id = self.id, "VM booted successfully");
         }
 
@@ -1682,7 +1687,7 @@ impl ManagedVm {
             .scheduler_admission_trace
             .admitted_tsc = admitted_tsc;
         self.running_since = Some(Instant::now());
-        self.status = VmStatus::Running;
+        self.set_status(VmStatus::Running);
         info!(vm_id = self.id, "VM admitted by scheduler");
     }
 
@@ -2455,6 +2460,32 @@ impl ManagedVm {
         woke
     }
 
+    pub(crate) fn set_status(&mut self, status: VmStatus) {
+        self.status = status;
+        self.published_status.set(status);
+    }
+
+    /// Stop counting run time. Call it when all vCPU threads have exited.
+    pub(crate) fn close_core_usage(&self) {
+        self.control.core_usage().close();
+    }
+
+    /// This VM as monitoring clients see it. Call it before the VM boots, while
+    /// `vm` still holds the control plane that the vCPU threads will use.
+    pub(crate) fn monitored(&self) -> MonitoredVm {
+        MonitoredVm {
+            id: self.id,
+            uuid: self.uuid,
+            name: self.name.clone(),
+            priority: self.priority,
+            max_cores: self.config.num_vcpus,
+            guaranteed_cores: self.scheduling.guaranteed_cores,
+            memory_mb: (self.config.memory_size / (1024 * 1024)) as usize,
+            status: self.published_status.clone(),
+            usage: self.vm.control.core_usage().clone(),
+        }
+    }
+
     /// Check if the VM is still running.
     pub fn is_running(&self) -> bool {
         self.status == VmStatus::Running && !self.shutdown.load(Ordering::Acquire)
@@ -2739,7 +2770,7 @@ impl ManagedVm {
 
     pub fn mark_faulted(&mut self, fault: VmFaultInfo) {
         self.fault = Some(fault);
-        self.status = VmStatus::Faulted;
+        self.set_status(VmStatus::Faulted);
         // A faulted VM is no longer eligible for needer-warmup accounting.
         // Clearing here also keeps the invariant "running_since is Some iff
         // status == Running".
@@ -2777,7 +2808,7 @@ impl ManagedVm {
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
 
-            self.status = VmStatus::Stopped;
+            self.set_status(VmStatus::Stopped);
             // Warm-pool reuse path: clearing here means the next boot_internal
             // will re-stamp running_since, so the grace window restarts per
             // VM lifecycle rather than carrying over from the prior tenant.
@@ -2804,7 +2835,7 @@ impl ManagedVm {
         }
 
         self.join_vcpu_threads();
-        self.status = VmStatus::Stopped;
+        self.set_status(VmStatus::Stopped);
         // Maintain the "Some iff Running" invariant on the cold shutdown path.
         self.running_since = None;
         info!(vm_id = self.id, "VM stopped");

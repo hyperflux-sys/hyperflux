@@ -20,6 +20,7 @@ use fluxion::managed_vm::{
     ExplicitWakeOutcome, ManagedVm, PacketSameCoreResumeEvent, RESERVED_CORES_CAPACITY,
     VmFaultInfo, VmId, VmStatus,
 };
+use fluxion::monitor::{MonitorConfig, MonitorWriter};
 use fluxion::packet_service::PacketService;
 use fluxion::vcpu_spawner::VcpuThreadSpawner;
 use hyperflux_common::{
@@ -301,6 +302,13 @@ fn publish_guest_status(fixture: &mut TestVmFixture, vcpu_id: usize, status: Con
     }
 }
 
+/// How many VM-to-VM transfers and free-core wakes monitoring has seen.
+fn monitored_latencies(dataplane: &Dataplane) -> (u64, u64) {
+    let stats = dataplane.monitor.reader().core_stats().data.expect("stats");
+    let count = |kind: &str| stats[kind]["count"].as_u64().expect("count");
+    (count("transfers"), count("wakes"))
+}
+
 fn test_dataplane(vm_cores: Vec<usize>, vms: Vec<ManagedVm>) -> Dataplane {
     test_dataplane_with_optional_kflux(vm_cores, vms, None)
 }
@@ -322,8 +330,17 @@ fn test_dataplane_with_optional_kflux(
         .max(RESERVED_CORES_CAPACITY);
     let vcpu_spawner =
         VcpuThreadSpawner::new("test-vcpu-spawner", &vm_cores).expect("create test vCPU spawner");
+    let daemon_uuid = uuid::Uuid::new_v4();
     Dataplane {
-        daemon_uuid: uuid::Uuid::new_v4(),
+        daemon_uuid,
+        monitor: MonitorWriter::new(MonitorConfig {
+            daemon_uuid,
+            kflux: kflux.is_some(),
+            control_core: 1,
+            dataplane_core: 0,
+            vm_cores: vm_cores.clone(),
+            host_tsc_khz: test_tsc(),
+        }),
         orchestrator: Orchestrator::new(OrchestratorConfig::default()),
         kflux,
         vms,
@@ -1171,6 +1188,7 @@ fn test_kflux_wake_requires_host_waiter_ready_before_activation() {
     assert!(dataplane.wake_vcpu(0, 0, 2));
     assert_eq!(dataplane.vms[0].control.vcpu_state(0), VcpuState::Active(2));
     assert_eq!(*activations.lock().unwrap(), 1);
+    assert_eq!(monitored_latencies(&dataplane), (0, 1));
 }
 
 #[test]
@@ -4004,6 +4022,7 @@ fn test_actuate_success_matches_final_states_for_affinity_and_kflux() {
             VcpuState::Active(1),
             "recipient should become active on the transferred core in both actuation modes"
         );
+        assert_eq!(monitored_latencies(&dataplane), (1, 0));
     }
 }
 
@@ -4724,6 +4743,7 @@ fn stage_test_kflux_activation(
             kicked: false,
         },
         handoff: None,
+        requested_at: now,
     });
 }
 
@@ -5421,6 +5441,7 @@ fn test_kflux_unaccepted_current_cancel_extends_without_abandoning_wake() {
             kicked: true,
         },
         handoff: None,
+        requested_at: now,
     });
 
     let before_poll = Instant::now();
@@ -5490,6 +5511,7 @@ fn test_kflux_cancel_timeout_faults_vm_and_quarantines_core() {
             kicked: true,
         },
         handoff: None,
+        requested_at: now,
     });
 
     dataplane.test_poll_pending_grants();

@@ -51,6 +51,7 @@ use crate::dpdk::{DPDK_BURST, DpdkBackend};
 use crate::managed_vm::{
     ManagedVm, PacketSameCoreResumeEvent, RESERVED_CORES_CAPACITY, VmFaultInfo, VmId, VmStatus,
 };
+use crate::monitor::{MonitorConfig, MonitorWriter};
 use crate::packet_service::{DEFAULT_PACKET_FRAME_MIX_COUNTERS, PacketService};
 use crate::topology::{parse_cpu_list_for_pool, set_thread_affinity_to_cores};
 use crate::vcpu_spawner::VcpuThreadSpawner;
@@ -496,6 +497,8 @@ pub struct PendingGrant {
     pub stage: PendingGrantStage,
     /// Set when the core comes from a running donor instead of the free pool.
     pub handoff: Option<PendingHandoff>,
+    /// When the core was chosen. Unlike the stage's times, retries keep it.
+    pub requested_at: std::time::Instant,
 }
 
 /// The donor side of a pending transfer.
@@ -577,6 +580,8 @@ pub struct Dataplane {
     pub daemon_uuid: Uuid,
     /// The orchestrator engine (policy, metrics, decisions).
     pub orchestrator: Orchestrator,
+    /// Counters that control threads read without asking this thread.
+    pub monitor: MonitorWriter,
     /// kFlux handle (None if kernel module not loaded).
     pub kflux: Option<Arc<KfluxHandle>>,
     /// Managed VMs, indexed by VM ID.
@@ -1064,8 +1069,17 @@ impl Dataplane {
         packet_service.set_packet_frame_mix_counters(packet_frame_mix_counters);
         packet_service.set_packet_service_timing(packet_service_timing);
         let (packet_same_core_resume_tx, packet_same_core_resume_rx) = mpsc::channel();
+        let daemon_uuid = Uuid::new_v4();
         Ok(Self {
-            daemon_uuid: Uuid::new_v4(),
+            daemon_uuid,
+            monitor: MonitorWriter::new(MonitorConfig {
+                daemon_uuid,
+                kflux: kflux.is_some(),
+                control_core: ctrl_core,
+                dataplane_core: dp_core,
+                vm_cores: config.vm_cores.clone(),
+                host_tsc_khz,
+            }),
             orchestrator: Orchestrator::new(config.orchestrator_config),
             kflux,
             vms: Vec::new(),
@@ -1929,6 +1943,8 @@ impl Dataplane {
                 Err(response) => response,
             },
             ApiCommand::Info => self.cmd_info(),
+            // The control server answers this one itself.
+            ApiCommand::CoreStats => self.monitor.reader().core_stats(),
             ApiCommand::Park { vm, vcpu_id } => match self.resolve_vm(&vm) {
                 Ok(vm_id) => self.cmd_park(vm_id, vcpu_id),
                 Err(response) => response,
@@ -2420,6 +2436,7 @@ impl Dataplane {
                     vm.set_packet_same_core_resume_tx(Some(
                         self.packet_same_core_resume_tx.clone(),
                     ));
+                    self.monitor.vm_created(vm.monitored());
                     self.vms.push(vm);
                     self.next_vm_id += 1;
                     info!(
@@ -2484,6 +2501,7 @@ impl Dataplane {
                 vm.reserved_cores = reserved_cores;
                 vm.allowed_cores = allowed_cores;
                 vm.set_packet_same_core_resume_tx(Some(self.packet_same_core_resume_tx.clone()));
+                self.monitor.vm_created(vm.monitored());
                 self.vms.push(vm);
                 self.next_vm_id += 1;
                 info!(
@@ -3145,6 +3163,7 @@ impl Dataplane {
         }
         self.unregister_vm_network(vm_id);
         let mut vm = self.vms.remove(pos);
+        self.monitor.vm_destroyed(vm_id);
         let vm_uuid = vm.uuid;
         let vm_name = vm.name.clone();
         self.orchestrator.release_reserved_cores(&vm.reserved_cores);
@@ -4892,8 +4911,9 @@ impl Dataplane {
                 continue;
             }
             unregister_ids.push(vm.id);
+            vm.close_core_usage();
             if stopped {
-                vm.status = VmStatus::Stopped;
+                vm.set_status(VmStatus::Stopped);
                 vm.running_since = None;
                 debug!(vm_id = vm.id, "VM detected as stopped");
             } else {
@@ -6984,6 +7004,7 @@ impl Dataplane {
             handoff.donor.started.elapsed(),
         );
 
+        self.monitor.transferred(handoff.donor.started.elapsed());
         // Emit the completed harvest event. One core per
         // `actuate()` call today; the byte in the schema reserves room for
         // future batched transfers.
@@ -7861,6 +7882,7 @@ impl Dataplane {
         }
 
         let successful_wake_enter_tsc = startup_admission_profile.then(host_tsc_now_fence);
+        let requested_at = std::time::Instant::now();
         let previous = match self.stage_wake(vm_idx, vcpu_id, core_id) {
             Some(previous) => previous,
             None => return false,
@@ -7888,6 +7910,7 @@ impl Dataplane {
             if self.kflux.is_none() {
                 self.vms[vm_idx].control.complete_wake(vcpu_id);
                 self.nudge_vcpu_after_wake(vm_idx, vcpu_id, core_id, previous);
+                self.monitor.woke(requested_at.elapsed());
             }
             // Scheduler-owned boot admission is established when the first
             // wake is successfully staged. In the kFlux path, the guest can run
@@ -8215,6 +8238,7 @@ impl Dataplane {
                 None => PendingGrantStage::AwaitingDonor,
             },
             handoff,
+            requested_at: submitted_at,
         });
     }
 
@@ -8403,6 +8427,9 @@ impl Dataplane {
                 self.report_failed_handoff(&pending, "kflux_grant_reconcile_failed");
                 return;
             }
+        }
+        if pending.handoff.is_none() {
+            self.monitor.woke(pending.requested_at.elapsed());
         }
         self.finish_handoff(&pending);
     }
