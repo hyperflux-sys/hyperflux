@@ -54,9 +54,9 @@ variable or `rustup override` silently replaces the pin, so unset them here.
 
 Choose the affected suite: `just test common`, `just test fluxion`, `just test vmm`,
 `just test fluxos`, or `just test hf-ctl`. They take options for `cargo test`, such as
-a test name. `just test` includes the workspace's full automated coverage and the Fluxion testing feature. KVM tests must run
-serially; direct Cargo invocations belong in `hyperflux/` and use
-`-- --test-threads=1`.
+a test name. `just test` includes the workspace's full automated coverage and the
+Fluxion testing feature. KVM tests must run serially; direct Cargo invocations belong
+in `hyperflux/` and use `-- --test-threads=1`.
 
 `scripts/lint.sh` checks formatting and lints for Rust, shell and Python with the
 versions CI uses. CI also builds everything and runs the tests that need neither
