@@ -1,9 +1,7 @@
 use core::arch::asm;
-use core::mem::align_of;
-#[cfg(not(test))]
-use core::mem::offset_of;
 #[cfg(not(test))]
 use core::mem::size_of;
+use core::mem::{align_of, offset_of};
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
@@ -15,8 +13,9 @@ use crate::stack_pool::StackTcacheNode;
 use crate::tcache::TcacheLocal;
 use crate::thread::{JoinState, Thread};
 
-#[cfg(not(test))]
-const PREEMPT_COUNT_OFFSET: usize = offset_of!(PerVcpu, preempt_count);
+pub(crate) const CURRENT_THREAD_OFFSET: usize =
+    offset_of!(PerVcpu, scheduler) + offset_of!(Scheduler, current);
+pub(crate) const PREEMPT_COUNT_OFFSET: usize = offset_of!(PerVcpu, preempt_count);
 
 pub(crate) const PREEMPT_OWNER_SCHEDULER: u8 = 0;
 pub(crate) const PREEMPT_OWNER_THREAD: u8 = 1;
@@ -142,10 +141,34 @@ pub unsafe fn set_percpu(percpu: *mut PerVcpu) {
     unsafe { wrgsbase(percpu) }
 }
 
+/// Returns the data of the vCPU this runs on.
+///
+/// With preemption on, the caller can move to another vCPU at any instruction
+/// and keep the old vCPU's data. Turn preemption or IRQs off first, or use
+/// `current_thread` and `preempt_is_disabled`, which read with one instruction.
 pub fn get_percpu() -> &'static mut PerVcpu {
     let ptr = rdgsbase();
     assert!(!ptr.is_null(), "percpu pointer not initialized");
     unsafe { &mut *ptr }
+}
+
+/// Returns the running thread, or null on the scheduler's own stack.
+///
+/// The load is one instruction, so a thread always gets itself, even if it is
+/// preempted here and resumes on another vCPU.
+#[inline]
+pub(crate) fn current_thread() -> *mut Thread {
+    assert!(!rdgsbase().is_null(), "percpu pointer not initialized");
+    let thread: *mut Thread;
+    unsafe {
+        asm!(
+            "mov {thread}, gs:[{current_thread}]",
+            thread = out(reg) thread,
+            current_thread = const CURRENT_THREAD_OFFSET,
+            options(nostack, preserves_flags, readonly)
+        );
+    }
+    thread
 }
 
 pub fn this_vcpu_id() -> usize {
@@ -232,7 +255,26 @@ pub fn preempt_is_disabled() -> bool {
     if ptr.is_null() {
         return false;
     }
-    read_preempt_count(ptr) > 0
+
+    // One instruction, for the same reason as in `current_thread`: a count read
+    // through `ptr` could be that of a vCPU this thread has already left.
+    #[cfg(not(test))]
+    let count = {
+        let count: u32;
+        unsafe {
+            asm!(
+                "mov {count:e}, dword ptr gs:[{preempt_count}]",
+                count = out(reg) count,
+                preempt_count = const PREEMPT_COUNT_OFFSET,
+                options(nostack, preserves_flags, readonly)
+            );
+        }
+        count
+    };
+    #[cfg(test)]
+    let count = read_preempt_count(ptr);
+
+    count > 0
 }
 
 #[allow(dead_code)]

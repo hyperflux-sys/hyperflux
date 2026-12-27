@@ -36,6 +36,10 @@ early boot derives vCPU identity from the initial stack.
   per-vCPU/tcache or Packet critical state. Spinlock acquisition masks local IRQs
   across the lock/preempt-disable transition; interrupts defer through
   `preempt_pending` while preemption is disabled.
+- With preemption on, a thread can move to another vCPU between any two
+  instructions. Do not read a field through `get_percpu()` there: read it with
+  one GS-relative instruction, as `current_thread()` does, or disable preemption
+  around the access.
 - Async-save is valid only in coherent `Thread` ownership with the interrupted
   frame on the current thread stack. Scheduler and switching windows discard
   forced-preempt delivery and rely on host retry of a still-stale generation.
