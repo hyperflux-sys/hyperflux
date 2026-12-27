@@ -1,9 +1,10 @@
 # HyperFlux
 
-HyperFlux studies microsecond-scale VM core provisioning for multi-tenant
-serverless platforms with KVM isolation and unmodified guest applications.
-A vCPU is a host thread running `KVM_RUN`; active capacity comes from assigning
-physical cores through kFlux shared memory or the `sched_setaffinity` fallback.
+HyperFlux runs serverless workloads in KVM virtual machines and moves physical
+cores between them at microsecond timescales. Guest programs are written for
+FluxOS, the guest runtime; there is no Linux in the guest. A vCPU is a host
+thread running `KVM_RUN`; active capacity comes from assigning physical cores
+through kFlux shared memory or the `sched_setaffinity` fallback.
 
 ## Find the relevant context
 

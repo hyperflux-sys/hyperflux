@@ -971,7 +971,10 @@ fn send_command(socket_path: &Path, cmd: &serde_json::Value) -> String {
                      --socket-group may connect."
                 );
             } else {
-                eprintln!("Is the Fluxion daemon running? Start it with: sudo ./fluxion");
+                eprintln!(
+                    "Is Fluxion running with this socket? The README shows how to start it. \
+                     Use --socket if it has another one."
+                );
             }
             process::exit(1);
         }

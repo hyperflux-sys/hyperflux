@@ -405,7 +405,7 @@ require_fluxion() {
     local hfctl_bin="${HF_CTL:-$(bench_hfctl_bin)}"
     if ! _fluxion_is_alive "${socket}"; then
         printf '[bench][error] fluxion is not listening on %s\n' "${socket}" >&2
-        printf '[bench][error] start the daemon with: sudo ./fluxion\n' >&2
+        printf '[bench][error] start it with: sudo %s --socket %s\n' "$(bench_fluxion_bin)" "${socket}" >&2
         return 1
     fi
     ensure_fluxion_mode_matches "${socket}" "${hfctl_bin}" || return 1
