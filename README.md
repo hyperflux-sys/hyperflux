@@ -83,6 +83,9 @@ cargo build --release --manifest-path toolings/Cargo.toml
 toolings/target/release/hf-cmon --socket /tmp/fluxion.sock
 ```
 
+With a second machine to send load, [`demo/`](demo/README.md) shows how four VMs
+share the cores while their load changes.
+
 Stop the daemon with Ctrl-C.
 
 ### With kFlux
