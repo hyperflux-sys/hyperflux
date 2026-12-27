@@ -8,6 +8,7 @@ set -euo pipefail
 SHELLCHECK=shellcheck-py==0.12.0.1
 RUFF=ruff==0.17.8
 ZIZMOR=zizmor==1.33.1
+JUST=rust-just==1.35.0 # the oldest one there; the README asks for 1.31
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
@@ -43,6 +44,7 @@ lint_scripts() {
   run_tool "${SHELLCHECK}" shellcheck --external-sources --severity=warning "${files[@]}"
   run_tool "${RUFF}" ruff check --exclude deps --select E9,F .
   run_tool "${ZIZMOR}" zizmor --offline .github/workflows
+  run_tool "${JUST}" just --list --list-submodules >/dev/null
 }
 
 case "${1:-all}" in

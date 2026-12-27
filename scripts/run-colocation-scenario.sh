@@ -954,7 +954,7 @@ if [[ "$NEEDS_KFLUX" == "1" ]]; then
     fi
     if [[ ! -f "$KFLUX_KO" ]]; then
       echo "[colocation-scenario] ERROR: kflux module not built at $KFLUX_KO" >&2
-      echo "[colocation-scenario]        run \`just build-kflux\` first." >&2
+      echo "[colocation-scenario]        run \`just build kflux\` first." >&2
       exit 3
     fi
     scripts/kflux-require-production.sh "$KFLUX_KO" || exit 3

@@ -25,7 +25,7 @@ checks, and unloads only the module it loaded. It leaves the host's network
 configuration unchanged.
 
 ```sh
-flock /tmp/hyperflux-eval.lock just build-host
+flock /tmp/hyperflux-eval.lock just build host
 flock /tmp/hyperflux-eval.lock eval/resource-efficiency/build.sh
 flock /tmp/hyperflux-eval.lock cargo build --offline --release --manifest-path eval/resource-efficiency/clock/Cargo.toml
 python3 eval/resource-efficiency/run.py --config dynamic --kernel-trace
@@ -62,7 +62,7 @@ the PCI backend, then prepare both hosts as described in
 [eval/common/testbeds](../common/testbeds/README.md):
 
 ```sh
-just build-fluxion-dpdk-mlx5
+just build fluxion-dpdk all
 cargo build --release --manifest-path eval/common/tsc-sync/Cargo.toml
 cargo build --release --manifest-path eval/resource-efficiency/peer-host/Cargo.toml
 python3 eval/resource-efficiency/run.py --testbed chameleon --config dynamic
@@ -89,10 +89,10 @@ runner also refuses a TEST_MODE module file or loaded module
 (`scripts/kflux-require-production.sh`):
 
 ```sh
-flock /tmp/hyperflux-eval.lock just build-host
+flock /tmp/hyperflux-eval.lock just build host
 flock /tmp/hyperflux-eval.lock eval/resource-efficiency/build.sh
 flock /tmp/hyperflux-eval.lock cargo build --offline --release --manifest-path eval/resource-efficiency/clock/Cargo.toml
-flock /tmp/hyperflux-eval.lock bash -c 'make -C hyperflux/kflux clean && just build-kflux'
+flock /tmp/hyperflux-eval.lock bash -c 'make -C hyperflux/kflux clean && just build kflux'
 flock /tmp/hyperflux-eval.lock eval/resource-efficiency/build.sh --features guarded-markers --target-dir target/guarded
 ```
 

@@ -140,14 +140,14 @@ already represented by the Packet congestion/progress path and must not by
 itself create app-timeshare candidates, but Packet-mode VMs remain eligible when
 they have runnable app/runtime uThreads.
 
-Use `just dpdk-build` to build the pinned DPDK submodule for the AF_PACKET live
-path. Use `just dpdk-build-mlx5` or `just build-fluxion-dpdk-mlx5` to build a
+Use `just build dpdk` to build the pinned DPDK submodule for the AF_PACKET live
+path. Use `just build dpdk all` or `just build fluxion-dpdk all` to build a
 repo-local DPDK with AF_PACKET plus mlx5 PMDs; mlx5 requires rdma-core
 development files (`libibverbs`, `libmlx5`), `libbsd-dev`, and the normal mlx5
 kernel modules.
-`just dpdk-check` verifies the local AF_PACKET `libdpdk.pc`, and
-`hyperflux/scripts/build-dpdk.sh --check --drivers all` verifies that the local
-build contains both AF_PACKET and mlx5 PMDs.
+`hyperflux/scripts/build-dpdk.sh --check` verifies the local AF_PACKET
+`libdpdk.pc`, and the same with `--drivers all` verifies that the local build
+contains both AF_PACKET and mlx5 PMDs.
 
 Physical mlx5 live validation is intentionally opt-in because it needs lab
 wiring and can disrupt the chosen NIC. Run:
@@ -155,10 +155,10 @@ wiring and can disrupt the chosen NIC. Run:
 ```bash
 HF_PACKET_DPDK_PCI_ADDR=0000:9b:00.0 \
 HF_PACKET_HOST_IFACE=enpXsY \
-just test-packet-mlx5-live
+just test mlx5
 ```
 
-Run `just test-packet-mlx5-live-preflight` first to check the selected PCI
+Run `just test mlx5 --preflight-only` first to check the selected PCI
 function, peer interface, and local AF_PACKET/mlx5 DPDK build without adding
 addresses, firewall rules, offload changes, builds, or VMs. The PCI PMD path
 uses real 2MiB hugepages by default; reserve them ahead of time or set
@@ -169,8 +169,9 @@ physical L2/VLAN as the DPDK NIC. The helper adds `10.77.0.1/24` temporarily to
 that peer and defaults to two ordered PCI live tests: first a one-VM physical
 host-to-guest proof, then the multi-VM PCI live test covering guest-to-host
 external forwarding, host-to-guest external forwarding, same-host local
-switching, and stress traffic across multiple guest MAC/IP identities. Use
-`just test-packet-mlx5-smoke` for the narrower one-VM-only bring-up path.
+switching, and stress traffic across multiple guest MAC/IP identities. Set
+`HF_PACKET_PCI_TEST_FILTER=packet_pci_guest_host_live` for the narrower
+one-VM-only bring-up path.
 For two-machine direct-link labs, set `HF_PACKET_REMOTE_PEER` instead of
 `HF_PACKET_HOST_IFACE`; the wrapper adds `10.77.0.1/24` to
 `HF_PACKET_REMOTE_IFACE` (default `ens1np0`) over SSH and the live test runs the
@@ -193,10 +194,10 @@ For performance measurements, use the Packet benchmark's physical PCI mode:
 ```bash
 HF_PACKET_DPDK_PCI_ADDR=0000:9b:00.0 \
 HF_PACKET_HOST_IFACE=enpXsY \
-just bench-packet-mlx5-live-profile-gate
+just bench packet mlx5 gate-full
 ```
 
-`just bench-packet-mlx5-live-preflight` performs the equivalent non-mutating
+`just bench packet mlx5 preflight` performs the equivalent non-mutating
 benchmark preflight.
 The benchmark wrapper runs `packet-net-bench --mode packet-dpdk-pci`, records
 PacketService/DPDK phase deltas, and validates the repeated summary against the

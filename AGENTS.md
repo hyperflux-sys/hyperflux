@@ -42,17 +42,19 @@ These are targets, not measured guarantees.
 
 ## Build and validation
 
-[Justfile](Justfile) owns repository commands; `just --list` lists available recipes.
-Run recipes from the repository root. `just build-host` builds host Rust crates;
-`just build-kflux` builds the kernel module; `just build` does both.
-`just bootstrap-check` checks prerequisites. Installation changes the host and
-is only needed when preparing a machine. [rust-toolchain.toml](rust-toolchain.toml)
+The [Justfile](Justfile) names the groups of commands: `just` lists them, and
+`just --list build` the commands in one. Each group is a file next to what it runs.
+Keep them small: add a command only if people run it often and it has few options,
+and document other scripts where they are. `just build host` builds host Rust crates;
+`just build kflux` builds the kernel module; `just build` does both. `just setup`
+checks prerequisites. `just setup install` changes the host and is only needed when
+preparing a machine. [rust-toolchain.toml](rust-toolchain.toml)
 pins the compiler, rustfmt, clippy, and guest target; a `RUSTUP_TOOLCHAIN`
 variable or `rustup override` silently replaces the pin, so unset them here.
 
-Choose the affected suite: `just test-common`, `just test-fluxion`, `just test-vmm`,
-`just test-fluxos`, or `just test-hf-ctl`. `just test-all` includes the workspace's
-full automated coverage and the Fluxion testing feature. KVM tests must run
+Choose the affected suite: `just test common`, `just test fluxion`, `just test vmm`,
+`just test fluxos`, or `just test hf-ctl`. They take options for `cargo test`, such as
+a test name. `just test` includes the workspace's full automated coverage and the Fluxion testing feature. KVM tests must run
 serially; direct Cargo invocations belong in `hyperflux/` and use
 `-- --test-threads=1`.
 

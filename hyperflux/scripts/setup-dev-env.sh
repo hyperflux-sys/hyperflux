@@ -3,7 +3,6 @@ set -euo pipefail
 
 TARGET_TRIPLE="x86_64-unknown-none"
 MODE="check"
-VERIFY_BUILD=false
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WORKSPACE_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -24,7 +23,7 @@ die() {
 
 usage() {
   cat <<'EOF'
-Usage: setup-dev-env.sh [--check] [--install] [--verify-build] [--help]
+Usage: setup-dev-env.sh [--check] [--install] [--help]
 
 Checks or installs the baseline dependencies required to build HyperFlux on a
 fresh machine. The main goal is to make the "new server" bring-up path
@@ -36,14 +35,11 @@ Options:
   --install       Install missing baseline packages on Debian/Ubuntu systems
                   when possible, then install the Rust toolchain pinned
                   in rust-toolchain.toml
-  --verify-build  After checks/install, run:
-                    cargo test -p hyperflux-vmm --no-run -- --test-threads=1
   --help          Show this message
 
 Examples:
   ./hyperflux/scripts/setup-dev-env.sh --check
   ./hyperflux/scripts/setup-dev-env.sh --install
-  ./hyperflux/scripts/setup-dev-env.sh --install --verify-build
 EOF
 }
 
@@ -54,9 +50,6 @@ while [[ $# -gt 0 ]]; do
       ;;
     --install)
       MODE="install"
-      ;;
-    --verify-build)
-      VERIFY_BUILD=true
       ;;
     --help|-h)
       usage
@@ -201,18 +194,6 @@ maybe_install_baseline() {
   esac
 }
 
-verify_build() {
-  if [[ "${VERIFY_BUILD}" != true ]]; then
-    return 0
-  fi
-
-  log "Verifying guest-enabled build from ${WORKSPACE_DIR}"
-  (
-    cd "${WORKSPACE_DIR}"
-    cargo test -p hyperflux-vmm --no-run -- --test-threads=1
-  )
-}
-
 log "Repo root: ${REPO_ROOT}"
 log "Workspace: ${WORKSPACE_DIR}"
 log "OS: ${PRETTY_NAME:-unknown}"
@@ -280,7 +261,7 @@ ready=true
 if ((${#build_missing[@]} > 0)); then
   ready=false
   missing="$(printf '%s, ' "${build_missing[@]}")"
-  log "Missing: ${missing%, }. On Ubuntu or Debian, run: just bootstrap-install"
+  log "Missing: ${missing%, }. On Ubuntu or Debian, run: just setup install"
 fi
 case "${kvm_state}" in
   missing)
@@ -293,10 +274,8 @@ case "${kvm_state}" in
     ;;
 esac
 if [[ "${ready}" == true ]]; then
-  log "Ready. Next: just build-host"
+  log "Ready. Next: just build host"
 fi
 if [[ "${headers_state}" != ok ]]; then
-  log "To use kFlux, install the kernel headers first: just bootstrap-install"
+  log "To use kFlux, install the kernel headers first: just setup install"
 fi
-
-verify_build

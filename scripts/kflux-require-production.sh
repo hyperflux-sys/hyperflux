@@ -6,7 +6,7 @@
 #   KO        module file to check; default hyperflux/kflux/kflux.ko.
 #   --loaded  also check the module currently loaded (requires sudo).
 #
-# `make TEST_MODE=1` (used by `just kflux-setup` and the live test recipes)
+# `make TEST_MODE=1` (used by `just kflux load` and the live test recipes)
 # bypasses kFlux's CAP_SYS_ADMIN checks and leaves that build in place for the
 # next loader. Benchmarks must run the production module, so every benchmark
 # loader calls this before inserting or reusing kFlux. A test build is detected
@@ -14,7 +14,7 @@
 # mmap of /dev/kflux to a root process without CAP_SYS_ADMIN, which production
 # refuses. Exit 0 when production, 1 when a test build is found, 2 on misuse or
 # when the check cannot run. Rebuild with: make -C hyperflux/kflux clean &&
-# just build-kflux
+# just build kflux
 set -euo pipefail
 
 die() { printf '[kflux-require-production] %s\n' "$*" >&2; exit "${2:-1}"; }
@@ -26,7 +26,7 @@ ko="${1:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/hyperflux/kflux/kflux.
 
 if [[ -e "$ko" ]]; then
   if grep -aqF 'built with KFLUX_TEST_MODE' "$ko"; then
-    die "$ko is a TEST_MODE build; rebuild with: make -C hyperflux/kflux clean && just build-kflux"
+    die "$ko is a TEST_MODE build; rebuild with: make -C hyperflux/kflux clean && just build kflux"
   fi
 elif [[ "$check_loaded" == 0 ]]; then
   die "$ko not found" 2
@@ -47,7 +47,7 @@ try:
 except PermissionError:
     sys.exit(10)' /dev/kflux || rc=$?
   case "$rc" in
-    0) die "the loaded kflux module is a TEST_MODE build; unload it (just kflux-teardown) and load a production build" ;;
+    0) die "the loaded kflux module is a TEST_MODE build; unload it (just kflux unload) and load a production build" ;;
     10) ;;
     *) die "could not probe the loaded kflux module (exit $rc)" 2 ;;
   esac

@@ -8,7 +8,7 @@ Usage:
   ./eval/run.sh --help
 
 Examples:
-  ./eval/run.sh exp1 kflux pilot -- just vmm-test-no-run
+  ./eval/run.sh exp1 kflux pilot -- just test vmm
   ./eval/run.sh exp2 static baseline
 
 This scaffold does not implement experiment logic itself. It standardizes:

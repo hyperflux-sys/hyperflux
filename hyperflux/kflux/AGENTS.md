@@ -53,7 +53,7 @@ per-CPU owner references.
 
 ## Build and live use
 
-Use `just build-kflux` from the root. `make TEST_MODE=1` in this directory builds
+Use `just build kflux` from the root. `make TEST_MODE=1` in this directory builds
 the integration variant; it relaxes the normal capability checks and is for the
 integration harness. It does not load the module or remove the harness's need
 for `sudo` during module/device setup.
@@ -62,7 +62,7 @@ Normal device-node permissions govern open; mmap remains capability-gated.
 INTR, ABORT_PARK, and SIGNAL_CORE also remain capability-gated in production.
 Consult UAPI dispatch code before changing permissions.
 
-The live suites in the root Justfile manage module setup. Manual lab operations
+`just test live` loads and unloads the module itself. Manual lab operations
 use `sudo insmod kflux.ko` and `sudo rmmod kflux` from this directory. Loading a
 module changes host scheduling; use the selected live test's setup/cleanup path
 and verify restoration before leaving a run.

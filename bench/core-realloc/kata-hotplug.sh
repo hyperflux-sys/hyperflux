@@ -150,7 +150,7 @@ hotplug_require_cmd python3 "install python3"
 [[ "${BOOT_CPUS}" =~ ^[0-9]+$ && "${TARGET_CPUS}" =~ ^[0-9]+$ ]] || hotplug_die "BOOT_CPUS and TARGET_CPUS must be integers"
 (( BOOT_CPUS >= 1 && TARGET_CPUS >= 1 )) || hotplug_die "BOOT_CPUS and TARGET_CPUS must be >= 1"
 (( BOOT_CPUS != TARGET_CPUS )) || hotplug_die "TARGET_CPUS must differ from BOOT_CPUS"
-[[ -f "${KATA_CONFIG_PATH}" ]] || hotplug_die "${KATA_BACKEND_PRETTY} config not found at ${KATA_CONFIG_PATH}; run just install-kata-full-ablation, KATA_REFRESH_SHIMS_ONLY=1 just install-kata, or install a Kata package with this backend"
+[[ -f "${KATA_CONFIG_PATH}" ]] || hotplug_die "${KATA_BACKEND_PRETTY} config not found at ${KATA_CONFIG_PATH}; run KATA_FULL_ABLATION=1 just bench install-kata, KATA_REFRESH_SHIMS_ONLY=1 just bench install-kata, or install a Kata package with this backend"
 
 KATA_CONFIG_RESOLVED="$(readlink -f "${KATA_CONFIG_PATH}" 2>/dev/null || printf '%s\n' "${KATA_CONFIG_PATH}")"
 KATA_CONFIG_HYPERVISOR="$(hotplug_kata_parse_config_hypervisor "${KATA_CONFIG_PATH}")"

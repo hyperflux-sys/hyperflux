@@ -33,17 +33,17 @@ cores of one NUMA node, change the core lists that the benchmark's README
 describes. Otherwise sibling threads share cores and the numbers mean little.
 
 ```bash
-just bootstrap-check
-just bootstrap-install    # Ubuntu or Debian: installs what is missing
+just setup                # lists what is missing
+just setup install        # Ubuntu or Debian: installs it
 sudo apt-get install jq   # used by the startup benchmarks
 ```
 
 ## 2. Build
 
 ```bash
-just build-host           # Fluxion, hf-ctl and the guest programs
-just build-kflux          # the kernel module, for the running kernel
-just build-fluxion-dpdk   # Fluxion with external networking; fetches DPDK
+just build host           # Fluxion, hf-ctl and the guest programs
+just build kflux          # the kernel module, for the running kernel
+just build fluxion-dpdk   # Fluxion with external networking; fetches DPDK
 ```
 
 Most launchers also build what they need. Build first anyway, so that errors
@@ -55,7 +55,7 @@ This runs two VMs that exchange traffic through Fluxion. It needs no root access
 and no kernel module:
 
 ```bash
-just bench-packet-smoke
+just bench packet
 ```
 
 Next, check the full path with kFlux. This loads the module, starts Fluxion,
@@ -109,9 +109,10 @@ By default Firecracker is built from its latest source. Set
 
 ```bash
 git submodule update --init deps/dandelion deps/hyperlight deps/nanvix deps/unikraft
-just install-cloud-hypervisor     # installs to /opt; CPU hotplug benchmark
-just install-kata                 # installs to /opt; Kata benchmarks
-just install-kata-rs              # installs to /opt; Kata with DragonBall
+# These install to /opt.
+just bench install-cloud-hypervisor                           # CPU hotplug
+just bench install-kata                                       # Kata benchmarks
+INSTALL_KATA_GO=0 INSTALL_KATA_RS=1 just bench install-kata   # Kata with DragonBall
 ```
 
 ## 5. Tune the host
@@ -157,9 +158,9 @@ For the comparisons, `--targets` selects systems. Run
 
 | Question | Command | Needs |
 | --- | --- | --- |
-| How long does it take to remove and add a core? | [`just bench-core-realloc-hyperflux`](../bench/core-realloc/README.md) | kFlux |
-| How long does it take to move one between VMs? | [`just bench-core-transfer-hyperflux`](../bench/core-realloc/cross-vm.md) | kFlux |
-| How long does CPU hotplug take? | `just bench-core-realloc-cloud-hypervisor`, `just bench-core-realloc-kata` | Cloud Hypervisor or Kata |
+| How long does it take to remove and add a core? | [`just bench core-realloc`](../bench/core-realloc/README.md) | kFlux |
+| How long does it take to move one between VMs? | [`just bench core-transfer`](../bench/core-realloc/cross-vm.md) | kFlux |
+| How long does CPU hotplug take? | `just bench hotplug-cloud-hypervisor`, `just bench hotplug-kata` | Cloud Hypervisor or Kata |
 | How long does a move take under load? | [`bench/mini-colocation/core-transfer.sh`](../eval/core-transfer-colocation/README.md) | kFlux, Packet |
 
 ### Sharing cores between workloads
@@ -193,8 +194,8 @@ single pair. The other launchers use it.
 | How fast are pthreads, Go and Tokio? | [`bench/thread-spawn/run.sh`](../bench/thread-spawn/README.md) | Docker, QEMU or Firecracker, depending on `--environment` |
 | What do FluxOS allocation, spawn and wakeup cost as vCPUs are added? | [`bench/fluxos-contention/run.sh`](../bench/fluxos-contention/README.md) | KVM only |
 | How much do results depend on where the linker places FluxOS? | [`bench/layout-sensitivity/run.sh`](../bench/layout-sensitivity/README.md) | kFlux, Packet |
-| How fast is VM-to-VM networking? | [`just bench-packet`](../eval/packet-net/README.md) | Nothing extra |
-| How fast is networking to the host? | `just bench-packet-live` | Packet |
+| How fast is VM-to-VM networking? | [`just bench packet local full`](../eval/packet-net/README.md) | Nothing extra |
+| How fast is networking to the host? | `just bench packet af-packet` | Packet |
 | How does one program behave on one system? | [`bench/`](../bench/README.md#single-programs) | See its README |
 
 ### Load generators on a second machine
@@ -228,7 +229,8 @@ or publish:
 | Symptom | What to do |
 | --- | --- |
 | Cannot open `/dev/kvm` | Add yourself to the group that owns it, then log in again. |
-| kFlux fails to load after a kernel update | Run `just build-kflux` again. It rebuilds for the running kernel. |
+| `just` says "Modules are currently unstable" | It is older than 1.31. Run `cargo install just --locked`. |
+| kFlux fails to load after a kernel update | Run `just build kflux` again. It rebuilds for the running kernel. |
 | A launcher refuses to start because Fluxion is already running | Stop the old daemon, or wait for the other benchmark to finish. |
 | An interrupted run left kFlux loaded | Stop Fluxion, then run `sudo rmmod kflux`. |
 | An interrupted run left network interfaces behind | List them with `ip link`. HyperFlux names end in `-host`, such as `hf-col-host`; Firecracker and Cloud Hypervisor names start with `fc` and `ch`. Delete each with `sudo ip link delete NAME`. |

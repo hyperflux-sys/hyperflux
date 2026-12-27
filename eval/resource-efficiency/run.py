@@ -308,7 +308,7 @@ def main():
         for path,build in [(PEER_HOST,'eval/resource-efficiency/peer-host'),(CLOCK_BIN,'eval/common/tsc-sync')]:
             if not path.is_file(): raise SystemExit(f'missing {path}; build it: cargo build --release --manifest-path {build}/Cargo.toml')
         if '--dpdk-pci-addr' not in subprocess.run([str(HOST),'--help'],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True).stdout:
-            raise SystemExit(f'{HOST} lacks the DPDK PCI backend; build it with: just build-fluxion-dpdk-mlx5')
+            raise SystemExit(f'{HOST} lacks the DPDK PCI backend; build it with: just build fluxion-dpdk all')
         TESTBED['dpdk_lib_dir']=testbed_call(a.testbed,'testbed_dpdk_lib_dir').strip()
         TESTBED['fluxion_net_args']=testbed_call(a.testbed,'testbed_fluxion_net_args','unused').split()
         TESTBED['peer_core']=a.peer_core or cpulist(TESTBED['TESTBED_CLIENT_CORES'])[0]

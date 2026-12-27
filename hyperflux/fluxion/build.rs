@@ -9,7 +9,7 @@ fn main() {
 
     let pkg_config_path = repo_local_dpdk_pkg_config_path().unwrap_or_else(|| {
         panic!(
-            "dpdk-net feature requires the repo-local DPDK build; run `just dpdk-build` \
+            "dpdk-net feature requires the repo-local DPDK build; run `just build dpdk` \
              from the repository root"
         )
     });
@@ -25,7 +25,7 @@ fn main() {
         .unwrap_or_else(|err| {
             panic!(
                 "dpdk-net feature requires the repo-local libdpdk.pc from \
-                 hyperflux/deps/dpdk/build; run `just dpdk-build`. pkg-config error: {err}"
+                 hyperflux/deps/dpdk/build; run `just build dpdk`. pkg-config error: {err}"
             )
         });
 
@@ -49,7 +49,7 @@ fn emit_static_dpdk_link_args(dpdk: &pkg_config::Library) {
         .find(|path| path.join("librte_eal.a").exists())
         .unwrap_or_else(|| {
             panic!(
-                "dpdk-net feature requires repo-local DPDK static archives; rerun `just dpdk-build`"
+                "dpdk-net feature requires repo-local DPDK static archives; rerun `just build dpdk`"
             )
         });
 
@@ -78,7 +78,7 @@ fn emit_static_dpdk_link_args(dpdk: &pkg_config::Library) {
     if !found_external_packet_driver {
         panic!(
             "dpdk-net feature requires repo-local DPDK with at least net/af_packet \
-             or net/mlx5 enabled; rerun `just dpdk-build`"
+             or net/mlx5 enabled; rerun `just build dpdk`"
         );
     }
     println!("cargo:rustc-link-arg=-Wl,--no-whole-archive");

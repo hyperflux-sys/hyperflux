@@ -8,31 +8,23 @@ It compares Packet paths only:
 - `packet-dpdk-pci`: Packet VMs through a physical DPDK PCI PMD such as
   Mellanox/NVIDIA mlx5.
 
-Use the `just` wrappers so output lands in the standard results layout:
+`just bench packet` runs it and puts the output in the standard results layout.
+It calls [`run.sh`](run.sh), which takes the path the packets cross and the kind
+of run:
 
 ```bash
-just bench-packet-smoke
-just bench-packet-repeat
-just bench-packet-throughput-repeat
-just bench-packet-profile-repeat
-just bench-packet-multiflow-profile-repeat
-just bench-packet-multiflow-matrix
-just test-packet-multiflow-matrix
-just bench-packet
-just bench-packet-live
-just bench-packet-live-repeat
-just bench-packet-live-throughput-repeat
-just bench-packet-live-profile-repeat
-just bench-packet-live-profile-gate
-just test-packet-live-gate
-just bench-packet-mlx5-live
-just bench-packet-mlx5-live-profile-repeat
-just bench-packet-mlx5-live-profile-gate
-just test-packet-mlx5-live-gate
+just bench packet                                  # short check between two VMs
+just bench packet local full                       # latency, throughput and wake-up
+just bench packet local throughput --repeat 5
+just bench packet af-packet gate                   # fails on drops or low throughput
+just bench packet local smoke -- --skip-zero-core
+just bench packet --help                           # all paths, kinds and options
 ```
 
-Throughput-oriented wrappers run release host binaries by default. Smoke
-wrappers keep the faster debug build path for quick development checks.
+`local` is `packet-same-host`, `af-packet` is `packet-af-packet` and `mlx5` is
+`packet-dpdk-pci`. Options after `--` go to the benchmark program. Add `--dry-run`
+to see the command. `smoke` between local VMs uses a debug build, the other kinds
+release builds.
 
 Each run writes:
 
@@ -44,8 +36,8 @@ Each run writes:
 
 The benchmark has two throughput phases. `upload` measures sender-to-receiver
 completion and includes the receiver's upload ACK. `download` measures the
-client's validated receive path. Repeated runs (`--repeat N`, or the repeat
-Just targets) write child `repeat-XX/` runs plus `repeat-summary.json` and
+client's validated receive path. Repeated runs (`--repeat N`, and all kinds but
+`smoke` and `full`) write child `repeat-XX/` runs plus `repeat-summary.json` and
 `repeat-summary.md` with min/p50/p90/max aggregates for throughput, zero-core
 latency, PacketService counters, active-vCPU wake suppression, zero-core wake
 demand, and DPDK burst counters.
@@ -69,28 +61,28 @@ Summaries include a compact `bottleneck_verdict`:
 Pass `--split-throughput` to run upload and download as separate benchmark
 sessions. This is mainly for AF_PACKET profiling: it gives independent
 phase-level PacketService, DPDK, and guest profile deltas for the two host-facing
-directions instead of one combined upload+download counter window. The
-`bench-packet-live-profile-repeat` wrapper enables this split by default.
+directions instead of one combined upload+download counter window. The `profile`
+kind of `af-packet` and `mlx5` does this.
 
 For multi-shard same-host validation, use:
 
 ```bash
-just bench-packet-multiflow-profile-repeat 3 67108864 4 4
-just bench-packet-multiflow-matrix
-just test-packet-multiflow-matrix
+just bench packet local multiflow --vcpus 4 --connections 4
+just bench packet local gate-full
+just bench packet local gate
 ```
 
-`bench-packet-multiflow-profile-repeat` runs one selected vCPU/flow shape with
-the same Caladan-window chunk and LC scheduler surface as the matrix wrapper.
-`bench-packet-multiflow-matrix` runs a bounded production-mode matrix such as
-`1x1,2x2,4x4`, parses each `repeat-summary.json`, and writes
+`multiflow` runs one selected vCPU/flow shape with the same Caladan-window chunk
+and LC scheduler surface as the two gates.
+`gate-full` runs a bounded production-mode matrix (`--cases`, by default
+`1x1,2x2,4x4`), parses each `repeat-summary.json`, and writes
 `matrix-summary.json` / `matrix-summary.md`, including whether guest Packet
 profiling was enabled. Production-mode matrices keep guest Packet profiling
 disabled so throughput is not distorted by diagnostic counter updates. The
 matrix fails on Packet drops, queued RX-dispatch fallback, excessive
 TX-ring-full p50/max, high throughput coefficient of variation, or severe
-non-monotonic scaling. `test-packet-multiflow-matrix` is the faster smoke
-version for regression runs and adds a conservative p50 throughput floor.
+non-monotonic scaling. `gate` is the faster version for regression runs and adds a
+conservative p50 throughput floor.
 
 The same-host matrix defaults to the settings of a Caladan LC runtime:
 `runtime_priority lc`, `runtime_guaranteed_kthreads=N`, and
@@ -107,8 +99,8 @@ Packet same-host runs use Fluxion's Caladan-style TX active-lane hints by
 default, so the host drains only lanes that FluxOS marked after publishing TX
 descriptors.
 
-Pass `--profile` directly, or use the `*-profile-repeat` Just targets, to
-enable guest-side Packet progress counters. Profiling is opt-in because it
+Pass `--profile` to the benchmark, or use the `profile` kind, to enable guest-side
+Packet progress counters. Profiling is opt-in because it
 updates shared-memory counters on hot smoltcp/RX/TX paths. Profile summaries
 include guest poll iterations, budget exhaustion, active-poll iterations,
 RX frames consumed, TX frames published, and TX-ring-full events.
@@ -133,7 +125,7 @@ gates because serial tracing perturbs timing.
 The live AF_PACKET path requires `/dev/kvm`, passwordless or cached `sudo`, and
 Fluxion built with the optional `dpdk-net` feature. By default the live helper
 uses the repo-local DPDK submodule at `hyperflux/deps/dpdk`; run
-`just dpdk-build` to build it explicitly, or let `just bench-packet-live` build
+`just build dpdk` to build it explicitly, or let `just bench packet af-packet` build
 it on demand. The live helpers intentionally ignore host DPDK installs and use
 the self-contained repo-local build. The live helper creates a
 temporary `hf-pkt-host`/`hf-pkt-dpdk` veth pair and removes it on exit.
@@ -141,11 +133,11 @@ It also reserves and pins a Linux host-peer core by default so host-to-guest and
 guest-to-host phases do not contend with Fluxion or VM vCPU cores; override with
 `HF_PACKET_HOST_CORE`, or provide `HF_PACKET_ALLOWED_CORES` when you need a
 custom core partition.
-The live helper runs smoke by default; set `HF_PACKET_BENCH_SMOKE=0` when
-passing explicit benchmark sizes such as the throughput-repeat Just target.
-Use `test-packet-live-gate` for the faster production-mode AF_PACKET regression
-gate, or `bench-packet-live-profile-gate` for the full diagnostic AF_PACKET
-guardrail check with guest profiling enabled. Both run split-throughput live
+The live helper runs smoke sizes unless `HF_PACKET_BENCH_SMOKE=0`, which every
+kind but `smoke` sets.
+Use `just bench packet af-packet gate` for the faster production-mode AF_PACKET
+regression gate, or `gate-full` for the full diagnostic AF_PACKET guardrail check
+with guest profiling enabled. Both run split-throughput live
 benchmarks and then validate `repeat-summary.json` with
 `eval/packet-net/scripts/check-packet-summary.py`. The gate fails on Packet
 drops, direct-RX fallback (`guest_rx_dispatch_*`), DPDK partial/unsent TX,
@@ -175,7 +167,7 @@ format. It requires a Linux peer interface on the same L2 as the DPDK NIC:
 ```bash
 HF_PACKET_DPDK_PCI_ADDR=0000:9b:00.0 \
 HF_PACKET_HOST_IFACE=enp111s0f1 \
-just test-packet-mlx5-live
+just test mlx5
 ```
 
 The correctness helper runs the one-VM physical smoke proof first, then the
@@ -185,7 +177,7 @@ run the benchmark harness:
 ```bash
 HF_PACKET_DPDK_PCI_ADDR=0000:9b:00.0 \
 HF_PACKET_HOST_IFACE=enp111s0f1 \
-just bench-packet-mlx5-live
+just bench packet mlx5
 ```
 
 For a two-machine direct-link lab, use `HF_PACKET_REMOTE_PEER` instead of
@@ -202,7 +194,7 @@ HF_PACKET_REMOTE_PEER=peer-host \
 HF_PACKET_REMOTE_IFACE=ens1np0 \
 HF_PACKET_ALLOW_CONFIGURED_PCI=1 \
 HF_PACKET_MANAGE_HUGEPAGES=1 \
-just bench-packet-mlx5-live
+just bench packet mlx5
 ```
 
 The wrapper fails closed if the PCI function or host peer carries a default
@@ -217,7 +209,7 @@ setting up a lab host:
 ```bash
 HF_PACKET_DPDK_PCI_ADDR=0000:9b:00.0 \
 HF_PACKET_HOST_IFACE=enp111s0f1 \
-just bench-packet-mlx5-live-preflight
+just bench packet mlx5 preflight
 ```
 
 The preflight checks interface safety and local AF_PACKET/mlx5 DPDK artifacts
@@ -236,25 +228,24 @@ FluxOS. Fluxion also reports DPDK ethdev hardware counters such as
 `eth_rx_missed`, `eth_rx_errors`, `eth_rx_nombuf`, and `eth_tx_errors`; the
 profile gate treats nonzero values as network-limited because they indicate
 PMD/NIC-level drops or errors rather than guest behavior. Use
-`test-packet-mlx5-live-gate` for fast production-mode physical-NIC regression
-checks, or the mlx5 profile gate for repeatable diagnostic Packet/DPDK
-guardrails:
+`just bench packet mlx5 gate` for fast production-mode physical-NIC regression
+checks, or `gate-full` for repeatable diagnostic Packet/DPDK guardrails:
 
 ```bash
 HF_PACKET_DPDK_PCI_ADDR=0000:9b:00.0 \
 HF_PACKET_HOST_IFACE=enp111s0f1 \
-just bench-packet-mlx5-live-profile-gate
+just bench packet mlx5 gate-full
 ```
 
 To check Packet networking under a colocation workload with a bounded core pool,
 run:
 
 ```bash
-just run-colocation-pattern-c
-just run-colocation-pattern-a-packet-gate
+just bench packet af-packet colocation-c
+just bench packet af-packet colocation-a
 ```
 
-The first recipe runs LC Pattern C and the second Pattern A; see
+The first runs LC Pattern C and the second Pattern A; see
 [the scenario schema](../../docs/reference/scenarios-schema.md) for the patterns.
 Each starts an external Fluxion with AF_PACKET, boots the short
 colocation workload with Packet VM IPs (`10.77.0.40+` by default), enables guest
@@ -265,8 +256,7 @@ The workload gate uses a bounded core pool by default
 so LC burst pressure has to exercise real core transfers instead of absorbing
 idle host-wide cores. Set `COLOCATION_CORE_POLICY=host-wide` or provide
 `COLOCATION_ALLOWED_CORES` explicitly for exploratory runs.
-`run-colocation-pattern-a-packet-gate` runs
-the `affinity:a` short scenario through the same external AF_PACKET path and
+`colocation-a` runs the `affinity:a` short scenario through the same external AF_PACKET path and
 then validates `summary.json` with
 `eval/scenarios/scripts/check-colocation-packet-gate.py`. That gate requires the
 hard Packet networking symptoms to be absent. Non-network diagnostic

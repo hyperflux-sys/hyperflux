@@ -2,7 +2,7 @@
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 make -C hyperflux/kflux clean
-just build-kflux
+just build kflux
 export PKG_CONFIG_PATH="$PWD/hyperflux/deps/dpdk/build/meson-private"
 (cd hyperflux && cargo build --release -p fluxion --features dpdk-net)
 (cd hyperflux && cargo build --release -p hf-ctl)

@@ -85,7 +85,7 @@ collection. Host startup markers and warm provenance own startup timing;
 
 `build.rs` builds FluxOS and registered guest examples. See
 [guest apps](../hyperflux-guest-apps/AGENTS.md) when adding a fixture.
-Use `just test-vmm` from the root or a focused Cargo test here in the host workspace.
+Use `just test vmm` from the root or a focused Cargo test here in the host workspace.
 KVM tests require `--test-threads=1`; they cannot run concurrently on the same host.
 `tests/common/mod.rs` distinguishes unmanaged execution from explicitly active-vCPU
 helpers. Select the helper that exercises the intended admission path.

@@ -78,14 +78,14 @@ hf_packet_check_dpdk_build_no_mutation() {
   [[ -x "${DPDK_BUILD_SCRIPT:-}" ]] || die "DPDK build script is missing or not executable: ${DPDK_BUILD_SCRIPT:-unset}"
   build_dir="$(hf_packet_dpdk_build_dir)"
   pc="$(find "${build_dir}" -path '*/pkgconfig/libdpdk.pc' -type f -print -quit 2>/dev/null || true)"
-  [[ -n "${pc}" ]] || die "repo-local DPDK with mlx5 is missing; run: just dpdk-build-mlx5"
+  [[ -n "${pc}" ]] || die "repo-local DPDK with mlx5 is missing; run: just build dpdk all"
   path="$(dirname "${pc}")"
   PKG_CONFIG_PATH="${path}" pkg-config --exists libdpdk \
     || die "pkg-config cannot load libdpdk from ${path}"
   find "${build_dir}" -name 'librte_net_af_packet.a' -type f -print -quit | grep -q . \
-    || die "local DPDK build is missing net/af_packet; rerun: just dpdk-build-mlx5"
+    || die "local DPDK build is missing net/af_packet; rerun: just build dpdk all"
   find "${build_dir}" -name 'librte_net_mlx5.a' -type f -print -quit | grep -q . \
-    || die "local DPDK build is missing net/mlx5; rerun: just dpdk-build-mlx5"
+    || die "local DPDK build is missing net/mlx5; rerun: just build dpdk all"
   note "repo-local DPDK with AF_PACKET and mlx5 PMDs is present: ${path}"
 }
 

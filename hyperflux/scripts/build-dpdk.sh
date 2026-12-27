@@ -106,7 +106,7 @@ check_build() {
   ensure_submodule
   verify_submodule_commit
   local path
-  path="$(pkg_config_path)" || die "local DPDK is not built; run: just dpdk-build"
+  path="$(pkg_config_path)" || die "local DPDK is not built; run: just build dpdk"
   PKG_CONFIG_PATH="${path}" pkg-config --exists libdpdk || die "pkg-config cannot load libdpdk from ${path}"
   local enabled_drivers
   enabled_drivers="$(meson_driver_list "${DRIVERS}")"
@@ -212,6 +212,6 @@ case "${MODE}" in
   print-pkg-config-path)
     ensure_submodule
     verify_submodule_commit
-    pkg_config_path || die "local DPDK is not built; run: just dpdk-build"
+    pkg_config_path || die "local DPDK is not built; run: just build dpdk"
     ;;
 esac

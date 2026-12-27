@@ -97,7 +97,7 @@ Queue-delay metrics are guest-owned and published by the scheduler in nanosecond
 Guest timing probes retain raw guest TSC for later host normalization. ABI field
 ownership and version rules live in [common](../hyperflux-common/AGENTS.md).
 
-Use `just test-fluxos` from the root. It runs this crate's unit tests on the host
-(`just test-fluxos-unit`), then guest behavior coverage through VMM tests. Plain
+Use `just test fluxos` from the root. It runs this crate's unit tests on the host
+(`just test fluxos-unit`), then guest behavior coverage through VMM tests. Plain
 `cargo test` does not run the unit tests, because the crate sets `test = false`.
 The host workspace build invokes the guest build through the VMM build script.

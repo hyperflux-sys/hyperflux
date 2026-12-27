@@ -36,7 +36,8 @@ it is slower but needs no kernel module.
 
 - An x86-64 Linux host with KVM, and read/write access to `/dev/kvm`
 - [rustup](https://rustup.rs); the repository selects the Rust toolchain
-- [just](https://github.com/casey/just)
+- [just](https://github.com/casey/just) 1.31 or newer: `cargo install just --locked`.
+  Ubuntu 24.04 packages an older one.
 - A C toolchain, and kernel headers if you build kFlux
 
 Development and testing use Ubuntu 24.04 with kernel 6.8 on Intel Xeon. Other
@@ -48,11 +49,11 @@ This runs one VM with the affinity fallback. It needs no root access and no
 kernel module.
 
 ```bash
-just bootstrap-check     # lists anything missing
-just build-host          # builds the host programs and the example guests
+just setup         # lists anything missing
+just build host    # builds the host programs and the example guests
 ```
 
-`just bootstrap-install` installs missing packages on Ubuntu and Debian.
+`just setup install` installs missing packages on Ubuntu and Debian.
 
 Start the daemon:
 
@@ -79,7 +80,7 @@ Stop the daemon with Ctrl-C.
 ### With kFlux
 
 ```bash
-just build-kflux
+just build kflux
 sudo insmod hyperflux/kflux/kflux.ko
 sudo hyperflux/target/release/fluxion --socket /tmp/fluxion.sock \
   --allowed-cores 0-7 --actuation-backend kflux
@@ -115,12 +116,12 @@ and other systems.
 ## Tests
 
 ```bash
-just test-all
+just test
 ```
 
-This needs `/dev/kvm` but not root or kFlux. `just --list` shows the suites for
-single components. The `*-live` suites also test kFlux: they load a test build of
-the module and need `sudo`.
+This needs `/dev/kvm` but not root or kFlux. `just --list test` shows the suites
+for single components, such as `just test fluxion`. `just test live` also tests
+kFlux: it loads a test build of the module and needs `sudo`.
 
 ## Documentation
 

@@ -55,7 +55,7 @@ client (A)                                       server (B), runs every harness
    `scripts/testbed-host.sh inspect` on each host, copy
    [`template.env`](template.env) to `<name>.env` and fill it in. Nothing else
    names a host, NIC or CPU of a testbed.
-2. **Build**, on the server: `just build-fluxion-dpdk-mlx5`. Resource efficiency
+2. **Build**, on the server: `just build fluxion-dpdk all`. Resource efficiency
    needs [more](../../resource-efficiency/README.md#two-host-testbed); the other
    launchers build what is missing.
 3. **Prove the Packet path** on a new link with the mlx5 live test
@@ -64,7 +64,8 @@ client (A)                                       server (B), runs every harness
 
    ```bash
    HF_PACKET_DPDK_PCI_ADDR=<server pci> HF_PACKET_REMOTE_PEER=<client> \
-     HF_PACKET_REMOTE_IFACE=<client iface> just test-packet-mlx5-smoke
+     HF_PACKET_REMOTE_IFACE=<client iface> \
+     HF_PACKET_PCI_TEST_FILTER=packet_pci_guest_host_live just test mlx5
    ```
 4. **Prepare both hosts** with
    [`scripts/testbed-host.sh`](../../../scripts/testbed-host.sh), which picks
@@ -254,7 +255,7 @@ Once per lease, as `cc`. *Both* means on each node.
      "linux-tools-$(uname -r)" rdma-core libibverbs-dev ibverbs-providers ethtool jq rsync
    ```
 
-   On the server, also install `rustup` (`just bootstrap-install` then adds
+   On the server, also install `rustup` (`just setup install` then adds
    the toolchain and `x86_64-unknown-none` target pinned in
    `rust-toolchain.toml`), `just` (`cargo install --locked just`; Ubuntu's is too old), and, for
    the baselines, `bench/fc-memcached/install-deps.sh --install`.

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Run the tests that start VMs, on a shared or small machine such as a CI
-# runner. On a machine of your own, `just test-all` runs every test.
+# runner. On a machine of your own, `just test` runs every test.
 #
 # Usage: scripts/vm-tests.sh
 set -euo pipefail

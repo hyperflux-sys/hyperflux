@@ -177,6 +177,6 @@ Violations exit the runner nonzero with a specific error pointing at the offendi
 ## Example scenarios in the repo
 
 - `eval/scenarios/colocation-canonical.json` — canonical colocation scenario, 120s, Pattern A default.
-- `eval/scenarios/colocation-canonical-short.json` — short variant for `just test-all-live` regression, 30s.
+- `eval/scenarios/colocation-canonical-short.json` — short variant for `just test live` regression, 30s.
 - `eval/scenarios/colocation-canonical-short-query.json` — short variant using the experimental semantic Q1 query-barrier donor.
 - `eval/scenarios/tpch-smoke.json` — single-VM config for the standalone `tpch-driver` binary. It does not use this schema.

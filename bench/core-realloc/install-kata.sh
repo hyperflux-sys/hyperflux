@@ -559,7 +559,7 @@ esac
 
 if [[ "${KATA_REFRESH_SHIMS_ONLY}" == "1" ]]; then
   if [[ "${INSTALL_KATA_GO}" == "1" ]]; then
-    [[ -d "${KATA_LINK}" ]] || hotplug_die "${KATA_LINK} does not exist; run just install-kata first"
+    [[ -d "${KATA_LINK}" ]] || hotplug_die "${KATA_LINK} does not exist; run just bench install-kata first"
     hotplug_note "refreshing Kata Go-runtime backend shim wrappers under ${KATA_LINK}"
     maybe_generate_kata_dragonball_config "${KATA_LINK}" 1
     while read -r backend; do
@@ -574,7 +574,7 @@ if [[ "${KATA_REFRESH_SHIMS_ONLY}" == "1" ]]; then
     fi
   fi
   if [[ "${INSTALL_KATA_RS}" == "1" ]]; then
-    [[ -d "${KATA_RS_LINK}" ]] || hotplug_die "${KATA_RS_LINK} does not exist; run INSTALL_KATA_GO=0 INSTALL_KATA_RS=1 just install-kata first"
+    [[ -d "${KATA_RS_LINK}" ]] || hotplug_die "${KATA_RS_LINK} does not exist; run INSTALL_KATA_GO=0 INSTALL_KATA_RS=1 just bench install-kata first"
     hotplug_note "refreshing Kata runtime-rs backend shim wrappers under ${KATA_RS_LINK}"
     refresh_kata_rs_shims "${KATA_RS_LINK}"
     if [[ "${INSTALL_SYMLINKS}" == "1" ]]; then

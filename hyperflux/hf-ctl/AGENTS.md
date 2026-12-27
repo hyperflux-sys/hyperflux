@@ -38,5 +38,5 @@ the socket timeout. Responses contain `success`, `message`, and optional `data`.
 Preserve machine-readable output; `tsc-freq` prints only calibrated Hz.
 
 The CLI intentionally has no VMM/common dependency. Keep protocol changes in sync
-with [`fluxion/src/control.rs`](../fluxion/src/control.rs). Use `just test-hf-ctl`
+with [`fluxion/src/control.rs`](../fluxion/src/control.rs). Use `just test hf-ctl`
 for parsing, request construction, and config override coverage.

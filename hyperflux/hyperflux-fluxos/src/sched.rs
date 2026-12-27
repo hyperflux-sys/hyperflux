@@ -4641,7 +4641,7 @@ extern "C" fn closure_entry_wrapper() {
 ///
 /// These cover the 8-test matrix for `oldest_ready_tsc`. The crate
 /// declares `test = false` because it targets `x86_64-unknown-none`;
-/// `just test-fluxos-unit` runs them on the host target.
+/// `just test fluxos-unit` runs them on the host target.
 #[cfg(test)]
 mod sched_oldest_ready_tests {
     use super::*;

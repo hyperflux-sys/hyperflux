@@ -2444,7 +2444,7 @@ fn packet_vm_profile_stat(info: &serde_json::Value, key: &str) -> u64 {
 /// * [`DaemonTransport::InProcess`] — owns a [`FluxionDaemonHandle`]
 ///   spawned via [`FluxionDaemonHandle::spawn_with_harvest_sink`].
 ///   This is the in-process path used by the CI regression
-///   (`just test-colocation-short`); the orchestrator can wire its
+///   (`just test live`); the orchestrator can wire its
 ///   shared `HarvestSink` into the daemon's dataplane.
 /// * [`DaemonTransport::External`] — connects to an already-running
 ///   `fluxion` process at `socket_path`. Cannot wire a `HarvestSink`

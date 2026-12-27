@@ -66,13 +66,13 @@ intervals separately as `remove` and `add` rows.
 Run the default kFlux-backed, non-yielding measurement:
 
 ```bash
-just bench-core-realloc-hyperflux
+just bench core-realloc
 ```
 
 Run the yielding workload separately:
 
 ```bash
-WORKLOAD=yielding just bench-core-realloc-hyperflux
+WORKLOAD=yielding just bench core-realloc
 ```
 
 Do not combine results from the two workloads: they exercise different paths.
@@ -146,7 +146,7 @@ and summaries. Existing VMM forced-preemption tests cover the reused busy probe.
 
 ## Cross-VM HyperFlux transfer
 
-Use `just bench-core-transfer-hyperflux` for the separate two-VM experiment,
+Use `just bench core-transfer` for the separate two-VM experiment,
 with `WORKLOAD=yielding|non-yielding`. It measures the normal HyperFlux transfer
 through fresh recipient application progress and validates donor ParkAck and
 forced-preemption evidence per attempt. See [the cross-VM contract](cross-vm.md)
@@ -163,7 +163,7 @@ initramfs that immediately onlines any newly visible CPUs and prints
 Install locally:
 
 ```bash
-just install-cloud-hypervisor
+just bench install-cloud-hypervisor
 ```
 
 Defaults:
@@ -211,19 +211,19 @@ the container CPU count.
 Install locally:
 
 ```bash
-just install-kata
+just bench install-kata
 ```
 
 For the full backend-ablation setup, add runtime-rs as well:
 
 ```bash
-just install-kata-full-ablation
+KATA_FULL_ABLATION=1 just bench install-kata
 ```
 
 If `/opt/kata` is already installed and you only need the Rust-runtime surface:
 
 ```bash
-just install-kata-rs
+INSTALL_KATA_GO=0 INSTALL_KATA_RS=1 just bench install-kata
 ```
 
 Defaults:
@@ -241,14 +241,14 @@ Defaults:
 - Repoints `/opt/kata/share/defaults/kata-containers/configuration.toml` to
   `KATA_DEFAULT_BACKEND` inside the installed tree. The default is `qemu`.
 - Does not restart Docker/containerd by default. Use
-  `RESTART_SERVICES=1 just install-kata` if the container
+  `RESTART_SERVICES=1 just bench install-kata` if the container
   runtime cannot see the shim after installation.
 - Set `KATA_BACKENDS=auto` to create wrappers for every config shipped by the
   Kata release except Go-runtime Dragonball, or set a comma-separated list such
   as `KATA_BACKENDS=qemu,clh`.
-- Set `KATA_REFRESH_SHIMS_ONLY=1 just install-kata` to add/update wrappers for
+- Set `KATA_REFRESH_SHIMS_ONLY=1 just bench install-kata` to add/update wrappers for
   an existing `/opt/kata` installation without downloading a new release.
-- Set `INSTALL_KATA_RS=1` or use `just install-kata-full-ablation` to build
+- Set `INSTALL_KATA_RS=1` or use `KATA_FULL_ABLATION=1 just bench install-kata` to build
   Kata runtime-rs from the same pinned Kata tag, install it under
   `/opt/kata-rs-3.30.0/`, update `/opt/kata-rs`, and create runtime-rs shim
   wrappers such as `/usr/local/bin/containerd-shim-kata-rs-dragonball-v2`.

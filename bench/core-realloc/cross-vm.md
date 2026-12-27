@@ -12,8 +12,8 @@ It uses ordinary HyperFlux vCPU threads and KVM_RUN.
 On a prepared kFlux host:
 
 ```bash
-WORKLOAD=non-yielding just bench-core-transfer-hyperflux
-WORKLOAD=yielding just bench-core-transfer-hyperflux
+WORKLOAD=non-yielding just bench core-transfer
+WORKLOAD=yielding just bench core-transfer
 ```
 
 The default is `WORKLOAD=non-yielding ACTUATION_BACKEND=kflux`. Each invocation
@@ -132,7 +132,7 @@ mean/min/max/p50/p90/p99/p999 for eligible end-to-end and host intervals. Small
 smoke tests establish correctness; their tail percentiles are not qualification.
 
 ```bash
-just test-core-realloc-harness
+python3 -m unittest discover -s bench/core-realloc/tests -v
 cd hyperflux
 cargo test -p hyperflux-common transfer_probe -- --test-threads=1
 cargo test -p fluxion --features testing --test cross_vm_benchmark -- --test-threads=1
