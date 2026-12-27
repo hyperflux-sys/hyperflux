@@ -4,16 +4,13 @@ use core::sync::atomic::{AtomicU8, Ordering};
 
 use hyperflux_common::{FORCED_PREEMPT_VECTOR, PAGE_SIZE};
 
-use crate::percpu::{PREEMPT_OWNER_THREAD, PerVcpu};
-use crate::sched::{Scheduler, complete_forced_preempt};
+use crate::percpu::{CURRENT_THREAD_OFFSET, PREEMPT_COUNT_OFFSET, PREEMPT_OWNER_THREAD, PerVcpu};
+use crate::sched::complete_forced_preempt;
 use crate::thread::{AsyncThreadContext, Thread};
 
 const KERNEL_CODE_SELECTOR: u16 = 0x8;
 const INTERRUPT_GATE_TYPE: u8 = 0x8F;
 
-const CURRENT_THREAD_OFFSET: usize =
-    offset_of!(PerVcpu, scheduler) + offset_of!(Scheduler, current);
-const PREEMPT_COUNT_OFFSET: usize = offset_of!(PerVcpu, preempt_count);
 const PREEMPT_PENDING_OFFSET: usize = offset_of!(PerVcpu, preempt_pending);
 const PREEMPT_HANDLER_ACTIVE_OFFSET: usize = offset_of!(PerVcpu, preempt_handler_active);
 const PREEMPT_OWNER_STATE_OFFSET: usize = offset_of!(PerVcpu, preempt_owner_state);

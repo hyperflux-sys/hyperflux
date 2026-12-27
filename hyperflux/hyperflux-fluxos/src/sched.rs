@@ -4027,16 +4027,14 @@ pub fn get_scheduler(vcpu_id: usize) -> &'static mut Scheduler {
 }
 
 pub(crate) fn current_thread_ptr() -> *mut Thread {
-    let percpu = get_percpu();
-    percpu.scheduler.current
+    crate::percpu::current_thread()
 }
 
 pub(crate) fn current_thread_can_park() -> bool {
-    let percpu = get_percpu();
-    let current = percpu.scheduler.current;
+    let current = current_thread_ptr();
     !current.is_null()
         && unsafe { (*current).state() == ThreadState::Running }
-        && percpu.scheduler.current_stack_matches_thread(current)
+        && Scheduler::rsp_in_thread_stack(current, Scheduler::current_rsp())
 }
 
 pub fn yield_now() {
