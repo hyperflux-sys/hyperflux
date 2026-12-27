@@ -79,7 +79,7 @@ resolve_dpdk_pkg_config_path() {
 
 cleanup_firewall() {
   if [[ -z "${NFT_RULE_COMMENT}" ]] || ! command -v nft >/dev/null; then
-    return
+    return 0
   fi
 
   while read -r handle; do

@@ -69,7 +69,7 @@ terminate_child() {
   for _ in {1..20}; do
     if ! kill -0 "${pid}" >/dev/null 2>&1; then
       wait "${pid}" >/dev/null 2>&1 || true
-      return
+      return 0
     fi
     sleep 0.1
   done

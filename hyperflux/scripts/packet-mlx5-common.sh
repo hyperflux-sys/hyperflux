@@ -171,7 +171,7 @@ hf_packet_ensure_hugepages() {
 
 hf_packet_restore_hugepages() {
   if [[ "${HF_PACKET_RESTORE_HUGEPAGES}" != "1" || -z "${HF_PACKET_ORIGINAL_HUGEPAGES}" ]]; then
-    return
+    return 0
   fi
   note "restoring 2MiB hugepage total to ${HF_PACKET_ORIGINAL_HUGEPAGES}"
   run_root sh -c "printf '%s\n' '${HF_PACKET_ORIGINAL_HUGEPAGES}' > '${HF_PACKET_HUGEPAGE_NR_FILE}'" >/dev/null 2>&1 || true

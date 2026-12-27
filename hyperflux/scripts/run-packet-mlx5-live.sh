@@ -150,9 +150,9 @@ set_host_mtu() {
 
 restore_host_mtu() {
   if [[ -z "${HOST_IFACE}" || -z "${HOST_ORIGINAL_MTU}" ]]; then
-    return
+    return 0
   fi
-  ip link show "${HOST_IFACE}" >/dev/null 2>&1 || return
+  ip link show "${HOST_IFACE}" >/dev/null 2>&1 || return 0
   run_root ip link set "${HOST_IFACE}" mtu "${HOST_ORIGINAL_MTU}" >/dev/null 2>&1 || true
   HOST_ORIGINAL_MTU=""
 }
@@ -259,7 +259,7 @@ cleanup_remote_peer() {
 
 cleanup_firewall() {
   if [[ -z "${NFT_RULE_COMMENT}" ]] || ! command -v nft >/dev/null; then
-    return
+    return 0
   fi
 
   while read -r handle; do
@@ -330,9 +330,9 @@ snapshot_host_offloads() {
 
 restore_host_offloads() {
   if [[ "${#HOST_OFFLOAD_RESTORE_ARGS[@]}" -eq 0 ]] || ! command -v ethtool >/dev/null; then
-    return
+    return 0
   fi
-  ip link show "${HOST_IFACE}" >/dev/null 2>&1 || return
+  ip link show "${HOST_IFACE}" >/dev/null 2>&1 || return 0
   run_root ethtool -K "${HOST_IFACE}" "${HOST_OFFLOAD_RESTORE_ARGS[@]}" >/dev/null 2>&1 || true
 }
 
