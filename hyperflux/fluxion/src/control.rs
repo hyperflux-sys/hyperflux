@@ -332,10 +332,50 @@ pub fn parse_group(group: &str) -> Result<u32, String> {
         .ok_or_else(|| format!("no group named '{group}'"))
 }
 
+/// The socket and pidfile of a control server. Dropping this removes them.
+#[must_use = "dropping this removes the control socket"]
+pub struct ControlFiles {
+    socket: PathBuf,
+    pidfile: PathBuf,
+}
+
+impl Drop for ControlFiles {
+    fn drop(&mut self) {
+        // Somebody may have removed the files and started another Fluxion.
+        let ours = std::fs::read_to_string(&self.pidfile)
+            .is_ok_and(|pid| pid.trim() == std::process::id().to_string());
+        if ours {
+            let _ = std::fs::remove_file(&self.socket);
+            let _ = std::fs::remove_file(&self.pidfile);
+        }
+    }
+}
+
+/// Remove a file that an earlier Fluxion left behind.
+fn remove_leftover(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(std::io::Error::new(
+            error.kind(),
+            format!(
+                "cannot remove {}, which an earlier Fluxion left behind: {error}. \
+                 Remove it as its owner or as root, or choose another --socket",
+                path.display()
+            ),
+        )),
+        _ => Ok(()),
+    }
+}
+
+fn process_exists(pid: i32) -> bool {
+    // SAFETY: signal 0 only checks that the process exists.
+    let found = unsafe { libc::kill(pid, 0) } == 0;
+    // Not allowed to signal it: it belongs to another user.
+    found || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
 /// The control server listens on a Unix socket and dispatches commands
 /// to the dataplane thread.
 pub struct ControlServer {
-    socket_path: PathBuf,
     listener: UnixListener,
     cmd_tx: mpsc::Sender<InternalCommand>,
 }
@@ -343,19 +383,20 @@ pub struct ControlServer {
 impl ControlServer {
     /// Create the control socket and its pidfile. Fails if another Fluxion
     /// uses the same socket, or if `access` cannot be applied.
+    ///
+    /// The files are returned separately, because the thread that runs the
+    /// server never ends. Drop them when Fluxion stops.
     pub fn bind(
         socket_path: PathBuf,
         access: SocketAccess,
         cmd_tx: mpsc::Sender<InternalCommand>,
-    ) -> std::io::Result<Self> {
+    ) -> std::io::Result<(Self, ControlFiles)> {
         // Check for an already-running Fluxion instance via pidfile
         let pidfile_path = socket_path.with_extension("pid");
         if let Ok(old_pid_str) = std::fs::read_to_string(&pidfile_path)
             && let Ok(old_pid) = old_pid_str.trim().parse::<i32>()
         {
-            // Check if the process is still alive (signal 0 = existence test)
-            let alive = unsafe { libc::kill(old_pid, 0) } == 0;
-            if alive {
+            if process_exists(old_pid) {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::AddrInUse,
                     format!(
@@ -365,43 +406,42 @@ impl ControlServer {
                     ),
                 ));
             }
-            // Stale pidfile — remove it
-            info!(old_pid, "Removing stale pidfile from crashed instance");
+            info!(
+                old_pid,
+                "Replacing the control files of a Fluxion that did not stop cleanly"
+            );
         }
 
-        // Write our PID
-        let pid = std::process::id();
-        std::fs::write(&pidfile_path, pid.to_string()).map_err(|e| {
-            std::io::Error::new(
-                e.kind(),
-                format!("Failed to write pidfile {}: {e}", pidfile_path.display()),
-            )
-        })?;
-
-        // Clean up stale socket file if it exists
-        if socket_path.exists() {
-            std::fs::remove_file(&socket_path)?;
-        }
-
-        // Ensure parent directory exists
         if let Some(parent) = socket_path.parent() {
             std::fs::create_dir_all(parent).ok();
         }
 
-        let listener = access.bind(&socket_path).inspect_err(|_| {
-            let _ = std::fs::remove_file(&pidfile_path);
-        })?;
+        // Replace old files, never write into them. In a shared directory such as
+        // /tmp the kernel refuses to open another user's file for writing, even
+        // for root, and the name could be a link to some other file.
+        remove_leftover(&pidfile_path)?;
+        remove_leftover(&socket_path)?;
+        std::fs::File::create_new(&pidfile_path)
+            .and_then(|mut file| write!(file, "{}", std::process::id()))
+            .map_err(|e| {
+                std::io::Error::new(
+                    e.kind(),
+                    format!("Failed to write pidfile {}: {e}", pidfile_path.display()),
+                )
+            })?;
+        let files = ControlFiles {
+            socket: socket_path.clone(),
+            pidfile: pidfile_path,
+        };
+
+        let listener = access.bind(&socket_path)?;
         info!(
             socket_path = %socket_path.display(),
             owner = access.owner,
             group = access.group,
             "Fluxion control server started"
         );
-        Ok(Self {
-            socket_path,
-            listener,
-            cmd_tx,
-        })
+        Ok((Self { listener, cmd_tx }, files))
     }
 
     /// Run the control server loop. This blocks forever.
@@ -484,22 +524,13 @@ impl ControlServer {
     }
 }
 
-impl Drop for ControlServer {
-    fn drop(&mut self) {
-        // Clean up socket file and pidfile
-        let _ = std::fs::remove_file(&self.socket_path);
-        let pidfile_path = self.socket_path.with_extension("pid");
-        let _ = std::fs::remove_file(&pidfile_path);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use hyperflux_vmm::VmNetMode;
     use std::os::unix::fs::MetadataExt;
 
-    fn bind_in(dir: &Path, access: SocketAccess) -> std::io::Result<ControlServer> {
+    fn bind_in(dir: &Path, access: SocketAccess) -> std::io::Result<(ControlServer, ControlFiles)> {
         let (cmd_tx, _cmd_rx) = mpsc::channel();
         ControlServer::bind(dir.join("fluxion.sock"), access, cmd_tx)
     }
@@ -548,6 +579,45 @@ mod tests {
         );
         drop(server);
         std::fs::remove_dir(&dir).expect("server removes its socket and pidfile");
+    }
+
+    /// The id of a process that has ended.
+    fn ended_pid() -> u32 {
+        let mut child = std::process::Command::new("true").spawn().expect("spawn");
+        child.wait().expect("wait");
+        child.id()
+    }
+
+    #[test]
+    fn leftover_control_files_are_replaced() {
+        let dir = socket_dir("socket-leftover");
+        // Writing to the old pidfile would change the file it links to.
+        let other = dir.join("other");
+        std::fs::write(&other, ended_pid().to_string()).expect("write");
+        let before = std::fs::read(&other).expect("read");
+        std::os::unix::fs::symlink(&other, dir.join("fluxion.pid")).expect("link");
+        drop(UnixListener::bind(dir.join("fluxion.sock")).expect("old socket"));
+
+        let server = bind_in(&dir, SocketAccess::default()).expect("bind");
+        assert_eq!(std::fs::read(&other).expect("read"), before);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("fluxion.pid")).expect("read pidfile"),
+            std::process::id().to_string()
+        );
+        drop(server);
+        std::fs::remove_file(&other).expect("remove");
+        std::fs::remove_dir(&dir).expect("server removes its socket and pidfile");
+    }
+
+    #[test]
+    fn control_files_of_a_later_server_are_kept() {
+        let dir = socket_dir("socket-taken-over");
+        let server = bind_in(&dir, SocketAccess::default()).expect("bind");
+        std::fs::write(dir.join("fluxion.pid"), ended_pid().to_string()).expect("write");
+        drop(server);
+        assert!(dir.join("fluxion.sock").exists());
+        assert!(dir.join("fluxion.pid").exists());
+        std::fs::remove_dir_all(&dir).expect("remove");
     }
 
     #[test]

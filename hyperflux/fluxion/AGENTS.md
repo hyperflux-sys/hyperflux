@@ -30,6 +30,8 @@ also enter scheduler-owned wake handling.
   command; a second signal ends the process at once. Teardown resets every VM's
   memory and can take seconds, so stop tooling should wait for the daemon to
   exit after a delivered shutdown before signalling it.
+- `main()` holds the `ControlFiles` and drops them last, which removes the socket and
+  the pidfile. After a crash the next start replaces them; never write into old ones.
 - `WarmPool::release()` runs full `Vm::reset()` before pool reuse; drop a shell if
   reset fails. A warm shell cannot carry tenant state into another VM.
 - Install the SIGUSR1 handler before spawning vCPU threads. For kFlux forced

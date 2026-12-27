@@ -92,7 +92,15 @@ fn sigterm_runs_the_shutdown_path() {
         .expect("stdout")
         .read_to_string(&mut log)
         .expect("read log");
+    let left_behind: Vec<_> = std::fs::read_dir(&dir)
+        .expect("read temp dir")
+        .map(|entry| entry.expect("entry").file_name())
+        .collect();
     let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        left_behind.is_empty(),
+        "fluxion left {left_behind:?} behind"
+    );
     assert!(status.success(), "fluxion exited with {status}: {log}");
     assert!(log.contains("Stop signal received"), "{log}");
     assert!(log.contains("Dataplane loop terminated"), "{log}");

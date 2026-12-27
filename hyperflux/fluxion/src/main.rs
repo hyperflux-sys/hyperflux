@@ -30,7 +30,7 @@ use tracing_appender::non_blocking::{NonBlocking, NonBlockingBuilder, WorkerGuar
 use tracing_subscriber::prelude::*;
 use tracing_throttle::{Policy, TracingRateLimitLayer};
 
-use control::{ControlServer, SocketAccess};
+use control::{ControlFiles, ControlServer, SocketAccess};
 use dataplane::{ActuationBackend, Dataplane, DataplaneConfig};
 use hyperflux_common::telemetry::{HarvestSink, JsonlSink, open_log};
 use hyperflux_vmm::orchestrator::OrchestratorConfig;
@@ -216,6 +216,12 @@ fn spawn_stop_signal_thread(set: libc::sigset_t, cmd_tx: mpsc::Sender<control::I
         .expect("Failed to spawn stop-signal thread");
 }
 
+/// `process::exit` drops nothing, so remove the control files first.
+fn exit_after_cleanup(control_files: ControlFiles, code: i32) -> ! {
+    drop(control_files);
+    std::process::exit(code)
+}
+
 /// Let an identical log line through 10 times, then once a second. The
 /// dataplane retries a failing core transfer every few microseconds, and
 /// writing a warning for each attempt slows down everything else it does.
@@ -397,13 +403,14 @@ fn main() {
 
     // 7. Open the control socket and spawn the control thread
     let access = SocketAccess::for_starting_user(cli.socket_group);
-    let server = ControlServer::bind(cli.socket.clone(), access, cmd_tx).unwrap_or_else(|error| {
-        eprintln!(
-            "fluxion: cannot open control socket {}: {error}",
-            cli.socket.display()
-        );
-        std::process::exit(6);
-    });
+    let (server, control_files) = ControlServer::bind(cli.socket.clone(), access, cmd_tx)
+        .unwrap_or_else(|error| {
+            eprintln!(
+                "fluxion: cannot open control socket {}: {error}",
+                cli.socket.display()
+            );
+            std::process::exit(6);
+        });
     let _control_handle = thread::Builder::new()
         .name("fluxion-ctrl".to_string())
         .spawn(move || {
@@ -494,10 +501,13 @@ fn main() {
         dpdk_backend,
     };
 
-    let mut dataplane = Dataplane::new(config, cmd_rx, dp_core, ctrl_core).unwrap_or_else(|e| {
-        eprintln!("fluxion: failed to initialize dataplane: {e}");
-        std::process::exit(4);
-    });
+    let mut dataplane = match Dataplane::new(config, cmd_rx, dp_core, ctrl_core) {
+        Ok(dataplane) => dataplane,
+        Err(e) => {
+            eprintln!("fluxion: failed to initialize dataplane: {e}");
+            exit_after_cleanup(control_files, 4);
+        }
+    };
 
     // Wire an out-of-process harvest-event sink if the
     // operator requested one via `--telemetry-output`. Mirrors the
@@ -531,7 +541,7 @@ fn main() {
                 // was passed. Exiting here avoids silently producing a
                 // "vacuous pass via zero events" snapshot downstream.
                 eprintln!("fluxion: --telemetry-output {}: {}", path.display(), e);
-                std::process::exit(1);
+                exit_after_cleanup(control_files, 1);
             }
         }
     }
@@ -555,8 +565,9 @@ fn main() {
         );
     }
     if !succeeded {
-        std::process::exit(1);
+        exit_after_cleanup(control_files, 1);
     }
+    drop(control_files);
 }
 
 #[cfg(test)]
