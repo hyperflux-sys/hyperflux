@@ -769,6 +769,12 @@ mod tests {
     }
 
     #[test]
+    fn no_vms_use_zero_cores() {
+        let (_, text) = screen(100, 40, &model(8, 0), &view());
+        assert!(text.contains("\n0.0 of 8 cores used    0%"), "{text}");
+    }
+
+    #[test]
     fn a_core_shows_the_colour_of_its_vm() {
         let (buf, text) = screen(100, 40, &model(8, 2), &view());
         let y = text

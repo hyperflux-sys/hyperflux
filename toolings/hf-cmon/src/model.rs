@@ -74,7 +74,8 @@ impl Model {
 
     /// Cores used by all VMs.
     pub fn used(&self) -> f64 {
-        self.vms.values().map(|vm| vm.cores).sum()
+        // Without VMs the sum is -0.0, which would show as such.
+        self.vms.values().map(|vm| vm.cores).sum::<f64>() + 0.0
     }
 
     /// Take a new answer from the daemon.
