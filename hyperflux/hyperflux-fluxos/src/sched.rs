@@ -4502,13 +4502,14 @@ fn spawn_thread_with_placement(
         );
     }
 
+    // Once queued, the thread can run on another vCPU, exit and be freed.
+    let join_state = unsafe { (*thread).join_state };
     if enqueue_front {
         sched.enqueue_preempted(thread);
     } else {
         sched.enqueue(thread);
     }
 
-    let join_state = unsafe { (*thread).join_state };
     Ok(join_state)
 }
 
@@ -4603,8 +4604,9 @@ fn spawn_closure_with_placement(
         );
     }
 
-    sched.enqueue(thread);
+    // Once queued, the thread can run on another vCPU, exit and be freed.
     let join_state = unsafe { (*thread).join_state };
+    sched.enqueue(thread);
     Ok(JoinHandle::new(join_state))
 }
 
