@@ -972,8 +972,9 @@ fn send_command(socket_path: &Path, cmd: &serde_json::Value) -> String {
                 );
             } else {
                 eprintln!(
-                    "Is Fluxion running with this socket? The README shows how to start it. \
-                     Use --socket if it has another one."
+                    "Is Fluxion running? Start it with 'fluxion --socket {}', or use \
+                     'hf-ctl --socket PATH' if it runs with another socket.",
+                    socket_path.display()
                 );
             }
             process::exit(1);

@@ -293,7 +293,7 @@ case "${kvm_state}" in
     ;;
 esac
 if [[ "${ready}" == true ]]; then
-  log "Ready. Next: just build-host, then the quick start in README.md"
+  log "Ready. Next: just build-host"
 fi
 if [[ "${headers_state}" != ok ]]; then
   log "To use kFlux, install the kernel headers first: just bootstrap-install"
