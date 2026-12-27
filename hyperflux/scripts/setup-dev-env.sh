@@ -32,7 +32,7 @@ repeatable, especially the pinned Rust toolchain and the guest target used by
 FluxOS and guest apps.
 
 Options:
-  --check         Only inspect the current machine (default)
+  --check         Only list what is missing; builds and changes nothing (default)
   --install       Install missing baseline packages on Debian/Ubuntu systems
                   when possible, then install the Rust toolchain pinned
                   in rust-toolchain.toml
@@ -115,7 +115,6 @@ ensure_rustup() {
   fi
 
   if [[ "${MODE}" != "install" ]]; then
-    warn "rustup is missing"
     return 1
   fi
 
@@ -139,7 +138,6 @@ pinned_toolchain_ready() {
 # rust-toolchain.toml pins the compiler, rustfmt, clippy and the guest target.
 ensure_rust_toolchain() {
   if ! command -v rustup >/dev/null 2>&1; then
-    warn "Cannot check Rust ${PINNED_TOOLCHAIN} without rustup"
     return 1
   fi
 
@@ -153,7 +151,6 @@ ensure_rust_toolchain() {
   fi
 
   if [[ "${MODE}" != "install" ]]; then
-    warn "Rust ${PINNED_TOOLCHAIN} with rustfmt, clippy and ${TARGET_TRIPLE} is missing"
     return 1
   fi
 
@@ -182,24 +179,11 @@ check_kvm_access() {
   [[ -r /dev/kvm && -w /dev/kvm ]]
 }
 
-check_dpdk_submodule() {
-  [[ -d "${WORKSPACE_DIR}/deps/dpdk/.git" || -f "${WORKSPACE_DIR}/deps/dpdk/.git" ]]
-}
-
 check_dpdk_build() {
   local pc
   pc="$(find "${WORKSPACE_DIR}/deps/dpdk/build" -path '*/pkgconfig/libdpdk.pc' -type f -print -quit 2>/dev/null || true)"
   [[ -n "${pc}" ]] || return 1
   PKG_CONFIG_PATH="$(dirname "${pc}")" pkg-config --exists libdpdk
-}
-
-check_rdtsc_passthrough() {
-  if bash "${SCRIPT_DIR}/check-rdtsc-exiting.sh"; then
-    printf '[check] rdtsc passthrough: OK\n'
-  else
-    warn "rdtsc passthrough check failed; this host may trap RDTSC/RDTSCP. Re-run on a host or VM that allows rdtsc passthrough, then retry --check."
-    return 1
-  fi
 }
 
 maybe_install_baseline() {
@@ -244,72 +228,75 @@ fi
 
 ensure_rust_toolchain || true
 
-if [[ "${MODE}" == "check" ]]; then
-  check_rdtsc_passthrough || true
-fi
-
-kernel_headers_state="missing"
-if check_kernel_headers; then
-  kernel_headers_state="ok"
+build_missing=()
+for cmd in cargo rustup gcc make; do
+  [[ "$(check_cmd "${cmd}")" == ok ]] || build_missing+=("${cmd}")
+done
+rust_state="missing"
+if command -v rustup >/dev/null 2>&1 && pinned_toolchain_ready; then
+  rust_state="ok"
 else
-  warn "Kernel headers for $(uname -r) are missing; kFlux builds will fail until they are installed"
+  build_missing+=("Rust ${PINNED_TOOLCHAIN}")
 fi
 
 kvm_state="missing"
-kvm_access_state="n/a"
-if check_kvm; then
+if check_kvm_access; then
   kvm_state="ok"
-  if check_kvm_access; then
-    kvm_access_state="ok"
-  else
-    kvm_access_state="limited"
-    warn "/dev/kvm exists but the current user cannot read/write it"
-  fi
-else
-  warn "/dev/kvm is not present; KVM-backed execution will not work on this host"
+elif check_kvm; then
+  kvm_state="no access"
 fi
 
-toolchain_state="missing"
-if command -v rustup >/dev/null 2>&1 && pinned_toolchain_ready; then
-  toolchain_state="ok"
+headers_state="missing"
+if check_kernel_headers; then
+  headers_state="ok"
 fi
 
-dpdk_submodule_state="missing"
-if check_dpdk_submodule; then
-  dpdk_submodule_state="ok"
-else
-  warn "DPDK submodule is missing; run: git submodule update --init hyperflux/deps/dpdk"
-fi
-
-dpdk_build_state="missing"
+dpdk_tools_state="ok"
+for cmd in git meson ninja pkg-config; do
+  [[ "$(check_cmd "${cmd}")" == ok ]] || dpdk_tools_state="missing"
+done
+dpdk_build_state="not built"
 if check_dpdk_build; then
   dpdk_build_state="ok"
-else
-  warn "Repo-local DPDK is not built; run: just dpdk-build"
 fi
 
-printf '\n'
-printf '%-24s %s\n' "cargo" "$(check_cmd cargo)"
-printf '%-24s %s\n' "rustup" "$(check_cmd rustup)"
-printf '%-24s %s\n' "make" "$(check_cmd make)"
-printf '%-24s %s\n' "gcc" "$(check_cmd gcc)"
-printf '%-24s %s\n' "clang" "$(check_cmd clang)"
-printf '%-24s %s\n' "pkg-config" "$(check_cmd pkg-config)"
-printf '%-24s %s\n' "meson" "$(check_cmd meson)"
-printf '%-24s %s\n' "ninja" "$(check_cmd ninja)"
-printf '%-24s %s\n' "python3" "$(check_cmd python3)"
-printf '%-24s %s\n' "rust ${PINNED_TOOLCHAIN}" "${toolchain_state}"
-printf '%-24s %s\n' "kernel headers" "${kernel_headers_state}"
-printf '%-24s %s\n' "/dev/kvm" "${kvm_state}"
-printf '%-24s %s\n' "kvm access" "${kvm_access_state}"
-printf '%-24s %s\n' "dpdk submodule" "${dpdk_submodule_state}"
-printf '%-24s %s\n' "dpdk build" "${dpdk_build_state}"
+row() { printf '  %-28s %s\n' "$1" "$2"; }
+printf '\nTo build and run HyperFlux:\n'
+for cmd in cargo rustup gcc make; do
+  row "${cmd}" "$(check_cmd "${cmd}")"
+done
+row "Rust ${PINNED_TOOLCHAIN}" "${rust_state}"
+row "/dev/kvm" "${kvm_state}"
+printf '\nFor the kFlux kernel module:\n'
+row "headers for $(uname -r)" "${headers_state}"
+printf '\nFor external networking (optional):\n'
+row "git, meson, ninja, pkg-config" "${dpdk_tools_state}"
+row "DPDK" "${dpdk_build_state}"
+printf '\nFor the benchmarks:\n'
+row "python3" "$(check_cmd python3)"
 
 printf '\n'
-log "Recommended next steps:"
-printf '  1. %s\n' "just bootstrap-install"
-printf '  2. %s\n' "just vmm-test"
-printf '  3. %s\n' "just kflux-build"
-printf '  4. %s\n' "just dpdk-build"
+ready=true
+if ((${#build_missing[@]} > 0)); then
+  ready=false
+  missing="$(printf '%s, ' "${build_missing[@]}")"
+  log "Missing: ${missing%, }. On Ubuntu or Debian, run: just bootstrap-install"
+fi
+case "${kvm_state}" in
+  missing)
+    ready=false
+    log "This host has no /dev/kvm. Turn on virtualization in the firmware, or nested virtualization if this is a VM."
+    ;;
+  "no access")
+    ready=false
+    log "You may not use /dev/kvm. Run: sudo usermod -aG kvm \"\$USER\", then log in again."
+    ;;
+esac
+if [[ "${ready}" == true ]]; then
+  log "Ready. Next: just build-host, then the quick start in README.md"
+fi
+if [[ "${headers_state}" != ok ]]; then
+  log "To use kFlux, install the kernel headers first: just bootstrap-install"
+fi
 
 verify_build
