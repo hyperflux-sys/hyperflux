@@ -6,7 +6,7 @@ extern crate alloc;
 use alloc::boxed::Box;
 use core::arch::asm;
 use core::panic::PanicInfo;
-use hyperflux_fluxos::fluxos::experimental::runtime::init_scheduler;
+use hyperflux_fluxos::fluxos::experimental::runtime::{init_memory, init_scheduler};
 use hyperflux_fluxos::serial_println;
 
 // Validates allocation before scheduler/per-vCPU initialization (bootstrap path).
@@ -31,7 +31,7 @@ fn get_vcpu_id_from_rsp() -> usize {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn _start() -> ! {
-    // Initialize page allocator from boot info (required before any allocation)
+    // Set up memory from boot info (required before any allocation)
     let boot_info = unsafe {
         &*(hyperflux_common::BOOT_INFO_ADDR as *const hyperflux_common::layout::BootInfo)
     };
@@ -49,14 +49,18 @@ pub extern "C" fn _start() -> ! {
     } else {
         hyperflux_common::layout::heap_pool_end(boot_info.memory_size)
     };
-    hyperflux_fluxos::fluxos::experimental::heap::PAGE_ALLOCATOR.init(stack_pool_start, heap_end);
     let stack_start = if boot_info.stack_start == 0 {
         hyperflux_common::STACK_TOP as usize
     } else {
         boot_info.stack_start as usize
     };
-    hyperflux_fluxos::fluxos::experimental::runtime::STACK_ALLOCATOR
-        .init(stack_start, stack_pool_start);
+    init_memory(
+        boot_info.num_vcpus as usize,
+        stack_start,
+        stack_pool_start,
+        heap_end,
+    )
+    .expect("enough memory for the vCPUs");
 
     let boxed = Box::new(0xDEAD_BEEFu64);
     if *boxed != 0xDEAD_BEEFu64 {

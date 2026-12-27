@@ -5,8 +5,9 @@ use core::mem::{align_of, offset_of};
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
-use hyperflux_common::{PAGE_SIZE, VcpuControlBlock};
+use hyperflux_common::VcpuControlBlock;
 
+#[cfg(not(test))]
 use crate::page_pool::PAGE_ALLOCATOR;
 use crate::sched::Scheduler;
 use crate::stack_pool::StackTcacheNode;
@@ -328,9 +329,7 @@ pub fn exit_preempt_handler() {
 }
 
 pub fn init_percpu(vcpu_id: usize, control_block: *mut VcpuControlBlock) -> *mut PerVcpu {
-    let pages_needed = size_of::<PerVcpu>().div_ceil(PAGE_SIZE);
-    let raw = PAGE_ALLOCATOR.alloc_pages(pages_needed) as *mut PerVcpu;
-    assert!(!raw.is_null(), "failed to allocate percpu storage");
+    let raw = crate::vcpu_memory::percpu(vcpu_id);
 
     unsafe {
         ptr::write(raw, PerVcpu::new(vcpu_id));

@@ -81,8 +81,13 @@ shows as parked or yielded. A running one does so in its scheduler loop after
 another vCPU's spawn found none (`STACK_REQUESTS`). That spawn yields and retries
 for up to 1 ms before it fails.
 
-The stack pool grows from the aligned binary end to `stack_pd_boundary`; heap
-allocation ends at the dynamic `BootInfo.net_region_base`. Preserve stack guards.
+A vCPU can start long after boot, when the application has used up the stacks and
+the heap. `src/vcpu_memory.rs` sets aside its scheduler stacks and `PerVcpu` block
+at boot. Starting a vCPU must not allocate anything.
+
+The stack region runs from the aligned binary end to `stack_pd_boundary`. The
+scheduler stacks of all configured vCPUs come first and thread stacks get the rest.
+Heap allocation ends at the dynamic `BootInfo.net_region_base`. Preserve stack guards.
 The allocator layers are per-vCPU magazines, slab classes, and the page pool;
 feature selection lives in `Cargo.toml`.
 
