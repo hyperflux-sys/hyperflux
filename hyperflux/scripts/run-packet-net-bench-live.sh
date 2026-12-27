@@ -9,6 +9,8 @@ set -euo pipefail
 
 WORKSPACE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 REPO_ROOT="$(cd "${WORKSPACE_DIR}/.." && pwd)"
+# shellcheck source=hyperflux/scripts/packet-firewall.sh
+source "${WORKSPACE_DIR}/scripts/packet-firewall.sh"
 DPDK_BUILD_SCRIPT="${WORKSPACE_DIR}/scripts/build-dpdk.sh"
 HOST_IFACE="${HF_PACKET_HOST_IFACE:-hf-pkt-host}"
 DPDK_IFACE="${HF_PACKET_DPDK_IFACE:-hf-pkt-dpdk}"
@@ -17,7 +19,6 @@ HOST_IP="${HOST_CIDR%%/*}"
 PACKET_NET_CIDR="${HF_PACKET_NET_CIDR:-10.77.0.0/24}"
 BUILD_PROFILE="${HF_PACKET_BENCH_PROFILE:-release}"
 DPDK_MTU="${HF_PACKET_DPDK_MTU:-1500}"
-NFT_RULE_COMMENT=""
 
 note() {
   echo "[packet-net-live] $*" >&2
@@ -37,59 +38,8 @@ run_root() {
 }
 
 cleanup() {
-  cleanup_firewall
+  hf_packet_close_firewall
   run_root ip link del "${HOST_IFACE}" >/dev/null 2>&1 || true
-}
-
-cleanup_firewall() {
-  if [[ -z "${NFT_RULE_COMMENT}" ]] || ! command -v nft >/dev/null; then
-    return 0
-  fi
-
-  while read -r handle; do
-    [[ -n "${handle}" ]] || continue
-    run_root nft delete rule ip filter INPUT handle "${handle}" >/dev/null 2>&1 || true
-  done < <(
-    run_root nft -a list chain ip filter INPUT 2>/dev/null \
-      | awk -v comment="${NFT_RULE_COMMENT}" '
-          index($0, comment) {
-            for (i = 1; i <= NF; i++) {
-              if ($i == "handle") {
-                print $(i + 1)
-              }
-            }
-          }
-        '
-  )
-  NFT_RULE_COMMENT=""
-}
-
-install_firewall_allow() {
-  if [[ "${HF_PACKET_SKIP_FIREWALL:-0}" == "1" ]]; then
-    note "skipping temporary firewall allow rule"
-    return
-  fi
-  if ! command -v nft >/dev/null; then
-    note "nft not found; continuing without temporary firewall allow rule"
-    return
-  fi
-  if ! run_root nft list chain ip filter INPUT >/dev/null 2>&1; then
-    return
-  fi
-
-  NFT_RULE_COMMENT="hyperflux-packet-net-live-$$"
-  if run_root nft insert rule ip filter INPUT \
-    iifname "${HOST_IFACE}" \
-    ip saddr "${PACKET_NET_CIDR}" \
-    ip daddr "${HOST_IP}" \
-    tcp dport 34100 \
-    counter accept \
-    comment "${NFT_RULE_COMMENT}" >/dev/null 2>&1; then
-    note "installed temporary nftables allow rule for ${PACKET_NET_CIDR} -> ${HOST_IP}:34100/tcp on ${HOST_IFACE}"
-  else
-    NFT_RULE_COMMENT=""
-    note "could not install temporary nftables allow rule; host firewall may block guest-to-host TCP"
-  fi
 }
 
 require_cmd() {
@@ -220,8 +170,9 @@ note "creating veth pair ${HOST_IFACE}<->${DPDK_IFACE} with ${HOST_CIDR}"
 run_root ip link add "${HOST_IFACE}" type veth peer name "${DPDK_IFACE}"
 run_root ip addr add "${HOST_CIDR}" dev "${HOST_IFACE}"
 run_root ip link set "${HOST_IFACE}" mtu "${DPDK_MTU}" up
+hf_packet_open_firewall "${HOST_IFACE}" "${PACKET_NET_CIDR}" "${HOST_IP}" 34100
+hf_packet_require_open_firewall "${DPDK_IFACE}" "${HOST_IP%.*}.254/${HOST_CIDR##*/}" "${HOST_IP}" 34100
 run_root ip link set "${DPDK_IFACE}" mtu "${DPDK_MTU}" up
-install_firewall_allow
 
 if command -v ethtool >/dev/null; then
   note "disabling software offloads on ${HOST_IFACE} and ${DPDK_IFACE}"

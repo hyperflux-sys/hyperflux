@@ -46,7 +46,6 @@ TEST_FILTER="${HF_PACKET_PCI_TEST_FILTER:-all}"
 PREFLIGHT_ONLY="${HF_PACKET_PREFLIGHT_ONLY:-0}"
 ADDED_HOST_CIDR=0
 ADDED_REMOTE_HOST_CIDR=0
-NFT_RULE_COMMENT=""
 HOST_OFFLOAD_RESTORE_ARGS=()
 HOST_ORIGINAL_MTU=""
 REMOTE_ORIGINAL_MTU=""
@@ -119,10 +118,12 @@ require_cmd() {
 
 # shellcheck source=hyperflux/scripts/packet-mlx5-common.sh
 source "${MLX5_COMMON_SCRIPT}"
+# shellcheck source=hyperflux/scripts/packet-firewall.sh
+source "$(dirname "${MLX5_COMMON_SCRIPT}")/packet-firewall.sh"
 source "${ROOT_DIR}/scripts/cargo-test-binary.sh"
 
 cleanup() {
-  cleanup_firewall
+  hf_packet_close_firewall
   restore_host_offloads
   cleanup_remote_peer
   restore_host_mtu
@@ -254,57 +255,6 @@ cleanup_remote_peer() {
   if [[ "${ADDED_REMOTE_HOST_CIDR}" == "1" && -n "${REMOTE_PEER}" ]]; then
     remote_run_root ip addr del "${HOST_CIDR}" dev "${REMOTE_IFACE}" >/dev/null 2>&1 || true
     ADDED_REMOTE_HOST_CIDR=0
-  fi
-}
-
-cleanup_firewall() {
-  if [[ -z "${NFT_RULE_COMMENT}" ]] || ! command -v nft >/dev/null; then
-    return 0
-  fi
-
-  while read -r handle; do
-    [[ -n "${handle}" ]] || continue
-    run_root nft delete rule ip filter INPUT handle "${handle}" >/dev/null 2>&1 || true
-  done < <(
-    run_root nft -a list chain ip filter INPUT 2>/dev/null \
-      | awk -v comment="${NFT_RULE_COMMENT}" '
-          index($0, comment) {
-            for (i = 1; i <= NF; i++) {
-              if ($i == "handle") {
-                print $(i + 1)
-              }
-            }
-          }
-        '
-  )
-  NFT_RULE_COMMENT=""
-}
-
-install_firewall_allow() {
-  if [[ "${HF_PACKET_SKIP_FIREWALL:-0}" == "1" ]]; then
-    note "skipping temporary firewall allow rule"
-    return
-  fi
-  if ! command -v nft >/dev/null; then
-    note "nft not found; continuing without temporary firewall allow rule"
-    return
-  fi
-  if ! run_root nft list chain ip filter INPUT >/dev/null 2>&1; then
-    return
-  fi
-
-  NFT_RULE_COMMENT="hyperflux-packet-mlx5-live-$$"
-  if run_root nft insert rule ip filter INPUT \
-    iifname "${HOST_IFACE}" \
-    ip saddr "${PACKET_NET_CIDR}" \
-    ip daddr "${HOST_IP}" \
-    tcp dport 34001 \
-    counter accept \
-    comment "${NFT_RULE_COMMENT}" >/dev/null 2>&1; then
-    note "installed temporary nftables allow rule for ${PACKET_NET_CIDR} -> ${HOST_IP}:34001/tcp on ${HOST_IFACE}"
-  else
-    NFT_RULE_COMMENT=""
-    note "could not install temporary nftables allow rule; host firewall may block guest-to-host TCP"
   fi
 }
 
@@ -468,7 +418,7 @@ else
     run_root ip addr add "${HOST_CIDR}" dev "${HOST_IFACE}"
     ADDED_HOST_CIDR=1
   fi
-  install_firewall_allow
+  hf_packet_open_firewall "${HOST_IFACE}" "${PACKET_NET_CIDR}" "${HOST_IP}" 34001
 
   note "verifying ${GUEST_IP} routes through ${HOST_IFACE}"
   route_dev="$(ip route get "${GUEST_IP}" | awk '{ for (i = 1; i <= NF; i++) if ($i == "dev") { print $(i + 1); exit } }')"
