@@ -62,7 +62,9 @@ in `hyperflux/` and use `-- --test-threads=1`.
 `scripts/lint.sh` checks formatting and lints for Rust, shell and Python with the
 versions CI uses. CI also builds everything and runs the tests that need neither
 kFlux nor special hardware; see [.github/workflows](.github/workflows). It leaves
-out a few VM tests that need more CPUs; `scripts/vm-tests.sh` lists them.
+out a few VM tests that need more CPUs; `scripts/vm-tests.sh` lists them. A change
+runs only the jobs it can affect, and Markdown runs none; `scripts/ci-changes.sh`
+has the rules. Update them when a job starts to read files that they leave out.
 
 Continue through relevant validation and fixes within the requested scope.
 Documentation-only edits need link, instruction, and diff checks, not VM builds
