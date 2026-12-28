@@ -137,23 +137,6 @@ impl FluxionDaemonHandle {
         )
     }
 
-    /// Combines [`Self::spawn_with_harvest_sink`] and [`Self::spawn_with_config`]:
-    /// overrides both the [`OrchestratorConfig`] and the harvest-event sink.
-    /// Used by the policy burst regression test so harvest events are captured
-    /// in-memory alongside a custom tunable surface.
-    pub fn spawn_with_config_and_harvest_sink(
-        vm_cores: Vec<usize>,
-        harvest_sink: Option<Arc<dyn HarvestSink>>,
-        orchestrator_config: OrchestratorConfig,
-    ) -> Self {
-        Self::spawn_inner(
-            vm_cores,
-            harvest_sink,
-            orchestrator_config,
-            ActuationBackend::Affinity,
-        )
-    }
-
     /// Internal: the actual spawn body. Split out so all public entry points
     /// share one implementation and can't drift.
     fn spawn_inner(
