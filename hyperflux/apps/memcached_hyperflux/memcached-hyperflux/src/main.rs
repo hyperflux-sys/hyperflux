@@ -3,14 +3,11 @@
 
 extern crate alloc;
 
-use alloc::boxed::Box;
-use alloc::sync::Arc;
 use alloc::vec;
-use alloc::vec::Vec;
 
 use hyperflux_fluxos::fluxos::experimental::{net as net_timing, read_tsc_serialized};
 use hyperflux_fluxos::net::{TcpListener, TcpStream};
-use hyperflux_fluxos::{AttachedDirExt, open_attached_dir, serial_println, spawn_closure};
+use hyperflux_fluxos::{AttachedDirExt, open_attached_dir, serial_println};
 mod concurrent_store;
 use concurrent_store::{ConcurrentStore, StoreGet};
 use memcached_common::protocol::ResponseTiming;
@@ -51,7 +48,7 @@ fn main() {
         cfg.max_connections
     );
 
-    let state = Arc::new(ServerState::new(cfg));
+    let state = ServerState::new(cfg);
     let listener = match TcpListener::bind(DEFAULT_PORT, LISTEN_BACKLOG) {
         Ok(listener) => listener,
         Err(e) => {
@@ -60,34 +57,10 @@ fn main() {
         }
     };
 
-    let mut handles = Vec::new();
-    let mut accepted = 0usize;
-    while accepted < cfg.max_connections {
-        let stream = match listener.accept() {
-            Ok(stream) => stream,
-            Err(e) => {
-                serial_println!("memcached_hyperflux: accept failed: {:?}", e);
-                break;
-            }
-        };
-        let state_for_conn = state.clone();
-        match spawn_closure(Box::new(move || {
-            serve_connection(stream, state_for_conn);
-        })) {
-            Ok(handle) => {
-                handles.push(handle);
-                accepted += 1;
-            }
-            Err(e) => {
-                serial_println!("memcached_hyperflux: spawn failed: {:?}", e);
-                break;
-            }
-        }
-    }
-
-    for handle in handles {
-        handle.join();
-    }
+    let error = listener.serve(cfg.max_connections, move |stream| {
+        serve_connection(stream, &state)
+    });
+    serial_println!("memcached_hyperflux: accept failed: {:?}", error);
 }
 
 fn load_config() -> RunConfig {
@@ -122,7 +95,7 @@ fn read_attached_run_cfg() -> Option<RunConfig> {
     }
 }
 
-fn serve_connection(stream: TcpStream, state: Arc<ServerState>) {
+fn serve_connection(stream: TcpStream, state: &ServerState) {
     loop {
         let mut header_bytes = [0u8; HEADER_LEN];
         let mut rx_ready_tsc = net_timing::take_rx_ready_tsc(&stream).unwrap_or(0);

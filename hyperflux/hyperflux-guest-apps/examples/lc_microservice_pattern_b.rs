@@ -535,7 +535,8 @@ fn main() {
             }
             Err(e) => {
                 serial_println!("lc_microservice_pattern_b: reader spawn failed: {:?}", e);
-                break;
+                // That closed the connection. The next one may find a free stack.
+                continue;
             }
         }
         served += 1;

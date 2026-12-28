@@ -8,6 +8,7 @@
 
 extern crate alloc;
 
+use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -29,6 +30,7 @@ use hyperflux_common::{
 };
 
 use crate::sync::{Mutex, SpinLock};
+use crate::thread::spawn_closure;
 use crate::wait_list::{ThreadRef, WaitList, still_waiting};
 
 mod packet_stack;
@@ -3914,6 +3916,49 @@ impl TcpListener {
 
     pub fn try_accept(&self) -> Result<Option<TcpStream>, NetError> {
         packet_listener_try_accept(self.listener_id)
+    }
+
+    /// Runs `handler` for every connection, each on a thread of its own. It
+    /// returns only when `accept` fails, with that error.
+    ///
+    /// If `max_open` connections are open, or there is no stack for another
+    /// thread, it closes the new connection and goes on. Every thread has a
+    /// stack of 256 KB, and all of them have to fit in a quarter of the VM's
+    /// memory.
+    pub fn serve(
+        &self,
+        max_open: usize,
+        handler: impl Fn(TcpStream) + Send + Sync + 'static,
+    ) -> NetError {
+        // Each open connection holds one more reference.
+        let handler = Arc::new(handler);
+        // Report only the first of several, not to slow down the others.
+        let mut reported = false;
+        loop {
+            let stream = match self.accept() {
+                Ok(stream) => stream,
+                Err(error) => return error,
+            };
+            let open = Arc::strong_count(&handler) - 1;
+            let problem = if open >= max_open {
+                Some("that is the limit")
+            } else {
+                let handler = Arc::clone(&handler);
+                spawn_closure(Box::new(move || handler(stream)))
+                    .err()
+                    .map(|_| "the VM has no memory for another thread")
+            };
+            if let Some(problem) = problem
+                && !reported
+            {
+                crate::serial_println!(
+                    "net: closed a new connection: {} are open and {}",
+                    open,
+                    problem
+                );
+            }
+            reported = problem.is_some();
+        }
     }
 
     pub fn close(self) {

@@ -53,16 +53,20 @@ fn real_main() -> Result<(), String> {
         bind_addr, cfg.port, cfg.max_connections, cfg.default_compute_iters
     );
     let cfg = Arc::new(cfg);
-    let mut handles = Vec::new();
-    for stream in listener.incoming().take(cfg.max_connections) {
+    for stream in listener.incoming() {
         let stream = stream.map_err(|e| format!("accept failed: {e}"))?;
+        // Each open connection holds one more reference.
+        if Arc::strong_count(&cfg) > cfg.max_connections {
+            eprintln!("webserver-linux: closed a connection over the limit");
+            continue;
+        }
         let cfg_for_conn = cfg.clone();
-        handles.push(thread::spawn(move || {
+        let result = thread::Builder::new().spawn(move || {
             let _ = serve_connection(stream, *cfg_for_conn);
-        }));
-    }
-    for handle in handles {
-        let _ = handle.join();
+        });
+        if let Err(e) = result {
+            eprintln!("webserver-linux: closed a connection without a thread: {e}");
+        }
     }
     Ok(())
 }

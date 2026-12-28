@@ -7,6 +7,10 @@ Use public `thread`, `sync`, `time`, `net`, and `hint` APIs for workloads.
 Use `fluxos::experimental` for probes and allocator/runtime-sensitive tests.
 Advisory task class and parallelism hints are metadata-only.
 
+A server with a thread per connection uses `TcpListener::serve`. In a loop of your
+own, close the connection and go on when there is no memory for its thread: a server
+that leaves the loop accepts nobody until the VM is restarted.
+
 ## Add or change an example
 
 Follow an existing `examples/` fixture with the needed entry style.

@@ -89,7 +89,7 @@ against TCP port 9095, and emits `workload_metric` rows with
 | `connections` | integer | no | Host-side closed-loop connections. Defaults to 4. |
 | `workers` | integer | no | Guest worker uThreads per request. Defaults to 8 for the mini-colocation harness. |
 | `seed` | integer | no | Deterministic frame-content seed. Defaults to 1. |
-| `max_connections` | integer | no | Guest accept limit. Must be at least `connections + 1` to leave room for readiness probing. Defaults to 4096. |
+| `max_connections` | integer | no | Connections that can be open at the same time; the guest closes any more. Must be at least `connections + 1` to leave room for readiness probing. Defaults to 4096. |
 
 ### `workload == "adversarial_donor"`
 

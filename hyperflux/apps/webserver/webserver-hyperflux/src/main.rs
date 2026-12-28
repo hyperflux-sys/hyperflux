@@ -3,8 +3,6 @@
 
 extern crate alloc;
 
-use alloc::boxed::Box;
-use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -12,7 +10,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use hyperflux_fluxos::fluxos;
 use hyperflux_fluxos::fluxos::experimental::read_tsc_serialized;
 use hyperflux_fluxos::net::{TcpListener, TcpStream};
-use hyperflux_fluxos::{AttachedDirExt, open_attached_dir, serial_println, spawn_closure};
+use hyperflux_fluxos::{AttachedDirExt, open_attached_dir, serial_println};
 use webserver_common::{
     RunConfig, build_error_response_into, build_response_into, find_header_end, parse_request,
     parse_run_cfg,
@@ -42,33 +40,10 @@ fn main() {
         }
     };
 
-    let cfg = Arc::new(cfg);
-    let mut handles = Vec::new();
-    let mut accepted = 0usize;
-    while accepted < cfg.max_connections {
-        let stream = match listener.accept() {
-            Ok(stream) => stream,
-            Err(e) => {
-                serial_println!("webserver_hyperflux: accept failed: {:?}", e);
-                break;
-            }
-        };
-        let cfg_for_conn = cfg.clone();
-        match spawn_closure(Box::new(move || serve_connection(stream, *cfg_for_conn))) {
-            Ok(handle) => {
-                handles.push(handle);
-                accepted += 1;
-            }
-            Err(e) => {
-                serial_println!("webserver_hyperflux: spawn failed: {:?}", e);
-                break;
-            }
-        }
-    }
-
-    for handle in handles {
-        handle.join();
-    }
+    let error = listener.serve(cfg.max_connections, move |stream| {
+        serve_connection(stream, cfg)
+    });
+    serial_println!("webserver_hyperflux: accept failed: {:?}", error);
 }
 
 fn load_config() -> RunConfig {
