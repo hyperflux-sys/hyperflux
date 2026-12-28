@@ -4,7 +4,7 @@
 
 # HyperFlux
 
-**Serverless on KVM, built for microsecond timescales**
+**Lightweight VMs that share CPU cores in microseconds**
 
 [![CI](https://github.com/totoroyyb/hyperflux/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/totoroyyb/hyperflux/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-e11d48)](#license)
@@ -19,20 +19,26 @@
 
 </div>
 
-HyperFlux runs each serverless workload in its own KVM virtual machine. It combines
-a host daemon, a small guest runtime and an optional kernel module, designed together
-so that starting a VM or giving it another CPU core costs as little as possible.
+Stop reserving cores for peak load. HyperFlux moves CPU cores between running VMs in
+tens of microseconds, so they go where the work is.
 
-- **[Cores follow the load.](#cores-follow-the-load)** A running VM gives up idle
-  cores and gets them back when load returns, with no CPU hotplug and no guest
-  reboot.
-- **[VMs start from a warm pool.](bench/vm-warm-startup/README.md)** Fluxion, the
-  host daemon, keeps prepared VMs and resets each one before it is used again, so a
-  new VM skips most of the setup.
-- **The guest is only your program and its runtime.** FluxOS provides threads,
-  memory allocation and TCP/IP. There is no Linux to boot in the guest.
-- **[You can watch it work.](toolings/README.md#hf-cmon)** `hf-cmon` shows live,
-  like htop, how VMs share the cores.
+- **Fast under load.** [Up to 10x lower p99 latency](https://arxiv.org/abs/2608.12633)
+  than Firecracker or Cloud Hypervisor on the same cores.
+- **Automatic.** HyperFlux spots waiting work and adds cores, even if it has to take
+  them from a busy background VM.
+- **Zero cores when idle.** A VM can give up every core and wake when a packet arrives.
+- **Tiny, yet multicore.** 3.2 MB of memory per VM and a 1.4 ms cold start.
+- **Isolated by hardware.** Every workload runs in its own KVM virtual machine.
+
+| | Memory per VM | Multicore | Add or remove cores while running |
+| --- | --- | --- | --- |
+| **HyperFlux** | **3.2 MB** | **yes** | **tens of µs** |
+| Hyperlight | 3.6 MB | no | no |
+| Firecracker | 50.5 MB | yes | no |
+| Cloud Hypervisor | 52.9 MB | yes | 100–200 ms |
+
+Guest programs are written in Rust for HyperFlux. Firecracker and Cloud Hypervisor
+were measured with a Linux guest.
 
 > [!NOTE]
 > HyperFlux is under active development. Interfaces and configuration can change.
