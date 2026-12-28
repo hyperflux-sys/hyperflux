@@ -8,8 +8,10 @@ on:
 permissions:
   contents: read
 
+# Each push to main gets a run of its own: it checks only what that push changed,
+# so a later one cannot stand in for it.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -18,8 +20,34 @@ env:
 # A repository can set the variable CI_FAST_ONLY to `true` to run only the lints
 # and the fast tests, for example in a private copy with limited minutes.
 jobs:
+  changes:
+    name: Changes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      lint: ${{ steps.changes.outputs.lint }}
+      test: ${{ steps.changes.outputs.test }}
+      rust: ${{ steps.changes.outputs.rust }}
+      kflux: ${{ steps.changes.outputs.kflux }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # All commits, but only the files of this one.
+          fetch-depth: 0
+          filter: blob:none
+      - name: Find the jobs that the changes can affect
+        id: changes
+        shell: bash # unlike the default, fails if the script does
+        env:
+          # A pull request is checked out merged into its base, the first parent.
+          BASE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || github.event.before }}
+        run: scripts/ci-changes.sh "$BASE" HEAD | tee -a "$GITHUB_OUTPUT"
+
   lint:
     name: Lint
+    needs: changes
+    if: needs.changes.outputs.lint == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -29,12 +57,16 @@ jobs:
       - name: Check scripts and workflows
         run: scripts/lint.sh scripts
       - name: Install the pinned toolchain
+        if: needs.changes.outputs.rust == 'true'
         run: rustup toolchain install --no-self-update
       - name: Check Rust code
+        if: needs.changes.outputs.rust == 'true'
         run: scripts/lint.sh rust
 
   test:
     name: Fast tests
+    needs: changes
+    if: needs.changes.outputs.test == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -61,12 +93,15 @@ jobs:
         working-directory: hyperflux
         run: cargo test --locked -p hyperflux-common -p hf-ctl --all-targets
       - name: Test the tools
+        if: needs.changes.outputs.rust == 'true'
         working-directory: toolings
         run: cargo test --locked
       - name: Test FluxOS on the host
+        if: needs.changes.outputs.rust == 'true'
         working-directory: hyperflux/hyperflux-fluxos
         run: cargo test --locked --target x86_64-unknown-linux-gnu --lib -- --test-threads=1
       - name: Test the benchmark crates
+        if: needs.changes.outputs.rust == 'true'
         run: |
           for crate in lc-common snapshots tpch memcached webserver x264 scenarios common/tsc-sync packet-net; do
             echo "::group::eval/$crate"
@@ -76,7 +111,8 @@ jobs:
 
   vm:
     name: VM tests
-    if: vars.CI_FAST_ONLY != 'true'
+    needs: changes
+    if: vars.CI_FAST_ONLY != 'true' && needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -96,7 +132,8 @@ jobs:
 
   build:
     name: Build
-    if: vars.CI_FAST_ONLY != 'true'
+    needs: changes
+    if: vars.CI_FAST_ONLY != 'true' && needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -113,7 +150,8 @@ jobs:
 
   kflux:
     name: Kernel module (${{ matrix.kernel }})
-    if: vars.CI_FAST_ONLY != 'true'
+    needs: changes
+    if: vars.CI_FAST_ONLY != 'true' && needs.changes.outputs.kflux == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     strategy:
@@ -142,3 +180,19 @@ jobs:
           make KDIR="$KDIR"
           make KDIR="$KDIR" clean
           make KDIR="$KDIR" TEST_MODE=1
+
+  # The one check to require in a branch rule. The other jobs may be skipped, and
+  # GitHub also skips them, without an error, if Changes fails.
+  passed:
+    name: CI passed
+    needs: [changes, lint, test, vm, build, kflux]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Check that no job failed
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "$RESULTS"
+          [[ "$RESULTS" != *failure* && "$RESULTS" != *cancelled* ]]

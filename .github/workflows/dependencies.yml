@@ -1,10 +1,21 @@
 name: Dependencies
 
-# Vulnerabilities become known without a change here, so this also runs weekly.
+# Runs when a dependency changes. Vulnerabilities become known without a change
+# here, so it also runs weekly.
 on:
   push:
     branches: [main]
+    paths:
+      - "**/Cargo.toml"
+      - "**/Cargo.lock"
+      - deny.toml
+      - .github/workflows/dependencies.yml
   pull_request:
+    paths:
+      - "**/Cargo.toml"
+      - "**/Cargo.lock"
+      - deny.toml
+      - .github/workflows/dependencies.yml
   schedule:
     - cron: "23 5 * * 1"
 
