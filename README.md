@@ -1,42 +1,77 @@
+<div align="center">
+
+<img src="docs/assets/logo.svg" alt="" width="128" height="128">
+
 # HyperFlux
 
-HyperFlux runs serverless workloads in KVM virtual machines and moves physical
-cores between running VMs. It is built to do this at microsecond timescales, so
-a VM can give up idle cores and get them back when load returns.
+**Serverless on KVM, built for microsecond timescales**
 
-A virtual CPU is an ordinary host thread. Giving a VM another core means placing
-one of its waiting vCPU threads on that core, with no CPU hotplug and no guest
-reboot. The guest runtime cooperates: it moves its own threads off a vCPU before
-the host takes the core away.
+[![CI](https://github.com/totoroyyb/hyperflux/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/totoroyyb/hyperflux/actions/workflows/ci.yml)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-e11d48)](#license)
+[![Platform: Linux x86-64 with KVM](https://img.shields.io/badge/platform-Linux%20x86--64%20%C2%B7%20KVM-57606a)](#requirements)
+[![Guests: no_std Rust](https://img.shields.io/badge/guests-no__std%20Rust-f97316)](#writing-a-guest-program)
+
+[Quick start](#quick-start) ·
+[Demo](#see-it-run) ·
+[How it works](#how-it-works) ·
+[Benchmarks](#benchmarks) ·
+[Documentation](#documentation)
+
+</div>
+
+HyperFlux runs each serverless workload in its own KVM virtual machine. It combines
+a host daemon, a small guest runtime and an optional kernel module, designed together
+so that starting a VM or giving it another CPU core costs as little as possible.
+
+- **[Cores follow the load.](#cores-follow-the-load)** A running VM gives up idle
+  cores and gets them back when load returns, with no CPU hotplug and no guest
+  reboot.
+- **[VMs start from a warm pool.](bench/vm-warm-startup/README.md)** Fluxion, the
+  host daemon, keeps prepared VMs and resets each one before it is used again, so a
+  new VM skips most of the setup.
+- **The guest is only your program and its runtime.** FluxOS provides threads,
+  memory allocation and TCP/IP. There is no Linux to boot in the guest.
+- **[You can watch it work.](toolings/README.md#hf-cmon)** `hf-cmon` shows live,
+  like htop, how VMs share the cores.
+
+> [!NOTE]
+> HyperFlux is under active development. Interfaces and configuration can change.
+
+## See it run
+
+### Cores follow the load
 
 [![Video: hf-cmon shows cores moving between four VMs as the load changes](demo/hf-cmon.jpg)](https://vimeo.com/1258284375)
 
 Four VMs share 11 cores while the load on two of them changes. Click the picture to
 watch the video, or [run the demo](demo/README.md) yourself.
 
-HyperFlux is under active development. Interfaces and configuration can change.
+## How it works
 
-## Components
+```mermaid
+flowchart LR
+    ctl["hf-ctl<br/>hf-cmon"] -->|control<br/>socket| fluxion
+    subgraph host["Linux host"]
+        fluxion["<b>Fluxion</b><br/>creates VMs<br/>assigns cores<br/>routes packets"]
+        kflux["<b>kFlux</b><br/>kernel module"]
+        vm1["<b>VM</b><br/>your program<br/>+ FluxOS"]
+        vm2["<b>VM</b><br/>your program<br/>+ FluxOS"]
+        fluxion -->|core<br/>assignments| kflux
+        kflux -->|runs vCPUs| vm1
+        kflux -->|runs vCPUs| vm2
+    end
+```
 
-| Path | Component |
-| --- | --- |
-| [`hyperflux/fluxion`](hyperflux/fluxion) | Fluxion, the host daemon. It creates VMs, assigns cores and routes packets. |
-| [`hyperflux/hyperflux-vmm`](hyperflux/hyperflux-vmm) | The KVM virtual machine monitor, a library used by Fluxion. |
-| [`hyperflux/hyperflux-fluxos`](hyperflux/hyperflux-fluxos) | FluxOS, the guest runtime: threads, memory allocation and TCP/IP. |
-| [`hyperflux/kflux`](hyperflux/kflux) | kFlux, a Linux kernel module that assigns cores through shared memory. |
-| [`hyperflux/hf-ctl`](hyperflux/hf-ctl) | The command-line client for Fluxion. |
-| [`toolings/hf-cmon`](toolings/README.md#hf-cmon) | A live view, like htop, of how VMs share the cores. |
-| [`hyperflux/hyperflux-common`](hyperflux/hyperflux-common) | Types and memory layout shared by host and guest. |
-| [`hyperflux/apps`](hyperflux/apps) | Memcached-compatible server, web server and video encoder for FluxOS. |
-| [`hyperflux/hyperflux-guest-apps`](hyperflux/hyperflux-guest-apps) | Example guests and test programs. |
-| [`bench`](bench/README.md), [`eval`](eval/README.md) | Benchmarks. |
-
-Guest programs are `no_std` Rust programs linked with FluxOS. HyperFlux does not
-run Linux binaries or container images.
+A virtual CPU is an ordinary host thread. Giving a VM another core means placing
+one of its waiting vCPU threads on that core. The guest runtime cooperates: it moves
+its own threads off a vCPU before the host takes the core away.
 
 Fluxion can assign cores in two ways. The **kFlux** module is the fast path and
 the one the benchmarks use. The **affinity** fallback uses `sched_setaffinity`;
 it is slower but needs no kernel module.
+
+Guest programs are `no_std` Rust programs linked with FluxOS. HyperFlux does not
+run Linux binaries or container images.
 
 ## Requirements
 
@@ -103,8 +138,11 @@ sudo hyperflux/target/release/fluxion --socket /tmp/fluxion.sock \
 ```
 
 Use `hf-ctl` as before. After you stop Fluxion, remove the module with
-`sudo rmmod kflux`. Loading kFlux replaces the host's CPU idle handling until you
-remove it, so use a machine you can reboot.
+`sudo rmmod kflux`.
+
+> [!WARNING]
+> Loading kFlux replaces the host's CPU idle handling until you remove it, so use a
+> machine you can reboot.
 
 ### Before running on a shared machine
 
@@ -148,6 +186,21 @@ kFlux: it loads a test build of the module and needs `sudo`.
 - [Colocation scenario files](docs/reference/scenarios-schema.md)
 - Each component's `AGENTS.md` describes its design rules. They are written for
   people as well as coding agents.
+
+## Repository layout
+
+| Path | Component |
+| --- | --- |
+| [`hyperflux/fluxion`](hyperflux/fluxion) | Fluxion, the host daemon. It creates VMs, assigns cores and routes packets. |
+| [`hyperflux/hyperflux-vmm`](hyperflux/hyperflux-vmm) | The KVM virtual machine monitor, a library used by Fluxion. |
+| [`hyperflux/hyperflux-fluxos`](hyperflux/hyperflux-fluxos) | FluxOS, the guest runtime: threads, memory allocation and TCP/IP. |
+| [`hyperflux/kflux`](hyperflux/kflux) | kFlux, a Linux kernel module that assigns cores through shared memory. |
+| [`hyperflux/hf-ctl`](hyperflux/hf-ctl) | The command-line client for Fluxion. |
+| [`toolings/hf-cmon`](toolings/README.md#hf-cmon) | A live view, like htop, of how VMs share the cores. |
+| [`hyperflux/hyperflux-common`](hyperflux/hyperflux-common) | Types and memory layout shared by host and guest. |
+| [`hyperflux/apps`](hyperflux/apps) | Memcached-compatible server, web server and video encoder for FluxOS. |
+| [`hyperflux/hyperflux-guest-apps`](hyperflux/hyperflux-guest-apps) | Example guests and test programs. |
+| [`bench`](bench/README.md), [`eval`](eval/README.md) | Benchmarks. |
 
 ## License
 
