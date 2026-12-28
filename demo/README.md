@@ -4,6 +4,10 @@ Four VMs share the cores of one machine. A second machine keeps changing the loa
 on two of them, and [`hf-cmon`](../toolings/README.md#hf-cmon) shows how Fluxion
 moves cores to where the work is, thousands of times per second.
 
+[![Video: hf-cmon shows cores moving between four VMs as the load changes](hf-cmon.jpg)](https://vimeo.com/1258284375)
+
+Click the picture to watch the video (76 seconds).
+
 | VM | Class | Work |
 | --- | --- | --- |
 | `cache-a`, `cache-b` | latency-critical | memcached, 1 to 8 cores each; the client sends the requests |

@@ -9,6 +9,11 @@ one of its waiting vCPU threads on that core, with no CPU hotplug and no guest
 reboot. The guest runtime cooperates: it moves its own threads off a vCPU before
 the host takes the core away.
 
+[![Video: hf-cmon shows cores moving between four VMs as the load changes](demo/hf-cmon.jpg)](https://vimeo.com/1258284375)
+
+Four VMs share 11 cores while the load on two of them changes. Click the picture to
+watch the video, or [run the demo](demo/README.md) yourself.
+
 HyperFlux is under active development. Interfaces and configuration can change.
 
 ## Components
