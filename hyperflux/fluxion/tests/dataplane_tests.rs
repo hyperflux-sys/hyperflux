@@ -4446,16 +4446,18 @@ fn test_destroy_does_not_wait_for_the_shell_to_be_recycled() {
     );
 }
 
-/// Destroys a VM while another one computes on the first VM core, and expects
-/// the clean-up to stay off the VM cores.
+/// Destroys a VM and expects the clean-up to stay off the VM cores. The last of
+/// `cores` is the housekeeping core and the one before it runs that VM; on each
+/// of the others, another VM keeps computing.
 fn check_recycling_a_shell_leaves_vm_cores_alone(cores: &[usize], backend: ActuationBackend) {
-    let &[busy_core, freed_core, housekeeping_core] = cores else {
-        panic!("needs three cores, got {cores:?}");
+    let [busy_cores @ .., freed_core, housekeeping_core] = cores else {
+        panic!("needs two cores, got {cores:?}");
     };
+    let (freed_core, housekeeping_core) = (*freed_core, *housekeeping_core);
     let config = DataplaneConfig {
         orchestrator_config: OrchestratorConfig::default(),
         actuation_backend: backend,
-        vm_cores: vec![busy_core, freed_core],
+        vm_cores: cores[..cores.len() - 1].to_vec(),
         #[cfg(feature = "dpdk-net")]
         dpdk_backend: None,
     };
@@ -4463,14 +4465,18 @@ fn check_recycling_a_shell_leaves_vm_cores_alone(cores: &[usize], backend: Actua
     let mut dataplane =
         Dataplane::new(config, rx, housekeeping_core, housekeeping_core).expect("start dataplane");
     let shells = dataplane.warm_pool.len();
-    boot_warm_vm(&mut dataplane, "adversarial_donor_compute", busy_core);
+    for &core in busy_cores {
+        boot_warm_vm(&mut dataplane, "adversarial_donor_compute", core);
+    }
     let victim = boot_warm_vm(&mut dataplane, "adversarial_donor_compute", freed_core);
 
     let commands = |dataplane: &Dataplane| {
-        dataplane
-            .kflux
-            .as_ref()
-            .map(|kflux| kflux.snapshot(busy_core).generation)
+        dataplane.kflux.as_ref().map(|kflux| {
+            busy_cores
+                .iter()
+                .map(|&core| kflux.snapshot(core).generation)
+                .collect::<Vec<_>>()
+        })
     };
     let commands_before = commands(&dataplane);
     let destroyed = dataplane.cmd_destroy(victim);
@@ -4484,7 +4490,7 @@ fn check_recycling_a_shell_leaves_vm_cores_alone(cores: &[usize], backend: Actua
     );
     assert_eq!(
         dataplane.warm_pool.len(),
-        shells - 1,
+        shells - busy_cores.len(),
         "the shell did not come back to the pool"
     );
     while let Some(shell) = dataplane.warm_pool.acquire(32 * 1024 * 1024, 1) {
@@ -4499,7 +4505,7 @@ fn check_recycling_a_shell_leaves_vm_cores_alone(cores: &[usize], backend: Actua
 #[test]
 fn test_recycling_a_shell_leaves_vm_cores_alone() {
     install_sigusr1_handler();
-    let cores = available_vm_cores(3);
+    let cores = available_vm_cores(2);
     check_recycling_a_shell_leaves_vm_cores_alone(&cores, ActuationBackend::Affinity);
 }
 
