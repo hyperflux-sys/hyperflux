@@ -156,10 +156,12 @@ fn a_failed_command_is_reported() {
 
 /// `--vm` is a hidden alias of `--name`. Scripts used to give it a VM ID, which
 /// is never a name, and hid the error.
+///
+/// This does not look in `docs`, where a dated record may quote an old command.
 #[test]
 fn scripts_do_not_use_the_vm_alias() {
     let mut files = Vec::new();
-    for dir in ["bench", "docs", "eval", "scripts"] {
+    for dir in ["bench", "eval", "scripts"] {
         collect_files(&repo_root().join(dir), &mut files);
     }
     assert!(!files.is_empty());
