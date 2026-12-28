@@ -318,7 +318,7 @@ pub mod experimental {
     pub mod runtime {
         pub use crate::percpu::{get_percpu, preempt_disable, preempt_enable};
         pub use crate::sched::init_scheduler;
-        pub use crate::stack_pool::STACK_ALLOCATOR;
+        pub use crate::vcpu_memory::init_memory;
 
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         pub struct SpawnTcacheState {

@@ -71,6 +71,8 @@
 //!                     │ Mapped with 2 MB huge pages (PD[1..B])     │
 //!                     │                                            │
 //!  binary_end_aligned ├────────────────────────────────────────────┤ ← BootInfo.stack_start
+//!                     │ Scheduler stacks (N × 128 KB)              │
+//!                     ├ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─  ┤
 //!                     │ Thread stack pool (FluxOS runtime)         │
 //!                     │  ┌─ 256 KB per thread ─────────────────┐   │
 //!                     │  │ guard page (4 KB, unmapped at boot) │   │

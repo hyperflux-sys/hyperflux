@@ -28,6 +28,7 @@ mod tcache;
 pub mod thread;
 mod thread_alloc;
 pub mod time;
+mod vcpu_memory;
 mod wait_list;
 
 pub use attached_dir::{
@@ -238,8 +239,15 @@ pub fn __fluxos_entry(main_fn: fn()) -> ! {
         sched::set_initial_stack_pool_clean(
             boot_info.flags & hyperflux_common::BOOT_INFO_FLAG_STACK_POOL_CLEAN != 0,
         );
-        stack_pool::STACK_ALLOCATOR.init(stack_start, stack_pool_start);
-        page_pool::PAGE_ALLOCATOR.init(stack_pool_start, net_region_base as usize);
+        if let Err(error) = vcpu_memory::init_memory(
+            boot_num_vcpus,
+            stack_start,
+            stack_pool_start,
+            net_region_base as usize,
+        ) {
+            FLUXOS_BOOT_STATE.store(BOOT_STATE_FAILED, Ordering::Release);
+            panic!("{error}");
+        }
         sync::init_shutdown_token();
         metrics::record_probe(hyperflux_common::metrics::PROBE_BOOT_PGALLOC);
         FLUXOS_MEMORY_SIZE.store(memory_size, Ordering::Release);

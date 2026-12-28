@@ -29,6 +29,8 @@ if ((cpus < 4)); then
     test_fluxos_closure_stack_churn_survives_forced_preempt_cycles
     test_fluxos_exited_threads_are_reused_safely
     test_fluxos_joins_wait_for_completion
+    test_fluxos_vcpus_start_when_the_heap_is_full
+    test_fluxos_vcpus_start_when_threads_use_every_stack
     test_two_vm_transfer_regression_uses_live_metrics_and_completes_guest_work
   )
 fi

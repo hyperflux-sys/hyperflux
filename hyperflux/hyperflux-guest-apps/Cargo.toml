@@ -255,6 +255,10 @@ name = "stack_reclaim_probe"
 path = "examples/stack_reclaim_probe.rs"
 
 [[example]]
+name = "late_vcpu_start_probe"
+path = "examples/late_vcpu_start_probe.rs"
+
+[[example]]
 name = "contention_probe"
 path = "examples/contention_probe.rs"
 

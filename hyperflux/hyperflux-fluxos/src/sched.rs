@@ -47,8 +47,8 @@ use crate::wait_list::ThreadRef;
 use hyperflux_common::MAX_SUPPORTED_VCPUS;
 
 const RUN_QUEUE_CAPACITY: usize = 32;
-const RUNTIME_STACK_SIZE: usize = 64 * 1024;
-const PREEMPT_STACK_SIZE: usize = 64 * 1024;
+pub(crate) const RUNTIME_STACK_SIZE: usize = 64 * 1024;
+pub(crate) const PREEMPT_STACK_SIZE: usize = 64 * 1024;
 const ASYNC_SAVED_GPR_COUNT: u64 = 15;
 #[cfg(any(feature = "debug", feature = "stack-diag"))]
 const THREAD_REGISTRY_CAPACITY: usize = 8192;
@@ -1346,14 +1346,6 @@ impl Scheduler {
         }
     }
 
-    fn runtime_stack_layout() -> Result<Layout, ()> {
-        Layout::from_size_align(RUNTIME_STACK_SIZE, PAGE_SIZE).map_err(|_| ())
-    }
-
-    fn preempt_stack_layout() -> Result<Layout, ()> {
-        Layout::from_size_align(PREEMPT_STACK_SIZE, PAGE_SIZE).map_err(|_| ())
-    }
-
     #[cfg(feature = "stack-diag")]
     fn diagnose_scheduler_stack_pages(
         &self,
@@ -1848,21 +1840,11 @@ impl Scheduler {
         get_percpu().preempt_stack_top = unsafe { stack_base.add(PREEMPT_STACK_SIZE) };
     }
 
-    fn init_runtime_stack(&mut self) -> Result<(), ()> {
-        let layout = Self::runtime_stack_layout()?;
-        let stack_base = STACK_ALLOCATOR.alloc_stack(layout);
-        if stack_base.is_null() {
-            return Err(());
-        }
-        self.init_runtime_stack_context(stack_base, SchedulerStackInitKind::InitialBoot);
-
-        let layout = Self::preempt_stack_layout()?;
-        let stack_base = STACK_ALLOCATOR.alloc_stack(layout);
-        if stack_base.is_null() {
-            return Err(());
-        }
-        self.init_preempt_stack_context(stack_base, SchedulerStackInitKind::InitialBoot);
-        Ok(())
+    fn init_scheduler_stacks(&mut self) {
+        let runtime = crate::vcpu_memory::scheduler_stacks(self.vcpu_id);
+        self.init_runtime_stack_context(runtime, SchedulerStackInitKind::InitialBoot);
+        let preempt = unsafe { runtime.add(RUNTIME_STACK_SIZE) };
+        self.init_preempt_stack_context(preempt, SchedulerStackInitKind::InitialBoot);
     }
 
     fn reset_for_reentry(&mut self) {
@@ -3983,10 +3965,7 @@ pub fn init_scheduler(vcpu_id: usize) {
         SCHEDULERS[vcpu_id].store(percpu_ptr, Ordering::SeqCst);
 
         let percpu = get_percpu();
-        percpu
-            .scheduler
-            .init_runtime_stack()
-            .expect("failed to allocate scheduler runtime stack");
+        percpu.scheduler.init_scheduler_stacks();
         percpu.thread_count = 0;
         reset_preempt_count(percpu);
         percpu.preempt_pending.store(false, Ordering::Release);

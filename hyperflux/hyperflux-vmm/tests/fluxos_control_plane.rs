@@ -929,6 +929,87 @@ fn test_fluxos_cached_stacks_are_shared() {
 }
 
 #[test]
+fn test_fluxos_vcpus_start_when_threads_use_every_stack() {
+    check_late_vcpu_start("stacks");
+}
+
+#[test]
+fn test_fluxos_vcpus_start_when_the_heap_is_full() {
+    check_late_vcpu_start("heap");
+}
+
+/// Gives the guest two more cores only after it has used up its memory. One is
+/// not enough: thread stacks can leave a gap that is just right for one vCPU.
+fn check_late_vcpu_start(used_up: &str) {
+    // Only a hang or a panic takes this long.
+    const TIMEOUT: Duration = Duration::from_secs(30);
+
+    init_tracing();
+
+    let binary = load_guest_app_binary("late_vcpu_start_probe");
+    let cores = available_vm_cores(3);
+    let vm = InteractiveVm::boot_with_active_vcpus_and_config(
+        &binary,
+        VmConfig {
+            num_vcpus: 3,
+            args: vec![used_up.to_string()],
+            ..VmConfig::default()
+        },
+        &[(0, cores[0])],
+    );
+
+    assert!(
+        vm.wait_until(TIMEOUT, |vm| vm.serial_text().contains("used up")),
+        "the guest did not use up its {used_up}. Serial: '{}'",
+        vm.serial_text()
+    );
+
+    for (vcpu_id, &core_id) in cores.iter().enumerate().skip(1) {
+        vm.set_vcpu_affinity_to_core(vcpu_id, core_id)
+            .expect("pin vCPU before activation");
+        vm.control.activate_on_core(vcpu_id, core_id);
+        vm.interrupt_vcpu(vcpu_id);
+    }
+
+    assert!(
+        vm.wait_until(TIMEOUT, |vm| vm
+            .serial_text()
+            .contains("late_vcpu_start_probe: ok")),
+        "both vCPUs should start and run threads. Serial: '{}'",
+        vm.serial_text()
+    );
+    vm.finish();
+}
+
+/// 32 vCPUs need all of the 4 MB that a 16 MB VM has for stacks, which leaves
+/// none for the main thread.
+#[test]
+fn test_fluxos_names_the_problem_when_vcpus_do_not_fit() {
+    init_tracing();
+
+    let binary = load_guest_app_binary("late_vcpu_start_probe");
+    let cores = available_vm_cores(1);
+    let vm = InteractiveVm::boot_with_active_vcpus_and_memory(
+        &binary,
+        32,
+        &[(0, cores[0])],
+        16 * 1024 * 1024,
+    );
+    assert!(
+        vm.wait_until(Duration::from_secs(30), |vm| vm
+            .serial_text()
+            .contains("Give the VM more memory or fewer vCPUs")),
+        "boot should say what is wrong. Serial: '{}'",
+        vm.serial_text()
+    );
+    let output = vm.finish();
+    assert!(
+        output.contains("a VM with 32 vCPUs needs at least 4352 KB for stacks"),
+        "Serial: '{output}'"
+    );
+}
+
+#[test]
 fn test_vm_run_returns_when_polling_vcpus_never_halt() {
     init_tracing();
 

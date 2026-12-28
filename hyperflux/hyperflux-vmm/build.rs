@@ -85,6 +85,7 @@ const GUEST_APPS_EXAMPLES: &[&str] = &[
     "thread_reuse_stress",
     "yield_fairness_probe",
     "stack_reclaim_probe",
+    "late_vcpu_start_probe",
     "contention_probe",
     "heap_cross_vcpu_mixed_pressure",
     "heap_slab_live_reuse_integrity",
