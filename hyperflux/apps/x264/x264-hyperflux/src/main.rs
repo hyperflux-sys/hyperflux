@@ -4,10 +4,8 @@
 extern crate alloc;
 
 use alloc::boxed::Box;
-use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, Ordering};
 
 use hyperflux_fluxos::fluxos::{experimental, runtime};
 use hyperflux_fluxos::net::{TcpListener, TcpStream};
@@ -45,38 +43,10 @@ fn main() {
         }
     };
 
-    let shutdown = Arc::new(AtomicBool::new(false));
-    let cfg = Arc::new(cfg);
-    let mut handles = Vec::new();
-    let mut accepted = 0usize;
-    while accepted < cfg.max_connections && !shutdown.load(Ordering::Acquire) {
-        let stream = match listener.accept() {
-            Ok(stream) => stream,
-            Err(e) => {
-                serial_println!("x264_hyperflux: accept failed: {:?}", e);
-                break;
-            }
-        };
-        let cfg_conn = cfg.clone();
-        let shutdown_conn = shutdown.clone();
-        match spawn_closure(Box::new(move || {
-            serve_connection(stream, *cfg_conn, shutdown_conn)
-        })) {
-            Ok(handle) => {
-                handles.push(handle);
-                accepted += 1;
-            }
-            Err(e) => {
-                serial_println!("x264_hyperflux: connection spawn failed: {:?}", e);
-                break;
-            }
-        }
-    }
-
-    for handle in handles {
-        handle.join();
-    }
-    serial_println!("x264_hyperflux: exiting");
+    let error = listener.serve(cfg.max_connections, move |stream| {
+        serve_connection(stream, cfg)
+    });
+    serial_println!("x264_hyperflux: accept failed: {:?}", error);
 }
 
 fn load_config() -> RunConfig {
@@ -97,7 +67,7 @@ fn read_attached_run_cfg() -> Option<RunConfig> {
     }
 }
 
-fn serve_connection(stream: TcpStream, cfg: RunConfig, shutdown: Arc<AtomicBool>) {
+fn serve_connection(stream: TcpStream, cfg: RunConfig) {
     loop {
         let mut req_buf = [0u8; REQUEST_LEN];
         if !recv_exact(&stream, &mut req_buf) {
@@ -111,8 +81,6 @@ fn serve_connection(stream: TcpStream, cfg: RunConfig, shutdown: Arc<AtomicBool>
             }
         };
         if req.request_id == SHUTDOWN_SENTINEL {
-            serial_println!("x264_hyperflux: shutdown sentinel");
-            shutdown.store(true, Ordering::Release);
             return;
         }
 
@@ -135,14 +103,17 @@ fn execute_parallel(req: EncodeRequest, cfg: RunConfig) -> EncodeStats {
 
     for worker_id in 0..workers {
         let slot_ptr = &mut slots[worker_id] as *mut EncodeStats as usize;
-        let handle = spawn_closure(Box::new(move || {
+        let encode = move || {
             let stats = encode_partition(req, worker_id, workers);
             unsafe {
                 *(slot_ptr as *mut EncodeStats) = stats;
             }
-        }))
-        .expect("x264 worker spawn failed");
-        handles.push(handle);
+        };
+        match spawn_closure(Box::new(encode)) {
+            Ok(handle) => handles.push(handle),
+            // No memory for another thread, so this one does the work.
+            Err(_) => encode(),
+        }
     }
 
     for handle in handles {

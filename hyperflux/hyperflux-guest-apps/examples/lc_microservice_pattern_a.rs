@@ -270,7 +270,8 @@ fn main() {
             }
             Err(e) => {
                 serial_println!("lc_microservice_pattern_a: spawn_closure failed: {:?}", e);
-                break;
+                // That closed the connection. The next one may find a free stack.
+                continue;
             }
         }
         served += 1;

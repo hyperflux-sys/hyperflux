@@ -25,6 +25,8 @@ const WAIT_PRESSURE_SERVER_IP_U32: u32 = 0x0a4d_0014;
 const WAIT_PRESSURE_CLIENT_IP_U32: u32 = 0x0a4d_0015;
 const NET_API_SERVER_IP_U32: u32 = 0x0a4d_0018;
 const NET_API_CLIENT_IP_U32: u32 = 0x0a4d_0019;
+const SERVE_SERVER_IP_U32: u32 = 0x0a4d_001c;
+const SERVE_CLIENT_IP_U32: u32 = 0x0a4d_001d;
 const STRESS_BULK_LEN: usize = 256 * 1024;
 const STRESS_CONNECTIONS: usize = 4;
 const STRESS_PAYLOAD_FLOOR: u64 = (STRESS_BULK_LEN * STRESS_CONNECTIONS * 2) as u64;
@@ -664,6 +666,50 @@ fn packet_net_api_guest_to_guest() {
         (server_vm, "api_net_listener: success"),
     ] {
         wait_for_serial(&daemon, vm, marker, Duration::from_secs(20));
+    }
+
+    destroy_vm(&daemon, client_vm);
+    destroy_vm(&daemon, server_vm);
+    wait_for_vm_count(&daemon, 0, Duration::from_secs(5));
+    daemon.stop();
+}
+
+#[test]
+fn packet_serve_goes_on_after_refusing_connections() {
+    let Some(daemon) = spawn_packet_daemon(2) else {
+        return;
+    };
+
+    let server_vm = create_packet_vm(
+        &daemon,
+        SERVE_SERVER_IP_U32,
+        [0x02, 0x00, 0x00, 0x00, 0x77, 0x1c],
+    );
+    boot_vm(&daemon, server_vm, "packet_serve_server");
+    wait_for_serial(
+        &daemon,
+        server_vm,
+        "packet_serve_server: listening",
+        Duration::from_secs(20),
+    );
+    let client_vm = create_packet_vm(
+        &daemon,
+        SERVE_CLIENT_IP_U32,
+        [0x02, 0x00, 0x00, 0x00, 0x77, 0x1d],
+    );
+    boot_vm(&daemon, client_vm, "packet_serve_client");
+    wait_for_serial(
+        &daemon,
+        client_vm,
+        "packet_serve_client: success",
+        Duration::from_secs(60),
+    );
+    let output = serial_output(&daemon, server_vm);
+    for reason in [
+        "4 are open and that is the limit",
+        "no memory for another thread",
+    ] {
+        assert!(output.contains(reason), "{reason:?} not in {output}");
     }
 
     destroy_vm(&daemon, client_vm);

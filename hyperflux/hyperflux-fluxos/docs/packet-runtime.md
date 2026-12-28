@@ -6,7 +6,8 @@ retained buffers, or voluntary idle behavior.
 
 Guest-side TCP via the queue-group shared-memory ABI:
 - `TcpStream`: `connect(SocketAddrV4)`, `connect_raw(ip, port)`, `send`, `recv`, `try_send`, `try_recv`, `close`
-- `TcpListener`: `bind(port, backlog)`, `accept`, `try_accept`, `close`
+- `TcpListener`: `bind(port, backlog)`, `accept`, `try_accept`, `close`, and
+  `serve(max_open, handler)`, which runs a handler for every connection on a thread of its own
 
 Networked guests use `Packet`, which runs the FluxOS TCP/IP stack over a shared-memory Ethernet device with static IPv4/MAC/effective MTU provided in `NetDeviceConfig`; blocking Packet connect/send/recv/accept park on per-socket readiness events instead of yield-looping. When the VMM sets `BOOT_INFO_FLAG_NET_REGION_HOST_INIT`, Packet init treats `NetDeviceConfig`, `NetRegionHeader.packet_buf_size`, and lane metadata as host-authoritative after ABI/header validation. The Packet TCP behavior is Caladan-parity for the benchmark path: MSS and window-scale negotiation, RFC-style acceptability/RST handling, bounded out-of-order receive drain, delayed ACKs, zero-window probes, fast retransmit, RTO retransmit, and full close-state coverage through `CLOSING`/`TIME_WAIT`. Jumbo MTUs are host-policy controlled; FluxOS sizes TX/RX shared-memory frame copies, TCP MSS, and TCP mbuf capacity from the host-published effective MTU/slot size. VMs default to disabled networking unless Packet is configured explicitly. Packet lane count is topology-derived as `min(configured_vcpus, 64)`, matching the runtime progress lane space; workload scripts and guest boot env do not select Packet lane counts.
 

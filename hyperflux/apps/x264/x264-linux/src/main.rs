@@ -44,17 +44,21 @@ fn real_main() -> Result<(), String> {
     );
 
     let shutdown = Arc::new(AtomicBool::new(false));
-    let mut handles = Vec::new();
-    let mut accepted = 0usize;
-    while accepted < args.cfg.max_connections && !shutdown.load(Ordering::Acquire) {
+    while !shutdown.load(Ordering::Acquire) {
         match listener.accept() {
+            // Each open connection holds one more reference.
+            Ok(_) if Arc::strong_count(&shutdown) > args.cfg.max_connections => {
+                eprintln!("x264-linux: closed a connection over the limit");
+            }
             Ok((stream, _)) => {
                 let shutdown_conn = shutdown.clone();
                 let cfg = args.cfg;
-                handles.push(thread::spawn(move || {
+                let result = thread::Builder::new().spawn(move || {
                     serve_connection(stream, cfg, shutdown_conn);
-                }));
-                accepted += 1;
+                });
+                if let Err(e) = result {
+                    eprintln!("x264-linux: closed a connection without a thread: {e}");
+                }
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(1));
@@ -63,8 +67,9 @@ fn real_main() -> Result<(), String> {
         }
     }
 
-    for handle in handles {
-        let _ = handle.join();
+    // Requests that are still running finish first.
+    while Arc::strong_count(&shutdown) > 1 {
+        thread::sleep(Duration::from_millis(1));
     }
     Ok(())
 }
