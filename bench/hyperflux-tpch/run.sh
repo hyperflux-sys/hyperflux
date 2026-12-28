@@ -15,7 +15,8 @@ source "${REPO_ROOT}/bench/lib/cpu-affinity.sh"
 LOG_PREFIX="[hyperflux-tpch]"
 SOCKET_DIR=""
 FLUXION_PID=""
-VM_ID=""
+VM_NAME="tpch"
+VM_BOOTED=0
 PACKET_LINKS_CREATED=0
 
 note() {
@@ -91,8 +92,8 @@ stop_fluxion() {
 
 cleanup() {
   local rc=$?
-  if [[ -n "${VM_ID}" ]]; then
-    "${REPO_ROOT}/hyperflux/target/release/hf-ctl" --socket "${FLUXION_SOCKET}" destroy --vm "${VM_ID}" >/dev/null 2>&1 || true
+  if [[ "${VM_BOOTED}" -eq 1 ]]; then
+    bench_hf_ctl destroy --name "${VM_NAME}" >/dev/null || true
   fi
   stop_fluxion
   if [[ -n "${SOCKET_DIR}" ]]; then
@@ -325,10 +326,8 @@ done
 [[ -S "${FLUXION_SOCKET}" ]] || die "Fluxion did not open ${FLUXION_SOCKET}"
 
 note "creating and booting tpch_q1 VM"
-run_cmd=(
-  "${REPO_ROOT}/hyperflux/target/release/hf-ctl"
-  --socket "${FLUXION_SOCKET}"
-  run
+run_args=(
+  --name "${VM_NAME}"
   --max-cores "${VM_MAX_CORES}"
   --memory "${VM_MEMORY_MB}"
   --elf "${REPO_ROOT}/hyperflux/hyperflux-guest-apps/target/x86_64-unknown-none/release/tpch_q1"
@@ -343,29 +342,19 @@ run_cmd=(
   --net-mac "${GUEST_MAC}"
 )
 if [[ -n "${VM_ALLOWED_CORES}" ]]; then
-  run_cmd+=(--allowed-cores "${VM_ALLOWED_CORES}")
+  run_args+=(--allowed-cores "${VM_ALLOWED_CORES}")
 fi
 if [[ -n "${GUEST_ENV}" ]]; then
   read -r -a guest_env_pairs <<<"${GUEST_ENV}"
   for guest_env_pair in "${guest_env_pairs[@]}"; do
-    run_cmd+=(--env "${guest_env_pair}")
+    run_args+=(--env "${guest_env_pair}")
   done
 fi
-set +e
-RUN_OUTPUT="$("${run_cmd[@]}" 2>&1)"
-run_status=$?
-set -e
-printf '%s\n' "${RUN_OUTPUT}" >"${OUT_ROOT}/hf-ctl-run.log"
-if [[ "${run_status}" -ne 0 ]]; then
-  sed 's/^/[hf-ctl run] /' "${OUT_ROOT}/hf-ctl-run.log" >&2 || true
-  die "hf-ctl run failed with status ${run_status}"
-fi
-VM_ID="$(printf '%s\n' "${RUN_OUTPUT}" | sed -n -E -e 's/.*VM ([0-9]+) created.*/\1/p' -e 's/.*VM .* created \(id=([0-9]+),.*/\1/p' | tail -n1)"
-[[ "${VM_ID}" =~ ^[0-9]+$ ]] || die "could not parse VM id from hf-ctl run output; see ${OUT_ROOT}/hf-ctl-run.log"
+bench_run_vm "${OUT_ROOT}/hf-ctl-run.log" "${run_args[@]}" || die "hf-ctl run failed"
+VM_BOOTED=1
 
 wait_for_tcp "${GUEST_IP}" "${PORT}" || {
-  "${REPO_ROOT}/hyperflux/target/release/hf-ctl" --socket "${FLUXION_SOCKET}" serial-output --vm "${VM_ID}" \
-    >"${OUT_ROOT}/serial-timeout.json" 2>"${OUT_ROOT}/serial-timeout.err" || true
+  bench_save_hf_ctl "${OUT_ROOT}/serial-timeout.json" serial-output --name "${VM_NAME}"
   sed 's/^/[fluxion] /' "${FLUXION_LOG}" >&2 || true
   die "timed out waiting for TPC-H Q1 at ${DRIVER_ADDR}"
 }
@@ -388,14 +377,10 @@ if [[ -n "${HOST_AFFINITY_CORES}" ]]; then
 fi
 "${driver_launch_cmd[@]}" >"${DRIVER_OUT}/stdout.log" 2>"${DRIVER_OUT}/stderr.log" || driver_status=$?
 
-"${REPO_ROOT}/hyperflux/target/release/hf-ctl" --socket "${FLUXION_SOCKET}" \
-  metrics --vm "${VM_ID}" >"${OUT_ROOT}/hf-ctl-metrics.json" 2>"${OUT_ROOT}/hf-ctl-metrics.err" || true
-"${REPO_ROOT}/hyperflux/target/release/hf-ctl" --socket "${FLUXION_SOCKET}" \
-  bench-metrics --vm "${VM_ID}" >"${OUT_ROOT}/hf-ctl-bench-metrics.json" 2>"${OUT_ROOT}/hf-ctl-bench-metrics.err" || true
-"${REPO_ROOT}/hyperflux/target/release/hf-ctl" --socket "${FLUXION_SOCKET}" \
-  serial-output --vm "${VM_ID}" >"${OUT_ROOT}/hf-ctl-serial.json" 2>"${OUT_ROOT}/hf-ctl-serial.err" || true
-"${REPO_ROOT}/hyperflux/target/release/hf-ctl" --socket "${FLUXION_SOCKET}" \
-  info >"${OUT_ROOT}/hf-ctl-info.json" 2>"${OUT_ROOT}/hf-ctl-info.err" || true
+bench_save_hf_ctl "${OUT_ROOT}/hf-ctl-metrics.json" metrics --name "${VM_NAME}"
+bench_save_hf_ctl "${OUT_ROOT}/hf-ctl-bench-metrics.json" bench-metrics --name "${VM_NAME}"
+bench_save_hf_ctl "${OUT_ROOT}/hf-ctl-serial.json" serial-output --name "${VM_NAME}"
+bench_save_hf_ctl "${OUT_ROOT}/hf-ctl-info.json" info
 
 if [[ "${driver_status}" -ne 0 ]]; then
   sed 's/^/[tpch-driver] /' "${DRIVER_OUT}/stderr.log" >&2 || true

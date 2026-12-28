@@ -12,8 +12,8 @@ source "${REPO_ROOT}/bench/lib/common.sh"
 LOG_PREFIX="[memcached-hyperflux-local-switch]"
 SOCKET_DIR=""
 FLUXION_PID=""
-SERVER_VM_ID=""
-LOADGEN_VM_ID=""
+# Names of the VMs that are running: "server" and "loadgen".
+BOOTED_VMS=()
 PACKET_LINKS_CREATED=0
 
 note() {
@@ -96,33 +96,22 @@ stop_fluxion() {
 }
 
 capture_vm_artifacts() {
-  local vm_id="$1"
+  local vm_name="$1"
   local prefix="$2"
-  [[ "${vm_id}" =~ ^[0-9]+$ ]] || return 0
-  "${REPO_ROOT}/hyperflux/target/release/hf-ctl" \
-    --socket "${FLUXION_SOCKET}" metrics --vm "${vm_id}" \
-    >"${OUT_ROOT}/hf-ctl-${prefix}-metrics.json" \
-    2>"${OUT_ROOT}/hf-ctl-${prefix}-metrics.err" || true
-  "${REPO_ROOT}/hyperflux/target/release/hf-ctl" \
-    --socket "${FLUXION_SOCKET}" bench-metrics --vm "${vm_id}" \
-    >"${OUT_ROOT}/hf-ctl-${prefix}-bench-metrics.json" \
-    2>"${OUT_ROOT}/hf-ctl-${prefix}-bench-metrics.err" || true
-  "${REPO_ROOT}/hyperflux/target/release/hf-ctl" \
-    --socket "${FLUXION_SOCKET}" serial-output --vm "${vm_id}" \
-    >"${OUT_ROOT}/${prefix}-serial.log" \
-    2>"${OUT_ROOT}/${prefix}-serial.err" || true
+  bench_save_hf_ctl "${OUT_ROOT}/hf-ctl-${prefix}-metrics.json" metrics --name "${vm_name}"
+  bench_save_hf_ctl "${OUT_ROOT}/hf-ctl-${prefix}-bench-metrics.json" bench-metrics --name "${vm_name}"
+  bench_save_hf_ctl "${OUT_ROOT}/${prefix}-serial.log" serial-output --name "${vm_name}"
 }
 
 cleanup() {
   local rc=$?
-  capture_vm_artifacts "${LOADGEN_VM_ID}" "loadgen-final"
-  capture_vm_artifacts "${SERVER_VM_ID}" "server-final"
-  if [[ -n "${LOADGEN_VM_ID}" ]]; then
-    "${REPO_ROOT}/hyperflux/target/release/hf-ctl" --socket "${FLUXION_SOCKET}" destroy --vm "${LOADGEN_VM_ID}" >/dev/null 2>&1 || true
-  fi
-  if [[ -n "${SERVER_VM_ID}" ]]; then
-    "${REPO_ROOT}/hyperflux/target/release/hf-ctl" --socket "${FLUXION_SOCKET}" destroy --vm "${SERVER_VM_ID}" >/dev/null 2>&1 || true
-  fi
+  local name
+  for name in "${BOOTED_VMS[@]}"; do
+    capture_vm_artifacts "${name}" "${name}-final"
+  done
+  for name in "${BOOTED_VMS[@]}"; do
+    bench_hf_ctl destroy --name "${name}" >/dev/null || true
+  done
   stop_fluxion
   if [[ -n "${SOCKET_DIR}" ]]; then
     rm -rf "${SOCKET_DIR}" 2>/dev/null || true
@@ -337,14 +326,10 @@ EOF
 
 boot_vm() {
   local config="$1"
-  local label="$2"
-  local output vm_id
-  output="$("${REPO_ROOT}/hyperflux/target/release/hf-ctl" \
-    --socket "${FLUXION_SOCKET}" run --config "${config}" 2>&1)"
-  printf '%s\n' "${output}" >"${OUT_ROOT}/hf-ctl-run-${label}.log"
-  vm_id="$(printf '%s\n' "${output}" | sed -n -E -e 's/.*VM ([0-9]+) created.*/\1/p' -e 's/.*VM .* created \(id=([0-9]+),.*/\1/p' | tail -n1)"
-  [[ "${vm_id}" =~ ^[0-9]+$ ]] || die "could not parse ${label} VM id; see ${OUT_ROOT}/hf-ctl-run-${label}.log"
-  printf '%s\n' "${vm_id}"
+  local name="$2"
+  bench_run_vm "${OUT_ROOT}/hf-ctl-run-${name}.log" --config "${config}" --name "${name}" \
+    || die "hf-ctl run failed for the ${name} VM"
+  BOOTED_VMS+=("${name}")
 }
 
 note "building memcached guests, drain tool, fluxion, and hf-ctl"
@@ -475,19 +460,15 @@ fi
 printf 'server_tsc_khz=%s\n' "${server_tsc_khz}" >>"${OUT_ROOT}/run-metadata.env"
 
 note "booting memcached server VM from ${SERVER_TOML}"
-SERVER_VM_ID="$(boot_vm "${SERVER_TOML}" "server")"
+boot_vm "${SERVER_TOML}" server
 sleep 0.5
 note "booting fixed-core loadgen VM from ${LOADGEN_TOML}"
-LOADGEN_VM_ID="$(boot_vm "${LOADGEN_TOML}" "loadgen")"
+boot_vm "${LOADGEN_TOML}" loadgen
 
-"${REPO_ROOT}/hyperflux/target/release/hf-ctl" \
-  --socket "${FLUXION_SOCKET}" list >"${OUT_ROOT}/hf-ctl-list-before-drain.json" \
-  2>"${OUT_ROOT}/hf-ctl-list-before-drain.err" || true
-"${REPO_ROOT}/hyperflux/target/release/hf-ctl" \
-  --socket "${FLUXION_SOCKET}" info >"${OUT_ROOT}/hf-ctl-info-before-drain.json" \
-  2>"${OUT_ROOT}/hf-ctl-info-before-drain.err" || true
-capture_vm_artifacts "${SERVER_VM_ID}" "server-before-drain"
-capture_vm_artifacts "${LOADGEN_VM_ID}" "loadgen-before-drain"
+bench_save_hf_ctl "${OUT_ROOT}/hf-ctl-list-before-drain.json" list
+bench_save_hf_ctl "${OUT_ROOT}/hf-ctl-info-before-drain.json" info
+capture_vm_artifacts server "server-before-drain"
+capture_vm_artifacts loadgen "loadgen-before-drain"
 
 note "waiting for post-run drain at ${LOADGEN_IP}:${DRAIN_PORT}"
 drain_status=0
@@ -499,14 +480,10 @@ drain_status=0
   --connect-timeout "${DRAIN_CONNECT_TIMEOUT}" \
   --out "${DRIVER_OUT}" || drain_status=$?
 
-"${REPO_ROOT}/hyperflux/target/release/hf-ctl" \
-  --socket "${FLUXION_SOCKET}" list >"${OUT_ROOT}/hf-ctl-list.json" \
-  2>"${OUT_ROOT}/hf-ctl-list.err" || true
-"${REPO_ROOT}/hyperflux/target/release/hf-ctl" \
-  --socket "${FLUXION_SOCKET}" info >"${OUT_ROOT}/hf-ctl-info.json" \
-  2>"${OUT_ROOT}/hf-ctl-info.err" || true
-capture_vm_artifacts "${SERVER_VM_ID}" "server"
-capture_vm_artifacts "${LOADGEN_VM_ID}" "loadgen"
+bench_save_hf_ctl "${OUT_ROOT}/hf-ctl-list.json" list
+bench_save_hf_ctl "${OUT_ROOT}/hf-ctl-info.json" info
+capture_vm_artifacts server "server"
+capture_vm_artifacts loadgen "loadgen"
 
 note "result directory: ${OUT_ROOT}"
 exit "${drain_status}"

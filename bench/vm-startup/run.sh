@@ -59,14 +59,14 @@ if ! command -v jq >/dev/null 2>&1; then
 fi
 
 collect_latency_from_metrics() {
-    local vm_id="$1"
+    local vm_name="$1"
     local __metrics_var="$2"
     local __latency_var="$3"
     local retries=200
     local response_json response_latency_ns
 
     while [[ "${retries}" -gt 0 ]]; do
-        response_json="$(${HF_CTL} --socket "${FLUXION_SOCKET}" bench-metrics --vm "${vm_id}" 2>/dev/null)" || true
+        response_json="$(bench_hf_ctl bench-metrics --name "${vm_name}")" || return 1
         if [[ -n "${response_json}" ]]; then
             response_latency_ns="$(jq -er '
                 def vcpu0: .vcpus[0];
@@ -174,39 +174,25 @@ while [[ "${iter}" -lt "${ITERATIONS}" ]]; do
     wait_for_fluxion_cleanup || exit 2
 
     # --- Create VM ---
-    vm_id="$(${HF_CTL} --socket "${FLUXION_SOCKET}" create \
+    vm_name="vm-startup-$$-${iter}"
+    bench_hf_ctl create --name "${vm_name}" \
         --max-cores "${VCPUS}" \
-        --memory    "${MEMORY_MB}" 2>/dev/null)" || {
-        printf '[vm-startup][error] iteration %d: hf-ctl create failed\n' "${iter}" >&2
-        error_count=$(( error_count + 1 ))
-        continue
-    }
-
-    vm_id="${vm_id//[$'\t\r\n ']}"
-
-    if [[ -z "${vm_id}" ]]; then
-        printf '[vm-startup][error] iteration %d: empty vm_id from create\n' "${iter}" >&2
-        error_count=$(( error_count + 1 ))
-        continue
-    fi
+        --memory    "${MEMORY_MB}" >/dev/null || exit 1
 
     # --- Boot VM and wait for guest metrics to become available ---
-    "${HF_CTL}" --socket "${FLUXION_SOCKET}" boot \
-        --vm  "${vm_id}" \
-        --elf "${PROBE_BINARY}" >/dev/null 2>&1 || true
+    bench_hf_ctl boot --name "${vm_name}" --elf "${PROBE_BINARY}" >/dev/null || exit 1
 
     # --- Wait for guest metrics and extract total latency ---
     latency_ns=""
     metrics_json=""
-    if collect_latency_from_metrics "${vm_id}" metrics_json latency_ns; then
+    if collect_latency_from_metrics "${vm_name}" metrics_json latency_ns; then
         if [[ -n "${metrics_json}" ]]; then
             raw_metrics_jsons+=("${metrics_json}")
         fi
     fi
 
-    # --- Destroy VM (best-effort) ---
-    "${HF_CTL}" --socket "${FLUXION_SOCKET}" destroy --vm "${vm_id}" >/dev/null 2>&1 || \
-        printf '[vm-startup][warn] iteration %d: destroy vm %s failed\n' "${iter}" "${vm_id}" >&2
+    # --- Destroy VM ---
+    bench_hf_ctl destroy --name "${vm_name}" >/dev/null || exit 1
 
     # --- Record result ---
     if [[ -z "${latency_ns}" ]]; then

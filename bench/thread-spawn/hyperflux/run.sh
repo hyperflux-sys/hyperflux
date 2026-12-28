@@ -13,8 +13,6 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck disable=SC1091
 source "${SCRIPT_DIR}/../../lib/common.sh"
 
-HF_CTL="$(bench_hfctl_bin)"
-
 TIMESTAMP="$(date +%Y%m%d_%H%M%S)"
 RESULTS_DIR="${REPO_ROOT}/results/thread-spawn/hyperflux/${TIMESTAMP}"
 VCPUS=1
@@ -87,12 +85,12 @@ extract_probe_value() {
 }
 
 wait_for_spawn_done() {
-    local vm_id="$1"
+    local vm_name="$1"
     local max_wait=1200
     local elapsed=0
     while [[ ${elapsed} -lt ${max_wait} ]]; do
         local json
-        json=$("${HF_CTL}" --socket "${FLUXION_SOCKET}" bench-metrics --vm "${vm_id}" 2>&1 | tail -n +2) || true
+        json=$(bench_hf_ctl bench-metrics --name "${vm_name}") || return 1
         if [[ -n "${json}" ]]; then
             local done_flag
             done_flag=$(echo "${json}" | jq --argjson pid "${PROBE_DONE}" 'any(.vcpus[0].probes[]?; .probe_id == $pid)' 2>/dev/null || echo "false")
@@ -104,7 +102,7 @@ wait_for_spawn_done() {
         sleep 0.1
         elapsed=$((elapsed + 1))
     done
-    echo "[bench][error] Timed out waiting for spawn probe completion (vm_id=${vm_id})" >&2
+    echo "[bench][error] Timed out waiting for spawn probe completion (VM ${vm_name})" >&2
     return 1
 }
 
@@ -138,19 +136,18 @@ run_probe() {
     local label="$5"
 
     echo "[bench] Running ${label}: spawn_kind=${kind} mode=${mode} metric=${metric}"
-    local raw_out vm_id metrics_json
-    raw_out=$("${HF_CTL}" --socket "${FLUXION_SOCKET}" create --max-cores "${VCPUS}" --memory "${MEMORY_MB}" 2>&1)
-    vm_id=$(echo "${raw_out}" | grep -oP '\d+' | head -1)
+    local vm_name="spawn-$$-${label}" metrics_json
+    bench_hf_ctl create --name "${vm_name}" --max-cores "${VCPUS}" --memory "${MEMORY_MB}" >/dev/null
 
-    "${HF_CTL}" --socket "${FLUXION_SOCKET}" boot \
-        --vm "${vm_id}" \
+    bench_hf_ctl boot \
+        --name "${vm_name}" \
         --elf "${PROBE_PATH}" \
         --env "HF_UTHREAD_SPAWN_KIND=${kind}" \
         --env "HF_UTHREAD_SPAWN_MODE=${mode}" \
-        --env "HF_UTHREAD_SPAWN_METRIC=${metric}" >/dev/null 2>&1
+        --env "HF_UTHREAD_SPAWN_METRIC=${metric}" >/dev/null
 
-    if ! metrics_json=$(wait_for_spawn_done "${vm_id}"); then
-        "${HF_CTL}" --socket "${FLUXION_SOCKET}" destroy --vm "${vm_id}" >/dev/null 2>&1 || true
+    if ! metrics_json=$(wait_for_spawn_done "${vm_name}"); then
+        bench_hf_ctl destroy --name "${vm_name}" >/dev/null || true
         return 1
     fi
 
@@ -163,7 +160,7 @@ run_probe() {
     RUN_KIND[${label}]="${kind}"
     RUN_LABELS+=("${label}")
 
-    "${HF_CTL}" --socket "${FLUXION_SOCKET}" destroy --vm "${vm_id}" >/dev/null 2>&1 || true
+    bench_hf_ctl destroy --name "${vm_name}" >/dev/null
     echo "[bench] ${label} done."
 }
 

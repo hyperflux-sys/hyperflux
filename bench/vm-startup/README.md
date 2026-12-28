@@ -12,7 +12,7 @@ The probe binary is a minimal bare-metal ELF that:
    clear, page allocator init, scheduler init, and application entry.
 2. Seals the per-vCPU metrics block and executes `hlt` to terminate.
 
-The host collects probe data via `hf-ctl bench-metrics --vm <id>`, which reads
+The host collects probe data via `hf-ctl bench-metrics --name <vm>`, which reads
 the metrics block from guest memory and converts TSC timestamps to nanoseconds
 using the per-vCPU TSC offset captured at VM creation.
 

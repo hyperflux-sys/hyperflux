@@ -31,7 +31,7 @@ scheduler tick. The difference is *how* the VM is created and booted:
    shell in the background and then puts it back into the pool.
 3. **Benchmark loop** — each iteration calls `hf-ctl create` (which hits
    `warm_pool.acquire()`), boots the probe, collects probe timestamps via
-   `hf-ctl bench-metrics --vm <id>`, and destroys the VM. Before the next
+   `hf-ctl bench-metrics --name <vm>`, and destroys the VM. Before the next
    create it waits until `recycling_vms` in `hf-ctl info` is 0, so the shell is
    back in the pool.
 
