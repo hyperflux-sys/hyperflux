@@ -173,8 +173,7 @@ The VMs do not answer `ping`.
 ## 6. Stop
 
 1. Press Ctrl-C in both terminals on the client, and `q` in the monitor.
-2. Press Ctrl-C in Fluxion's terminal. It stops the VMs first, which can take half a
-   minute.
+2. Press Ctrl-C in Fluxion's terminal. It stops the VMs and exits.
 3. Unload kFlux with `sudo rmmod kflux`.
 4. To undo step 2, run `sudo ip addr del 10.77.0.1/24 dev "$IFACE"` on the client and,
    for mlx5, `echo 0 | sudo tee /proc/sys/vm/nr_hugepages` on the server.
