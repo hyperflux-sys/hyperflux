@@ -48,6 +48,8 @@ const TCP_ZERO_WINDOW_PROBE_US: u64 = 300_000;
 const TCP_RETRANSMIT_US: u64 = 200_000;
 const TCP_TIME_WAIT_US: u64 = 2_000_000;
 const TCP_CLOSED_REAP_US: u64 = 250_000;
+/// How long a client has to finish its handshake, about as long as on Linux.
+const TCP_HANDSHAKE_TIMEOUT_US: u64 = 60_000_000;
 const TCP_FAST_RETRANSMIT_THRESH: u8 = 3;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -252,6 +254,12 @@ struct Listener {
     backlog_available: usize,
     accepted: VecDeque<u32>,
     closed: bool,
+}
+
+impl Listener {
+    fn return_backlog_slot(&mut self) {
+        self.backlog_available = (self.backlog_available + 1).min(self.backlog_total);
+    }
 }
 
 #[derive(Clone)]
@@ -724,6 +732,7 @@ struct TcpConn {
     rx_bytes: usize,
     unacked: VecDeque<TxSegment>,
     rx_closed: bool,
+    /// When to remove the connection, if `ends_at_deadline`.
     close_ready_us: u64,
     last_arp_us: u64,
     delayed_ack_deadline_us: u64,
@@ -748,6 +757,13 @@ impl TcpConn {
 
     fn is_active(&self) -> bool {
         !matches!(self.state, TcpState::TimeWait | TcpState::Closed)
+    }
+
+    fn ends_at_deadline(&self) -> bool {
+        matches!(
+            self.state,
+            TcpState::SynReceived | TcpState::TimeWait | TcpState::Closed
+        )
     }
 
     fn connect_ready(&self) -> bool {
@@ -866,7 +882,10 @@ impl FluxTcpStack {
         self.listener_has_accepted_inner(listener_id)
     }
 
-    pub(crate) fn try_accept(&self, listener_id: u32) -> Result<Option<u32>, NetError> {
+    pub(crate) fn try_accept(
+        &self,
+        listener_id: u32,
+    ) -> Result<Option<(u32, TcpConnHandle)>, NetError> {
         self.try_accept_inner(listener_id)
     }
 
@@ -1155,19 +1174,33 @@ impl FluxTcpStack {
             .is_some_and(|listener| !listener.lock().accepted.is_empty())
     }
 
-    fn try_accept_inner(&self, listener_id: u32) -> Result<Option<u32>, NetError> {
+    fn try_accept_inner(&self, listener_id: u32) -> Result<Option<(u32, TcpConnHandle)>, NetError> {
         let Some(listener) = self.listener_ref(listener_id) else {
             return Err(NetError::BadConnId);
         };
-        let mut listener = listener.lock();
-        let Some(conn_id) = listener.accepted.pop_front() else {
-            return Ok(None);
-        };
-        listener.backlog_available = listener
-            .backlog_available
-            .saturating_add(1)
-            .min(listener.backlog_total);
-        Ok(Some(conn_id))
+        loop {
+            let conn_id = {
+                let mut listener = listener.lock();
+                let Some(conn_id) = listener.accepted.pop_front() else {
+                    return Ok(None);
+                };
+                listener.return_backlog_slot();
+                conn_id
+            };
+            // A client can reset its connection while it waits here, and the
+            // timer then removes it. That is no reason for `accept` to fail.
+            if let Some(conn) = self.conn_handle(conn_id) {
+                return Ok(Some((conn_id, conn)));
+            }
+        }
+    }
+
+    /// Call it when a connection ends before its handshake is finished. After
+    /// that, `try_accept` returns the slot.
+    fn return_backlog_slot(&self, conn: &TcpConn) {
+        if let Some(listener) = conn.listener_id.and_then(|id| self.listener_ref(id)) {
+            listener.lock().return_backlog_slot();
+        }
     }
 
     fn connect_inner(
@@ -1902,10 +1935,11 @@ impl FluxTcpStack {
                 }
             }
 
-            if matches!(conn.state, TcpState::TimeWait | TcpState::Closed)
-                && conn.close_ready_us != 0
-                && now_us >= conn.close_ready_us
+            if conn.ends_at_deadline() && conn.close_ready_us != 0 && now_us >= conn.close_ready_us
             {
+                if conn.state == TcpState::SynReceived {
+                    self.return_backlog_slot(&conn);
+                }
                 let key = conn.flow_key();
                 self.recycle_conn_payloads(&mut conn);
                 drop(conn);
@@ -2161,11 +2195,7 @@ impl FluxTcpStack {
         let conn_ref = {
             let mut maps = self.maps.lock();
             if maps.flows.contains_key(&key) {
-                let mut listener = listener_ref.lock();
-                listener.backlog_available = listener
-                    .backlog_available
-                    .saturating_add(1)
-                    .min(listener.backlog_total);
+                listener_ref.lock().return_backlog_slot();
                 return true;
             }
             let conn_id = maps.alloc_conn_id();
@@ -2197,7 +2227,7 @@ impl FluxTcpStack {
                 rx_bytes: 0,
                 unacked: VecDeque::new(),
                 rx_closed: false,
-                close_ready_us: 0,
+                close_ready_us: now_us.saturating_add(TCP_HANDSHAKE_TIMEOUT_US),
                 last_arp_us: 0,
                 delayed_ack_deadline_us: 0,
                 delayed_ack_count: 0,
@@ -2318,6 +2348,10 @@ impl FluxTcpStack {
             finish!(true);
         }
 
+        if view.tcp.flags & (TCP_RST | TCP_SYN) != 0 && conn.state == TcpState::SynReceived {
+            self.return_backlog_slot(&conn);
+        }
+
         if view.tcp.flags & TCP_RST != 0 {
             conn.state = TcpState::Closed;
             conn.rx_closed = true;
@@ -2360,6 +2394,7 @@ impl FluxTcpStack {
                 finish!(true);
             }
             conn.state = TcpState::Established;
+            conn.close_ready_us = 0;
             if let Some(listener_id) = conn.listener_id
                 && let Some(listener) = self.listener_ref(listener_id)
             {
@@ -3122,7 +3157,7 @@ fn conn_next_timer_deadline_us(conn: &TcpConn) -> u64 {
                 min_nonzero_deadline(next, segment.last_sent_us.saturating_add(TCP_RETRANSMIT_US));
         }
     }
-    if matches!(conn.state, TcpState::TimeWait | TcpState::Closed) && conn.close_ready_us != 0 {
+    if conn.ends_at_deadline() && conn.close_ready_us != 0 {
         next = min_nonzero_deadline(next, conn.close_ready_us);
     }
     next
@@ -4238,7 +4273,7 @@ mod tests {
         let ack = tcp_test_frame(CLIENT_ISN + 1, server_isn + 1, TCP_ACK, &[], None);
         assert!(stack.process_frame(&ack, 20));
         assert!(stack.listener_has_accepted(listener));
-        let conn = stack
+        let (conn, _) = stack
             .try_accept(listener)
             .unwrap()
             .expect("accepted stream");
@@ -4306,12 +4341,81 @@ mod tests {
         let ack = tcp_test_frame(CLIENT_ISN + 1, server_isn + 1, TCP_ACK, &[], None);
         assert!(stack.process_frame(&ack, 20));
         assert!(stack.listener_has_accepted(listener));
-        let conn = stack
+        let (conn, _) = stack
             .try_accept(listener)
             .unwrap()
             .expect("accepted stream");
         assert_eq!(listener_backlog_available(&stack, listener), 2);
         assert!(stack.ready_state(conn).unwrap().connect);
+    }
+
+    #[test]
+    fn accept_skips_a_connection_that_was_reset_while_it_waited() {
+        let stack = FluxTcpStack::new(config());
+        let listener = stack.listen(SERVER_PORT, 1).unwrap();
+        let connect = |now_us| {
+            let syn = tcp_test_frame(CLIENT_ISN, 0, TCP_SYN, &[], Some(1460));
+            assert!(stack.process_frame(&syn, now_us));
+            let syn_ack = stack
+                .pop_pending_tx_frame_for_test()
+                .expect("SYN/ACK emitted");
+            let server_isn = parse_tcp_packet(&syn_ack).unwrap().tcp.seq;
+            let ack = tcp_test_frame(CLIENT_ISN + 1, server_isn + 1, TCP_ACK, &[], None);
+            assert!(stack.process_frame(&ack, now_us));
+            server_isn + 1
+        };
+
+        let server_next = connect(10);
+        let rst = tcp_test_frame(CLIENT_ISN + 1, server_next, TCP_RST, &[], None);
+        assert!(stack.process_frame(&rst, 20));
+        assert!(stack.poll_timers(20 + TCP_CLOSED_REAP_US));
+        assert_eq!(conn_count(&stack), 0);
+
+        assert!(stack.try_accept(listener).unwrap().is_none());
+        assert_eq!(listener_backlog_available(&stack, listener), 1);
+        connect(1_000_000);
+        assert!(stack.try_accept(listener).unwrap().is_some());
+    }
+
+    #[test]
+    fn a_handshake_that_the_client_resets_returns_its_backlog_slot() {
+        let stack = FluxTcpStack::new(config());
+        let listener = stack.listen(SERVER_PORT, 1).unwrap();
+        let syn = tcp_test_frame(CLIENT_ISN, 0, TCP_SYN, &[], Some(1460));
+        assert!(stack.process_frame(&syn, 10));
+        assert_eq!(listener_backlog_available(&stack, listener), 0);
+
+        let rst = tcp_test_frame(CLIENT_ISN + 1, 0, TCP_RST, &[], None);
+        assert!(stack.process_frame(&rst, 20));
+        assert_eq!(listener_backlog_available(&stack, listener), 1);
+        // Removing the connection later does not return the slot again.
+        assert!(stack.process_frame(&rst, 21));
+        assert!(stack.poll_timers(21 + TCP_CLOSED_REAP_US));
+        assert_eq!(conn_count(&stack), 0);
+        assert_eq!(listener_backlog_available(&stack, listener), 1);
+    }
+
+    #[test]
+    fn a_handshake_that_the_client_never_finishes_times_out() {
+        let stack = FluxTcpStack::new(config());
+        let listener = stack.listen(SERVER_PORT, 1).unwrap();
+        let syn = tcp_test_frame(CLIENT_ISN, 0, TCP_SYN, &[], Some(1460));
+        assert!(stack.process_frame(&syn, 10));
+
+        stack.poll_timers(10 + TCP_HANDSHAKE_TIMEOUT_US - 1);
+        assert_eq!(conn_count(&stack), 1);
+        assert_eq!(listener_backlog_available(&stack, listener), 0);
+        stack.poll_timers(10 + TCP_HANDSHAKE_TIMEOUT_US);
+        assert_eq!(conn_count(&stack), 0);
+        assert_eq!(listener_backlog_available(&stack, listener), 1);
+    }
+
+    #[test]
+    fn an_accepted_connection_outlives_the_handshake_timeout() {
+        let mut stack = FluxTcpStack::new(config());
+        let (_listener, conn, _server_next) = establish_passive(&mut stack, 1);
+        stack.poll_timers(20 + 2 * TCP_HANDSHAKE_TIMEOUT_US);
+        assert!(stack.ready_state(conn).unwrap().tx);
     }
 
     #[test]

@@ -1958,8 +1958,7 @@ impl PacketShard {
             .map(|stream| (stream.ready, Arc::clone(&stream.waiters)))
     }
 
-    fn register_stream(&self, id: u32) -> Result<u32, NetError> {
-        let handle = self.stack.conn_handle(id).ok_or(NetError::BadConnId)?;
+    fn register_stream(&self, id: u32, handle: TcpConnHandle) -> Result<u32, NetError> {
         let ready = self.stream_ready_for_handle(&handle)?;
         let waiters = Arc::new(PacketStreamWaiters::new());
         if ready.rx {
@@ -1995,7 +1994,8 @@ impl PacketShard {
             local_port,
             packet_now_us(),
         )?;
-        self.register_stream(id)
+        let handle = self.stack.conn_handle(id).ok_or(NetError::BadConnId)?;
+        self.register_stream(id, handle)
     }
 
     fn alloc_ephemeral_port_for_reply_lane(
@@ -2046,13 +2046,13 @@ impl PacketShard {
     ) -> Result<(Option<u32>, PacketDeferredSignals), NetError> {
         let mut signals = PacketDeferredSignals::default();
         signals.extend(self.poll_report().signals);
-        let Some(stream_id) = self.stack.try_accept(listener_id)? else {
+        let Some((stream_id, handle)) = self.stack.try_accept(listener_id)? else {
             return Ok((None, signals));
         };
         if let Some(listener) = self.state.lock().listeners.get_mut(&listener_id) {
             listener.accept_ready = self.stack.listener_has_accepted(listener_id);
         }
-        self.register_stream(stream_id)?;
+        self.register_stream(stream_id, handle)?;
         self.refresh_timer_deadline();
         Ok((Some(stream_id), signals))
     }
@@ -6254,7 +6254,7 @@ mod tests {
             assert!(stack.process_frame(&syn, 10));
             let ack = tcp_ipv4_data_test_frame(client_isn + 1, server_isn + 1, 0x10, &[]);
             assert!(stack.process_frame(&ack, 20));
-            let conn = stack
+            let (conn, _) = stack
                 .try_accept(listener)
                 .expect("accept result")
                 .expect("accepted conn");
