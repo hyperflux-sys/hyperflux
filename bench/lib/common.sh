@@ -411,6 +411,25 @@ require_fluxion() {
     ensure_fluxion_mode_matches "${socket}" "${hfctl_bin}" || return 1
 }
 
+# wait_for_fluxion_cleanup: wait until fluxion has finished with destroyed VMs.
+# `destroy` returns before their memory is freed or back in the warm pool, so a
+# start benchmark that does not wait can miss the pool or measure the clean-up.
+wait_for_fluxion_cleanup() {
+    local socket="${FLUXION_SOCKET}"
+    local hfctl_bin="${HF_CTL:-$(bench_hfctl_bin)}"
+    local deadline=$(( SECONDS + 60 ))
+    local info_json left
+
+    while (( SECONDS < deadline )); do
+        info_json="$("${hfctl_bin}" --socket "${socket}" info 2>/dev/null)" || return 1
+        left="$(sed -n 's/.*"recycling_vms"[[:space:]]*:[[:space:]]*\([0-9]*\).*/\1/p' <<< "${info_json}" | head -n1)"
+        [[ "${left:-0}" -eq 0 ]] && return 0
+        sleep 0.02
+    done
+    printf '[bench][error] fluxion on %s did not finish cleaning up destroyed VMs within 60 s\n' "${socket}" >&2
+    return 1
+}
+
 # ensure_binary PATH [BUILD_HINT]
 # Check that PATH is an executable file; print a build suggestion if not.
 ensure_binary() {

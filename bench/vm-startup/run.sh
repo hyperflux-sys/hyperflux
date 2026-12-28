@@ -171,6 +171,7 @@ iter=0
 
 while [[ "${iter}" -lt "${ITERATIONS}" ]]; do
     iter=$(( iter + 1 ))
+    wait_for_fluxion_cleanup || exit 2
 
     # --- Create VM ---
     vm_id="$(${HF_CTL} --socket "${FLUXION_SOCKET}" create \

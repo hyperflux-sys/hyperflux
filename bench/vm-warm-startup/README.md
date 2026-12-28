@@ -27,12 +27,13 @@ scheduler tick. The difference is *how* the VM is created and booted:
 1. **Build** — fluxion and hf-ctl are built with default features, which
    include `lazy-mem`.
 2. **Pool priming** — before any timed iteration, `POOL_PRIME` create→boot→destroy
-   cycles run. The destroy path calls `vm.take_warm_shell()` and
-   `warm_pool.release()`, donating shells back to the pool.
+   cycles run. The destroy path calls `warm_pool.retire()`, which cleans the
+   shell in the background and then puts it back into the pool.
 3. **Benchmark loop** — each iteration calls `hf-ctl create` (which hits
    `warm_pool.acquire()`), boots the probe, collects probe timestamps via
-   `hf-ctl bench-metrics --vm <id>`, and destroys the VM (returning the shell
-   to the pool).
+   `hf-ctl bench-metrics --vm <id>`, and destroys the VM. Before the next
+   create it waits until `recycling_vms` in `hf-ctl info` is 0, so the shell is
+   back in the pool.
 
 If a Fluxion daemon is already running, the script checks that warm-pool
 reuse is enabled and fails closed on mismatch instead of silently reusing a

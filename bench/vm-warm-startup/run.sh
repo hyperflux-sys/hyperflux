@@ -138,6 +138,7 @@ printf '[vm-warm-startup] === Phase 3: Priming warm pool (%d cycles) ===\n' "${P
 prime_iter=0
 while [[ "${prime_iter}" -lt "${POOL_PRIME}" ]]; do
     prime_iter=$(( prime_iter + 1 ))
+    wait_for_fluxion_cleanup || exit 2
 
     vm_id="$(${HF_CTL} --socket "${FLUXION_SOCKET}" create \
         --max-cores "${VCPUS}" \
@@ -193,6 +194,7 @@ accepted=0
 
 while [[ "${accepted}" -lt "${ITERATIONS}" ]]; do
     attempt=$(( attempt + 1 ))
+    wait_for_fluxion_cleanup || exit 2
 
     vm_id="$(${HF_CTL} --socket "${FLUXION_SOCKET}" create \
         --max-cores "${VCPUS}" \

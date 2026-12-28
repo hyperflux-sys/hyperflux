@@ -14,11 +14,10 @@
 mod guests;
 
 use std::sync::Once;
+use std::sync::atomic::Ordering;
 #[cfg(feature = "testing")]
 use std::sync::mpsc;
-#[cfg(feature = "testing")]
 use std::thread;
-#[cfg(feature = "testing")]
 use std::time::{Duration, Instant};
 
 use fluxion::managed_vm::ManagedVm;
@@ -105,6 +104,7 @@ fn boot_and_return_shell(
         .take_warm_shell()
         .expect("take_warm_shell should return shell");
     pool.release(shell, served_size);
+    pool.wait_for_recycling();
 
     pool.acquire(TEST_MEMORY, 1)
         .expect("shell should be back in pool after release")
@@ -196,6 +196,7 @@ fn test_full_lifecycle_acquire_boot_destroy_release() {
 
     // Return to pool.
     pool.release(shell, served_size);
+    pool.wait_for_recycling();
     assert_eq!(pool.len(), 1, "pool should have 1 shell after release");
 }
 
@@ -327,6 +328,7 @@ fn test_multi_cycle_persistent_threads_survive() {
         }
 
         pool.release(shell, served_size);
+        pool.wait_for_recycling();
         assert_eq!(
             pool.len(),
             1,
@@ -426,6 +428,7 @@ fn test_memory_zeroed_after_release() {
 
     // Release the shell — this calls MADV_DONTNEED (zeroes pages) then re-warms.
     pool.release(shell, TEST_MEMORY);
+    pool.wait_for_recycling();
 
     // Re-acquire and verify the pattern is gone (memory zeroed by MADV_DONTNEED).
     let shell = pool
@@ -513,6 +516,7 @@ fn test_watermark_increases_on_release() {
 
     // Release with a LARGER served_size — watermark should increase.
     pool.release(shell, 64 * MB);
+    pool.wait_for_recycling();
     let shell = pool
         .acquire(TEST_MEMORY, 1)
         .expect("acquire after 64MB release");
@@ -524,6 +528,7 @@ fn test_watermark_increases_on_release() {
 
     // Release with a SMALLER served_size — watermark should NOT decrease.
     pool.release(shell, 32 * MB);
+    pool.wait_for_recycling();
     let shell = pool
         .acquire(TEST_MEMORY, 1)
         .expect("acquire after 32MB release");
@@ -571,4 +576,20 @@ fn warmup_shutdown_exits_kvm_without_waiting_for_guest_halt() {
     }
     join.join().expect("join warmup shutdown");
     assert!(stopped, "warmup shutdown required a guest HLT rescue");
+}
+
+#[test]
+fn test_pool_drops_while_it_recycles_a_shell() {
+    let mut pool = pool_with_one_shell(TEST_MEMORY);
+    let shell = pool.acquire(TEST_MEMORY, 1).expect("acquire warm shell");
+    let warmup = shell.persistent_threads[0].wake_generation.clone();
+    let generation = warmup.load(Ordering::Acquire);
+    // The larger the served size, the longer the warmup guest runs.
+    pool.release(shell, 1024 * MB);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while warmup.load(Ordering::Acquire) == generation {
+        assert!(Instant::now() < deadline, "the warmup guest never started");
+        thread::yield_now();
+    }
+    drop(pool);
 }

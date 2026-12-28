@@ -27,13 +27,19 @@ also enter scheduler-owned wake handling.
   thread. `cleanup_stopped_vms()` ends the others from the slow pass without waiting
   for them; the VM keeps its cores until the last one is gone.
 - SIGTERM and SIGINT request the same orderly teardown as the `shutdown`
-  command; a second signal ends the process at once. Teardown resets every VM's
+  command; a second signal ends the process at once. Teardown frees every VM's
   memory and can take seconds, so stop tooling should wait for the daemon to
   exit after a delivered shutdown before signalling it.
 - `main()` holds the `ControlFiles` and drops them last, which removes the socket and
   the pidfile. After a crash the next start replaces them; never write into old ones.
-- `WarmPool::release()` runs full `Vm::reset()` before pool reuse; drop a shell if
-  reset fails. A warm shell cannot carry tenant state into another VM.
+- Destroy stops a VM's threads on the dataplane thread, then hands the VM to the
+  warm pool's recycler thread with `WarmPool::retire()`. Freeing a VM or cleaning
+  its shell there would stop scheduling and packet forwarding for every other VM.
+- The recycler runs full `Vm::reset()` before pool reuse and drops a shell if the
+  reset or the pre-warm fails. A warm shell cannot carry tenant state into another VM.
+- Pre-warm runs a vCPU on the control core. Never activate a vCPU through kFlux on
+  a core the scheduler did not grant: it overwrites the command slot of the VM
+  that holds the core, and waits for as long as that VM is busy.
 - Install the SIGUSR1 handler before spawning vCPU threads. For kFlux forced
   preemption, capture the donor's processed generation and TID before publishing
   a recipient. Signal that exact owner and never retarget after `ESTALE`.
