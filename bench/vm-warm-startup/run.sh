@@ -59,14 +59,14 @@ if ! command -v jq >/dev/null 2>&1; then
 fi
 
 collect_latency_from_metrics() {
-    local vm_id="$1"
+    local vm_name="$1"
     local __metrics_var="$2"
     local __latency_var="$3"
     local retries=200
     local response_json response_latency_ns
 
     while [[ "${retries}" -gt 0 ]]; do
-        response_json="$(${HF_CTL} --socket "${FLUXION_SOCKET}" bench-metrics --vm "${vm_id}" 2>/dev/null)" || true
+        response_json="$(bench_hf_ctl bench-metrics --name "${vm_name}")" || return 1
         if [[ -n "${response_json}" ]]; then
             response_latency_ns="$(jq -r '.vcpus[0].boot_latency_ns // empty' <<< "${response_json}")"
             if [[ -n "${response_latency_ns}" && "${response_latency_ns}" != "0" ]]; then
@@ -140,24 +140,12 @@ while [[ "${prime_iter}" -lt "${POOL_PRIME}" ]]; do
     prime_iter=$(( prime_iter + 1 ))
     wait_for_fluxion_cleanup || exit 2
 
-    vm_id="$(${HF_CTL} --socket "${FLUXION_SOCKET}" create \
+    vm_name="vm-warm-startup-$$-prime-${prime_iter}"
+    bench_hf_ctl create --name "${vm_name}" \
         --max-cores "${VCPUS}" \
-        --memory    "${MEMORY_MB}" 2>/dev/null)" || {
-        printf '[vm-warm-startup][error] pool prime %d: create failed\n' "${prime_iter}" >&2
-        continue
-    }
-
-    vm_id="${vm_id//[$'\t\r\n ']}"
-    if [[ -z "${vm_id}" ]]; then
-        printf '[vm-warm-startup][error] pool prime %d: empty vm_id\n' "${prime_iter}" >&2
-        continue
-    fi
-
-    "${HF_CTL}" --socket "${FLUXION_SOCKET}" boot \
-        --vm  "${vm_id}" \
-        --elf "${PROBE_BINARY}" >/dev/null 2>&1 || true
-
-    "${HF_CTL}" --socket "${FLUXION_SOCKET}" destroy --vm "${vm_id}" >/dev/null 2>&1 || true
+        --memory    "${MEMORY_MB}" >/dev/null || exit 1
+    bench_hf_ctl boot --name "${vm_name}" --elf "${PROBE_BINARY}" >/dev/null || exit 1
+    bench_hf_ctl destroy --name "${vm_name}" >/dev/null || exit 1
 
     printf '[vm-warm-startup] pool prime %d/%d done\n' "${prime_iter}" "${POOL_PRIME}"
 done
@@ -191,39 +179,29 @@ error_count=0
 noncanonical_count=0
 attempt=0
 accepted=0
+last_accepted_attempt=0
 
 while [[ "${accepted}" -lt "${ITERATIONS}" ]]; do
     attempt=$(( attempt + 1 ))
+    if (( attempt - last_accepted_attempt > 10 )); then
+        printf '[vm-warm-startup][error] gave up after 10 attempts in a row without a valid sample\n' >&2
+        exit 2
+    fi
     wait_for_fluxion_cleanup || exit 2
 
-    vm_id="$(${HF_CTL} --socket "${FLUXION_SOCKET}" create \
+    vm_name="vm-warm-startup-$$-${attempt}"
+    bench_hf_ctl create --name "${vm_name}" \
         --max-cores "${VCPUS}" \
-        --memory    "${MEMORY_MB}" 2>/dev/null)" || {
-        printf '[vm-warm-startup][error] attempt %d: hf-ctl create failed\n' "${attempt}" >&2
-        error_count=$(( error_count + 1 ))
-        continue
-    }
-
-    vm_id="${vm_id//[$'\t\r\n ']}"
-
-    if [[ -z "${vm_id}" ]]; then
-        printf '[vm-warm-startup][error] attempt %d: empty vm_id from create\n' "${attempt}" >&2
-        error_count=$(( error_count + 1 ))
-        continue
-    fi
-
-    "${HF_CTL}" --socket "${FLUXION_SOCKET}" boot \
-        --vm  "${vm_id}" \
-        --elf "${PROBE_BINARY}" >/dev/null 2>&1 || true
+        --memory    "${MEMORY_MB}" >/dev/null || exit 1
+    bench_hf_ctl boot --name "${vm_name}" --elf "${PROBE_BINARY}" >/dev/null || exit 1
 
     latency_ns=""
     metrics_json=""
-    if collect_latency_from_metrics "${vm_id}" metrics_json latency_ns; then
+    if collect_latency_from_metrics "${vm_name}" metrics_json latency_ns; then
         :
     fi
 
-    "${HF_CTL}" --socket "${FLUXION_SOCKET}" destroy --vm "${vm_id}" >/dev/null 2>&1 || \
-        printf '[vm-warm-startup][warn] attempt %d: destroy vm %s failed\n' "${attempt}" "${vm_id}" >&2
+    bench_hf_ctl destroy --name "${vm_name}" >/dev/null || exit 1
 
     if [[ -z "${latency_ns}" ]]; then
         printf '[vm-warm-startup][warn] attempt %d: metrics not available in time\n' "${attempt}" >&2
@@ -248,6 +226,7 @@ while [[ "${accepted}" -lt "${ITERATIONS}" ]]; do
     fi
 
     accepted=$(( accepted + 1 ))
+    last_accepted_attempt="${attempt}"
 
     if [[ "${accepted}" -le "${WARMUP}" ]]; then
         printf '[vm-warm-startup] warmup %d/%d (attempt %d): %s ns (discarded)\n' \

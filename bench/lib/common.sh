@@ -31,6 +31,46 @@ bench_hfctl_bin() {
 }
 
 # ---------------------------------------------------------------------------
+# hf-ctl
+# ---------------------------------------------------------------------------
+# Give every VM a name with `--name` when you create it, and use that name to
+# refer to it. There is then no VM ID to extract from the output of hf-ctl.
+
+# bench_hf_ctl ARGS...: run hf-ctl against this benchmark's Fluxion. Prints the
+# JSON it returns, and its messages only if it fails.
+bench_hf_ctl() {
+    local messages status=0
+    { messages="$("${HF_CTL:-$(bench_hfctl_bin)}" --socket "${FLUXION_SOCKET}" "$@" 2>&1 1>&3 3>&-)" || status=$?; } 3>&1
+    if [[ "${status}" -ne 0 ]]; then
+        printf '[bench][error] hf-ctl %s failed: %s\n' "$*" "${messages}" >&2
+    fi
+    return "${status}"
+}
+
+# bench_save_hf_ctl FILE ARGS...: save the JSON of an hf-ctl command in FILE and
+# its messages next to it in a .err file. For extra data that a result does not
+# depend on: a failure prints a warning and does not end the benchmark.
+bench_save_hf_ctl() {
+    local file="$1" err="${1%.*}.err"
+    shift
+    if ! "${HF_CTL:-$(bench_hfctl_bin)}" --socket "${FLUXION_SOCKET}" "$@" >"${file}" 2>"${err}"; then
+        printf '[bench][warn] no data in %s: hf-ctl %s failed: %s\n' "${file}" "$*" "$(<"${err}")" >&2
+    fi
+}
+
+# bench_run_vm LOG ARGS...: create and boot a VM with `hf-ctl run ARGS`. Keeps
+# the messages in LOG, and prints them if it fails.
+bench_run_vm() {
+    local log="$1" status=0
+    shift
+    "${HF_CTL:-$(bench_hfctl_bin)}" --socket "${FLUXION_SOCKET}" run "$@" >"${log}" 2>&1 || status=$?
+    if [[ "${status}" -ne 0 ]]; then
+        sed 's/^/[hf-ctl run] /' "${log}" >&2
+    fi
+    return "${status}"
+}
+
+# ---------------------------------------------------------------------------
 # TSC / timing helpers
 # ---------------------------------------------------------------------------
 

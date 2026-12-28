@@ -15,7 +15,8 @@ source "${REPO_ROOT}/bench/lib/cpu-affinity.sh"
 LOG_PREFIX="[webserver-hyperflux]"
 SOCKET_DIR=""
 FLUXION_PID=""
-VM_ID=""
+VM_NAME="webserver"
+VM_BOOTED=0
 PACKET_LINKS_CREATED=0
 TCPDUMP_PID=""
 
@@ -139,8 +140,8 @@ cleanup() {
   local rc=$?
   stop_tcpdump
   dump_packet_link_stats
-  if [[ -n "${VM_ID}" ]]; then
-    "${REPO_ROOT}/hyperflux/target/release/hf-ctl" --socket "${FLUXION_SOCKET}" destroy --vm "${VM_ID}" >/dev/null 2>&1 || true
+  if [[ "${VM_BOOTED}" -eq 1 ]]; then
+    bench_hf_ctl destroy --name "${VM_NAME}" >/dev/null || true
   fi
   stop_fluxion
   if [[ -n "${SOCKET_DIR}" ]]; then
@@ -324,34 +325,30 @@ done
 [[ -S "${FLUXION_SOCKET}" ]] || die "fluxion did not open ${FLUXION_SOCKET}"
 
 note "creating and booting webserver VM from ${CONFIG}"
-run_cmd=(
-  "${REPO_ROOT}/hyperflux/target/release/hf-ctl"
-  --socket "${FLUXION_SOCKET}"
-  run
+run_args=(
+  --name "${VM_NAME}"
   --config "${CONFIG}"
 )
 if [[ -n "${VM_MAX_CORES}" ]]; then
-  run_cmd+=(--max-cores "${VM_MAX_CORES}")
+  run_args+=(--max-cores "${VM_MAX_CORES}")
 fi
 if [[ -n "${VM_GUARANTEED_CORES}" ]]; then
-  run_cmd+=(--guaranteed-cores "${VM_GUARANTEED_CORES}")
+  run_args+=(--guaranteed-cores "${VM_GUARANTEED_CORES}")
 fi
 if [[ -n "${VM_SPINNING_VCPUS}" ]]; then
-  run_cmd+=(--spinning-vcpus "${VM_SPINNING_VCPUS}")
+  run_args+=(--spinning-vcpus "${VM_SPINNING_VCPUS}")
 fi
 if [[ -n "${VM_ALLOWED_CORES}" ]]; then
-  run_cmd+=(--allowed-cores "${VM_ALLOWED_CORES}")
+  run_args+=(--allowed-cores "${VM_ALLOWED_CORES}")
 fi
 if [[ -n "${GUEST_ENV}" ]]; then
   read -r -a guest_env_pairs <<<"${GUEST_ENV}"
   for guest_env_pair in "${guest_env_pairs[@]}"; do
-    run_cmd+=(--env "${guest_env_pair}")
+    run_args+=(--env "${guest_env_pair}")
   done
 fi
-RUN_OUTPUT="$("${run_cmd[@]}" 2>&1)"
-printf '%s\n' "${RUN_OUTPUT}" >"${OUT_ROOT}/hf-ctl-run.log"
-VM_ID="$(printf '%s\n' "${RUN_OUTPUT}" | sed -n -E -e 's/.*VM ([0-9]+) created.*/\1/p' -e 's/.*VM .* created \(id=([0-9]+),.*/\1/p' | tail -n1)"
-[[ "${VM_ID}" =~ ^[0-9]+$ ]] || die "could not parse VM id from hf-ctl run output; see ${OUT_ROOT}/hf-ctl-run.log"
+bench_run_vm "${OUT_ROOT}/hf-ctl-run.log" "${run_args[@]}" || die "hf-ctl run failed"
+VM_BOOTED=1
 
 note "running wrk2 driver against ${DRIVER_ADDR}"
 if [[ "${WEBSERVER_TCPDUMP}" != "0" && "${WEBSERVER_TCPDUMP,,}" != "false" ]]; then
@@ -385,15 +382,11 @@ else
 fi
 stop_tcpdump
 
-"${REPO_ROOT}/hyperflux/target/release/hf-ctl" --socket "${FLUXION_SOCKET}" \
-  metrics --vm "${VM_ID}" >"${OUT_ROOT}/hf-ctl-metrics.json" 2>"${OUT_ROOT}/hf-ctl-metrics.err" || true
+bench_save_hf_ctl "${OUT_ROOT}/hf-ctl-metrics.json" metrics --name "${VM_NAME}"
 if [[ "${WEBSERVER_CAPTURE_SERIAL}" != "0" && "${WEBSERVER_CAPTURE_SERIAL,,}" != "false" ]]; then
-  "${REPO_ROOT}/hyperflux/target/release/hf-ctl" --socket "${FLUXION_SOCKET}" \
-    serial-output --vm "${VM_ID}" >"${OUT_ROOT}/hf-ctl-serial.json" 2>"${OUT_ROOT}/hf-ctl-serial.err" \
-    || true
+  bench_save_hf_ctl "${OUT_ROOT}/hf-ctl-serial.json" serial-output --name "${VM_NAME}"
 fi
-"${REPO_ROOT}/hyperflux/target/release/hf-ctl" --socket "${FLUXION_SOCKET}" \
-  info >"${OUT_ROOT}/hf-ctl-info.json" 2>"${OUT_ROOT}/hf-ctl-info.err" || true
+bench_save_hf_ctl "${OUT_ROOT}/hf-ctl-info.json" info
 
 note "result directory: ${OUT_ROOT}"
 exit "${driver_status}"

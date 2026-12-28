@@ -15,7 +15,8 @@ source "${REPO_ROOT}/bench/lib/cpu-affinity.sh"
 LOG_PREFIX="[memcached-hyperflux]"
 SOCKET_DIR=""
 FLUXION_PID=""
-VM_ID=""
+VM_NAME="memcached"
+VM_BOOTED=0
 PACKET_LINKS_CREATED=0
 
 note() {
@@ -99,8 +100,8 @@ stop_fluxion() {
 
 cleanup() {
   local rc=$?
-  if [[ -n "${VM_ID}" ]]; then
-    "${REPO_ROOT}/hyperflux/target/release/hf-ctl" --socket "${FLUXION_SOCKET}" destroy --vm "${VM_ID}" >/dev/null 2>&1 || true
+  if [[ "${VM_BOOTED}" -eq 1 ]]; then
+    bench_hf_ctl destroy --name "${VM_NAME}" >/dev/null || true
   fi
   stop_fluxion
   if [[ -n "${SOCKET_DIR}" ]]; then
@@ -342,49 +343,36 @@ fi
 printf 'server_tsc_khz=%s\n' "${server_tsc_khz}" >>"${OUT_ROOT}/run-metadata.env"
 
 note "creating and booting memcached VM from ${CONFIG}"
-run_cmd=(
-  "${REPO_ROOT}/hyperflux/target/release/hf-ctl"
-  --socket "${FLUXION_SOCKET}"
-  run
+run_args=(
+  --name "${VM_NAME}"
   --config "${CONFIG}"
 )
 if [[ -n "${VM_MAX_CORES}" ]]; then
-  run_cmd+=(--max-cores "${VM_MAX_CORES}")
+  run_args+=(--max-cores "${VM_MAX_CORES}")
 fi
 if [[ -n "${VM_GUARANTEED_CORES}" ]]; then
-  run_cmd+=(--guaranteed-cores "${VM_GUARANTEED_CORES}")
+  run_args+=(--guaranteed-cores "${VM_GUARANTEED_CORES}")
 fi
 if [[ -n "${VM_SPINNING_VCPUS}" ]]; then
-  run_cmd+=(--spinning-vcpus "${VM_SPINNING_VCPUS}")
+  run_args+=(--spinning-vcpus "${VM_SPINNING_VCPUS}")
 fi
 if [[ -n "${VM_ALLOWED_CORES}" ]]; then
-  run_cmd+=(--allowed-cores "${VM_ALLOWED_CORES}")
+  run_args+=(--allowed-cores "${VM_ALLOWED_CORES}")
 fi
 if [[ -n "${HYPERFLUX_NET_PROFILE:-}" ]]; then
-  run_cmd+=(--env "HYPERFLUX_NET_PROFILE=${HYPERFLUX_NET_PROFILE}")
+  run_args+=(--env "HYPERFLUX_NET_PROFILE=${HYPERFLUX_NET_PROFILE}")
 fi
 if [[ -n "${GUEST_ENV}" ]]; then
   read -r -a guest_env_pairs <<<"${GUEST_ENV}"
   for guest_env_pair in "${guest_env_pairs[@]}"; do
-    run_cmd+=(--env "${guest_env_pair}")
+    run_args+=(--env "${guest_env_pair}")
   done
 fi
-run_status=0
-RUN_OUTPUT="$("${run_cmd[@]}" 2>&1)" || run_status=$?
-printf '%s\n' "${RUN_OUTPUT}" >"${OUT_ROOT}/hf-ctl-run.log"
-if [[ "${run_status}" -ne 0 ]]; then
-  sed 's/^/[hf-ctl run] /' "${OUT_ROOT}/hf-ctl-run.log" >&2 || true
-  die "hf-ctl run failed with exit code ${run_status}; see ${OUT_ROOT}/hf-ctl-run.log"
-fi
-VM_ID="$(printf '%s\n' "${RUN_OUTPUT}" | sed -n -E -e 's/.*VM ([0-9]+) created.*/\1/p' -e 's/.*VM .* created \(id=([0-9]+),.*/\1/p' | tail -n1)"
-[[ "${VM_ID}" =~ ^[0-9]+$ ]] || die "could not parse VM id from hf-ctl run output; see ${OUT_ROOT}/hf-ctl-run.log"
+bench_run_vm "${OUT_ROOT}/hf-ctl-run.log" "${run_args[@]}" || die "hf-ctl run failed"
+VM_BOOTED=1
 
-"${REPO_ROOT}/hyperflux/target/release/hf-ctl" \
-  --socket "${FLUXION_SOCKET}" \
-  metrics --vm "${VM_ID}" >"${OUT_ROOT}/hf-ctl-metrics-before.json" 2>"${OUT_ROOT}/hf-ctl-metrics-before.err" || true
-"${REPO_ROOT}/hyperflux/target/release/hf-ctl" \
-  --socket "${FLUXION_SOCKET}" \
-  list >"${OUT_ROOT}/hf-ctl-list-before.json" 2>"${OUT_ROOT}/hf-ctl-list-before.err" || true
+bench_save_hf_ctl "${OUT_ROOT}/hf-ctl-metrics-before.json" metrics --name "${VM_NAME}"
+bench_save_hf_ctl "${OUT_ROOT}/hf-ctl-list-before.json" list
 
 note "running shared memcached driver against ${DRIVER_ADDR}"
 driver_cmd=(
@@ -418,20 +406,12 @@ driver_status=0
 testbed_spawn_driver "${driver_cmd[@]}"
 wait "${TESTBED_DRIVER_PID}" || driver_status=$?
 
-"${REPO_ROOT}/hyperflux/target/release/hf-ctl" \
-  --socket "${FLUXION_SOCKET}" \
-  metrics --vm "${VM_ID}" >"${OUT_ROOT}/hf-ctl-metrics.json" 2>"${OUT_ROOT}/hf-ctl-metrics.err" || true
-"${REPO_ROOT}/hyperflux/target/release/hf-ctl" \
-  --socket "${FLUXION_SOCKET}" \
-  list >"${OUT_ROOT}/hf-ctl-list.json" 2>"${OUT_ROOT}/hf-ctl-list.err" || true
+bench_save_hf_ctl "${OUT_ROOT}/hf-ctl-metrics.json" metrics --name "${VM_NAME}"
+bench_save_hf_ctl "${OUT_ROOT}/hf-ctl-list.json" list
 
-"${REPO_ROOT}/hyperflux/target/release/hf-ctl" \
-  --socket "${FLUXION_SOCKET}" \
-  bench-metrics --vm "${VM_ID}" >"${OUT_ROOT}/hf-ctl-bench-metrics.json" 2>"${OUT_ROOT}/hf-ctl-bench-metrics.err" || true
+bench_save_hf_ctl "${OUT_ROOT}/hf-ctl-bench-metrics.json" bench-metrics --name "${VM_NAME}"
 
-"${REPO_ROOT}/hyperflux/target/release/hf-ctl" \
-  --socket "${FLUXION_SOCKET}" \
-  info >"${OUT_ROOT}/hf-ctl-info.json" 2>"${OUT_ROOT}/hf-ctl-info.err" || true
+bench_save_hf_ctl "${OUT_ROOT}/hf-ctl-info.json" info
 
 note "result directory: ${OUT_ROOT}"
 exit "${driver_status}"

@@ -77,6 +77,8 @@ Its `spawn_kind` column separates `joinable` from `detached` threads.
 2. Source `bench/lib/common.sh` and set `trap bench_cleanup EXIT`.
 3. Call `ensure_kflux` and `ensure_fluxion` only if the benchmark runs VMs on
    HyperFlux.
-4. Build with `build_cargo_binary` and `build_guest_binary`, and summarize with
+4. Name each VM, and talk to Fluxion through `bench_hf_ctl`, `bench_run_vm` and
+   `bench_save_hf_ctl`, which report a command that fails.
+5. Build with `build_cargo_binary` and `build_guest_binary`, and summarize with
    `compute_stats`.
-5. Add it to the tables above and to [the guide](../docs/reproducing.md).
+6. Add it to the tables above and to [the guide](../docs/reproducing.md).
