@@ -19,8 +19,7 @@ use fluxion::dataplane;
 use fluxion::topology;
 
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::mpsc;
+use std::sync::{Arc, OnceLock, mpsc};
 use std::thread;
 use std::time::Duration;
 
@@ -403,14 +402,17 @@ fn main() {
 
     // 7. Open the control socket and spawn the control thread
     let access = SocketAccess::for_starting_user(cli.socket_group);
-    let (server, control_files) = ControlServer::bind(cli.socket.clone(), access, cmd_tx)
-        .unwrap_or_else(|error| {
-            eprintln!(
-                "fluxion: cannot open control socket {}: {error}",
-                cli.socket.display()
-            );
-            std::process::exit(6);
-        });
+    let monitor = Arc::new(OnceLock::new());
+    let (server, control_files) =
+        ControlServer::bind(cli.socket.clone(), access, cmd_tx, monitor.clone()).unwrap_or_else(
+            |error| {
+                eprintln!(
+                    "fluxion: cannot open control socket {}: {error}",
+                    cli.socket.display()
+                );
+                std::process::exit(6);
+            },
+        );
     let _control_handle = thread::Builder::new()
         .name("fluxion-ctrl".to_string())
         .spawn(move || {
@@ -508,6 +510,8 @@ fn main() {
             exit_after_cleanup(control_files, 4);
         }
     };
+
+    let _ = monitor.set(dataplane.monitor.reader().clone());
 
     // Wire an out-of-process harvest-event sink if the
     // operator requested one via `--telemetry-output`. Mirrors the

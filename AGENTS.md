@@ -23,6 +23,7 @@ through kFlux shared memory or the `sched_setaffinity` fallback.
 | [Common](hyperflux/hyperflux-common/AGENTS.md) | Host/guest ABI and ownership |
 | [Guest apps](hyperflux/hyperflux-guest-apps/AGENTS.md) | Workloads and guest test fixtures |
 | [hf-ctl](hyperflux/hf-ctl/AGENTS.md) | CLI and configuration semantics |
+| [Tools](toolings/AGENTS.md) | `hf-cmon` and other tools built on the hf-ctl library |
 
 ## Project constraints
 

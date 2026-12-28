@@ -107,10 +107,22 @@ Changes to the refill bound or target classification need the existing guarded
 TSC timing off for throughput gates. Due guest TCP deadlines publish runtime
 progress and schedule zero-core wakes; future timers do not require residency.
 
+## Monitoring
+
+Control threads answer `core_stats` from shared counters, so polling it never waits
+for the dataplane or delays it. Keep it so: the dataplane and the vCPU threads only
+add to counters, and take no lock that a reader holds. The numbers are totals;
+clients subtract, and the daemon keeps nothing per client.
+
+Run time comes from `ControlPlane`'s state changes. A state in which a vCPU
+occupies its core must count in `VcpuState::running_core`. Change a VM's status with
+`ManagedVm::set_status`, or monitoring misses it.
+
 ## Source pointers
 
 - `src/control.rs` and [hf-ctl](../hf-ctl/AGENTS.md): wire commands, identity, config.
 - `src/dataplane.rs`: policy passes, admission, transfer, metrics.
+- `src/monitor.rs`, `../hyperflux-vmm/src/core_usage.rs`: core usage for monitoring.
 - `src/managed_vm.rs`, `src/warm_pool.rs`, `src/vcpu_spawner.rs`: thread and shell lifetime.
 - `src/topology.rs`: topology, startup affinity, and placement constraints.
 

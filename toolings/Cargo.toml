@@ -1,0 +1,19 @@
+# Tools for people who run HyperFlux. They have their own workspace, so that what
+# they need for a user interface stays out of Fluxion's dependencies.
+[workspace]
+resolver = "2"
+members = ["hf-cmon"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+authors = ["HyperFlux Authors"]
+
+[workspace.dependencies]
+hf-ctl = { path = "../hyperflux/hf-ctl" }
+
+[profile.release]
+codegen-units = 1
+lto = "fat"
+strip = "debuginfo"

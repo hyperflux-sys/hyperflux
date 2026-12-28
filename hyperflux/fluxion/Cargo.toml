@@ -64,6 +64,7 @@ tracing-throttle = { version = "0.4", default-features = false }
 tempfile = { version = "3", optional = true }
 
 [dev-dependencies]
+hf-ctl = { path = "../hf-ctl" }
 signal-hook = "0.3"
 
 [build-dependencies]

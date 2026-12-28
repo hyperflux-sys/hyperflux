@@ -12,7 +12,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::lchown;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::{Arc, OnceLock, mpsc};
 use std::thread;
 
 use hyperflux_vmm::AttachedDirSpec;
@@ -21,6 +21,8 @@ use hyperflux_vmm::orchestrator::VmPriorityClass;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
+
+use crate::monitor::Monitor;
 
 /// Default socket path for the Fluxion control plane.
 pub const DEFAULT_SOCKET_PATH: &str = "/var/run/fluxion.sock";
@@ -149,6 +151,9 @@ pub enum ApiCommand {
     },
     /// Get Fluxion daemon status.
     Info,
+    /// Get each VM's run time per core and the core switching latency, as totals.
+    /// Control threads answer it, so polling it does not slow down the dataplane.
+    CoreStats,
     /// Request safe parking of a vCPU.
     Park { vm: VmSelector, vcpu_id: usize },
     /// Park a vCPU and wait until the host can reclaim its core.
@@ -377,7 +382,15 @@ fn process_exists(pid: i32) -> bool {
 /// to the dataplane thread.
 pub struct ControlServer {
     listener: UnixListener,
-    cmd_tx: mpsc::Sender<InternalCommand>,
+    commands: Commands,
+}
+
+/// Where a connection's commands go.
+#[derive(Clone)]
+struct Commands {
+    dataplane: mpsc::Sender<InternalCommand>,
+    /// Empty until the dataplane exists: the socket opens before it.
+    monitor: Arc<OnceLock<Arc<Monitor>>>,
 }
 
 impl ControlServer {
@@ -390,6 +403,7 @@ impl ControlServer {
         socket_path: PathBuf,
         access: SocketAccess,
         cmd_tx: mpsc::Sender<InternalCommand>,
+        monitor: Arc<OnceLock<Arc<Monitor>>>,
     ) -> std::io::Result<(Self, ControlFiles)> {
         // Check for an already-running Fluxion instance via pidfile
         let pidfile_path = socket_path.with_extension("pid");
@@ -441,7 +455,11 @@ impl ControlServer {
             group = access.group,
             "Fluxion control server started"
         );
-        Ok((Self { listener, cmd_tx }, files))
+        let commands = Commands {
+            dataplane: cmd_tx,
+            monitor,
+        };
+        Ok((Self { listener, commands }, files))
     }
 
     /// Run the control server loop. This blocks forever.
@@ -454,9 +472,9 @@ impl ControlServer {
         for stream in self.listener.incoming() {
             match stream {
                 Ok(stream) => {
-                    let cmd_tx = self.cmd_tx.clone();
+                    let commands = self.commands.clone();
                     thread::spawn(move || {
-                        if let Err(e) = Self::handle_connection(stream, cmd_tx) {
+                        if let Err(e) = Self::handle_connection(stream, &commands) {
                             warn!(error = %e, "Error handling client connection");
                         }
                     });
@@ -473,7 +491,7 @@ impl ControlServer {
     /// Protocol: client sends one JSON line, server responds with one JSON line.
     fn handle_connection(
         stream: std::os::unix::net::UnixStream,
-        cmd_tx: mpsc::Sender<InternalCommand>,
+        commands: &Commands,
     ) -> std::io::Result<()> {
         let reader = BufReader::new(&stream);
         let mut writer = &stream;
@@ -488,7 +506,7 @@ impl ControlServer {
             debug!(cmd = %line, "Received command");
 
             let response = match serde_json::from_str::<ApiCommand>(line) {
-                Ok(cmd) => Self::dispatch_command(&cmd_tx, cmd),
+                Ok(cmd) => commands.run(cmd),
                 Err(e) => ApiResponse::error(format!("Invalid JSON: {e}")),
             };
 
@@ -502,9 +520,26 @@ impl ControlServer {
 
         Ok(())
     }
+}
+
+impl Commands {
+    fn run(&self, cmd: ApiCommand) -> ApiResponse {
+        let monitor = self.monitor.get();
+        if matches!(cmd, ApiCommand::CoreStats) {
+            return monitor.map_or_else(
+                || ApiResponse::error("Fluxion is still starting"),
+                |monitor| monitor.core_stats(),
+            );
+        }
+        let response = self.run_on_dataplane(cmd);
+        if let Some(monitor) = monitor {
+            monitor.catch_up();
+        }
+        response
+    }
 
     /// Send a command to the dataplane and wait for a response.
-    fn dispatch_command(cmd_tx: &mpsc::Sender<InternalCommand>, cmd: ApiCommand) -> ApiResponse {
+    fn run_on_dataplane(&self, cmd: ApiCommand) -> ApiResponse {
         let (response_tx, response_rx) = mpsc::channel();
 
         let internal = InternalCommand {
@@ -512,7 +547,7 @@ impl ControlServer {
             response_tx,
         };
 
-        if cmd_tx.send(internal).is_err() {
+        if self.dataplane.send(internal).is_err() {
             return ApiResponse::error("Dataplane thread is not running");
         }
 
@@ -532,7 +567,7 @@ mod tests {
 
     fn bind_in(dir: &Path, access: SocketAccess) -> std::io::Result<(ControlServer, ControlFiles)> {
         let (cmd_tx, _cmd_rx) = mpsc::channel();
-        ControlServer::bind(dir.join("fluxion.sock"), access, cmd_tx)
+        ControlServer::bind(dir.join("fluxion.sock"), access, cmd_tx, Arc::default())
     }
 
     fn socket_dir(name: &str) -> PathBuf {

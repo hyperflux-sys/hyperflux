@@ -1,9 +1,11 @@
 # hf-ctl
 
 Standalone CLI for Fluxion's newline-delimited JSON Unix-socket protocol.
-`src/main.rs` owns CLI parsing, dispatch, and socket I/O; `src/config.rs` owns
-TOML parsing and overrides. Use command `--help` for current flags and
-repo-root `configs/hyperflux/` for runnable configuration patterns.
+`src/main.rs` owns CLI parsing and dispatch; `src/config.rs` owns TOML parsing and
+overrides. The library, which [the tools](../../toolings/AGENTS.md) use too, owns
+socket I/O (`src/client.rs`) and the `core_stats` answer (`src/core_stats.rs`). Use
+command `--help` for current flags and repo-root `configs/hyperflux/` for runnable
+configuration patterns.
 
 ## Identity and configuration
 
@@ -33,10 +35,12 @@ MTU to 1500; other modes remain subject to backend admission.
 The default socket is `/var/run/fluxion.sock`, overridable with `--socket`. It
 admits root, the user who started Fluxion (also under sudo), and the group given
 to Fluxion with `--socket-group`.
-Send one JSON line, shut down the write side, and read one JSON response under
-the socket timeout. Responses contain `success`, `message`, and optional `data`.
-Preserve machine-readable output; `tsc-freq` prints only calibrated Hz.
+Send one JSON line and read one JSON response under the socket timeout. A connection
+can carry any number of such exchanges, one at a time. Responses contain `success`,
+`message`, and optional `data`. Preserve machine-readable output; `tsc-freq` prints
+only calibrated Hz.
 
 The CLI intentionally has no VMM/common dependency. Keep protocol changes in sync
-with [`fluxion/src/control.rs`](../fluxion/src/control.rs). Use `just test hf-ctl`
+with [`fluxion/src/control.rs`](../fluxion/src/control.rs); a test in
+`fluxion/src/monitor.rs` checks the `core_stats` types. Use `just test hf-ctl`
 for parsing, request construction, and config override coverage.
