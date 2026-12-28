@@ -1,0 +1,58 @@
+# The VMs of the demo: two latency-critical memcached servers next to two
+# best-effort VMs that always have work.
+#
+# Paths are relative to this file. The addresses are on the link to the client,
+# which is 10.77.0.1. If you change them, change them for the client too.
+
+[[vm]]
+name = "cache-a"
+max_cores = 8
+memory = 256
+elf = "../hyperflux/apps/memcached_hyperflux/target/x86_64-unknown-none/release/memcached_hyperflux"
+priority = "latency-critical"
+guaranteed_cores = 1
+attached_dirs = [{ label = "config", host_path = "../configs/memcached/default" }]
+[vm.net]
+mode = "packet"
+ipv4 = "10.77.0.40"
+netmask = "255.255.255.0"
+gateway = "10.77.0.1"
+mac = "02:00:00:00:77:28"
+
+[[vm]]
+name = "cache-b"
+max_cores = 8
+memory = 256
+elf = "../hyperflux/apps/memcached_hyperflux/target/x86_64-unknown-none/release/memcached_hyperflux"
+priority = "latency-critical"
+guaranteed_cores = 1
+attached_dirs = [{ label = "config", host_path = "../configs/memcached/default" }]
+[vm.net]
+mode = "packet"
+ipv4 = "10.77.0.42"
+netmask = "255.255.255.0"
+gateway = "10.77.0.1"
+mac = "02:00:00:00:77:2a"
+
+[[vm]]
+name = "tpch"
+max_cores = 10
+memory = 512
+elf = "../hyperflux/hyperflux-guest-apps/target/x86_64-unknown-none/release/tpch_q1_continuous"
+priority = "best-effort"
+guaranteed_cores = 0
+attached_dirs = [{ label = "data", host_path = "../eval/tpch/dataset/demo" }]
+[vm.net]
+mode = "packet"
+ipv4 = "10.77.0.41"
+netmask = "255.255.255.0"
+gateway = "10.77.0.1"
+mac = "02:00:00:00:77:29"
+
+[[vm]]
+name = "compute"
+max_cores = 1
+memory = 128
+elf = "../hyperflux/hyperflux-guest-apps/target/x86_64-unknown-none/release/examples/adversarial_donor_compute"
+priority = "best-effort"
+guaranteed_cores = 0
