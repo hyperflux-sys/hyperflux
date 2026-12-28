@@ -11,7 +11,7 @@ memory = 256
 elf = "../hyperflux/apps/memcached_hyperflux/target/x86_64-unknown-none/release/memcached_hyperflux"
 priority = "latency-critical"
 guaranteed_cores = 1
-attached_dirs = [{ label = "config", host_path = "memcached" }]
+attached_dirs = [{ label = "config", host_path = "../configs/memcached/default" }]
 [vm.net]
 mode = "packet"
 ipv4 = "10.77.0.40"
@@ -26,7 +26,7 @@ memory = 256
 elf = "../hyperflux/apps/memcached_hyperflux/target/x86_64-unknown-none/release/memcached_hyperflux"
 priority = "latency-critical"
 guaranteed_cores = 1
-attached_dirs = [{ label = "config", host_path = "memcached" }]
+attached_dirs = [{ label = "config", host_path = "../configs/memcached/default" }]
 [vm.net]
 mode = "packet"
 ipv4 = "10.77.0.42"
