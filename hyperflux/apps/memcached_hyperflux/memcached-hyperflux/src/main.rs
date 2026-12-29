@@ -8,31 +8,32 @@ use alloc::vec;
 use hyperflux_fluxos::fluxos::experimental::{net as net_timing, read_tsc_serialized};
 use hyperflux_fluxos::net::{TcpListener, TcpStream};
 use hyperflux_fluxos::{AttachedDirExt, open_attached_dir, serial_println};
-mod concurrent_store;
-use concurrent_store::{ConcurrentStore, StoreGet};
+mod platform;
 use memcached_common::protocol::ResponseTiming;
 use memcached_common::protocol::{
     HEADER_LEN, Opcode, ProtocolError, Request, RequestHeader, Status, build_response,
     build_timed_get_response, build_timed_response, overwrite_response_timing, parse_request,
 };
-use memcached_common::store::{HASHPOWER_DEFAULT, ITEM_LOCK_POWER_DEFAULT, murmur3_32};
 use memcached_common::{
-    DEFAULT_CACHE_MB, DEFAULT_MAX_CONNECTIONS, DEFAULT_PORT, RunConfig, parse_run_cfg,
+    DEFAULT_CACHE_MB, DEFAULT_HASHPOWER, DEFAULT_ITEM_LOCK_POWER, DEFAULT_MAX_CONNECTIONS,
+    DEFAULT_PORT, RunConfig, parse_run_cfg,
 };
+use memcached_server::{Store, StoreGet};
+use platform::FluxOs;
 
 hyperflux_fluxos::entry!(main);
 
 const LISTEN_BACKLOG: u32 = 128;
 
 struct ServerState {
-    store: ConcurrentStore,
+    store: Store<FluxOs>,
 }
 
 impl ServerState {
     fn new(cfg: RunConfig) -> Self {
         let total_bytes = cfg.cache_mb.saturating_mul(1024 * 1024);
         Self {
-            store: ConcurrentStore::new(total_bytes, cfg.hashpower, cfg.item_lock_power),
+            store: Store::new(total_bytes, cfg.hashpower, cfg.item_lock_power),
         }
     }
 }
@@ -67,10 +68,10 @@ fn load_config() -> RunConfig {
     let mut cfg = read_attached_run_cfg().unwrap_or_else(RunConfig::default);
     cfg.cache_mb = cfg.cache_mb.max(1);
     if cfg.hashpower == 0 {
-        cfg.hashpower = HASHPOWER_DEFAULT;
+        cfg.hashpower = DEFAULT_HASHPOWER;
     }
     if cfg.item_lock_power == 0 || cfg.item_lock_power >= cfg.hashpower {
-        cfg.item_lock_power = ITEM_LOCK_POWER_DEFAULT.min(cfg.hashpower.saturating_sub(1).max(1));
+        cfg.item_lock_power = DEFAULT_ITEM_LOCK_POWER.min(cfg.hashpower.saturating_sub(1).max(1));
     }
     if cfg.cache_mb == 0 {
         cfg.cache_mb = DEFAULT_CACHE_MB;
@@ -147,8 +148,7 @@ fn serve_connection(stream: TcpStream, state: &ServerState) {
         let exec_start_tsc = read_tsc_serialized();
         match request {
             Request::Get { key } => {
-                let hash = murmur3_32(key, 0);
-                match state.store.get(key, hash) {
+                match state.store.get(key) {
                     StoreGet::Hit { flags, value } => {
                         let exec_end_tsc = read_tsc_serialized();
                         let mut rsp = build_timed_get_response(
@@ -207,8 +207,7 @@ fn serve_connection(stream: TcpStream, state: &ServerState) {
                 flags,
                 expiration,
             } => {
-                let hash = murmur3_32(key, 0);
-                let status = state.store.set(key, value, flags, expiration, hash);
+                let status = state.store.set(key, value, flags, expiration);
                 let exec_end_tsc = read_tsc_serialized();
                 let mut rsp = build_timed_response(
                     header.opcode,
@@ -228,8 +227,7 @@ fn serve_connection(stream: TcpStream, state: &ServerState) {
                 }
             }
             Request::Delete { key } => {
-                let hash = murmur3_32(key, 0);
-                let status = state.store.delete(key, hash);
+                let status = state.store.delete(key);
                 let exec_end_tsc = read_tsc_serialized();
                 let mut rsp = build_timed_response(
                     Opcode::Delete as u8,

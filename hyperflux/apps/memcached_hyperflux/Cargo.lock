@@ -132,6 +132,7 @@ version = "0.1.0"
 dependencies = [
  "hyperflux-fluxos",
  "memcached-common",
+ "memcached-server",
 ]
 
 [[package]]
@@ -139,6 +140,13 @@ name = "memcached-hyperflux-integration"
 version = "0.1.0"
 dependencies = [
  "hyperflux-vmm",
+ "memcached-common",
+]
+
+[[package]]
+name = "memcached-server"
+version = "0.1.0"
+dependencies = [
  "memcached-common",
 ]
 

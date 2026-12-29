@@ -19,3 +19,4 @@ test = false
 [dependencies]
 hyperflux-fluxos = { path = "../../../hyperflux-fluxos" }
 memcached-common = { path = "../memcached-common" }
+memcached-server = { path = "../memcached-server" }

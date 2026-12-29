@@ -4,13 +4,12 @@ extern crate alloc;
 
 pub mod loadgen;
 pub mod protocol;
-pub mod store;
 pub mod workload;
-
-use store::{HASHPOWER_DEFAULT, ITEM_LOCK_POWER_DEFAULT};
 
 pub const DEFAULT_PORT: u16 = 11211;
 pub const DEFAULT_CACHE_MB: usize = 64;
+pub const DEFAULT_HASHPOWER: usize = 16;
+pub const DEFAULT_ITEM_LOCK_POWER: usize = 12;
 pub const DEFAULT_MAX_CONNECTIONS: usize = 4096;
 pub const DEFAULT_VALUE_BYTES: usize = 256;
 pub const DEFAULT_KEYSPACE: u64 = 100_000;
@@ -32,8 +31,8 @@ impl Default for RunConfig {
     fn default() -> Self {
         Self {
             cache_mb: DEFAULT_CACHE_MB,
-            hashpower: HASHPOWER_DEFAULT,
-            item_lock_power: ITEM_LOCK_POWER_DEFAULT,
+            hashpower: DEFAULT_HASHPOWER,
+            item_lock_power: DEFAULT_ITEM_LOCK_POWER,
             shards: 8,
             buckets_per_shard: 4096,
             max_connections: DEFAULT_MAX_CONNECTIONS,
@@ -99,12 +98,6 @@ pub fn parse_run_cfg(bytes: &[u8]) -> Result<RunConfig, &'static str> {
     Ok(cfg)
 }
 
-pub fn bucket_count_for_hashpower(hashpower: usize) -> usize {
-    1usize
-        .checked_shl(hashpower.min(usize::BITS as usize - 1) as u32)
-        .unwrap_or(1)
-}
-
 fn log2_ceil(value: usize) -> usize {
     if value <= 1 {
         return 1;
@@ -150,7 +143,6 @@ mod tests {
         let cfg =
             parse_run_cfg(b"cache_mb=32\nbuckets_per_shard=4096\nmax_connections=16\n").unwrap();
         assert_eq!(cfg.hashpower, 12);
-        assert_eq!(bucket_count_for_hashpower(cfg.hashpower), 4096);
     }
 
     #[test]

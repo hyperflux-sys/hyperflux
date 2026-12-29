@@ -2,12 +2,22 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use hyperflux_fluxos::sync::Mutex;
 use memcached_common::protocol::Status;
-use memcached_common::store::{
-    ITEM_SIZE_MAX, MIN_CHUNK_BYTES, SLAB_ALIGN, SLAB_CHUNK_SIZE_MAX, SLAB_FACTOR_DENOMINATOR,
-    SLAB_FACTOR_NUMERATOR, SLAB_PAGE_BYTES, chunks_for_total, item_total_bytes,
-};
+
+use crate::{Platform, StoreMutex};
+
+// Item and slab sizes follow upstream memcached.
+const SLAB_PAGE_BYTES: usize = 1024 * 1024;
+const SLAB_ALIGN: usize = 8;
+const SLAB_FACTOR_NUMERATOR: usize = 5;
+const SLAB_FACTOR_DENOMINATOR: usize = 4;
+const UPSTREAM_CHUNK_BYTES: usize = 48;
+const ITEM_HEADER_BYTES: usize = 48;
+const CAS_BYTES: usize = 8;
+const CLIENT_FLAGS_BYTES: usize = 4;
+const MIN_CHUNK_BYTES: usize = ITEM_HEADER_BYTES + UPSTREAM_CHUNK_BYTES;
+const SLAB_CHUNK_SIZE_MAX: usize = SLAB_PAGE_BYTES / 2;
+pub(crate) const ITEM_SIZE_MAX: usize = SLAB_PAGE_BYTES;
 
 pub enum StoreGet {
     Hit { flags: u32, value: Arc<[u8]> },
@@ -98,15 +108,18 @@ struct StoreCounters {
     total_items: AtomicU64,
 }
 
-pub struct ConcurrentStore {
-    stripes: Vec<Mutex<HashStripe>>,
-    lrus: Vec<Mutex<LruClass>>,
-    slabs: Mutex<SlabAllocator>,
+/// The item store. A thread takes locks in this order: the stripe of its own key,
+/// one LRU list, then the slab allocator. Eviction needs a stripe while it holds
+/// an LRU list, so it only tries that lock and skips the item if it is taken.
+pub struct Store<P: Platform> {
+    stripes: Vec<P::Mutex<HashStripe>>,
+    lrus: Vec<P::Mutex<LruClass>>,
+    slabs: P::Mutex<SlabAllocator>,
     item_lock_mask: usize,
     stats: StoreCounters,
 }
 
-impl ConcurrentStore {
+impl<P: Platform> Store<P> {
     pub fn new(max_bytes: usize, hashpower: usize, item_lock_power: usize) -> Self {
         let effective_hashpower = hashpower.max(1);
         let effective_item_lock_power = item_lock_power.min(effective_hashpower);
@@ -116,7 +129,7 @@ impl ConcurrentStore {
 
         let mut stripes = Vec::with_capacity(stripe_count);
         for stripe_id in 0..stripe_count {
-            stripes.push(Mutex::new(HashStripe::new(
+            stripes.push(P::Mutex::new(HashStripe::new(
                 stripe_id,
                 local_bucket_shift,
                 local_bucket_count,
@@ -126,19 +139,20 @@ impl ConcurrentStore {
         let slabs = SlabAllocator::new(max_bytes);
         let mut lrus = Vec::with_capacity(slabs.class_count());
         for _ in 0..slabs.class_count() {
-            lrus.push(Mutex::new(LruClass::new()));
+            lrus.push(P::Mutex::new(LruClass::new()));
         }
 
         Self {
             stripes,
             lrus,
-            slabs: Mutex::new(slabs),
+            slabs: P::Mutex::new(slabs),
             item_lock_mask: stripe_count - 1,
             stats: StoreCounters::default(),
         }
     }
 
-    pub fn get(&self, key: &[u8], hash: u32) -> StoreGet {
+    pub fn get(&self, key: &[u8]) -> StoreGet {
+        let hash = murmur3_32(key, 0);
         self.stats.gets.fetch_add(1, Ordering::Relaxed);
         let stripe_idx = self.stripe_index(hash);
         let mut stripe = self.stripes[stripe_idx].lock();
@@ -154,7 +168,8 @@ impl ConcurrentStore {
         }
     }
 
-    pub fn set(&self, key: &[u8], value: &[u8], flags: u32, expiration: u32, hash: u32) -> Status {
+    pub fn set(&self, key: &[u8], value: &[u8], flags: u32, expiration: u32) -> Status {
+        let hash = murmur3_32(key, 0);
         self.stats.sets.fetch_add(1, Ordering::Relaxed);
         if expiration != 0 {
             return Status::InvalidArguments;
@@ -208,7 +223,8 @@ impl ConcurrentStore {
         Status::NoError
     }
 
-    pub fn delete(&self, key: &[u8], hash: u32) -> Status {
+    pub fn delete(&self, key: &[u8]) -> Status {
+        let hash = murmur3_32(key, 0);
         self.stats.deletes.fetch_add(1, Ordering::Relaxed);
         let stripe_idx = self.stripe_index(hash);
         let mut stripe = self.stripes[stripe_idx].lock();
@@ -670,4 +686,268 @@ fn hashsize(power: usize) -> usize {
         .checked_shl(power.min(usize::BITS as usize - 1) as u32)
         .unwrap_or(1)
         .max(1)
+}
+
+fn item_total_bytes(key_len: usize, value_len: usize, flags: u32) -> Option<usize> {
+    ITEM_HEADER_BYTES
+        .checked_add(CAS_BYTES)?
+        .checked_add(key_len)?
+        .checked_add(1)?
+        .checked_add(if flags == 0 { 0 } else { CLIENT_FLAGS_BYTES })?
+        .checked_add(value_len)
+}
+
+fn chunks_for_total(total: usize, chunk_size: usize) -> usize {
+    total.div_ceil(chunk_size).max(1)
+}
+
+fn murmur3_32(data: &[u8], seed: u32) -> u32 {
+    let c1: u32 = 0xcc9e2d51;
+    let c2: u32 = 0x1b873593;
+    let mut h1 = seed;
+
+    let (chunks, tail) = data.as_chunks::<4>();
+    for chunk in chunks {
+        let mut k1 = u32::from_le_bytes(*chunk);
+        k1 = k1.wrapping_mul(c1);
+        k1 = k1.rotate_left(15);
+        k1 = k1.wrapping_mul(c2);
+
+        h1 ^= k1;
+        h1 = h1.rotate_left(13);
+        h1 = h1.wrapping_mul(5).wrapping_add(0xe6546b64);
+    }
+
+    let mut k1 = 0u32;
+    match tail.len() {
+        3 => {
+            k1 ^= (tail[2] as u32) << 16;
+            k1 ^= (tail[1] as u32) << 8;
+            k1 ^= tail[0] as u32;
+        }
+        2 => {
+            k1 ^= (tail[1] as u32) << 8;
+            k1 ^= tail[0] as u32;
+        }
+        1 => {
+            k1 ^= tail[0] as u32;
+        }
+        _ => {}
+    }
+    if !tail.is_empty() {
+        k1 = k1.wrapping_mul(c1);
+        k1 = k1.rotate_left(15);
+        k1 = k1.wrapping_mul(c2);
+        h1 ^= k1;
+    }
+
+    h1 ^= data.len() as u32;
+    fmix32(h1)
+}
+
+fn fmix32(mut h: u32) -> u32 {
+    h ^= h >> 16;
+    h = h.wrapping_mul(0x85ebca6b);
+    h ^= h >> 13;
+    h = h.wrapping_mul(0xc2b2ae35);
+    h ^= h >> 16;
+    h
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::TestPlatform;
+
+    const HASHPOWER: usize = 8;
+    const ITEM_LOCK_POWER: usize = 4;
+
+    fn store(pages: usize) -> Store<TestPlatform> {
+        Store::new(pages * SLAB_PAGE_BYTES, HASHPOWER, ITEM_LOCK_POWER)
+    }
+
+    impl Store<TestPlatform> {
+        fn value(&self, key: &[u8]) -> Option<Vec<u8>> {
+            match self.get(key) {
+                StoreGet::Hit { value, .. } => Some(value.to_vec()),
+                StoreGet::Miss => None,
+            }
+        }
+
+        fn stripe_of(&self, key: &[u8]) -> usize {
+            self.stripe_index(murmur3_32(key, 0))
+        }
+
+        fn curr_items(&self) -> u64 {
+            self.stats.curr_items.load(Ordering::Relaxed)
+        }
+
+        fn evictions(&self) -> u64 {
+            self.stats.evictions.load(Ordering::Relaxed)
+        }
+
+        /// The class of an item, and how many chunks one page of it holds.
+        fn class_of(&self, key_len: usize, value_len: usize) -> (usize, usize) {
+            let slabs = self.slabs.lock();
+            let total = item_total_bytes(key_len, value_len, 0).unwrap();
+            let class_id = slabs.class_for_total(total).unwrap();
+            (class_id, slabs.classes[class_id].chunks_per_page)
+        }
+    }
+
+    /// Fills the only page of a store with items of one class. Returns their count.
+    fn fill_page(store: &Store<TestPlatform>) -> usize {
+        let (_, chunks) = store.class_of(8, 1);
+        for i in 0..chunks as u64 {
+            assert_eq!(store.set(&i.to_le_bytes(), b"v", 0, 0), Status::NoError);
+        }
+        assert_eq!(store.evictions(), 0);
+        chunks
+    }
+
+    #[test]
+    fn murmur3_known_vector() {
+        assert_eq!(murmur3_32(b"", 0), 0);
+        assert_eq!(murmur3_32(b"hello", 0), 613153351);
+    }
+
+    #[test]
+    fn slab_classes_match_upstream_shape() {
+        let sizes: Vec<usize> = build_slab_classes().iter().map(|c| c.chunk_size).collect();
+        assert_eq!(&sizes[..6], &[96, 120, 152, 192, 240, 304]);
+        assert_eq!(*sizes.last().unwrap(), SLAB_CHUNK_SIZE_MAX);
+        for pair in sizes.windows(2) {
+            assert!(pair[1] > pair[0]);
+            assert_eq!(pair[1] % SLAB_ALIGN, 0);
+        }
+    }
+
+    #[test]
+    fn set_get_replace_delete() {
+        let store = store(2);
+        assert_eq!(store.set(b"k", b"v", 7, 0), Status::NoError);
+        match store.get(b"k") {
+            StoreGet::Hit { flags, value } => {
+                assert_eq!(flags, 7);
+                assert_eq!(&value[..], b"v");
+            }
+            StoreGet::Miss => panic!("expected a hit"),
+        }
+        assert_eq!(store.set(b"k", b"vv", 8, 0), Status::NoError);
+        assert_eq!(store.value(b"k").unwrap(), b"vv");
+        assert_eq!(store.curr_items(), 1);
+        assert_eq!(store.delete(b"k"), Status::NoError);
+        assert_eq!(store.value(b"k"), None);
+        assert_eq!(store.delete(b"k"), Status::KeyNotFound);
+        assert_eq!(store.curr_items(), 0);
+    }
+
+    #[test]
+    fn rejects_nonzero_expiration() {
+        assert_eq!(store(1).set(b"k", b"v", 0, 1), Status::InvalidArguments);
+    }
+
+    #[test]
+    fn allocates_pages_and_reuses_freed_chunks() {
+        let store = store(1);
+        let (class_id, chunks) = store.class_of(1, 1);
+        assert_eq!(store.set(b"k", b"v", 0, 0), Status::NoError);
+        {
+            let slabs = store.slabs.lock();
+            assert_eq!(slabs.classes[class_id].pages, 1);
+            assert_eq!(slabs.classes[class_id].free_chunks.len(), chunks - 1);
+        }
+        assert_eq!(store.delete(b"k"), Status::NoError);
+        let slabs = store.slabs.lock();
+        assert_eq!(slabs.classes[class_id].pages, 1);
+        assert_eq!(slabs.classes[class_id].free_chunks.len(), chunks);
+    }
+
+    #[test]
+    fn evicts_the_oldest_item_that_is_not_active() {
+        let store = store(1);
+        let chunks = fill_page(&store);
+        let first = 0u64.to_le_bytes();
+        // The second hit makes an item active. An item with one hit is evicted.
+        assert!(store.value(&first).is_some());
+        assert!(store.value(&first).is_some());
+        assert_eq!(store.set(b"extra", b"v", 0, 0), Status::NoError);
+        assert_eq!(store.evictions(), 1);
+        assert_eq!(store.curr_items(), chunks as u64);
+        assert!(store.value(&first).is_some());
+        assert!(store.value(b"extra").is_some());
+    }
+
+    #[test]
+    fn eviction_skips_locked_items() {
+        let store = store(1);
+        fill_page(&store);
+        let first = 0u64.to_le_bytes();
+        let locked = store.stripe_of(&first);
+        let extra = (0..=u8::MAX)
+            .map(|i| [b'x', i])
+            .find(|key| store.stripe_of(key) != locked)
+            .unwrap();
+
+        let guard = store.stripes[locked].lock();
+        assert_eq!(store.set(&extra, b"v", 0, 0), Status::NoError);
+        drop(guard);
+
+        assert_eq!(store.evictions(), 1);
+        assert!(store.value(&first).is_some());
+    }
+
+    #[test]
+    fn accounts_large_items_as_multiple_chunks() {
+        let store = store(4);
+        let value = vec![7u8; SLAB_CHUNK_SIZE_MAX + 1024];
+        assert_eq!(store.set(b"large", &value, 0, 0), Status::NoError);
+        let (class_id, _) = store.class_of(b"large".len(), value.len());
+        assert_eq!(store.lrus[class_id].lock().live_chunks, 2);
+        assert_eq!(store.value(b"large").unwrap(), value);
+    }
+
+    #[test]
+    fn rejects_items_over_one_mib() {
+        let value = vec![1u8; ITEM_SIZE_MAX + 1];
+        assert_eq!(store(4).set(b"big", &value, 0, 0), Status::ValueTooLarge);
+    }
+
+    #[test]
+    fn threads_share_a_store_that_evicts() {
+        const THREADS: u64 = 8;
+        const KEYS: u64 = 4000;
+        const VALUE_BYTES: usize = 1000;
+        let store = store(1);
+        let (class_id, chunks) = store.class_of(8, VALUE_BYTES);
+
+        std::thread::scope(|scope| {
+            for thread in 0..THREADS {
+                let store = &store;
+                scope.spawn(move || {
+                    for i in 0..20_000u64 {
+                        let id = (i * 7 + thread * 501) % KEYS;
+                        let key = id.to_le_bytes();
+                        let value = [id as u8; VALUE_BYTES];
+                        match i % 4 {
+                            0 | 1 => assert_eq!(store.set(&key, &value, 0, 0), Status::NoError),
+                            2 => {
+                                if let Some(found) = store.value(&key) {
+                                    assert_eq!(found, value);
+                                }
+                            }
+                            _ => {
+                                store.delete(&key);
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let live = store.lrus[class_id].lock().live_items;
+        assert_eq!(store.curr_items(), live as u64);
+        let free = store.slabs.lock().classes[class_id].free_chunks.len();
+        assert_eq!(live + free, chunks);
+    }
 }
