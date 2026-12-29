@@ -4,6 +4,10 @@ use core::ops::DerefMut;
 pub trait Platform: 'static {
     /// The mutex that blocks a waiting thread the way this system does.
     type Mutex<T: Send>: StoreMutex<T> + Send + Sync;
+
+    /// The clock for the times in replies. Its unit is up to the system; the client
+    /// has to know it.
+    fn now() -> u64;
 }
 
 pub trait StoreMutex<T> {

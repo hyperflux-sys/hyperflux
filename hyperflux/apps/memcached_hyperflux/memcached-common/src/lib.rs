@@ -25,6 +25,8 @@ pub struct RunConfig {
     pub buckets_per_shard: usize,
     pub max_connections: usize,
     pub value_bytes: usize,
+    /// Whether replies carry the times at which the server handled the request.
+    pub timing: bool,
 }
 
 impl Default for RunConfig {
@@ -37,6 +39,7 @@ impl Default for RunConfig {
             buckets_per_shard: 4096,
             max_connections: DEFAULT_MAX_CONNECTIONS,
             value_bytes: DEFAULT_VALUE_BYTES,
+            timing: true,
         }
     }
 }
@@ -70,6 +73,13 @@ pub fn parse_run_cfg(bytes: &[u8]) -> Result<RunConfig, &'static str> {
             }
             "max_connections" => cfg.max_connections = parse_usize(value)?,
             "value_bytes" => cfg.value_bytes = parse_usize(value)?,
+            "timing" => {
+                cfg.timing = match value {
+                    "0" => false,
+                    "1" => true,
+                    _ => return Err("timing must be 0 or 1"),
+                }
+            }
             _ => return Err("unknown run.cfg key"),
         }
     }
@@ -136,6 +146,9 @@ mod tests {
         assert_eq!(cfg.item_lock_power, 10);
         assert_eq!(cfg.max_connections, 16);
         assert_eq!(cfg.value_bytes, DEFAULT_VALUE_BYTES);
+        assert!(cfg.timing);
+        assert!(!parse_run_cfg(b"timing=0\n").unwrap().timing);
+        assert!(parse_run_cfg(b"timing=yes\n").is_err());
     }
 
     #[test]
