@@ -26,6 +26,7 @@ build hyperflux/hyperflux-guest-apps/startup_latency_probe --release
 build hyperflux/hyperflux-guest-apps/uthread_spawn_probe --release
 build hyperflux/hyperflux-guest-apps/uthread_spawn_probe_common --release
 build hyperflux/apps/memcached_hyperflux -p memcached-hyperflux "${GUEST[@]}"
+build hyperflux/apps/memcached_hyperflux -p memcached-linux "${HOST[@]}"
 build hyperflux/apps/webserver -p webserver-hyperflux "${GUEST[@]}"
 build hyperflux/apps/webserver -p webserver-linux "${HOST[@]}"
 build hyperflux/apps/x264 -p x264-hyperflux "${GUEST[@]}"

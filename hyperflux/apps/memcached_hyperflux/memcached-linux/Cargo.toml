@@ -1,0 +1,15 @@
+[package]
+name = "memcached-linux"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "The HyperFlux memcached server for Linux, to compare systems with the same server code"
+
+[[bin]]
+name = "memcached-linux"
+path = "src/main.rs"
+
+[dependencies]
+libc = "0.2"
+memcached-common = { path = "../memcached-common" }
+memcached-server = { path = "../memcached-server" }

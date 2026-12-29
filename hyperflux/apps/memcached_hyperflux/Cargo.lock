@@ -144,6 +144,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "memcached-linux"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "memcached-common",
+ "memcached-server",
+]
+
+[[package]]
 name = "memcached-server"
 version = "0.1.0"
 dependencies = [
