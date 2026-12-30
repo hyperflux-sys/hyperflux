@@ -4322,6 +4322,36 @@ fn test_set_core_set_parks_and_rehomes_active_off_set_vcpu() {
 }
 
 #[test]
+fn test_set_core_set_wakes_a_vcpu_only_when_its_host_thread_waits() {
+    let fixture = test_vm(0, 101);
+    let control = Arc::clone(&fixture.vm.control);
+    control.publish_wake_on_core(0, 2).expect("activate vCPU");
+    publish_test_running(&fixture.vm, 0);
+    let mut dataplane = test_dataplane(vec![2, 3], vec![fixture.vm]);
+    dataplane.test_hooks.force_kflux = true;
+    dataplane.test_hooks.kflux_activate = Some(Arc::new(|_, _| true));
+    dataplane.test_hooks.park_wait_result = Some(true);
+
+    // The host thread needs a moment to notice that the guest has parked.
+    dataplane.vms[0].test_set_kflux_waiter_ready(0, false);
+    let waits = dataplane.vms[0].test_kflux_waiter_ready_flag(0);
+    let host_thread = std::thread::spawn(move || {
+        while control.vcpu_state(0) == VcpuState::Active(2) {
+            std::thread::yield_now();
+        }
+        std::thread::sleep(Duration::from_millis(5));
+        waits.store(true, Ordering::Release);
+    });
+    let response = dataplane.cmd_set_core_set(0, Some("3".to_string()));
+    host_thread.join().unwrap();
+
+    assert!(response.success, "set-core-set failed: {:?}", response);
+    let data = response.data.as_ref().expect("set-core-set response data");
+    assert_eq!(data["rehomed_vcpus"], 1, "{data}");
+    assert_eq!(dataplane.vms[0].control.vcpu_state(0), VcpuState::Active(3));
+}
+
+#[test]
 fn test_clear_core_set_restores_unconstrained_wake() {
     let fixture = test_vm(0, 101);
     let mut dataplane = test_dataplane(vec![2, 3], vec![fixture.vm]);

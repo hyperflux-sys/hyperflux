@@ -2640,6 +2640,7 @@ impl Dataplane {
         let mut parked = Vec::new();
         for (vcpu_id, core_id) in active_off_set {
             if self.release_core_and_wait(vm_idx, vcpu_id, core_id) {
+                self.wait_until_wakeable(vm_idx, vcpu_id);
                 parked.push(vcpu_id);
             } else {
                 warnings.push(format!(
@@ -6958,6 +6959,18 @@ impl Dataplane {
         }
         self.count_forced_stop(&release);
         true
+    }
+
+    /// Wait until a vCPU that has left its core can be woken. The guest says that it has
+    /// parked a moment before its host thread begins to wait in kFlux.
+    fn wait_until_wakeable(&mut self, vm_idx: usize, vcpu_id: usize) {
+        let started = std::time::Instant::now();
+        while self.vcpu_has_wakeable_state(vm_idx, vcpu_id)
+            && !self.vcpu_wakeable_now(vm_idx, vcpu_id)
+            && started.elapsed() < HANDOFF_COMMAND_TIMEOUT
+        {
+            self.forward_packets();
+        }
     }
 
     /// Stop the donors of pending handoffs that involve a VM about to go away,
