@@ -1,100 +1,138 @@
-//! ABI types and constants for the `attached_dir` subsystem.
+//! ABI of the `attached_dir` subsystem: how a guest reads host directories.
 //!
-//! This module defines the shared wire-format used between the host VMM
-//! (`hyperflux-vmm`) and the FluxOS guest (`hyperflux-fluxos`):
+//! The guest fills the request of an [`AttachedDirCall`] anywhere in its memory
+//! and writes the 32-bit physical address of the call to [`ATTACHED_DIR_PORT`].
+//! The host carries out the operation in the vCPU thread that left the VM, and
+//! writes the response before the vCPU goes on. Every thread brings its own
+//! call, so operations of different vCPUs run at the same time.
 //!
-//! - PIO port and block-GPA constants
-//! - Operation codes `OP_OPEN_DIR`, `OP_OPEN`, `OP_READ`, `OP_CLOSE`
-//! - `AttachedDirError` enum with stable `u32` discriminants
-//! - `AttachedDir` immortal directory-handle type
-//! - `AttachedDirRequest` packed request struct, 2048 bytes
-//! - `AttachedDirResponse` packed response struct, 2048 bytes
+//! Directories are read-only. A path never leads out of an attached directory,
+//! not through `..` and not through a symlink.
 //!
-//! **`no_std` compatible.** Only `core` is used; no `std` imports anywhere.
-//!
-//! **ABI stability.** Discriminants and byte offsets are locked. Any repurposing
-//! of `_pad*` / `_reserved` bytes, any offset change, or any new `OP_*` value
-//! that doesn't fit existing semantics requires bumping `ATTACHED_DIR_ABI_VERSION`.
+//! **ABI stability.** Changing an offset, a number, or what an operation does
+//! requires a new [`ATTACHED_DIR_ABI_VERSION`].
 
 // ── Constants ──────────────────────────────────────────────────────────
 
-/// Base guest physical address of the 4 KB shared request/response block.
-///
-/// Sits in the PD[0] infrastructure zone between
-/// `RUNTIME_CAPACITY_BASE = 0x000D_0000` and `CONTROL_PLANE_BASE = 0x000F_0000`.
-pub const ATTACHED_DIR_BLOCK_BASE: u64 = 0x000E_0000;
-
-/// Total size of the shared block in bytes (one page-aligned 4 KB page).
-pub const ATTACHED_DIR_BLOCK_SIZE: usize = 4096;
-
-/// Byte offset of `AttachedDirRequest` within the shared block.
-pub const ATTACHED_DIR_REQUEST_OFFSET: usize = 0;
-
-/// Size of the request-struct region in bytes.
-pub const ATTACHED_DIR_REQUEST_SIZE: usize = 2048;
-
-/// Byte offset of `AttachedDirResponse` within the shared block.
-pub const ATTACHED_DIR_RESPONSE_OFFSET: usize = 2048;
-
-/// Size of the response-struct region in bytes.
-pub const ATTACHED_DIR_RESPONSE_SIZE: usize = 2048;
-
 /// PIO port for the attached_dir doorbell (guest → host).
-///
-/// Sequence: 0x510 `CONTROL_PORT`, 0x520 `SHUTDOWN_PORT`, **0x540 here**.
 pub const ATTACHED_DIR_PORT: u16 = 0x540;
 
 /// Shared ABI version for the `attached_dir` wire format.
 ///
 /// The host rejects requests whose `abi_version` field differs from this value
 /// with `AttachedDirError::InvalidArgument`. Orthogonal to `CONTROL_PLANE_ABI_VERSION`.
-pub const ATTACHED_DIR_ABI_VERSION: u32 = 1;
+pub const ATTACHED_DIR_ABI_VERSION: u32 = 2;
+
+/// Where guests built for ABI version 1 have their only call. They ring with one
+/// byte instead of an address. The host answers them with an error; without an
+/// answer they would take the zeros at this address for success.
+pub const ATTACHED_DIR_V1_CALL_ADDR: u64 = 0x000E_0000;
 
 // ── Capacity limits ────────────────────────────────────────────
 
 /// Maximum number of attached directories per VM (0–4).
 pub const MAX_ATTACHED_DIRS: usize = 4;
 
-/// Maximum number of concurrently open file handles per VM.
-pub const MAX_FILE_HANDLES_PER_VM: usize = 16;
+/// Maximum number of files and directories that a VM has open at a time.
+pub const MAX_FILE_HANDLES_PER_VM: usize = 256;
 
 /// Maximum attached-directory label length in bytes (1–32, ASCII `[a-zA-Z0-9_-]`).
 pub const MAX_LABEL_LEN: usize = 32;
 
-/// Maximum guest path length in bytes (must start with `/`, ≤ 255).
-pub const MAX_PATH_LEN: usize = 255;
+/// Maximum path length in bytes.
+pub const MAX_PATH_LEN: usize = 2000;
 
-/// Maximum bytes per single `OP_READ` hypercall chunk (16 MiB).
+/// Maximum bytes per single `OP_READ` or `OP_LIST` (16 MiB).
 ///
 /// Reads larger than this are split by the guest-side library. Keeps the
 /// VMEXIT handler duration at ~1–2 ms on typical host RAM bandwidth.
 pub const MAX_CHUNK_SIZE: usize = 16 * 1024 * 1024;
 
-// ── Operation codes ────────────────────────────────────────────────────
+/// The smallest buffer for `OP_LIST`: what the kernel of the host needs for an entry
+/// whose name has 255 bytes, rounded up to a multiple of 8. A longer name, which only
+/// few filesystems have, fails with `InvalidArgument` if the buffer is too small.
+pub const MIN_LIST_LEN: usize = 280;
 
-/// `OP_OPEN_DIR` — resolve a label string to an immortal directory-handle index.
+// ── Operation codes ────────────────────────────────────────────────────
+//
+// `path` stands for the first `path_len` bytes of `path_bytes`. It may have any
+// byte except NUL. An operation with a path takes it in one of two forms:
+//
+// - `dir_handle` from `OP_OPEN_DIR`: `/PATH` in that directory
+// - `dir_handle` = `ANY_DIR`: `/LABEL/PATH`. The directory `/` holds the attached
+//   directories under their labels.
+
+/// A `dir_handle` that leaves it to the path to name the attached directory.
+pub const ANY_DIR: u8 = u8::MAX;
+
+/// Finds an attached directory. `path` is its label.
 ///
-/// Request fields: `path_bytes[..path_len]` (the label).
-/// Response: `bytes_read_or_handle` = `dir_handle as u64`; `file_size` = 0.
+/// `value` is its `dir_handle`, which stays the same as long as the VM lives.
 pub const OP_OPEN_DIR: u8 = 1;
 
-/// `OP_OPEN` — open a path within an attached directory.
+/// Opens the regular file `path`.
 ///
-/// Request fields: `dir_handle`, `path_bytes[..path_len]` (the path).
-/// Response: `bytes_read_or_handle` = `file_handle as u64`; `file_size` = file size at open time.
+/// `value` is its `file_handle`; `kind`, `file_size` and `modified_ns` are set.
 pub const OP_OPEN: u8 = 2;
 
-/// `OP_READ` — read bytes from an open file into guest memory at `guest_dst_gpa`.
+/// Reads up to `len` (≤ `MAX_CHUNK_SIZE`) bytes at `offset` from `file_handle` to
+/// `guest_dst_gpa`, which must be in the guest's heap.
 ///
-/// Request fields: `file_handle`, `offset`, `len` (≤ `MAX_CHUNK_SIZE`), `guest_dst_gpa`.
-/// Response: `bytes_read_or_handle` = bytes actually read (0 on EOF); `file_size` = 0.
+/// `value` is the number of bytes read, 0 at the end of the file.
 pub const OP_READ: u8 = 3;
 
-/// `OP_CLOSE` — release an open file handle.
-///
-/// Request fields: `file_handle`.
-/// Response: `bytes_read_or_handle` = 0; `file_size` = 0.
+/// Closes `file_handle`, which is a file or a directory.
 pub const OP_CLOSE: u8 = 4;
+
+/// Describes `path`, following symlinks: `kind`, `file_size`, `modified_ns`.
+pub const OP_STAT: u8 = 5;
+
+/// Like `OP_STAT`, but describes a symlink at the end of the path itself.
+pub const OP_LSTAT: u8 = 6;
+
+/// Like `OP_STAT`, for the open file `file_handle`.
+pub const OP_FSTAT: u8 = 7;
+
+/// Opens the directory `path` for `OP_LIST`. `value` is its `file_handle`.
+pub const OP_OPEN_LIST: u8 = 8;
+
+/// Writes the next entries of the directory `file_handle` to `guest_dst_gpa`, at
+/// most `len` (≥ `MIN_LIST_LEN`) bytes.
+///
+/// `value` is the number of bytes written, 0 at the end of the directory. An entry
+/// has the [`FileKind`] (1 byte), the length of the name (2 bytes, little-endian),
+/// and the name. `.` and `..` are left out.
+pub const OP_LIST: u8 = 9;
+
+/// Resolves all symlinks, `.` and `..` of `path`, which must exist.
+///
+/// The response has the result as `/LABEL/PATH`.
+pub const OP_RESOLVE: u8 = 10;
+
+// ── File kinds ─────────────────────────────────────────────────
+
+/// What a path or an entry of a directory is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum FileKind {
+    File = 1,
+    Directory = 2,
+    Symlink = 3,
+    /// A device, a named pipe or a socket. It cannot be opened.
+    Other = 4,
+}
+
+impl FileKind {
+    #[inline]
+    pub fn from_u8(value: u8) -> Self {
+        match value {
+            1 => Self::File,
+            2 => Self::Directory,
+            3 => Self::Symlink,
+            _ => Self::Other,
+        }
+    }
+}
 
 // ── Error enum ─────────────────────────────────────────────────
 
@@ -108,29 +146,29 @@ pub const OP_CLOSE: u8 = 4;
 pub enum AttachedDirError {
     /// No error; the operation succeeded.
     Ok = 0,
-    /// The requested path or label does not exist on the host.
+    /// The requested path does not exist on the host.
     NotFound = 1,
-    /// The host OS denied access to the path.
+    /// The host OS denied access, or the path is neither a file nor a directory.
     PermissionDenied = 2,
     /// An unclassified host I/O error occurred (catch-all).
     HostIoError = 3,
-    /// A symlink on the path leads out of the attached directory, or in a loop.
+    /// The path has too many symlinks, for example a loop.
     SymlinkRejected = 4,
     /// The host has exhausted its file-descriptor budget (`EMFILE`/`ENFILE`).
     HostOutOfFds = 5,
     /// An argument (ABI version, op kind, length, etc.) was invalid.
     InvalidArgument = 6,
-    /// The guest-supplied path failed the grammar check.
+    /// The path is empty, has a NUL, or does not start with `/`.
     InvalidPath = 7,
-    /// The guest-supplied path exceeds `MAX_PATH_LEN` (255 bytes).
+    /// The path exceeds `MAX_PATH_LEN`, or a name in it what the host allows.
     PathTooLong = 8,
     /// The label was not found in the VM's attachment table.
     LabelNotFound = 9,
     /// The guest-supplied label failed grammar validation.
     InvalidLabel = 10,
-    /// The file handle is out of bounds or refers to a never-allocated slot.
+    /// The handle of the file or directory is not open.
     InvalidHandle = 11,
-    /// All `MAX_FILE_HANDLES_PER_VM` (16) slots are occupied.
+    /// All `MAX_FILE_HANDLES_PER_VM` slots are occupied.
     HandleTableFull = 12,
     /// The guest-supplied buffer is too small for the requested operation.
     BufferTooSmall = 13,
@@ -138,10 +176,14 @@ pub enum AttachedDirError {
     InvalidGpa = 14,
     /// No directories are attached to this VM (`attached_dirs` is empty).
     NotConfigured = 15,
-    /// `op_kind` carries an unrecognised value (valid range: 1–4).
+    /// `op_kind` carries an unrecognised value.
     InvalidOpKind = 16,
-    /// The resolved path names a directory rather than a regular file.
+    /// The operation needs a file, and this is a directory.
     IsDirectory = 17,
+    /// The operation needs a directory, or the path goes on after a file.
+    NotDirectory = 18,
+    /// The path or a symlink on it leads out of the attached directory.
+    OutsideDirectory = 19,
 }
 
 impl AttachedDirError {
@@ -171,6 +213,8 @@ impl AttachedDirError {
             15 => Self::NotConfigured,
             16 => Self::InvalidOpKind,
             17 => Self::IsDirectory,
+            18 => Self::NotDirectory,
+            19 => Self::OutsideDirectory,
             _ => Self::HostIoError,
         }
     }
@@ -189,111 +233,171 @@ pub struct AttachedDir {
     pub idx: u8,
 }
 
-// ── Request struct ─────────────────────────────────────────────────────
+// ── Calls ──────────────────────────────────────────────────────────────
 
-/// Guest-to-host request block.
-///
-/// Mapped at `ATTACHED_DIR_BLOCK_BASE + ATTACHED_DIR_REQUEST_OFFSET` (GPA `0x000E_0000`).
-/// Total size: **2048 bytes**, `#[repr(C, packed)]` — every field is at its
-/// declared byte offset with no compiler-inserted padding.
-///
-/// The guest zeroes the entire struct, fills the relevant fields for the chosen
-/// `op_kind`, then fires the doorbell by writing any byte to `ATTACHED_DIR_PORT`.
-/// The host reads the struct from the same GPA after the VMEXIT.
-///
-/// ## Byte layout
-///
-/// | Offset  | Size | Field            | Used by              |
-/// |---------|------|------------------|----------------------|
-/// | 0       | 4    | `abi_version`    | all ops              |
-/// | 4       | 1    | `op_kind`        | all ops              |
-/// | 5–7     | 3    | `_pad1`          | (zeroed)             |
-/// | 8       | 1    | `dir_handle`     | `OP_OPEN`            |
-/// | 9–11    | 3    | `_pad2`          | (zeroed)             |
-/// | 12      | 4    | `file_handle`    | `OP_READ`, `OP_CLOSE`|
-/// | 16      | 8    | `offset`         | `OP_READ`            |
-/// | 24      | 8    | `len`            | `OP_READ`            |
-/// | 32      | 8    | `guest_dst_gpa`  | `OP_READ`            |
-/// | 40      | 2    | `path_len`       | `OP_OPEN_DIR`, `OP_OPEN` |
-/// | 42–47   | 6    | `_pad3`          | (zeroed)             |
-/// | 48–303  | 256  | `path_bytes`     | `OP_OPEN_DIR`, `OP_OPEN` |
-/// | 304–2047| 1744 | `_reserved`      | (zeroed)             |
-#[repr(C, packed)]
+/// What the guest asks for. Fields that the operation does not use are zero.
+#[derive(Clone)]
+#[repr(C)]
 pub struct AttachedDirRequest {
-    /// ABI version; must equal `ATTACHED_DIR_ABI_VERSION` (= 1).
-    pub abi_version: u32, // offset 0
-    /// Operation: `OP_OPEN_DIR` (1), `OP_OPEN` (2), `OP_READ` (3), `OP_CLOSE` (4).
-    pub op_kind: u8, // offset 4
-    /// Alignment padding — must be zeroed.
-    pub _pad1: [u8; 3], // offset 5–7
-    /// Directory handle index (output of `OP_OPEN_DIR`; input to `OP_OPEN`).
-    pub dir_handle: u8, // offset 8
-    /// Alignment padding — must be zeroed.
-    pub _pad2: [u8; 3], // offset 9–11
-    /// File handle (output of `OP_OPEN`; input to `OP_READ` and `OP_CLOSE`).
-    pub file_handle: u32, // offset 12
-    /// Byte offset within the file (`OP_READ` only).
-    pub offset: u64, // offset 16
-    /// Number of bytes to read (`OP_READ`; must be ≤ `MAX_CHUNK_SIZE`).
-    pub len: u64, // offset 24
-    /// Guest-physical address of the destination buffer (`OP_READ` only).
-    pub guest_dst_gpa: u64, // offset 32
-    /// Number of valid bytes in `path_bytes` (`OP_OPEN_DIR`, `OP_OPEN`).
-    pub path_len: u16, // offset 40
-    /// Alignment padding — must be zeroed.
-    pub _pad3: [u8; 6], // offset 42–47
-    /// Label (`OP_OPEN_DIR`) or path (`OP_OPEN`); only `path_bytes[..path_len]` is valid.
-    pub path_bytes: [u8; 256], // offset 48–303
-    /// Reserved for future opcodes. Must be zeroed by the writer; ignored by the reader.
-    pub _reserved: [u8; 1744], // offset 304–2047
+    /// Must equal `ATTACHED_DIR_ABI_VERSION`.
+    pub abi_version: u32,
+    /// An `OP_*`.
+    pub op_kind: u8,
+    pub dir_handle: u8,
+    /// Number of valid bytes in `path_bytes`.
+    pub path_len: u16,
+    pub file_handle: u32,
+    pub _reserved: u32,
+    pub offset: u64,
+    pub len: u64,
+    pub guest_dst_gpa: u64,
+    pub _reserved2: u64,
+    pub path_bytes: [u8; MAX_PATH_LEN],
 }
 
-// ── Response struct ────────────────────────────────────────────────────
+impl AttachedDirRequest {
+    #[inline]
+    pub const fn new(op_kind: u8) -> Self {
+        Self {
+            abi_version: ATTACHED_DIR_ABI_VERSION,
+            op_kind,
+            dir_handle: 0,
+            path_len: 0,
+            file_handle: 0,
+            _reserved: 0,
+            offset: 0,
+            len: 0,
+            guest_dst_gpa: 0,
+            _reserved2: 0,
+            path_bytes: [0; MAX_PATH_LEN],
+        }
+    }
 
-/// Host-to-guest response block.
-///
-/// Mapped at `ATTACHED_DIR_BLOCK_BASE + ATTACHED_DIR_RESPONSE_OFFSET` (GPA `0x000E_0800`).
-/// Total size: **2048 bytes**, `#[repr(C, packed)]`.
-///
-/// The host writes this struct after servicing the request and before returning
-/// from the VMEXIT handler (VMRESUME). The guest reads it after the `out`
-/// doorbell instruction retires.
-///
-/// ## Byte layout
-///
-/// | Offset  | Size | Field                   | Meaning                        |
-/// |---------|------|-------------------------|--------------------------------|
-/// | 0       | 4    | `abi_version`           | echoed back; always 1          |
-/// | 4       | 4    | `error`                 | 0 = success, else `AttachedDirError` discriminant |
-/// | 8       | 8    | `bytes_read_or_handle`  | bytes read (`OP_READ`) or handle index (open ops) |
-/// | 16      | 8    | `file_size`             | file size at open (`OP_OPEN`); 0 otherwise |
-/// | 24–2047 | 2024 | `_reserved`             | zeroed by host; ignored by guest |
-#[repr(C, packed)]
+    pub fn set_path(&mut self, path: &[u8]) -> Result<(), AttachedDirError> {
+        self.path_len = store_path(path, &mut self.path_bytes)?;
+        Ok(())
+    }
+
+    /// Fails if `path_len` is more than there can be.
+    pub fn path(&self) -> Result<&[u8], AttachedDirError> {
+        stored_path(&self.path_bytes, self.path_len)
+    }
+}
+
+fn store_path(path: &[u8], bytes: &mut [u8; MAX_PATH_LEN]) -> Result<u16, AttachedDirError> {
+    bytes
+        .get_mut(..path.len())
+        .ok_or(AttachedDirError::PathTooLong)?
+        .copy_from_slice(path);
+    Ok(path.len() as u16)
+}
+
+fn stored_path(bytes: &[u8; MAX_PATH_LEN], len: u16) -> Result<&[u8], AttachedDirError> {
+    bytes
+        .get(..len as usize)
+        .ok_or(AttachedDirError::PathTooLong)
+}
+
+/// What the host answers. Fields that the operation does not set are zero.
+#[derive(Clone)]
+#[repr(C)]
 pub struct AttachedDirResponse {
-    /// ABI version echoed by the host; always `ATTACHED_DIR_ABI_VERSION`.
-    pub abi_version: u32, // offset 0
+    /// Always the host's `ATTACHED_DIR_ABI_VERSION`.
+    pub abi_version: u32,
     /// Error code; 0 = success. Cast via `AttachedDirError::from_u32`.
-    pub error: u32, // offset 4
-    /// For `OP_READ`: bytes actually read (0 on EOF).
-    /// For `OP_OPEN_DIR` / `OP_OPEN`: the allocated handle index.
-    pub bytes_read_or_handle: u64, // offset 8
-    /// For `OP_OPEN`: file size at open time. 0 for all other ops.
-    pub file_size: u64, // offset 16
-    /// Reserved for future response extensions. Zeroed by the host; ignored by the guest.
-    pub _reserved: [u8; 2024], // offset 24–2047
+    pub error: u32,
+    /// A handle or a number of bytes; see the operation.
+    pub value: u64,
+    /// Size of a regular file in bytes.
+    pub file_size: u64,
+    /// Time of the last change in nanoseconds since 1970, 0 if it was earlier.
+    pub modified_ns: u64,
+    /// A [`FileKind`].
+    pub kind: u8,
+    pub _reserved: u8,
+    /// Number of valid bytes in `path_bytes`.
+    pub path_len: u16,
+    pub _reserved2: [u32; 3],
+    pub path_bytes: [u8; MAX_PATH_LEN],
 }
 
-// ── Compile-time size guards ─────────────────────────────────────────────────
+impl AttachedDirResponse {
+    #[inline]
+    pub const fn new(error: AttachedDirError, value: u64) -> Self {
+        Self {
+            abi_version: ATTACHED_DIR_ABI_VERSION,
+            error: error as u32,
+            value,
+            file_size: 0,
+            modified_ns: 0,
+            kind: 0,
+            _reserved: 0,
+            path_len: 0,
+            _reserved2: [0; 3],
+            path_bytes: [0; MAX_PATH_LEN],
+        }
+    }
 
-const _: () = assert!(
-    core::mem::size_of::<AttachedDirRequest>() == ATTACHED_DIR_REQUEST_SIZE,
-    "AttachedDirRequest must be exactly 2048 bytes",
-);
+    pub fn set_path(&mut self, path: &[u8]) -> Result<(), AttachedDirError> {
+        self.path_len = store_path(path, &mut self.path_bytes)?;
+        Ok(())
+    }
 
-const _: () = assert!(
-    core::mem::size_of::<AttachedDirResponse>() == ATTACHED_DIR_RESPONSE_SIZE,
-    "AttachedDirResponse must be exactly 2048 bytes",
-);
+    /// Fails if `path_len` is more than there can be.
+    pub fn path(&self) -> Result<&[u8], AttachedDirError> {
+        stored_path(&self.path_bytes, self.path_len)
+    }
+}
+
+/// One operation. The guest rings with the address of this.
+#[repr(C)]
+pub struct AttachedDirCall {
+    pub request: AttachedDirRequest,
+    pub response: AttachedDirResponse,
+}
+
+impl AttachedDirCall {
+    /// A call whose response is an error until the host answers.
+    #[inline]
+    pub const fn new(op_kind: u8) -> Self {
+        Self {
+            request: AttachedDirRequest::new(op_kind),
+            response: AttachedDirResponse::new(AttachedDirError::HostIoError, 0),
+        }
+    }
+}
+
+// ── Compile-time layout guards ───────────────────────────────────────────────
+
+const _: () = {
+    use core::mem::{offset_of, size_of};
+
+    assert!(size_of::<AttachedDirRequest>() == 2048);
+    assert!(offset_of!(AttachedDirRequest, abi_version) == 0);
+    assert!(offset_of!(AttachedDirRequest, op_kind) == 4);
+    assert!(offset_of!(AttachedDirRequest, dir_handle) == 5);
+    assert!(offset_of!(AttachedDirRequest, path_len) == 6);
+    assert!(offset_of!(AttachedDirRequest, file_handle) == 8);
+    assert!(offset_of!(AttachedDirRequest, offset) == 16);
+    assert!(offset_of!(AttachedDirRequest, len) == 24);
+    assert!(offset_of!(AttachedDirRequest, guest_dst_gpa) == 32);
+    assert!(offset_of!(AttachedDirRequest, path_bytes) == 48);
+
+    assert!(size_of::<AttachedDirResponse>() == 2048);
+    assert!(offset_of!(AttachedDirResponse, abi_version) == 0);
+    assert!(offset_of!(AttachedDirResponse, error) == 4);
+    assert!(offset_of!(AttachedDirResponse, value) == 8);
+    assert!(offset_of!(AttachedDirResponse, file_size) == 16);
+    assert!(offset_of!(AttachedDirResponse, modified_ns) == 24);
+    assert!(offset_of!(AttachedDirResponse, kind) == 32);
+    assert!(offset_of!(AttachedDirResponse, path_len) == 34);
+    assert!(offset_of!(AttachedDirResponse, path_bytes) == 48);
+
+    // Guests of ABI version 1 also have their response 2048 bytes after the
+    // request, and the error at the same place in it.
+    assert!(size_of::<AttachedDirCall>() == 4096);
+    assert!(offset_of!(AttachedDirCall, response) == 2048);
+};
 
 // ── Tests ────────────────────────────────────────────────────────────────────
 
@@ -301,76 +405,9 @@ const _: () = assert!(
 mod tests {
     use super::*;
 
-    // ── Size assertions (load-bearing for host and guest) ─────────────────────────
-
-    #[test]
-    fn test_request_struct_size() {
-        assert_eq!(core::mem::size_of::<AttachedDirRequest>(), 2048);
-    }
-
-    #[test]
-    fn test_response_struct_size() {
-        assert_eq!(core::mem::size_of::<AttachedDirResponse>(), 2048);
-    }
-
-    // ── Field-offset assertions (load-bearing for host and guest) ─────────────────
-
-    #[test]
-    fn test_request_field_offsets() {
-        assert_eq!(core::mem::offset_of!(AttachedDirRequest, abi_version), 0);
-        assert_eq!(core::mem::offset_of!(AttachedDirRequest, op_kind), 4);
-        assert_eq!(core::mem::offset_of!(AttachedDirRequest, _pad1), 5);
-        assert_eq!(core::mem::offset_of!(AttachedDirRequest, dir_handle), 8);
-        assert_eq!(core::mem::offset_of!(AttachedDirRequest, _pad2), 9);
-        assert_eq!(core::mem::offset_of!(AttachedDirRequest, file_handle), 12);
-        assert_eq!(core::mem::offset_of!(AttachedDirRequest, offset), 16);
-        assert_eq!(core::mem::offset_of!(AttachedDirRequest, len), 24);
-        assert_eq!(core::mem::offset_of!(AttachedDirRequest, guest_dst_gpa), 32);
-        assert_eq!(core::mem::offset_of!(AttachedDirRequest, path_len), 40);
-        assert_eq!(core::mem::offset_of!(AttachedDirRequest, _pad3), 42);
-        assert_eq!(core::mem::offset_of!(AttachedDirRequest, path_bytes), 48);
-        assert_eq!(core::mem::offset_of!(AttachedDirRequest, _reserved), 304);
-    }
-
-    #[test]
-    fn test_response_field_offsets() {
-        assert_eq!(core::mem::offset_of!(AttachedDirResponse, abi_version), 0);
-        assert_eq!(core::mem::offset_of!(AttachedDirResponse, error), 4);
-        assert_eq!(
-            core::mem::offset_of!(AttachedDirResponse, bytes_read_or_handle),
-            8
-        );
-        assert_eq!(core::mem::offset_of!(AttachedDirResponse, file_size), 16);
-        assert_eq!(core::mem::offset_of!(AttachedDirResponse, _reserved), 24);
-    }
-
-    // ── Error-enum discriminants ─────────────────────────────────────────────
-
-    #[test]
-    fn test_error_discriminants_are_stable() {
-        assert_eq!(AttachedDirError::Ok as u32, 0);
-        assert_eq!(AttachedDirError::NotFound as u32, 1);
-        assert_eq!(AttachedDirError::PermissionDenied as u32, 2);
-        assert_eq!(AttachedDirError::HostIoError as u32, 3);
-        assert_eq!(AttachedDirError::SymlinkRejected as u32, 4);
-        assert_eq!(AttachedDirError::HostOutOfFds as u32, 5);
-        assert_eq!(AttachedDirError::InvalidArgument as u32, 6);
-        assert_eq!(AttachedDirError::InvalidPath as u32, 7);
-        assert_eq!(AttachedDirError::PathTooLong as u32, 8);
-        assert_eq!(AttachedDirError::LabelNotFound as u32, 9);
-        assert_eq!(AttachedDirError::InvalidLabel as u32, 10);
-        assert_eq!(AttachedDirError::InvalidHandle as u32, 11);
-        assert_eq!(AttachedDirError::HandleTableFull as u32, 12);
-        assert_eq!(AttachedDirError::BufferTooSmall as u32, 13);
-        assert_eq!(AttachedDirError::InvalidGpa as u32, 14);
-        assert_eq!(AttachedDirError::NotConfigured as u32, 15);
-        assert_eq!(AttachedDirError::InvalidOpKind as u32, 16);
-        assert_eq!(AttachedDirError::IsDirectory as u32, 17);
-    }
-
     #[test]
     fn test_error_from_u32_roundtrips_all_known_values() {
-        for discriminant in 0u32..=17 {
+        for discriminant in 0u32..=19 {
             let e = AttachedDirError::from_u32(discriminant);
             assert_eq!(
                 e as u32, discriminant,
@@ -381,83 +418,25 @@ mod tests {
 
     #[test]
     fn test_error_from_u32_unknown_degrades_to_host_io_error() {
-        assert_eq!(
-            AttachedDirError::from_u32(18),
-            AttachedDirError::HostIoError
-        );
-        assert_eq!(
-            AttachedDirError::from_u32(255),
-            AttachedDirError::HostIoError
-        );
-        assert_eq!(
-            AttachedDirError::from_u32(u32::MAX),
-            AttachedDirError::HostIoError
-        );
-    }
-
-    // ── AttachedDir ──────────────────────────────────────────────────────────
-
-    #[test]
-    fn test_attached_dir_is_copy() {
-        let d = AttachedDir { idx: 3 };
-        let d2 = d; // Copy — not a move
-        assert_eq!(d.idx, d2.idx);
-    }
-
-    #[test]
-    fn test_attached_dir_eq() {
-        assert_eq!(AttachedDir { idx: 0 }, AttachedDir { idx: 0 });
-        assert_ne!(AttachedDir { idx: 0 }, AttachedDir { idx: 1 });
-    }
-
-    // ── Constants ────────────────────────────────────────────────────────────
-
-    #[test]
-    fn test_block_layout_constants_are_consistent() {
-        assert_eq!(
-            ATTACHED_DIR_BLOCK_SIZE,
-            ATTACHED_DIR_REQUEST_SIZE + ATTACHED_DIR_RESPONSE_SIZE
-        );
-        assert_eq!(ATTACHED_DIR_REQUEST_OFFSET, 0);
-        assert_eq!(ATTACHED_DIR_RESPONSE_OFFSET, ATTACHED_DIR_REQUEST_SIZE);
-        assert_eq!(ATTACHED_DIR_RESPONSE_OFFSET, 2048);
-    }
-
-    #[test]
-    fn test_op_constants_are_distinct_and_in_valid_range() {
-        let ops = [OP_OPEN_DIR, OP_OPEN, OP_READ, OP_CLOSE];
-        for &op in &ops {
-            assert!((1..=4).contains(&op), "op {op} out of valid range 1..=4");
-        }
-        // All four must be distinct
-        for i in 0..ops.len() {
-            for j in (i + 1)..ops.len() {
-                assert_ne!(ops[i], ops[j], "duplicate op code at indices {i} and {j}");
-            }
+        for unknown in [20, 255, u32::MAX] {
+            assert_eq!(
+                AttachedDirError::from_u32(unknown),
+                AttachedDirError::HostIoError
+            );
         }
     }
 
     #[test]
-    fn test_abi_version_constant() {
-        assert_eq!(ATTACHED_DIR_ABI_VERSION, 1);
-    }
-
-    #[test]
-    fn test_capacity_constants() {
-        assert_eq!(MAX_ATTACHED_DIRS, 4);
-        assert_eq!(MAX_FILE_HANDLES_PER_VM, 16);
-        assert_eq!(MAX_LABEL_LEN, 32);
-        assert_eq!(MAX_PATH_LEN, 255);
-        assert_eq!(MAX_CHUNK_SIZE, 16 * 1024 * 1024);
-    }
-
-    #[test]
-    fn test_port_constant() {
-        assert_eq!(ATTACHED_DIR_PORT, 0x540);
-    }
-
-    #[test]
-    fn test_block_base_gpa() {
-        assert_eq!(ATTACHED_DIR_BLOCK_BASE, 0x000E_0000);
+    fn test_path_that_does_not_fit_is_an_error() {
+        let mut request = AttachedDirRequest::new(OP_STAT);
+        assert!(request.set_path(&[b'a'; MAX_PATH_LEN]).is_ok());
+        assert_eq!(request.path().unwrap().len(), MAX_PATH_LEN);
+        assert_eq!(
+            request.set_path(&[b'a'; MAX_PATH_LEN + 1]),
+            Err(AttachedDirError::PathTooLong)
+        );
+        // A guest can claim any length.
+        request.path_len = MAX_PATH_LEN as u16 + 1;
+        assert_eq!(request.path(), Err(AttachedDirError::PathTooLong));
     }
 }

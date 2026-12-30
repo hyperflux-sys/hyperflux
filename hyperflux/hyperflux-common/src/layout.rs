@@ -56,8 +56,9 @@
 //!                     │ (64 B header + 64 vCPU lanes × 64 B)       │ 4160 B
 //!         0x000D_6040 ├────────────────────────────────────────────┤
 //!                     │          (gap, mapped, unused)             │
-//!         0x000E_0000 ├────────────────────────────────────────────┤ ← ATTACHED_DIR_BLOCK_BASE
-//!                     │ Attached-directory request/response block  │ 4 KB
+//!         0x000E_0000 ├────────────────────────────────────────────┤ ← ATTACHED_DIR_V1_CALL_ADDR
+//!                     │ Unused; guests of attached_dir ABI 1 have  │
+//!                     │ their request and response here            │ 4 KB
 //!         0x000E_1000 ├────────────────────────────────────────────┤
 //!                     │          (gap, mapped, unused)             │
 //!         0x000F_0000 ├────────────────────────────────────────────┤ ← CONTROL_PLANE_BASE
@@ -333,11 +334,11 @@ const _: () = assert!(crate::control::CONTROL_PLANE_BASE == 0x000F_0000);
 const _: () = assert!(crate::control::RUNTIME_YIELD_BASE.is_multiple_of(64));
 const _: () = assert!(
     crate::control::RUNTIME_YIELD_BASE + crate::control::RUNTIME_YIELD_BLOCK_SIZE as u64
-        <= crate::attached_dir::ATTACHED_DIR_BLOCK_BASE
+        <= crate::attached_dir::ATTACHED_DIR_V1_CALL_ADDR
 );
 const _: () = assert!(
-    crate::attached_dir::ATTACHED_DIR_BLOCK_BASE
-        + crate::attached_dir::ATTACHED_DIR_BLOCK_SIZE as u64
+    crate::attached_dir::ATTACHED_DIR_V1_CALL_ADDR
+        + size_of::<crate::attached_dir::AttachedDirCall>() as u64
         <= crate::control::CONTROL_PLANE_BASE
 );
 const _: () = assert!(max_vcpus_for_default_layout() >= 64);

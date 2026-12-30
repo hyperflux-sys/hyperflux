@@ -2,242 +2,104 @@
 //!
 //! These complement the inline `#[cfg(test)]` block inside
 //! `hyperflux-vmm/src/attached_dir.rs`, which already covers:
-//! label/config grammar, path grammar, GPA-function validity, errno mapping,
+//! label/config grammar, GPA-function validity, errno mapping,
 //! and empty-state construction smoke.
 //!
 //! This file adds tests that exercise the **full dispatch path** via
-//! `AttachedDirState::handle_doorbell`:
-//!  - Happy paths for all four ops (OP_OPEN_DIR, OP_OPEN, OP_READ, OP_CLOSE)
-//!  - Error paths: NotFound, LabelNotFound, IsDirectory, SymlinkRejected,
-//!    InvalidHandle, HandleTableFull, NotConfigured, InvalidOpKind,
-//!    InvalidArgument (ABI version mismatch)
-//!  - GPA boundary cases through the full dispatch chain
-//!  - Handle-table fill/drain at scale (16 open → HandleTableFull → close → re-open)
+//! `AttachedDirState::handle_doorbell`: every operation, its errors, what paths can
+//! reach, the limits of guest memory, and the table of open files.
 //!
-//! No real VM boot. All tests use a 32 MB `Vec<u8>` as fake "guest memory".
+//! No real VM boot. All tests use a `Vec<u8>` as fake "guest memory".
 
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::path::PathBuf;
 
 use hyperflux_common::attached_dir::{
-    ATTACHED_DIR_ABI_VERSION, ATTACHED_DIR_BLOCK_BASE, ATTACHED_DIR_REQUEST_OFFSET,
-    ATTACHED_DIR_RESPONSE_OFFSET, AttachedDirError, AttachedDirRequest, MAX_FILE_HANDLES_PER_VM,
-    OP_CLOSE, OP_OPEN, OP_OPEN_DIR, OP_READ,
+    ANY_DIR, ATTACHED_DIR_ABI_VERSION, ATTACHED_DIR_V1_CALL_ADDR, AttachedDirError,
+    AttachedDirRequest, FileKind, MAX_FILE_HANDLES_PER_VM, MIN_LIST_LEN, OP_FSTAT, OP_LIST,
+    OP_LSTAT, OP_OPEN, OP_OPEN_DIR, OP_OPEN_LIST, OP_RESOLVE, OP_STAT,
 };
-use hyperflux_common::layout::{net_region_base, stack_pd_boundary};
-use hyperflux_vmm::{AttachedDirSpec, AttachedDirState};
+use hyperflux_vmm::AttachedDirSpec;
 
-// ── Memory layout constants for tests ───────────────────────────────────────
-
-/// 32 MB fake guest memory — the standard VMM test size.
-const MEM_SIZE: u64 = 0x2000_0000;
-
-fn heap_start() -> u64 {
-    stack_pd_boundary(MEM_SIZE)
-}
-fn heap_end() -> u64 {
-    net_region_base(MEM_SIZE)
-}
-
-// ── TempDir ──────────────────────────────────────────────────────────────────
-
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        use std::time::SystemTime;
-        let ns = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap()
-            .subsec_nanos();
-        let path =
-            std::env::temp_dir().join(format!("hf-ad-unit-{}-{}-{}", tag, std::process::id(), ns));
-        fs::create_dir_all(&path).expect("tmpdir create");
-        Self(path)
-    }
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-// ── Response ─────────────────────────────────────────────────────────────────
-
-#[derive(Debug)]
-struct Resp {
-    error: AttachedDirError,
-    boh: u64, // bytes_read_or_handle
-    file_size: u64,
-}
-
-// ── Harness ──────────────────────────────────────────────────────────────────
-
-/// Thin wrapper that holds the fake guest memory and an `AttachedDirState`
-/// whose `guest_mem_base` points into `scratch`.
-///
-/// # Safety invariant
-/// `scratch` must not be moved while `state` is alive. `Vec` never moves its
-/// heap buffer unless you push/insert past capacity; we never do that here.
-struct Harness {
-    scratch: Vec<u8>,
-    state: Arc<AttachedDirState>,
-}
-
-impl Harness {
-    fn new(specs: &[AttachedDirSpec]) -> Self {
-        let mut scratch = vec![0u8; MEM_SIZE as usize];
-        let state = AttachedDirState::new(specs, scratch.as_mut_ptr(), MEM_SIZE)
-            .expect("AttachedDirState::new");
-        Self { scratch, state }
-    }
-
-    /// Write `req` into fake guest memory at the shared block offset, fire the
-    /// doorbell, then parse and return the three response fields.
-    fn issue(&mut self, req: AttachedDirRequest) -> Resp {
-        let req_off = ATTACHED_DIR_BLOCK_BASE as usize + ATTACHED_DIR_REQUEST_OFFSET;
-        // SAFETY: req_off + size_of::<AttachedDirRequest>() ≤ 0xE0800 < MEM_SIZE.
-        unsafe {
-            let dst = self.scratch.as_mut_ptr().add(req_off) as *mut AttachedDirRequest;
-            core::ptr::write_unaligned(dst, req);
-        }
-        self.state.handle_doorbell();
-        // Read response fields individually (packed struct → addr_of + read_unaligned).
-        let resp_off = ATTACHED_DIR_BLOCK_BASE as usize + ATTACHED_DIR_RESPONSE_OFFSET;
-        unsafe {
-            let base = self.scratch.as_ptr().add(resp_off);
-            let error_u32 = (base.add(4) as *const u32).read_unaligned();
-            let boh = (base.add(8) as *const u64).read_unaligned();
-            let file_size = (base.add(16) as *const u64).read_unaligned();
-            Resp {
-                error: AttachedDirError::from_u32(error_u32),
-                boh,
-                file_size,
-            }
-        }
-    }
-
-    /// Read `len` bytes from the fake guest memory at `gpa` (post-OP_READ).
-    fn guest_slice(&self, gpa: u64, len: usize) -> &[u8] {
-        &self.scratch[gpa as usize..gpa as usize + len]
-    }
-}
-
-// ── Request builders ─────────────────────────────────────────────────────────
-
-fn req_open_dir(label: &str) -> AttachedDirRequest {
-    let mut pb = [0u8; 256];
-    let lb = label.as_bytes();
-    pb[..lb.len()].copy_from_slice(lb);
-    AttachedDirRequest {
-        abi_version: ATTACHED_DIR_ABI_VERSION,
-        op_kind: OP_OPEN_DIR,
-        _pad1: [0; 3],
-        dir_handle: 0,
-        _pad2: [0; 3],
-        file_handle: 0,
-        offset: 0,
-        len: 0,
-        guest_dst_gpa: 0,
-        path_len: lb.len() as u16,
-        _pad3: [0; 6],
-        path_bytes: pb,
-        _reserved: [0; 1744],
-    }
-}
-
-fn req_open(dir_handle: u8, path: &str) -> AttachedDirRequest {
-    let mut pb = [0u8; 256];
-    let p = path.as_bytes();
-    pb[..p.len()].copy_from_slice(p);
-    AttachedDirRequest {
-        abi_version: ATTACHED_DIR_ABI_VERSION,
-        op_kind: OP_OPEN,
-        _pad1: [0; 3],
-        dir_handle,
-        _pad2: [0; 3],
-        file_handle: 0,
-        offset: 0,
-        len: 0,
-        guest_dst_gpa: 0,
-        path_len: p.len() as u16,
-        _pad3: [0; 6],
-        path_bytes: pb,
-        _reserved: [0; 1744],
-    }
-}
-
-fn req_read(file_handle: u32, offset: u64, len: u64, gpa: u64) -> AttachedDirRequest {
-    AttachedDirRequest {
-        abi_version: ATTACHED_DIR_ABI_VERSION,
-        op_kind: OP_READ,
-        _pad1: [0; 3],
-        dir_handle: 0,
-        _pad2: [0; 3],
-        file_handle,
-        offset,
-        len,
-        guest_dst_gpa: gpa,
-        path_len: 0,
-        _pad3: [0; 6],
-        path_bytes: [0; 256],
-        _reserved: [0; 1744],
-    }
-}
-
-fn req_close(file_handle: u32) -> AttachedDirRequest {
-    AttachedDirRequest {
-        abi_version: ATTACHED_DIR_ABI_VERSION,
-        op_kind: OP_CLOSE,
-        _pad1: [0; 3],
-        dir_handle: 0,
-        _pad2: [0; 3],
-        file_handle,
-        offset: 0,
-        len: 0,
-        guest_dst_gpa: 0,
-        path_len: 0,
-        _pad3: [0; 6],
-        path_bytes: [0; 256],
-        _reserved: [0; 1744],
-    }
-}
+mod common;
+use common::attached_dir::{
+    Harness, MEM_SIZE, Resp, TempDir, heap_end, heap_start, req_close, req_open, req_open_dir,
+    req_path, req_read,
+};
 
 /// Build a request with a custom ABI version and op_kind, all other fields zero.
 fn req_raw(abi_version: u32, op_kind: u8) -> AttachedDirRequest {
-    AttachedDirRequest {
-        abi_version,
-        op_kind,
-        _pad1: [0; 3],
-        dir_handle: 0,
-        _pad2: [0; 3],
-        file_handle: 0,
-        offset: 0,
-        len: 0,
-        guest_dst_gpa: 0,
-        path_len: 0,
-        _pad3: [0; 6],
-        path_bytes: [0; 256],
-        _reserved: [0; 1744],
-    }
+    let mut request = AttachedDirRequest::new(op_kind);
+    request.abi_version = abi_version;
+    request
 }
 
 /// Attach a single tempdir as label "data".
 fn harness_with_dir(dir: &TempDir) -> Harness {
-    Harness::new(&[AttachedDirSpec {
-        label: "data".into(),
-        host_path: dir.path().to_path_buf(),
-    }])
+    Harness::with_dir("data", dir)
+}
+
+impl Harness {
+    /// Like `issue`, for a path that starts with the label.
+    fn issue_path(&mut self, op_kind: u8, path: &str) -> Resp {
+        self.issue(req_path(op_kind, ANY_DIR, path))
+    }
+
+    /// The kind of `path`, or the error.
+    fn kind(&mut self, op_kind: u8, path: &str) -> Result<FileKind, AttachedDirError> {
+        let response = self.call(req_path(op_kind, ANY_DIR, path));
+        match AttachedDirError::from_u32(response.error) {
+            AttachedDirError::Ok => Ok(FileKind::from_u8(response.kind)),
+            error => Err(error),
+        }
+    }
+
+    /// The entries of `path`, read with a buffer of `len` bytes, sorted by name.
+    fn list(&mut self, path: &str, len: usize) -> Vec<(FileKind, String)> {
+        let directory = self.issue_path(OP_OPEN_LIST, path);
+        assert_eq!(directory.error, AttachedDirError::Ok, "{path}");
+        let mut entries = Vec::new();
+        loop {
+            let mut request = req_read(directory.value as u32, 0, len as u64, heap_start());
+            request.op_kind = OP_LIST;
+            let read = self.issue(request);
+            assert_eq!(read.error, AttachedDirError::Ok, "{path}");
+            assert!(read.value <= len as u64);
+            if read.value == 0 {
+                break;
+            }
+            let mut rest = self.guest_slice(heap_start(), read.value as usize);
+            while let [kind, len_low, len_high, after @ ..] = rest {
+                let (name, after) =
+                    after.split_at(u16::from_le_bytes([*len_low, *len_high]) as usize);
+                entries.push((
+                    FileKind::from_u8(*kind),
+                    String::from_utf8(name.to_vec()).unwrap(),
+                ));
+                rest = after;
+            }
+            assert!(rest.is_empty());
+        }
+        let close = self.issue(req_close(directory.value as u32));
+        assert_eq!(close.error, AttachedDirError::Ok);
+        entries.sort_by(|a, b| a.1.cmp(&b.1));
+        entries
+    }
+
+    fn resolve(&mut self, path: &str) -> Result<String, AttachedDirError> {
+        let response = self.call(req_path(OP_RESOLVE, ANY_DIR, path));
+        match AttachedDirError::from_u32(response.error) {
+            AttachedDirError::Ok => {
+                Ok(String::from_utf8(response.path().unwrap().to_vec()).unwrap())
+            }
+            error => Err(error),
+        }
+    }
 }
 
 /// Open the "data" dir and then open `path` within it. Returns the file handle.
 fn open_file(h: &mut Harness, path: &str) -> u32 {
-    let dir_h = h.issue(req_open_dir("data")).boh as u8;
+    let dir_h = h.issue(req_open_dir("data")).value as u8;
     let r = h.issue(req_open(dir_h, path));
     assert_eq!(
         r.error,
@@ -245,7 +107,7 @@ fn open_file(h: &mut Harness, path: &str) -> u32 {
         "open_file({path:?}) failed: {:?}",
         r.error
     );
-    r.boh as u32
+    r.value as u32
 }
 
 // ── Happy-path tests ─────────────────────────────────────────────────────────
@@ -257,7 +119,7 @@ fn test_op_open_dir_happy() {
 
     let r = h.issue(req_open_dir("data"));
     assert_eq!(r.error, AttachedDirError::Ok, "OP_OPEN_DIR should succeed");
-    assert_eq!(r.boh, 0, "first attachment → dir_handle index 0");
+    assert_eq!(r.value, 0, "first attachment → dir_handle index 0");
     assert_eq!(r.file_size, 0, "file_size is 0 for OP_OPEN_DIR");
 }
 
@@ -268,7 +130,7 @@ fn test_op_open_happy_file_size() {
     fs::write(d.path().join("f.txt"), content).unwrap();
     let mut h = harness_with_dir(&d);
 
-    let dir_h = h.issue(req_open_dir("data")).boh as u8;
+    let dir_h = h.issue(req_open_dir("data")).value as u8;
     let r = h.issue(req_open(dir_h, "/f.txt"));
     assert_eq!(r.error, AttachedDirError::Ok);
     assert_eq!(
@@ -276,7 +138,7 @@ fn test_op_open_happy_file_size() {
         content.len() as u64,
         "file_size must match actual size"
     );
-    h.issue(req_close(r.boh as u32));
+    h.issue(req_close(r.value as u32));
 }
 
 #[test]
@@ -292,7 +154,7 @@ fn test_op_read_happy_byte_match() {
 
     let r = h.issue(req_read(fh, 0, 256, gpa));
     assert_eq!(r.error, AttachedDirError::Ok);
-    assert_eq!(r.boh, 256, "should read all 256 bytes");
+    assert_eq!(r.value, 256, "should read all 256 bytes");
     assert_eq!(
         h.guest_slice(gpa, 256),
         content.as_slice(),
@@ -313,7 +175,7 @@ fn test_op_read_offset_read() {
 
     let r = h.issue(req_read(fh, 3, 3, gpa));
     assert_eq!(r.error, AttachedDirError::Ok);
-    assert_eq!(r.boh, 3);
+    assert_eq!(r.value, 3);
     assert_eq!(h.guest_slice(gpa, 3), b"def");
 
     h.issue(req_close(fh));
@@ -330,12 +192,12 @@ fn test_op_read_eof_returns_zero() {
 
     // Read exactly to end
     let r1 = h.issue(req_read(fh, 0, 2, gpa));
-    assert_eq!(r1.boh, 2);
+    assert_eq!(r1.value, 2);
 
     // Read at EOF offset
     let r2 = h.issue(req_read(fh, 2, 100, gpa));
     assert_eq!(r2.error, AttachedDirError::Ok);
-    assert_eq!(r2.boh, 0, "pread at EOF should return 0 bytes");
+    assert_eq!(r2.value, 0, "pread at EOF should return 0 bytes");
 
     h.issue(req_close(fh));
 }
@@ -366,7 +228,7 @@ fn test_op_close_happy_invalidates_handle() {
 fn test_not_found_missing_file() {
     let d = TempDir::new("not-found");
     let mut h = harness_with_dir(&d);
-    let dir_h = h.issue(req_open_dir("data")).boh as u8;
+    let dir_h = h.issue(req_open_dir("data")).value as u8;
 
     let r = h.issue(req_open(dir_h, "/no-such.bin"));
     assert_eq!(r.error, AttachedDirError::NotFound);
@@ -399,10 +261,11 @@ fn test_invalid_op_kind_zero() {
 }
 
 #[test]
-fn test_invalid_op_kind_five() {
+fn test_invalid_op_kind_after_the_last() {
     let mut h = Harness::new(&[]);
     assert_eq!(
-        h.issue(req_raw(ATTACHED_DIR_ABI_VERSION, 5)).error,
+        h.issue(req_raw(ATTACHED_DIR_ABI_VERSION, OP_RESOLVE + 1))
+            .error,
         AttachedDirError::InvalidOpKind
     );
 }
@@ -420,7 +283,8 @@ fn test_invalid_op_kind_255() {
 fn test_invalid_abi_version_mismatch() {
     let mut h = Harness::new(&[]);
     assert_eq!(
-        h.issue(req_raw(2, OP_OPEN_DIR)).error,
+        h.issue(req_raw(ATTACHED_DIR_ABI_VERSION + 1, OP_OPEN_DIR))
+            .error,
         AttachedDirError::InvalidArgument,
         "ABI mismatch → InvalidArgument"
     );
@@ -458,7 +322,7 @@ fn test_is_directory() {
     fs::create_dir(d.path().join("subdir")).unwrap();
     let mut h = harness_with_dir(&d);
 
-    let dir_h = h.issue(req_open_dir("data")).boh as u8;
+    let dir_h = h.issue(req_open_dir("data")).value as u8;
     let r = h.issue(req_open(dir_h, "/subdir"));
     assert_eq!(
         r.error,
@@ -478,7 +342,7 @@ fn harness_with_outside(d: &TempDir) -> (PathBuf, Harness, u8) {
         label: "data".into(),
         host_path: inside.clone(),
     }]);
-    let dir_h = h.issue(req_open_dir("data")).boh as u8;
+    let dir_h = h.issue(req_open_dir("data")).value as u8;
     (inside, h, dir_h)
 }
 
@@ -509,7 +373,11 @@ fn test_symlink_out_of_the_directory_is_rejected() {
 
     for path in ["/relative", "/absolute", "/directory/file", "/loop"] {
         let r = h.issue(req_open(dir_h, path));
-        assert_eq!(r.error, AttachedDirError::SymlinkRejected, "{path}");
+        let expected = match path {
+            "/loop" => AttachedDirError::SymlinkRejected,
+            _ => AttachedDirError::OutsideDirectory,
+        };
+        assert_eq!(r.error, expected, "{path}");
     }
 }
 
@@ -517,7 +385,7 @@ fn test_symlink_out_of_the_directory_is_rejected() {
 fn test_open_does_not_touch_what_is_not_a_file() {
     let d = TempDir::new("pipe");
     let mut h = harness_with_dir(&d);
-    let dir_h = h.issue(req_open_dir("data")).boh as u8;
+    let dir_h = h.issue(req_open_dir("data")).value as u8;
     let _socket = std::os::unix::net::UnixListener::bind(d.path().join("socket")).unwrap();
     let pipe = d.path().join("pipe");
     let path = std::ffi::CString::new(pipe.to_str().unwrap()).unwrap();
@@ -545,22 +413,319 @@ fn test_proc_is_out_of_reach() {
         label: "all".into(),
         host_path: "/".into(),
     }]);
-    let dir_h = h.issue(req_open_dir("all")).boh as u8;
+    let dir_h = h.issue(req_open_dir("all")).value as u8;
     let own = format!("/proc/{}/mem", std::process::id());
     for path in ["/proc/self/mem", "/proc/self/maps", "/proc/version", &own] {
         let r = h.issue(req_open(dir_h, path));
         assert_eq!(r.error, AttachedDirError::PermissionDenied, "{path}");
+    }
+    for op_kind in [OP_STAT, OP_LSTAT, OP_OPEN_LIST, OP_RESOLVE] {
+        let r = h.issue_path(op_kind, "/all/proc/self");
+        assert_eq!(r.error, AttachedDirError::PermissionDenied, "{op_kind}");
+    }
+}
+
+// ── Paths ────────────────────────────────────────────────────────────────────
+
+#[test]
+fn test_paths_cannot_leave_the_directory() {
+    let d = TempDir::new("dotdot");
+    let (inside, mut h, dir_h) = harness_with_outside(&d);
+    fs::create_dir(inside.join("sub")).unwrap();
+
+    for (path, error) in [
+        ("/sub/../file", AttachedDirError::Ok),
+        ("/../outside/file", AttachedDirError::OutsideDirectory),
+        ("/../inside/file", AttachedDirError::OutsideDirectory),
+        (
+            "/sub/../../outside/file",
+            AttachedDirError::OutsideDirectory,
+        ),
+        ("//sub//.././file", AttachedDirError::Ok),
+        ("file", AttachedDirError::InvalidPath),
+        ("", AttachedDirError::InvalidPath),
+        ("/fi\0le", AttachedDirError::InvalidPath),
+        ("/file/", AttachedDirError::NotDirectory),
+        ("/file/more", AttachedDirError::NotDirectory),
+        ("/", AttachedDirError::IsDirectory),
+    ] {
+        assert_eq!(h.issue(req_open(dir_h, path)).error, error, "{path:?}");
+    }
+    for op_kind in [OP_STAT, OP_LSTAT, OP_OPEN_LIST, OP_RESOLVE] {
+        assert_eq!(
+            h.issue_path(op_kind, "/data/../outside").error,
+            AttachedDirError::OutsideDirectory
+        );
+    }
+}
+
+#[test]
+fn test_paths_can_have_any_name() {
+    let d = TempDir::new("names");
+    let mut h = harness_with_dir(&d);
+    let dir_h = h.issue(req_open_dir("data")).value as u8;
+    let long = "n".repeat(255);
+    for name in [
+        "with space",
+        "naïve.txt",
+        "[slug].tsx",
+        "line\nbreak",
+        "@types",
+        &long,
+    ] {
+        fs::write(d.path().join(name), name).unwrap();
+        let r = h.issue(req_open(dir_h, &format!("/{name}")));
+        assert_eq!(r.error, AttachedDirError::Ok, "{name}");
+        assert_eq!(r.file_size, name.len() as u64);
+    }
+    let r = h.issue(req_open(dir_h, &format!("/{long}n")));
+    assert_eq!(r.error, AttachedDirError::PathTooLong);
+}
+
+#[test]
+fn test_paths_that_start_with_the_label() {
+    let (d, other) = (TempDir::new("label-a"), TempDir::new("label-b"));
+    fs::write(d.path().join("file"), b"12345").unwrap();
+    let spec = |label: &str, dir: &TempDir| AttachedDirSpec {
+        label: label.into(),
+        host_path: dir.path().to_path_buf(),
+    };
+    let mut h = Harness::new(&[spec("data", &d), spec("other", &other)]);
+
+    for path in [
+        "/data/file",
+        "//data//file",
+        "/./data/./file",
+        "/../data/file",
+    ] {
+        let r = h.issue_path(OP_OPEN, path);
+        assert_eq!((r.error, r.file_size), (AttachedDirError::Ok, 5), "{path}");
+    }
+    for path in ["/other/file", "/dat/file", "/nothing", "/data/nothing"] {
+        assert_eq!(
+            h.issue_path(OP_OPEN, path).error,
+            AttachedDirError::NotFound
+        );
+    }
+    for path in ["/", "/data", "/data/", "/other/."] {
+        assert_eq!(
+            h.issue_path(OP_OPEN, path).error,
+            AttachedDirError::IsDirectory
+        );
+        assert_eq!(h.kind(OP_STAT, path), Ok(FileKind::Directory));
+    }
+    assert_eq!(
+        h.list("/", MIN_LIST_LEN),
+        [
+            (FileKind::Directory, "data".into()),
+            (FileKind::Directory, "other".into())
+        ]
+    );
+}
+
+// ── OP_STAT, OP_LSTAT, OP_FSTAT, OP_LIST, OP_RESOLVE ─────────────────────────
+
+/// `data` with `file`, `dir/deep`, `pipe`, and links to each of these and to
+/// nothing.
+fn harness_with_each_kind(d: &TempDir) -> Harness {
+    fs::write(d.path().join("file"), b"12345").unwrap();
+    fs::create_dir(d.path().join("dir")).unwrap();
+    fs::write(d.path().join("dir/deep"), b"").unwrap();
+    let pipe = std::ffi::CString::new(d.path().join("pipe").to_str().unwrap()).unwrap();
+    // SAFETY: `pipe` is a C string.
+    assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
+    for target in ["file", "dir", "pipe", "nothing"] {
+        std::os::unix::fs::symlink(target, d.path().join(format!("to-{target}"))).unwrap();
+    }
+    harness_with_dir(d)
+}
+
+#[test]
+fn test_stat() {
+    let d = TempDir::new("stat");
+    let mut h = harness_with_each_kind(&d);
+    for (path, followed, itself) in [
+        ("file", Ok(FileKind::File), FileKind::File),
+        ("dir", Ok(FileKind::Directory), FileKind::Directory),
+        ("dir/deep", Ok(FileKind::File), FileKind::File),
+        ("pipe", Ok(FileKind::Other), FileKind::Other),
+        ("to-file", Ok(FileKind::File), FileKind::Symlink),
+        ("to-dir", Ok(FileKind::Directory), FileKind::Symlink),
+        ("to-dir/deep", Ok(FileKind::File), FileKind::File),
+        ("to-pipe", Ok(FileKind::Other), FileKind::Symlink),
+        (
+            "to-nothing",
+            Err(AttachedDirError::NotFound),
+            FileKind::Symlink,
+        ),
+    ] {
+        let path = format!("/data/{path}");
+        assert_eq!(h.kind(OP_STAT, &path), followed, "{path}");
+        assert_eq!(h.kind(OP_LSTAT, &path), Ok(itself), "{path}");
+    }
+}
+
+#[test]
+fn test_size_and_time_of_an_open_file_are_current() {
+    let d = TempDir::new("fstat");
+    let mut h = harness_with_each_kind(&d);
+    let file = fs::File::options()
+        .write(true)
+        .open(d.path().join("file"))
+        .unwrap();
+    let set = |size, time| {
+        file.set_len(size).unwrap();
+        file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_nanos(time))
+            .unwrap();
+    };
+
+    set(7, 1_700_000_000_123_456_789);
+    let opened = h.call(req_path(OP_OPEN, ANY_DIR, "/data/to-file"));
+    assert_eq!(opened.file_size, 7);
+    assert_eq!(opened.modified_ns, 1_700_000_000_123_456_789);
+
+    set(9, 5);
+    let mut request = req_close(opened.value as u32);
+    request.op_kind = OP_FSTAT;
+    let now = h.call(request);
+    assert_eq!(FileKind::from_u8(now.kind), FileKind::File);
+    assert_eq!((now.file_size, now.modified_ns), (9, 5));
+}
+
+#[test]
+fn test_list() {
+    let d = TempDir::new("list");
+    let mut h = harness_with_each_kind(&d);
+    assert_eq!(
+        h.list("/data", 4096),
+        [
+            (FileKind::Directory, "dir"),
+            (FileKind::File, "file"),
+            (FileKind::Other, "pipe"),
+            (FileKind::Symlink, "to-dir"),
+            (FileKind::Symlink, "to-file"),
+            (FileKind::Symlink, "to-nothing"),
+            (FileKind::Symlink, "to-pipe"),
+        ]
+        .map(|(kind, name)| (kind, name.to_string()))
+    );
+    assert_eq!(h.list("/data/to-dir", 4096).len(), 1);
+    fs::create_dir(d.path().join("empty")).unwrap();
+    assert_eq!(h.list("/data/empty", 4096), []);
+
+    let file = h.issue_path(OP_OPEN_LIST, "/data/file");
+    assert_eq!(file.error, AttachedDirError::NotDirectory);
+}
+
+#[test]
+fn test_list_in_many_steps() {
+    let d = TempDir::new("list-many");
+    // Names of up to the maximum length, more than the host reads at once.
+    let mut names: Vec<_> = (0..1000)
+        .map(|i| format!("{i:04}{}", "x".repeat(i % 252)))
+        .collect();
+    for name in &names {
+        fs::write(d.path().join(name), b"").unwrap();
+    }
+    names.sort();
+    let mut h = harness_with_dir(&d);
+    for len in [MIN_LIST_LEN, 1000, 1 << 20] {
+        let listed = h.list("/data", len);
+        assert!(listed.iter().map(|(_, name)| name).eq(&names), "{len}");
+    }
+}
+
+#[test]
+fn test_list_checks_its_arguments() {
+    let d = TempDir::new("list-args");
+    let mut h = harness_with_each_kind(&d);
+    let directory = h.issue_path(OP_OPEN_LIST, "/data").value as u32;
+    let file = h.issue_path(OP_OPEN, "/data/file").value as u32;
+    let len = MIN_LIST_LEN as u64;
+    for (handle, len, gpa, error) in [
+        (
+            directory,
+            len - 1,
+            heap_start(),
+            AttachedDirError::BufferTooSmall,
+        ),
+        (
+            directory,
+            len,
+            heap_start() - 1,
+            AttachedDirError::InvalidGpa,
+        ),
+        (directory, len, heap_end() - 1, AttachedDirError::InvalidGpa),
+        (file, len, heap_start(), AttachedDirError::NotDirectory),
+        (99, len, heap_start(), AttachedDirError::InvalidHandle),
+    ] {
+        let mut request = req_read(handle, 0, len, gpa);
+        request.op_kind = OP_LIST;
+        assert_eq!(h.issue(request).error, error);
+    }
+    let read = h.issue(req_read(directory, 0, 1, heap_start()));
+    assert_eq!(read.error, AttachedDirError::IsDirectory);
+}
+
+#[test]
+fn test_resolve() {
+    let d = TempDir::new("resolve");
+    let mut h = harness_with_each_kind(&d);
+    // What the kernel adds to the path of a file that is gone.
+    fs::write(d.path().join("here (deleted)"), "").unwrap();
+    for (path, resolved) in [
+        ("/", Ok("/")),
+        ("/data/here (deleted)", Ok("/data/here (deleted)")),
+        ("/..", Ok("/")),
+        ("/data", Ok("/data")),
+        ("/data/.", Ok("/data")),
+        ("//data//to-file", Ok("/data/file")),
+        ("/data/to-dir/../to-dir/deep", Ok("/data/dir/deep")),
+        ("/data/dir/", Ok("/data/dir")),
+        ("/data/to-nothing", Err(AttachedDirError::NotFound)),
+        ("/nothing", Err(AttachedDirError::NotFound)),
+    ] {
+        assert_eq!(h.resolve(path), resolved.map(String::from), "{path}");
+    }
+}
+
+// ── The doorbell ─────────────────────────────────────────────────────────────
+
+#[test]
+fn test_guest_of_abi_version_1_gets_an_error() {
+    let d = TempDir::new("abi-1");
+    let h = harness_with_dir(&d);
+    let call = ATTACHED_DIR_V1_CALL_ADDR as usize;
+    // SAFETY: the address is inside `scratch`.
+    unsafe {
+        let request = h.scratch.as_ptr().add(call).cast_mut();
+        request.write(1); // abi_version
+        request.add(4).write(OP_OPEN_DIR);
+    }
+    h.state.handle_doorbell(&[0]);
+    let error = h.guest_slice(ATTACHED_DIR_V1_CALL_ADDR + 2048 + 4, 4);
+    assert_eq!(
+        error,
+        (AttachedDirError::InvalidArgument as u32).to_le_bytes()
+    );
+}
+
+#[test]
+fn test_call_outside_guest_memory_is_ignored() {
+    let h = Harness::new(&[]);
+    for addr in [MEM_SIZE as u32 - 4095, MEM_SIZE as u32, u32::MAX] {
+        h.state.handle_doorbell(&addr.to_le_bytes());
     }
 }
 
 // ── Handle-table capacity ────────────────────────────────────────────────────
 
 #[test]
-fn test_handle_table_full_at_16() {
+fn test_handle_table_full() {
     let d = TempDir::new("tbl-full");
     fs::write(d.path().join("f.bin"), b"x").unwrap();
     let mut h = harness_with_dir(&d);
-    let dir_h = h.issue(req_open_dir("data")).boh as u8;
+    let dir_h = h.issue(req_open_dir("data")).value as u8;
 
     let mut handles = Vec::with_capacity(MAX_FILE_HANDLES_PER_VM);
     for i in 0..MAX_FILE_HANDLES_PER_VM {
@@ -570,14 +735,13 @@ fn test_handle_table_full_at_16() {
             AttachedDirError::Ok,
             "open #{i} should succeed (slots 0..{MAX_FILE_HANDLES_PER_VM})"
         );
-        handles.push(r.boh as u32);
+        handles.push(r.value as u32);
     }
-    // 17th open must fail
-    let r17 = h.issue(req_open(dir_h, "/f.bin"));
+    let one_more = h.issue(req_open(dir_h, "/f.bin"));
     assert_eq!(
-        r17.error,
+        one_more.error,
         AttachedDirError::HandleTableFull,
-        "17th open must return HandleTableFull"
+        "one more open must return HandleTableFull"
     );
     // Clean up
     for fh in handles {
@@ -590,14 +754,14 @@ fn test_close_frees_slot() {
     let d = TempDir::new("free-slot");
     fs::write(d.path().join("g.bin"), b"y").unwrap();
     let mut h = harness_with_dir(&d);
-    let dir_h = h.issue(req_open_dir("data")).boh as u8;
+    let dir_h = h.issue(req_open_dir("data")).value as u8;
 
-    // Fill all 16 slots
+    // Fill all slots
     let mut handles: Vec<u32> = (0..MAX_FILE_HANDLES_PER_VM)
         .map(|_| {
             let r = h.issue(req_open(dir_h, "/g.bin"));
             assert_eq!(r.error, AttachedDirError::Ok);
-            r.boh as u32
+            r.value as u32
         })
         .collect();
 
@@ -623,7 +787,7 @@ fn test_close_frees_slot() {
     for fh in handles {
         h.issue(req_close(fh));
     }
-    h.issue(req_close(re.boh as u32));
+    h.issue(req_close(re.value as u32));
 }
 
 // ── GPA boundary tests (full dispatch) ───────────────────────────────────────

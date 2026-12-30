@@ -16,194 +16,17 @@
 //!
 //! These tests cover the host side; no guest runs in them.
 
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::Write;
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
-use hyperflux_common::attached_dir::{
-    ATTACHED_DIR_ABI_VERSION, ATTACHED_DIR_BLOCK_BASE, ATTACHED_DIR_REQUEST_OFFSET,
-    ATTACHED_DIR_RESPONSE_OFFSET, AttachedDirError, AttachedDirRequest, MAX_CHUNK_SIZE, OP_CLOSE,
-    OP_OPEN, OP_OPEN_DIR, OP_READ,
+use hyperflux_common::attached_dir::{AttachedDirError, MAX_CHUNK_SIZE};
+
+mod common;
+use common::attached_dir::{
+    Harness, TempDir, heap_end, heap_start, req_close, req_open, req_open_dir, req_read,
 };
-use hyperflux_common::layout::{net_region_base, stack_pd_boundary};
-use hyperflux_vmm::{AttachedDirSpec, AttachedDirState};
-
-// ── Constants ────────────────────────────────────────────────────────────────
-
-const MEM_SIZE: u64 = 0x2000_0000; // 32 MB
-
-fn heap_start() -> u64 {
-    stack_pd_boundary(MEM_SIZE)
-}
-fn heap_end() -> u64 {
-    net_region_base(MEM_SIZE)
-}
-
-// ── TempDir ──────────────────────────────────────────────────────────────────
-
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        use std::time::SystemTime;
-        let ns = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap()
-            .subsec_nanos();
-        let path =
-            std::env::temp_dir().join(format!("hf-ad-integ-{}-{}-{}", tag, std::process::id(), ns));
-        fs::create_dir_all(&path).expect("tmpdir create");
-        Self(path)
-    }
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-// ── Response ─────────────────────────────────────────────────────────────────
-
-#[derive(Debug)]
-struct Resp {
-    error: AttachedDirError,
-    boh: u64,
-    file_size: u64,
-}
-
-// ── Harness ──────────────────────────────────────────────────────────────────
-
-struct Harness {
-    scratch: Vec<u8>,
-    state: Arc<AttachedDirState>,
-}
-
-impl Harness {
-    fn new(specs: &[AttachedDirSpec]) -> Self {
-        let mut scratch = vec![0u8; MEM_SIZE as usize];
-        let state = AttachedDirState::new(specs, scratch.as_mut_ptr(), MEM_SIZE)
-            .expect("AttachedDirState::new");
-        Self { scratch, state }
-    }
-
-    fn with_dir(label: &str, dir: &TempDir) -> Self {
-        Self::new(&[AttachedDirSpec {
-            label: label.into(),
-            host_path: dir.path().to_path_buf(),
-        }])
-    }
-
-    fn issue(&mut self, req: AttachedDirRequest) -> Resp {
-        let req_off = ATTACHED_DIR_BLOCK_BASE as usize + ATTACHED_DIR_REQUEST_OFFSET;
-        unsafe {
-            let dst = self.scratch.as_mut_ptr().add(req_off) as *mut AttachedDirRequest;
-            core::ptr::write_unaligned(dst, req);
-        }
-        self.state.handle_doorbell();
-        let resp_off = ATTACHED_DIR_BLOCK_BASE as usize + ATTACHED_DIR_RESPONSE_OFFSET;
-        unsafe {
-            let base = self.scratch.as_ptr().add(resp_off);
-            let error_u32 = (base.add(4) as *const u32).read_unaligned();
-            let boh = (base.add(8) as *const u64).read_unaligned();
-            let file_size = (base.add(16) as *const u64).read_unaligned();
-            Resp {
-                error: AttachedDirError::from_u32(error_u32),
-                boh,
-                file_size,
-            }
-        }
-    }
-
-    fn guest_slice(&self, gpa: u64, len: usize) -> &[u8] {
-        &self.scratch[gpa as usize..gpa as usize + len]
-    }
-}
-
-// ── Request builders ─────────────────────────────────────────────────────────
-
-fn req_open_dir(label: &str) -> AttachedDirRequest {
-    let mut pb = [0u8; 256];
-    let lb = label.as_bytes();
-    pb[..lb.len()].copy_from_slice(lb);
-    AttachedDirRequest {
-        abi_version: ATTACHED_DIR_ABI_VERSION,
-        op_kind: OP_OPEN_DIR,
-        _pad1: [0; 3],
-        dir_handle: 0,
-        _pad2: [0; 3],
-        file_handle: 0,
-        offset: 0,
-        len: 0,
-        guest_dst_gpa: 0,
-        path_len: lb.len() as u16,
-        _pad3: [0; 6],
-        path_bytes: pb,
-        _reserved: [0; 1744],
-    }
-}
-
-fn req_open(dir_handle: u8, path: &str) -> AttachedDirRequest {
-    let mut pb = [0u8; 256];
-    let p = path.as_bytes();
-    pb[..p.len()].copy_from_slice(p);
-    AttachedDirRequest {
-        abi_version: ATTACHED_DIR_ABI_VERSION,
-        op_kind: OP_OPEN,
-        _pad1: [0; 3],
-        dir_handle,
-        _pad2: [0; 3],
-        file_handle: 0,
-        offset: 0,
-        len: 0,
-        guest_dst_gpa: 0,
-        path_len: p.len() as u16,
-        _pad3: [0; 6],
-        path_bytes: pb,
-        _reserved: [0; 1744],
-    }
-}
-
-fn req_read(file_handle: u32, offset: u64, len: u64, gpa: u64) -> AttachedDirRequest {
-    AttachedDirRequest {
-        abi_version: ATTACHED_DIR_ABI_VERSION,
-        op_kind: OP_READ,
-        _pad1: [0; 3],
-        dir_handle: 0,
-        _pad2: [0; 3],
-        file_handle,
-        offset,
-        len,
-        guest_dst_gpa: gpa,
-        path_len: 0,
-        _pad3: [0; 6],
-        path_bytes: [0; 256],
-        _reserved: [0; 1744],
-    }
-}
-
-fn req_close(file_handle: u32) -> AttachedDirRequest {
-    AttachedDirRequest {
-        abi_version: ATTACHED_DIR_ABI_VERSION,
-        op_kind: OP_CLOSE,
-        _pad1: [0; 3],
-        dir_handle: 0,
-        _pad2: [0; 3],
-        file_handle,
-        offset: 0,
-        len: 0,
-        guest_dst_gpa: 0,
-        path_len: 0,
-        _pad3: [0; 6],
-        path_bytes: [0; 256],
-        _reserved: [0; 1744],
-    }
-}
 
 // ── Pattern helpers ───────────────────────────────────────────────────────────
 
@@ -250,7 +73,7 @@ fn verify_pattern(data: &[u8], file_offset: u64) {
 fn open_file(h: &mut Harness, label: &str, path: &str) -> (u8, u32, u64) {
     let r_dir = h.issue(req_open_dir(label));
     assert_eq!(r_dir.error, AttachedDirError::Ok, "OP_OPEN_DIR failed");
-    let dir_h = r_dir.boh as u8;
+    let dir_h = r_dir.value as u8;
 
     let r_file = h.issue(req_open(dir_h, path));
     assert_eq!(
@@ -259,7 +82,7 @@ fn open_file(h: &mut Harness, label: &str, path: &str) -> (u8, u32, u64) {
         "OP_OPEN({path}) failed: {:?}",
         r_file.error
     );
-    (dir_h, r_file.boh as u32, r_file.file_size)
+    (dir_h, r_file.value as u32, r_file.file_size)
 }
 
 // ── Test: three-file smoke (1 B, 4 KiB, 20 MiB) ────────────────────────────
@@ -290,7 +113,7 @@ fn test_smoke_three_files() {
             let chunk = remaining.min(MAX_CHUNK_SIZE as u64);
             let r = h.issue(req_read(fh, read_total, chunk, gpa));
             assert_eq!(r.error, AttachedDirError::Ok);
-            let got = r.boh;
+            let got = r.value;
             assert!(got > 0, "should read >0 bytes before EOF");
 
             verify_pattern(h.guest_slice(gpa, got as usize), read_total);
@@ -303,7 +126,7 @@ fn test_smoke_three_files() {
 
         // Confirm EOF
         let r_eof = h.issue(req_read(fh, read_total, 1, gpa));
-        assert_eq!(r_eof.boh, 0, "read past end should return 0 bytes");
+        assert_eq!(r_eof.value, 0, "read past end should return 0 bytes");
 
         h.issue(req_close(fh));
     }
@@ -329,18 +152,18 @@ fn test_smoke_seek_and_partial_read() {
 
     // Read from offset 0 for 256 bytes
     let r1 = h.issue(req_read(fh, 0, 256, gpa));
-    assert_eq!(r1.boh, 256);
+    assert_eq!(r1.value, 256);
     verify_pattern(h.guest_slice(gpa, 256), 0);
 
     // Seek forward to offset 4096 (guest-local — just use that offset in the next OP_READ)
     let r2 = h.issue(req_read(fh, 4096, 512, gpa));
-    assert_eq!(r2.boh, 512);
+    assert_eq!(r2.value, 512);
     verify_pattern(h.guest_slice(gpa, 512), 4096);
 
     // Read from end of file (partial): offset 8000, 200 bytes
     let r3 = h.issue(req_read(fh, 8000, 200, gpa));
     assert_eq!(
-        r3.boh, 192,
+        r3.value, 192,
         "only 192 bytes available from offset 8000 in an 8192-byte file"
     );
     verify_pattern(h.guest_slice(gpa, 192), 8000);
@@ -357,14 +180,14 @@ fn test_smoke_close_and_reopen() {
     write_pattern_file(&d.path().join("x.bin"), size);
 
     let mut h = Harness::with_dir("data", &d);
-    let dir_h = h.issue(req_open_dir("data")).boh as u8;
+    let dir_h = h.issue(req_open_dir("data")).value as u8;
     let gpa = heap_start();
 
     // First open: read 256 bytes
     let r1 = h.issue(req_open(dir_h, "/x.bin"));
-    let fh1 = r1.boh as u32;
+    let fh1 = r1.value as u32;
     let r = h.issue(req_read(fh1, 0, 256, gpa));
-    assert_eq!(r.boh, 256);
+    assert_eq!(r.value, 256);
     verify_pattern(h.guest_slice(gpa, 256), 0);
 
     // Close
@@ -372,9 +195,9 @@ fn test_smoke_close_and_reopen() {
 
     // Re-open: position starts at 0 again
     let r2 = h.issue(req_open(dir_h, "/x.bin"));
-    let fh2 = r2.boh as u32;
+    let fh2 = r2.value as u32;
     let r = h.issue(req_read(fh2, 0, 256, gpa));
-    assert_eq!(r.boh, 256);
+    assert_eq!(r.value, 256);
     verify_pattern(h.guest_slice(gpa, 256), 0);
 
     h.issue(req_close(fh2));
@@ -406,7 +229,7 @@ fn test_smoke_230mb_byte_match() {
 
     // ── Set up harness and open the file ─────────────────────────────────────
     let mut h = Harness::with_dir("data", &d);
-    let dir_h = h.issue(req_open_dir("data")).boh as u8;
+    let dir_h = h.issue(req_open_dir("data")).value as u8;
     let r_open = h.issue(req_open(dir_h, "/large.bin"));
     assert_eq!(
         r_open.error,
@@ -414,7 +237,7 @@ fn test_smoke_230mb_byte_match() {
         "OP_OPEN large.bin failed"
     );
     assert_eq!(r_open.file_size, FILE_SIZE as u64, "file_size must match");
-    let fh = r_open.boh as u32;
+    let fh = r_open.value as u32;
 
     // GPA we reuse for every chunk — must fit within the 20 MiB heap window.
     // CHUNK (16 MiB) < heap_end - heap_start (20 MiB) ✓
@@ -440,7 +263,7 @@ fn test_smoke_230mb_byte_match() {
             "OP_READ at offset {file_offset} failed: {:?}",
             r.error
         );
-        let got = r.boh;
+        let got = r.value;
         assert!(
             got > 0,
             "OP_READ at offset {file_offset} returned 0 bytes (EOF too early)"
@@ -460,7 +283,7 @@ fn test_smoke_230mb_byte_match() {
     // Confirm EOF
     let r_eof = h.issue(req_read(fh, FILE_SIZE as u64, 1, gpa));
     assert_eq!(
-        r_eof.boh, 0,
+        r_eof.value, 0,
         "read past end of 230 MiB file should return 0 bytes"
     );
 
