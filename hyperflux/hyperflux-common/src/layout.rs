@@ -54,7 +54,9 @@
 //!         0x000D_5000 ├────────────────────────────────────────────┤ ← RUNTIME_YIELD_BASE
 //!                     │ Runtime-yield block, guest and host write  │
 //!                     │ (64 B header + 64 vCPU lanes × 64 B)       │ 4160 B
-//!         0x000D_6040 ├────────────────────────────────────────────┤
+//!         0x000D_6040 ├────────────────────────────────────────────┤ ← VCPU_STATS_BASE
+//!                     │ Guest-owned statistics (64 vCPUs × 64 B)   │ 4 KB
+//!         0x000D_7040 ├────────────────────────────────────────────┤
 //!                     │          (gap, mapped, unused)             │
 //!         0x000E_0000 ├────────────────────────────────────────────┤ ← ATTACHED_DIR_V1_CALL_ADDR
 //!                     │ Unused; guests of attached_dir ABI 1 have  │
@@ -335,8 +337,14 @@ const _: () = assert!(crate::control::CONTROL_PLANE_BASE == 0x000F_0000);
 const _: () = assert!(crate::control::RUNTIME_YIELD_BASE.is_multiple_of(64));
 const _: () = assert!(
     crate::control::RUNTIME_YIELD_BASE + crate::control::RUNTIME_YIELD_BLOCK_SIZE as u64
+        == crate::control::VCPU_STATS_BASE
+);
+const _: () = assert!(crate::control::VCPU_STATS_BASE == 0x000D_6040);
+const _: () = assert!(
+    crate::control::vcpu_stats_addr(crate::control::VCPU_STATS_COUNT)
         <= crate::attached_dir::ATTACHED_DIR_V1_CALL_ADDR
 );
+const _: () = assert!(MAX_SUPPORTED_VCPUS <= crate::control::VCPU_STATS_COUNT);
 const _: () = assert!(
     crate::attached_dir::ATTACHED_DIR_V1_CALL_ADDR
         + size_of::<crate::attached_dir::AttachedDirCall>() as u64

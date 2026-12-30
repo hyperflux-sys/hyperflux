@@ -222,17 +222,16 @@ pub const fn packet_vcpu_owns_logical_lane(
 
 /// Shared ABI version for the control-plane block layout.
 ///
-/// Bump this when field ownership, units, or reserved-byte semantics change.
-pub const CONTROL_PLANE_ABI_VERSION: u32 = 4;
+/// It covers [`VcpuControlBlock`] and [`VcpuStats`]. Bump it when a field changes its
+/// place, owner, unit or meaning, or when reserved bytes get a meaning. The host writes
+/// it, and every vCPU checks it before it uses either block.
+pub const CONTROL_PLANE_ABI_VERSION: u32 = 5;
 
-/// Byte offset of the `oldest_ready_tsc` field within `VcpuControlBlock::extension_bytes`.
-///
-/// The field occupies `extension_bytes[OLDEST_READY_TSC_EXT_OFFSET..OLDEST_READY_TSC_EXT_OFFSET + 8]`,
-/// which is block offset 36 + 20 = 56 — 8-byte aligned within the cache-line-aligned block.
-///
-/// Owned exclusively by the guest scheduler; the host is the sole reader.
-/// The sentinel value `u64::MAX` indicates the vCPU has no runnable work.
-pub const OLDEST_READY_TSC_EXT_OFFSET: usize = 20;
+/// Fixed base address of the per-vCPU statistics, right after the runtime-yield block.
+pub const VCPU_STATS_BASE: u64 = RUNTIME_YIELD_BASE + RUNTIME_YIELD_BLOCK_SIZE as u64;
+
+/// Number of vCPUs that have statistics.
+pub const VCPU_STATS_COUNT: usize = 64;
 
 /// Boot stack size per vCPU (16KB)
 pub const VCPU_BOOT_STACK_SIZE: u64 = 0x4000;
@@ -261,117 +260,13 @@ pub const CLOCK_PORT: u16 = 0x530;
 /// - `runqueue_depth`: runnable uThread count
 /// - `queue_delay_ns`: active runnable queueing delay in nanoseconds
 /// - `yield_count`: cumulative voluntary yields
-/// - `steal_count`: cumulative work steals
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct VcpuControlMetrics {
     pub runqueue_depth: u32,
     pub queue_delay_ns: u64,
     pub yield_count: u64,
-    pub steal_count: u64,
 }
-
-/// Version-gated extension payload for control-plane timing metadata.
-///
-/// These bytes are stored in `VcpuControlBlock::extension_bytes` and are kept in
-/// a raw `[u8; 28]` because the extension starts at offset 36B, which is not
-/// naturally aligned for direct `u64` field access.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct VcpuControlTiming {
-    /// Sticky guest hint for runnable delay that remains readable after a vCPU
-    /// transitions out of the Active state.
-    pub inactive_queue_delay_ns: u64,
-    /// Guest-published scheduler-observed ParkRequest->ParkAck latency.
-    pub last_park_latency_ns: u64,
-    /// Monotonic counter incremented on every semantic timing update, including
-    /// setting a new non-zero sample and clearing a stale one back to zero.
-    ///
-    /// On the raw wire image, the low bit is reserved as an in-progress marker
-    /// for stable snapshot publication. `event_seq` is the decoded semantic
-    /// counter seen by readers and tests.
-    pub event_seq: u32,
-    pub reserved: [u8; 8],
-}
-
-impl VcpuControlTiming {
-    pub const INACTIVE_QUEUE_DELAY_OFFSET: usize = 0;
-    pub const INACTIVE_QUEUE_DELAY_END: usize =
-        Self::INACTIVE_QUEUE_DELAY_OFFSET + core::mem::size_of::<u64>();
-    pub const LAST_PARK_LATENCY_OFFSET: usize = Self::INACTIVE_QUEUE_DELAY_END;
-    pub const LAST_PARK_LATENCY_END: usize =
-        Self::LAST_PARK_LATENCY_OFFSET + core::mem::size_of::<u64>();
-    pub const EVENT_SEQ_OFFSET: usize = Self::LAST_PARK_LATENCY_END;
-    pub const EVENT_SEQ_END: usize = Self::EVENT_SEQ_OFFSET + core::mem::size_of::<u32>();
-    pub const RESERVED_OFFSET: usize = Self::EVENT_SEQ_END;
-    pub const BYTE_LEN: usize = Self::RESERVED_OFFSET + core::mem::size_of::<[u8; 8]>();
-    pub const WORD_BYTE_LEN: usize = core::mem::size_of::<u32>();
-    pub const EVENT_SEQ_WORD_INDEX: usize = Self::EVENT_SEQ_OFFSET / Self::WORD_BYTE_LEN;
-    pub const PAYLOAD_WORD_COUNT: usize = Self::EVENT_SEQ_WORD_INDEX;
-
-    #[inline]
-    pub const fn word_byte_offset(word_idx: usize) -> usize {
-        word_idx * Self::WORD_BYTE_LEN
-    }
-
-    #[inline]
-    pub const fn word_index(byte_offset: usize) -> usize {
-        byte_offset / Self::WORD_BYTE_LEN
-    }
-
-    #[inline]
-    pub const fn encode_event_seq(event_seq: u32, in_progress: bool) -> u32 {
-        (event_seq << 1) | in_progress as u32
-    }
-
-    #[inline]
-    pub const fn decode_event_seq(raw_event_seq: u32) -> u32 {
-        raw_event_seq >> 1
-    }
-
-    #[inline]
-    pub const fn raw_event_seq_in_progress(raw_event_seq: u32) -> bool {
-        (raw_event_seq & 1) != 0
-    }
-
-    pub fn from_bytes(bytes: [u8; Self::BYTE_LEN]) -> Self {
-        Self {
-            inactive_queue_delay_ns: u64::from_le_bytes(
-                bytes[Self::INACTIVE_QUEUE_DELAY_OFFSET..Self::INACTIVE_QUEUE_DELAY_END]
-                    .try_into()
-                    .unwrap(),
-            ),
-            last_park_latency_ns: u64::from_le_bytes(
-                bytes[Self::LAST_PARK_LATENCY_OFFSET..Self::LAST_PARK_LATENCY_END]
-                    .try_into()
-                    .unwrap(),
-            ),
-            event_seq: Self::decode_event_seq(u32::from_le_bytes(
-                bytes[Self::EVENT_SEQ_OFFSET..Self::EVENT_SEQ_END]
-                    .try_into()
-                    .unwrap(),
-            )),
-            reserved: bytes[Self::RESERVED_OFFSET..Self::BYTE_LEN]
-                .try_into()
-                .unwrap(),
-        }
-    }
-
-    pub fn to_bytes(self) -> [u8; Self::BYTE_LEN] {
-        let mut bytes = [0u8; Self::BYTE_LEN];
-        bytes[Self::INACTIVE_QUEUE_DELAY_OFFSET..Self::INACTIVE_QUEUE_DELAY_END]
-            .copy_from_slice(&self.inactive_queue_delay_ns.to_le_bytes());
-        bytes[Self::LAST_PARK_LATENCY_OFFSET..Self::LAST_PARK_LATENCY_END]
-            .copy_from_slice(&self.last_park_latency_ns.to_le_bytes());
-        bytes[Self::EVENT_SEQ_OFFSET..Self::EVENT_SEQ_END]
-            .copy_from_slice(&Self::encode_event_seq(self.event_seq, false).to_le_bytes());
-        bytes[Self::RESERVED_OFFSET..Self::BYTE_LEN].copy_from_slice(&self.reserved);
-        bytes
-    }
-}
-
-const _: () = assert!(VcpuControlTiming::BYTE_LEN == 28);
-const _: () = assert!(VcpuControlTiming::EVENT_SEQ_OFFSET == 16);
-const _: () = assert!(VcpuControlTiming::EVENT_SEQ_WORD_INDEX == 4);
 
 /// Commands from host (VMM) to guest (FluxOS)
 #[repr(u8)]
@@ -1068,19 +963,19 @@ impl Default for RuntimeYieldBlock {
     }
 }
 
-/// Per-vCPU control block for MMIO communication.
+/// Commands for a vCPU, its status, and what the host's planner needs to know about it.
 ///
-/// Layout (64 bytes total, cache-line aligned):
-/// - Offset 0: `command` (u8) - host-owned, guest-readable
-/// - Offset 1: `status` (u8) - guest-owned, host-readable
-/// - Offset 2: `vcpu_id` (u8) - immutable identity byte
-/// - Offset 3: `_pad0` (u8) - alignment padding
-/// - Offset 4: `runqueue_depth` (u32) - guest-owned, count of runnable uThreads
-/// - Offset 8: `queue_delay_ns` (u64) - guest-owned, nanoseconds
-/// - Offset 16: `yield_count` (u64) - guest-owned, cumulative voluntary yields
-/// - Offset 24: `steal_count` (u64) - guest-owned, cumulative work steals
-/// - Offset 32: `abi_version` (u32) - shared ABI version, set once at init
-/// - Offset 36: `extension_bytes` (28 bytes) - reserved extension budget
+/// Every enqueue writes this cache line and every planner pass reads it, for every vCPU.
+/// So it stays one line, and has only fields that the planner decides by:
+/// - Such a field takes the place of `reserved` bytes. If there are none left, find one
+///   to remove or to derive from others before you add a second line.
+/// - Counters and timings that only people and tests look at go to [`VcpuStats`].
+/// - A field with other writers, or that changes at other times, gets a block of its
+///   own, like [`SleepDeadlines`].
+///
+/// All fields are naturally aligned, so each volatile access is atomic. Fields are not
+/// consistent with each other: the host can read some from before an update and some
+/// from after it.
 #[repr(C, align(64))]
 #[derive(Debug, Clone, Copy)]
 pub struct VcpuControlBlock {
@@ -1090,45 +985,33 @@ pub struct VcpuControlBlock {
     pub status: u8,
     /// vCPU identifier.
     pub vcpu_id: u8,
-    /// Padding for alignment.
     pub _pad0: u8,
 
-    // --- Metrics fields (guest writes, host reads) ---
-    /// Number of runnable uThreads in this vCPU's run queue.
-    /// High values indicate demand for more cores.
+    // --- The guest writes these, the host reads them ---
+    /// Number of threads in this vCPU's run queues.
     pub runqueue_depth: u32,
-    /// Latest average uThread queueing delay in nanoseconds.
-    /// Primary signal for active-core granting decisions.
+    /// How long these threads have waited on average, in nanoseconds, when the guest
+    /// last changed the queues. It does not grow while nothing changes.
     pub queue_delay_ns: u64,
-    /// Cumulative count of voluntary yields (vCPU had no work).
-    /// High rates indicate surplus cores.
+    /// How often this vCPU gave up its core because it had no work.
     pub yield_count: u64,
-    /// Cumulative count of work steals from other vCPUs.
-    /// High rates indicate load imbalance.
-    pub steal_count: u64,
+    /// When the thread that has waited longest became ready, in guest TSC, or
+    /// `u64::MAX` if none waits.
+    pub oldest_ready_tsc: u64,
 
-    /// Shared ABI version for this block.
+    /// [`CONTROL_PLANE_ABI_VERSION`] of the host. Keep it at this offset, so that a
+    /// guest with another layout still finds it.
     pub abi_version: u32,
-    /// Reserved extension budget for future control-plane fields.
-    pub extension_bytes: [u8; 28],
+    /// Zero until a new field takes some of it.
+    pub reserved: [u8; 28],
 }
+
+const _: () = assert!(core::mem::size_of::<VcpuControlBlock>() == CONTROL_BLOCK_SIZE);
+const _: () = assert!(core::mem::offset_of!(VcpuControlBlock, abi_version) == 32);
 
 impl VcpuControlBlock {
     /// Create a new control block with given vCPU ID
     pub const fn new(vcpu_id: u8) -> Self {
-        // Initialize `extension_bytes` with the `oldest_ready_tsc` sentinel
-        // (`u64::MAX` LE) at offset `OLDEST_READY_TSC_EXT_OFFSET`. Initializing
-        // to sentinel — rather than zero — prevents bring-up false positives
-        // where the host would compute `delay = guest_now - 0 ≈ entire guest
-        // uptime` and immediately flag the VM as congested.
-        let mut extension_bytes = [0u8; 28];
-        let sentinel = u64::MAX.to_le_bytes();
-        let mut i = 0;
-        while i < 8 {
-            extension_bytes[OLDEST_READY_TSC_EXT_OFFSET + i] = sentinel[i];
-            i += 1;
-        }
-
         Self {
             command: ControlCommand::None as u8,
             status: ControlStatus::Idle as u8,
@@ -1137,40 +1020,11 @@ impl VcpuControlBlock {
             runqueue_depth: 0,
             queue_delay_ns: 0,
             yield_count: 0,
-            steal_count: 0,
+            // Zero would look like a thread that waits since the guest started.
+            oldest_ready_tsc: u64::MAX,
             abi_version: CONTROL_PLANE_ABI_VERSION,
-            extension_bytes,
+            reserved: [0; 28],
         }
-    }
-
-    /// Volatile-read the guest-published `oldest_ready_tsc` (raw guest TSC of
-    /// the oldest runnable thread on this vCPU).
-    ///
-    /// Returns `u64::MAX` when the vCPU's runqueue is empty. This is a sentinel:
-    /// host callers must short-circuit on it.
-    ///
-    /// The value is a single 8-byte aligned word at block offset 56 and is
-    /// atomic under x86-64 semantics (SDM Vol 3A §8.1.1); `Relaxed` ordering is
-    /// sufficient because each vCPU is the sole writer of its own field.
-    pub fn oldest_ready_tsc(&self) -> u64 {
-        // SAFETY: `extension_bytes` is `[u8; 28]` and
-        // `OLDEST_READY_TSC_EXT_OFFSET + 8 == 28` is within bounds. The block
-        // is `repr(C, align(64))`; `extension_bytes` starts at block offset 36,
-        // so `extension_bytes + 20` lands at block offset 56 which is 8-byte
-        // aligned — safe for a `*const u64` volatile read.
-        let base = core::ptr::addr_of!(self.extension_bytes).cast::<u8>();
-        let ptr = unsafe { base.add(OLDEST_READY_TSC_EXT_OFFSET) }.cast::<u64>();
-        unsafe { core::ptr::read_volatile(ptr) }
-    }
-
-    /// Volatile-write the guest-published `oldest_ready_tsc` value.
-    ///
-    /// See `oldest_ready_tsc` for alignment/ordering rationale. Writing the
-    /// sentinel `u64::MAX` signals an empty runqueue.
-    pub fn set_oldest_ready_tsc(&mut self, tsc: u64) {
-        let base = core::ptr::addr_of_mut!(self.extension_bytes).cast::<u8>();
-        let ptr = unsafe { base.add(OLDEST_READY_TSC_EXT_OFFSET) }.cast::<u64>();
-        unsafe { core::ptr::write_volatile(ptr, tsc) };
     }
 
     /// Publish a command to the guest, replacing one it has not taken yet.
@@ -1216,34 +1070,7 @@ impl VcpuControlBlock {
             runqueue_depth: self.runqueue_depth,
             queue_delay_ns: self.queue_delay_ns,
             yield_count: self.yield_count,
-            steal_count: self.steal_count,
         }
-    }
-
-    /// Return the version-gated timing extension for this block.
-    ///
-    /// Bytes [`VcpuControlTiming::RESERVED_OFFSET`..`VcpuControlTiming::BYTE_LEN`]
-    /// of the extension now belong to `oldest_ready_tsc` (see
-    /// `OLDEST_READY_TSC_EXT_OFFSET`). They are masked out here so that the
-    /// returned `VcpuControlTiming.reserved` stays zero — `VcpuControlTiming`
-    /// only owns bytes [0..`RESERVED_OFFSET`] on the wire.
-    pub fn timing(&self) -> VcpuControlTiming {
-        let mut bytes = [0u8; VcpuControlTiming::BYTE_LEN];
-        bytes[..VcpuControlTiming::RESERVED_OFFSET]
-            .copy_from_slice(&self.extension_bytes[..VcpuControlTiming::RESERVED_OFFSET]);
-        VcpuControlTiming::from_bytes(bytes)
-    }
-
-    /// Replace the version-gated timing extension for this block.
-    ///
-    /// Only writes bytes [0..`VcpuControlTiming::RESERVED_OFFSET`] — the trailing
-    /// 8 bytes at [`RESERVED_OFFSET`..`BYTE_LEN`] belong to `oldest_ready_tsc`
-    /// and must not be clobbered via this path. Use `set_oldest_ready_tsc` for
-    /// that field.
-    pub fn set_timing(&mut self, timing: VcpuControlTiming) {
-        let bytes = timing.to_bytes();
-        self.extension_bytes[..VcpuControlTiming::RESERVED_OFFSET]
-            .copy_from_slice(&bytes[..VcpuControlTiming::RESERVED_OFFSET]);
     }
 }
 
@@ -1251,6 +1078,41 @@ impl Default for VcpuControlBlock {
     fn default() -> Self {
         Self::new(0)
     }
+}
+
+/// Counters and timings of a vCPU that nothing decides by.
+///
+/// Only the vCPU itself writes its entry, and only when a value changes. The planner
+/// does not read it, so a new field costs nothing on the paths that move cores.
+#[repr(C, align(64))]
+pub struct VcpuStats {
+    /// How many threads this vCPU took from others.
+    pub steal_count: AtomicU64,
+    /// How long the last park took, from the vCPU seeing the request to its answer.
+    pub last_park_latency_ns: AtomicU64,
+}
+
+impl VcpuStats {
+    pub const fn new() -> Self {
+        Self {
+            steal_count: AtomicU64::new(0),
+            last_park_latency_ns: AtomicU64::new(0),
+        }
+    }
+}
+
+impl Default for VcpuStats {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+const _: () = assert!(core::mem::size_of::<VcpuStats>() == 64);
+
+/// The fixed address of a vCPU's [`VcpuStats`].
+#[inline]
+pub const fn vcpu_stats_addr(vcpu_id: usize) -> u64 {
+    VCPU_STATS_BASE + (vcpu_id * core::mem::size_of::<VcpuStats>()) as u64
 }
 
 /// When an inactive vCPU has to run again for a thread that sleeps on it, in
@@ -1631,54 +1493,12 @@ mod tests {
     }
 
     #[test]
-    fn test_control_block_layout_and_version() {
-        assert_eq!(core::mem::offset_of!(VcpuControlBlock, command), 0);
-        assert_eq!(core::mem::offset_of!(VcpuControlBlock, status), 1);
-        assert_eq!(core::mem::offset_of!(VcpuControlBlock, vcpu_id), 2);
-        assert_eq!(core::mem::offset_of!(VcpuControlBlock, runqueue_depth), 4);
-        assert_eq!(core::mem::offset_of!(VcpuControlBlock, queue_delay_ns), 8);
-        assert_eq!(core::mem::offset_of!(VcpuControlBlock, yield_count), 16);
-        assert_eq!(core::mem::offset_of!(VcpuControlBlock, steal_count), 24);
-        assert_eq!(core::mem::offset_of!(VcpuControlBlock, abi_version), 32);
-        assert_eq!(core::mem::offset_of!(VcpuControlBlock, extension_bytes), 36);
-
+    fn a_new_control_block_has_no_work() {
         let block = VcpuControlBlock::new(7);
         assert_eq!(block.vcpu_id, 7);
         assert_eq!(block.abi_version, CONTROL_PLANE_ABI_VERSION);
-        // bytes 0..20 remain zeroed; bytes 20..28 carry the oldest_ready_tsc
-        // sentinel (`u64::MAX` LE) — see `OLDEST_READY_TSC_EXT_OFFSET`.
-        let mut expected_ext = [0u8; 28];
-        expected_ext[OLDEST_READY_TSC_EXT_OFFSET..OLDEST_READY_TSC_EXT_OFFSET + 8]
-            .copy_from_slice(&u64::MAX.to_le_bytes());
-        assert_eq!(block.extension_bytes, expected_ext);
-    }
-
-    #[test]
-    fn test_control_block_size_unchanged() {
-        // Guard against accidental layout growth when adding `oldest_ready_tsc`.
-        assert_eq!(core::mem::size_of::<VcpuControlBlock>(), 64);
-    }
-
-    #[test]
-    fn test_oldest_ready_tsc_offset() {
-        let block = VcpuControlBlock::new(0);
-        let block_base = &block as *const VcpuControlBlock as usize;
-        let ext_base = core::ptr::addr_of!(block.extension_bytes) as *const u8 as usize;
-        let oldest_field_offset = ext_base - block_base + OLDEST_READY_TSC_EXT_OFFSET;
-        assert_eq!(oldest_field_offset, 56);
-    }
-
-    #[test]
-    fn test_oldest_ready_tsc_init_sentinel() {
-        let block = VcpuControlBlock::new(0);
-        assert_eq!(block.oldest_ready_tsc(), u64::MAX);
-    }
-
-    #[test]
-    fn test_oldest_ready_tsc_roundtrip() {
-        let mut block = VcpuControlBlock::new(0);
-        block.set_oldest_ready_tsc(0xDEAD_BEEF);
-        assert_eq!(block.oldest_ready_tsc(), 0xDEAD_BEEF);
+        assert_eq!(block.runqueue_depth, 0);
+        assert_eq!(block.oldest_ready_tsc, u64::MAX);
     }
 
     #[test]
@@ -1690,44 +1510,6 @@ mod tests {
         assert_eq!(metrics.runqueue_depth, 0);
         assert_eq!(metrics.queue_delay_ns, 0);
         assert_eq!(metrics.yield_count, 0);
-        assert_eq!(metrics.steal_count, 0);
-    }
-
-    #[test]
-    fn test_timing_extension_roundtrips_through_bytes() {
-        let timing = VcpuControlTiming {
-            inactive_queue_delay_ns: 2_400,
-            last_park_latency_ns: 1_750,
-            event_seq: 7,
-            reserved: [0u8; 8],
-        };
-
-        let bytes = timing.to_bytes();
-
-        assert_eq!(bytes.len(), VcpuControlTiming::BYTE_LEN);
-        assert_eq!(VcpuControlTiming::from_bytes(bytes), timing);
-    }
-
-    #[test]
-    fn test_timing_extension_layout_helpers_match_wire_image() {
-        assert_eq!(VcpuControlTiming::INACTIVE_QUEUE_DELAY_OFFSET, 0);
-        assert_eq!(VcpuControlTiming::LAST_PARK_LATENCY_OFFSET, 8);
-        assert_eq!(VcpuControlTiming::EVENT_SEQ_OFFSET, 16);
-        assert_eq!(VcpuControlTiming::RESERVED_OFFSET, 20);
-        assert_eq!(VcpuControlTiming::EVENT_SEQ_WORD_INDEX, 4);
-        assert_eq!(VcpuControlTiming::PAYLOAD_WORD_COUNT, 4);
-        assert_eq!(VcpuControlTiming::word_byte_offset(3), 12);
-        assert_eq!(
-            VcpuControlTiming::word_index(VcpuControlTiming::EVENT_SEQ_OFFSET),
-            4
-        );
-    }
-
-    #[test]
-    fn test_control_block_timing_extension_defaults_to_zeroed() {
-        let block = VcpuControlBlock::new(1);
-
-        assert_eq!(block.timing(), VcpuControlTiming::default());
     }
 
     #[test]

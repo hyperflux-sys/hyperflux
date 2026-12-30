@@ -2837,9 +2837,10 @@ fn test_actuate_live_affinity_transfer_reclaims_loaded_donor_with_parked_drain()
     // sibling.
     assert!(
         wait_until(Duration::from_secs(5), || {
-            let donor_active_metrics = dataplane.vms[0].control.read_metrics_snapshot(0);
+            let donor_active_stats = dataplane.vms[0].control.vcpu_stats(0);
             let donor_parked_metrics = dataplane.vms[0].control.read_metrics_snapshot(1);
-            donor_active_metrics.steal_count > 0 && donor_parked_metrics.runqueue_depth == 0
+            donor_active_stats.steal_count.load(Ordering::Relaxed) > 0
+                && donor_parked_metrics.runqueue_depth == 0
         }),
         "parked donor work did not become externally drainable after reclaim. \
          vcpu0_state={:?} vcpu1_state={:?} vcpu0_metrics={:?} vcpu1_metrics={:?} \
@@ -2976,9 +2977,10 @@ fn test_actuate_live_kflux_transfer_reclaims_loaded_donor_with_parked_drain() {
     );
     assert!(
         wait_until(Duration::from_secs(5), || {
-            let donor_active_metrics = dataplane.vms[0].control.read_metrics_snapshot(0);
+            let donor_active_stats = dataplane.vms[0].control.vcpu_stats(0);
             let donor_parked_metrics = dataplane.vms[0].control.read_metrics_snapshot(1);
-            donor_active_metrics.steal_count > 0 && donor_parked_metrics.runqueue_depth == 0
+            donor_active_stats.steal_count.load(Ordering::Relaxed) > 0
+                && donor_parked_metrics.runqueue_depth == 0
         }),
         "parked donor work did not become externally drainable after kFlux reclaim. \
          vcpu0_state={:?} vcpu1_state={:?} vcpu0_metrics={:?} vcpu1_metrics={:?} serial='{}'",
@@ -3834,9 +3836,10 @@ fn test_actuate_live_affinity_transfer_reclaims_dependency_gated_donor_with_park
     // to the still-active sibling.
     assert!(
         wait_until(Duration::from_secs(5), || {
-            let donor_active_metrics = dataplane.vms[0].control.read_metrics_snapshot(0);
+            let donor_active_stats = dataplane.vms[0].control.vcpu_stats(0);
             let donor_parked_metrics = dataplane.vms[0].control.read_metrics_snapshot(1);
-            donor_active_metrics.steal_count > 0 && donor_parked_metrics.runqueue_depth == 0
+            donor_active_stats.steal_count.load(Ordering::Relaxed) > 0
+                && donor_parked_metrics.runqueue_depth == 0
         }),
         "affinity donor parked work never became externally drainable after reclaim. donor_vcpu0_state={:?} donor_vcpu1_state={:?} donor_vcpu0_metrics={:?} donor_vcpu1_metrics={:?} serial='{}'",
         dataplane.vms[0].control.vcpu_state(0),
@@ -3967,9 +3970,10 @@ fn test_actuate_live_kflux_transfer_reclaims_dependency_gated_donor_with_parked_
     // still-active sibling.
     assert!(
         wait_until(Duration::from_secs(5), || {
-            let donor_active_metrics = dataplane.vms[0].control.read_metrics_snapshot(0);
+            let donor_active_stats = dataplane.vms[0].control.vcpu_stats(0);
             let donor_parked_metrics = dataplane.vms[0].control.read_metrics_snapshot(1);
-            donor_active_metrics.steal_count > 0 && donor_parked_metrics.runqueue_depth == 0
+            donor_active_stats.steal_count.load(Ordering::Relaxed) > 0
+                && donor_parked_metrics.runqueue_depth == 0
         }),
         "kFlux donor parked work never became externally drainable after reclaim. donor_vcpu0_state={:?} donor_vcpu1_state={:?} donor_vcpu0_metrics={:?} donor_vcpu1_metrics={:?} serial='{}'",
         dataplane.vms[0].control.vcpu_state(0),
@@ -5995,9 +5999,8 @@ fn test_wake_stranded_vms_prioritizes_latency_critical_vm_for_free_core() {
                     core_id: None,
                     runqueue_depth: 6,
                     queue_delay_ns: 0,
-                    inactive_queue_delay_ns: Some(55_000),
+                    inactive_queue_delay_ns: 55_000,
                     yield_count: 0,
-                    steal_count: 0,
                     queue_delay_ns_oldest: 0,
                 },
                 VcpuMetrics {
@@ -6018,9 +6021,8 @@ fn test_wake_stranded_vms_prioritizes_latency_critical_vm_for_free_core() {
                     core_id: None,
                     runqueue_depth: 2,
                     queue_delay_ns: 0,
-                    inactive_queue_delay_ns: Some(15_000),
+                    inactive_queue_delay_ns: 15_000,
                     yield_count: 0,
-                    steal_count: 0,
                     queue_delay_ns_oldest: 0,
                 },
                 VcpuMetrics {
@@ -6056,9 +6058,8 @@ fn test_wake_stranded_vms_can_wake_a_parked_vcpu_without_dormant_sibling() {
             core_id: None,
             runqueue_depth: 4,
             queue_delay_ns: 0,
-            inactive_queue_delay_ns: Some(40_000),
+            inactive_queue_delay_ns: 40_000,
             yield_count: 0,
-            steal_count: 0,
             queue_delay_ns_oldest: 0,
         }],
     )];
@@ -6094,9 +6095,8 @@ fn test_scheduler_owned_admission_prioritizes_lc_pressure_over_be_stranded_wake(
                 core_id: Some(8),
                 runqueue_depth: 0,
                 queue_delay_ns: 0,
-                inactive_queue_delay_ns: Some(0),
+                inactive_queue_delay_ns: 0,
                 yield_count: 0,
-                steal_count: 0,
                 queue_delay_ns_oldest: 0,
             },
             VcpuMetrics {
@@ -6105,9 +6105,8 @@ fn test_scheduler_owned_admission_prioritizes_lc_pressure_over_be_stranded_wake(
                 core_id: None,
                 runqueue_depth: 2,
                 queue_delay_ns: 0,
-                inactive_queue_delay_ns: Some(50_000),
+                inactive_queue_delay_ns: 50_000,
                 yield_count: 1,
-                steal_count: 0,
                 queue_delay_ns_oldest: 0,
             },
         ],
@@ -6121,9 +6120,8 @@ fn test_scheduler_owned_admission_prioritizes_lc_pressure_over_be_stranded_wake(
             core_id: None,
             runqueue_depth: 8,
             queue_delay_ns: 0,
-            inactive_queue_delay_ns: Some(100_000),
+            inactive_queue_delay_ns: 100_000,
             yield_count: 1,
-            steal_count: 0,
             queue_delay_ns_oldest: 0,
         }],
     );
@@ -6157,9 +6155,8 @@ fn test_scheduler_owned_admission_still_wakes_be_when_no_lc_pressure() {
             core_id: None,
             runqueue_depth: 8,
             queue_delay_ns: 0,
-            inactive_queue_delay_ns: Some(100_000),
+            inactive_queue_delay_ns: 100_000,
             yield_count: 1,
-            steal_count: 0,
             queue_delay_ns_oldest: 0,
         }],
     );
@@ -6207,9 +6204,8 @@ fn test_pending_network_wake_waits_for_scheduler_owned_admission() {
                 core_id: Some(8),
                 runqueue_depth: 0,
                 queue_delay_ns: 0,
-                inactive_queue_delay_ns: Some(0),
+                inactive_queue_delay_ns: 0,
                 yield_count: 0,
-                steal_count: 0,
                 queue_delay_ns_oldest: 0,
             },
             VcpuMetrics {
@@ -6218,9 +6214,8 @@ fn test_pending_network_wake_waits_for_scheduler_owned_admission() {
                 core_id: None,
                 runqueue_depth: 2,
                 queue_delay_ns: 0,
-                inactive_queue_delay_ns: Some(50_000),
+                inactive_queue_delay_ns: 50_000,
                 yield_count: 1,
-                steal_count: 0,
                 queue_delay_ns_oldest: 0,
             },
         ],
@@ -6234,9 +6229,8 @@ fn test_pending_network_wake_waits_for_scheduler_owned_admission() {
             core_id: None,
             runqueue_depth: 0,
             queue_delay_ns: 0,
-            inactive_queue_delay_ns: Some(0),
+            inactive_queue_delay_ns: 0,
             yield_count: 0,
-            steal_count: 0,
             queue_delay_ns_oldest: 0,
         }],
     );
@@ -6304,9 +6298,8 @@ fn test_packet_fast_rewake_reuses_recent_yield_core() {
             core_id: None,
             runqueue_depth: 0,
             queue_delay_ns: 0,
-            inactive_queue_delay_ns: Some(0),
+            inactive_queue_delay_ns: 0,
             yield_count: 1,
-            steal_count: 0,
             queue_delay_ns_oldest: 0,
         }],
     );
@@ -6570,9 +6563,8 @@ fn test_packet_fast_rewake_accepts_tx_waiter_with_active_lease() {
             core_id: None,
             runqueue_depth: 0,
             queue_delay_ns: 0,
-            inactive_queue_delay_ns: Some(0),
+            inactive_queue_delay_ns: 0,
             yield_count: 1,
-            steal_count: 0,
             queue_delay_ns_oldest: 0,
         }],
     );
@@ -6683,9 +6675,8 @@ fn test_packet_rewake_waits_while_a_sibling_vcpu_runs() {
         core_id,
         runqueue_depth: 0,
         queue_delay_ns: 0,
-        inactive_queue_delay_ns: Some(0),
+        inactive_queue_delay_ns: 0,
         yield_count: 1,
-        steal_count: 0,
         queue_delay_ns_oldest: 0,
     };
     let mut metric = VmMetrics::from_vcpus_with_priority_and_scheduling(
@@ -6922,9 +6913,8 @@ fn test_active_packet_rx_without_app_runqueue_does_not_request_app_timeshare_pre
                 core_id: Some(7),
                 runqueue_depth: 0,
                 queue_delay_ns: 0,
-                inactive_queue_delay_ns: Some(0),
+                inactive_queue_delay_ns: 0,
                 yield_count: 0,
-                steal_count: 0,
                 queue_delay_ns_oldest: 0,
             },
             VcpuMetrics {
@@ -6933,9 +6923,8 @@ fn test_active_packet_rx_without_app_runqueue_does_not_request_app_timeshare_pre
                 core_id: Some(8),
                 runqueue_depth: 0,
                 queue_delay_ns: 0,
-                inactive_queue_delay_ns: Some(0),
+                inactive_queue_delay_ns: 0,
                 yield_count: 0,
-                steal_count: 0,
                 queue_delay_ns_oldest: 0,
             },
         ],
@@ -6987,9 +6976,8 @@ fn test_packet_vm_app_runqueue_requests_timeshare_preempt() {
                 core_id: Some(7),
                 runqueue_depth: 1,
                 queue_delay_ns: 0,
-                inactive_queue_delay_ns: Some(0),
+                inactive_queue_delay_ns: 0,
                 yield_count: 0,
-                steal_count: 0,
                 queue_delay_ns_oldest: 0,
             },
             VcpuMetrics {
@@ -6998,9 +6986,8 @@ fn test_packet_vm_app_runqueue_requests_timeshare_preempt() {
                 core_id: Some(8),
                 runqueue_depth: 1,
                 queue_delay_ns: 0,
-                inactive_queue_delay_ns: Some(0),
+                inactive_queue_delay_ns: 0,
                 yield_count: 0,
-                steal_count: 0,
                 queue_delay_ns_oldest: 0,
             },
         ],
@@ -7133,9 +7120,8 @@ fn test_packet_parked_executor_busy_wakes_exact_lane_without_residency_lease() {
                 core_id: None,
                 runqueue_depth: 0,
                 queue_delay_ns: 0,
-                inactive_queue_delay_ns: Some(0),
+                inactive_queue_delay_ns: 0,
                 yield_count: 0,
-                steal_count: 0,
                 queue_delay_ns_oldest: 0,
             },
             VcpuMetrics {
@@ -7144,9 +7130,8 @@ fn test_packet_parked_executor_busy_wakes_exact_lane_without_residency_lease() {
                 core_id: None,
                 runqueue_depth: 0,
                 queue_delay_ns: 0,
-                inactive_queue_delay_ns: Some(0),
+                inactive_queue_delay_ns: 0,
                 yield_count: 1,
-                steal_count: 0,
                 queue_delay_ns_oldest: 0,
             },
         ],
@@ -7212,9 +7197,8 @@ fn test_packet_parked_executor_busy_wake_skips_a_stale_pool_entry_for_an_occupie
         core_id,
         runqueue_depth: 0,
         queue_delay_ns: 0,
-        inactive_queue_delay_ns: Some(0),
+        inactive_queue_delay_ns: 0,
         yield_count: vcpu_id as u64,
-        steal_count: 0,
         queue_delay_ns_oldest: 0,
     };
     let mut metric = VmMetrics::from_vcpus_with_priority_and_scheduling(
@@ -7406,9 +7390,8 @@ fn test_plan_reallocation_rescues_zero_core_parked_vm_without_free_core() {
             core_id: Some(7),
             runqueue_depth: 0,
             queue_delay_ns: 100,
-            inactive_queue_delay_ns: Some(0),
+            inactive_queue_delay_ns: 0,
             yield_count: 0,
-            steal_count: 0,
             queue_delay_ns_oldest: 100,
         }],
     );
@@ -7421,9 +7404,8 @@ fn test_plan_reallocation_rescues_zero_core_parked_vm_without_free_core() {
             core_id: None,
             runqueue_depth: 4,
             queue_delay_ns: 0,
-            inactive_queue_delay_ns: Some(50_000),
+            inactive_queue_delay_ns: 50_000,
             yield_count: 0,
-            steal_count: 0,
             queue_delay_ns_oldest: 0,
         }],
     );
@@ -7954,9 +7936,8 @@ fn test_wake_stranded_vms_does_not_emit_harvest_event() {
                 core_id: None,
                 runqueue_depth: 3,
                 queue_delay_ns: 0,
-                inactive_queue_delay_ns: Some(15_000),
+                inactive_queue_delay_ns: 15_000,
                 yield_count: 0,
-                steal_count: 0,
                 queue_delay_ns_oldest: 0,
             },
             VcpuMetrics {
@@ -8017,9 +7998,8 @@ fn test_zero_core_pool_admission_does_not_emit_harvest_event() {
             core_id: None,
             runqueue_depth: 3,
             queue_delay_ns: 0,
-            inactive_queue_delay_ns: Some(15_000),
+            inactive_queue_delay_ns: 15_000,
             yield_count: 1,
-            steal_count: 0,
             queue_delay_ns_oldest: 0,
         }],
     );

@@ -376,8 +376,15 @@ fn test_memory_zeroed_after_release() {
     control_block.runqueue_depth = 0xDEADBEEF;
     control_block.queue_delay_ns = 0xCAFEBABECAFED00D;
     control_block.yield_count = 0x1111_2222_3333_4444;
-    control_block.steal_count = 0x5555_6666_7777_8888;
-    control_block.extension_bytes = [0xAA; 28];
+    control_block.oldest_ready_tsc = 0x5555_6666_7777_8888;
+    control_block.reserved = [0xAA; 28];
+    let stats = unsafe {
+        &*(mem_slice
+            .as_ptr()
+            .add(hyperflux_common::vcpu_stats_addr(0) as usize)
+            as *const hyperflux_common::VcpuStats)
+    };
+    stats.steal_count.store(7, Ordering::Relaxed);
 
     // Dirty the metrics header for vCPU 0.
     let metrics_offset = metrics_block_addr(0) as usize;
@@ -465,20 +472,20 @@ fn test_memory_zeroed_after_release() {
     assert_eq!(control_block.runqueue_depth, 0);
     assert_eq!(control_block.queue_delay_ns, 0);
     assert_eq!(control_block.yield_count, 0);
-    assert_eq!(control_block.steal_count, 0);
     assert_eq!(
         control_block.abi_version,
         hyperflux_common::CONTROL_PLANE_ABI_VERSION
     );
-    // `VcpuControlBlock::new()` seeds the `oldest_ready_tsc`
-    // sentinel `u64::MAX` into `extension_bytes[20..28]` to prevent the
-    // host from reading queue-delay=boot-uptime on a fresh vCPU. The rest
-    // of the 28-byte extension remains zero after reinit.
-    let mut expected_ext = [0u8; 28];
-    expected_ext[hyperflux_common::OLDEST_READY_TSC_EXT_OFFSET
-        ..hyperflux_common::OLDEST_READY_TSC_EXT_OFFSET + 8]
-        .copy_from_slice(&u64::MAX.to_le_bytes());
-    assert_eq!(control_block.extension_bytes, expected_ext);
+    // No thread waits. Zero would mean one that waits since the guest started.
+    assert_eq!(control_block.oldest_ready_tsc, u64::MAX);
+    assert_eq!(control_block.reserved, [0; 28]);
+    let stats = unsafe {
+        &*(mem_slice
+            .as_ptr()
+            .add(hyperflux_common::vcpu_stats_addr(0) as usize)
+            as *const hyperflux_common::VcpuStats)
+    };
+    assert_eq!(stats.steal_count.load(Ordering::Relaxed), 0);
 
     // A deadline from the previous tenant would wake the next one's vCPUs.
     let deadlines = unsafe {

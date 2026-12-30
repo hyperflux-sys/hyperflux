@@ -552,8 +552,7 @@ pub struct AllocationSnapshot<'a> {
     pub total_runqueue_depth: u32,
     pub avg_queue_delay_ns: u64,
     pub max_queue_delay_ns: u64,
-    /// None if any guest lane timing snapshot was unavailable.
-    pub max_inactive_queue_delay_ns: Option<u64>,
+    pub max_inactive_queue_delay_ns: u64,
 }
 
 /// Serialize an [`AllocationSnapshot`] to its NDJSON form (no trailing
@@ -597,7 +596,7 @@ pub fn serialize_allocation_snapshot_jsonl(
          \"parked_vcpu_count\":{parked},\"parking_vcpu_count\":{parking},\
          \"total_runqueue_depth\":{runq},\"avg_queue_delay_ns\":{avg_qd},\
          \"max_queue_delay_ns\":{max_qd},\
-         \"max_inactive_queue_delay_ns\":",
+         \"max_inactive_queue_delay_ns\":{max_inactive_qd}}}",
         dormant = snapshot.dormant_vcpu_count,
         yielded = snapshot.yielded_vcpu_count,
         parked = snapshot.parked_vcpu_count,
@@ -605,14 +604,8 @@ pub fn serialize_allocation_snapshot_jsonl(
         runq = snapshot.total_runqueue_depth,
         avg_qd = snapshot.avg_queue_delay_ns,
         max_qd = snapshot.max_queue_delay_ns,
+        max_inactive_qd = snapshot.max_inactive_queue_delay_ns,
     );
-    match snapshot.max_inactive_queue_delay_ns {
-        Some(delay) => {
-            let _ = write!(out, "{delay}");
-        }
-        None => out.push_str("null"),
-    }
-    out.push('}');
 }
 
 // ---------------------------------------------------------------------------
@@ -1053,7 +1046,7 @@ mod emitter_tests {
 
         let sink = JsonlSink::open(&log_path).expect("JsonlSink::open");
         let active_core_ids = [4usize, 7usize];
-        let mut snapshot = AllocationSnapshot {
+        let snapshot = AllocationSnapshot {
             vm_id: 2,
             priority: "latency_critical",
             status: "running",
@@ -1069,7 +1062,7 @@ mod emitter_tests {
             total_runqueue_depth: 9,
             avg_queue_delay_ns: 10_000,
             max_queue_delay_ns: 25_000,
-            max_inactive_queue_delay_ns: Some(40_000),
+            max_inactive_queue_delay_ns: 40_000,
         };
 
         let sink_obj: &dyn HarvestSink = &sink;
@@ -1102,15 +1095,6 @@ mod emitter_tests {
         assert!(line.contains("\"total_runqueue_depth\":9"));
         assert!(line.contains("\"max_queue_delay_ns\":25000"));
         assert!(line.contains("\"max_inactive_queue_delay_ns\":40000"));
-        snapshot.max_inactive_queue_delay_ns = None;
-        let mut missing = String::new();
-        serialize_allocation_snapshot_jsonl(&snapshot, 55_556, &mut missing);
-        assert!(missing.contains("\"schema_version\":2"));
-        assert!(missing.contains("\"max_inactive_queue_delay_ns\":null"));
-        snapshot.max_inactive_queue_delay_ns = Some(0);
-        missing.clear();
-        serialize_allocation_snapshot_jsonl(&snapshot, 55_557, &mut missing);
-        assert!(missing.contains("\"max_inactive_queue_delay_ns\":0"));
 
         let _ = std::fs::remove_file(&log_path);
         let _ = std::fs::remove_dir(&tmp_dir);

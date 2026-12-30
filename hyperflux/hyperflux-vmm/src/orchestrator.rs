@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 
 use fixedbitset::FixedBitSet;
 
+use hyperflux_common::VcpuControlMetrics;
 use hyperflux_common::telemetry::HarvestMechanism;
 
 use crate::control::{ControlPlane, VcpuState};
@@ -258,10 +259,10 @@ pub struct VcpuMetrics {
     pub core_id: Option<usize>,
     pub runqueue_depth: u32,
     pub queue_delay_ns: u64,
-    /// None when the guest timing publisher was interrupted mid-record.
-    pub inactive_queue_delay_ns: Option<u64>,
+    /// How long work has waited on this vCPU, if it has no core. It can cover threads
+    /// that are in no queue; see [`Self::count_unqueued_thread`].
+    pub inactive_queue_delay_ns: u64,
     pub yield_count: u64,
-    pub steal_count: u64,
     /// Host-computed queue delay derived from the guest-published
     /// `oldest_ready_tsc` (raw guest TSC of the head-of-queue thread) via
     /// [`crate::metrics::vcpu_queue_delay_ns`]. Populated by
@@ -276,20 +277,18 @@ impl VcpuMetrics {
     /// core.
     fn count_unqueued_thread(&mut self, delay_ns: u64) {
         self.runqueue_depth += 1;
-        self.inactive_queue_delay_ns = Some(self.inactive_queue_pressure_ns().max(delay_ns));
+        self.inactive_queue_delay_ns = self.inactive_queue_pressure_ns().max(delay_ns);
     }
 
     /// How long the threads in this vCPU's queues have waited, while it has no core.
     ///
-    /// The guest writes its delays when the queues change, so they stay the same
-    /// while a thread waits. Only the delay that the host computes keeps growing.
+    /// The guest writes its delay when the queues change, so it stays the same while a
+    /// thread waits. Only the delay that the host computes keeps growing.
     fn inactive_queue_pressure_ns(&self) -> u64 {
         if self.runqueue_depth == 0 {
             return 0;
         }
-        self.inactive_queue_delay_ns
-            .unwrap_or(self.queue_delay_ns)
-            .max(self.queue_delay_ns_oldest)
+        self.inactive_queue_delay_ns.max(self.queue_delay_ns_oldest)
     }
 }
 
@@ -360,11 +359,9 @@ pub struct VmMetrics {
     /// MAX across active vCPUs of per-vCPU `queue_delay_ns_oldest`; the
     /// trigger-fidelity signal. Exposed via serde for observability.
     pub max_queue_delay_ns: u64,
-    /// Exact observed maximum, unavailable if any lane timing is incomplete.
-    pub max_inactive_queue_delay_ns: Option<u64>,
+    pub max_inactive_queue_delay_ns: u64,
     pub total_runqueue_depth: u32,
     pub total_yield_count: u64,
-    pub total_steal_count: u64,
     /// True when the VM is still within its needer-warmup grace window. Set by
     /// `read_vm_metrics` based on the ManagedVm's Running-transition timestamp.
     /// Orchestrator uses this to skip elastic admission beyond the guaranteed
@@ -423,10 +420,11 @@ impl VmMetrics {
 
         let total_runqueue_depth: u32 = vcpus.iter().map(|v| v.runqueue_depth).sum();
         let total_yield_count: u64 = vcpus.iter().map(|v| v.yield_count).sum();
-        let total_steal_count: u64 = vcpus.iter().map(|v| v.steal_count).sum();
-        let max_inactive_queue_delay_ns = vcpus.iter().try_fold(0, |maximum, vcpu| {
-            vcpu.inactive_queue_delay_ns.map(|delay| maximum.max(delay))
-        });
+        let max_inactive_queue_delay_ns = vcpus
+            .iter()
+            .map(|v| v.inactive_queue_delay_ns)
+            .max()
+            .unwrap_or(0);
 
         let (active_delay_sum, active_vcpus) = vcpus
             .iter()
@@ -459,7 +457,6 @@ impl VmMetrics {
             max_inactive_queue_delay_ns,
             total_runqueue_depth,
             total_yield_count,
-            total_steal_count,
             is_warming_up: false,
             startup_pending: false,
             external_wake_pending: false,
@@ -1168,8 +1165,7 @@ impl Orchestrator {
     /// Read metrics from a VM's control plane.
     ///
     /// Reads metrics directly from the mmap'd shared VcpuControlBlock memory.
-    /// The guest runtime publishes runqueue_depth, queue_delay_ns, yield_count,
-    /// steal_count, and the
+    /// The guest runtime publishes runqueue_depth, queue_delay_ns, yield_count, and the
     /// `oldest_ready_tsc` head-of-queue TSC via volatile writes; we read
     /// them back via volatile reads.
     ///
@@ -1199,9 +1195,11 @@ impl Orchestrator {
         for i in 0..num_vcpus {
             let state = control.vcpu_state(i);
             let core_id = control.core_assignment(i);
-            let (runqueue_depth, queue_delay_ns, yield_count, steal_count) =
-                control.read_metrics(i);
-            let inactive_queue_delay_ns = control.read_inactive_queue_delay_ns(i);
+            let VcpuControlMetrics {
+                runqueue_depth,
+                queue_delay_ns,
+                yield_count,
+            } = control.read_metrics_snapshot(i);
             let oldest_ready_tsc = control.read_oldest_ready_tsc(i);
             let tsc_offset = tsc_offsets.get(i).copied().unwrap_or(0);
             let queue_delay_ns_oldest = crate::metrics::vcpu_queue_delay_ns(
@@ -1217,9 +1215,8 @@ impl Orchestrator {
                 core_id,
                 runqueue_depth,
                 queue_delay_ns,
-                inactive_queue_delay_ns,
+                inactive_queue_delay_ns: queue_delay_ns,
                 yield_count,
-                steal_count,
                 queue_delay_ns_oldest,
             };
             if state == VcpuState::Stopped {
@@ -2291,9 +2288,8 @@ mod tests {
             core_id: Some(core),
             runqueue_depth: depth,
             queue_delay_ns: queue_delay,
-            inactive_queue_delay_ns: Some(queue_delay),
+            inactive_queue_delay_ns: queue_delay,
             yield_count: 0,
-            steal_count: 0,
             // Seed the oldest-ready delay identically, so `queue_delay` drives
             // the default signal (`OldestReadyMax`) as well.
             queue_delay_ns_oldest: queue_delay,
@@ -2307,9 +2303,8 @@ mod tests {
             core_id: None,
             runqueue_depth: 0,
             queue_delay_ns: 0,
-            inactive_queue_delay_ns: Some(0),
+            inactive_queue_delay_ns: 0,
             yield_count: 0,
-            steal_count: 0,
             queue_delay_ns_oldest: 0,
         }
     }
@@ -2321,9 +2316,8 @@ mod tests {
             core_id: None,
             runqueue_depth: depth,
             queue_delay_ns: 0,
-            inactive_queue_delay_ns: Some(inactive_delay),
+            inactive_queue_delay_ns: inactive_delay,
             yield_count: 1,
-            steal_count: 0,
             queue_delay_ns_oldest: inactive_delay,
         }
     }
@@ -2464,51 +2458,6 @@ mod tests {
         assert_eq!(grants(5_000), 1, "the first one starts the cooldown");
         assert_eq!(grants(5_000), 0, "a short wait does not end it");
         assert_eq!(grants(20_000), 1);
-    }
-
-    #[test]
-    fn missing_timing_cannot_strand_independently_visible_queued_work() {
-        let mut lane = make_yielded_vcpu(0, 0, 1);
-        lane.inactive_queue_delay_ns = None;
-        let metrics = VmMetrics::from_vcpus(1, vec![lane]);
-        assert_eq!(metrics.max_inactive_queue_delay_ns, None);
-        assert!(metrics.has_stranded_work());
-        assert!(metrics.needs_cores(10_000, QueueDelaySignal::OldestReadyMax));
-
-        lane.runqueue_depth = 0;
-        assert!(!VmMetrics::from_vcpus(1, vec![lane]).has_stranded_work());
-    }
-
-    #[test]
-    fn missing_timing_uses_independent_queue_pressure_without_claiming_a_sample() {
-        let mut lane = make_yielded_vcpu(0, 25_000, 1);
-        lane.inactive_queue_delay_ns = None;
-        let metrics = VmMetrics::from_vcpus(1, vec![lane]);
-        assert_eq!(metrics.inactive_runnable_pressure_ns(), 25_000);
-        assert_eq!(metrics.vcpus[0].inactive_queue_delay_ns, None);
-        assert_eq!(metrics.max_inactive_queue_delay_ns, None);
-        let mixed = VmMetrics::from_vcpus(1, vec![lane, make_yielded_vcpu(1, 40_000, 1)]);
-        assert_eq!(mixed.max_inactive_queue_delay_ns, None);
-        assert_eq!(mixed.inactive_runnable_pressure_ns(), 40_000);
-    }
-
-    #[test]
-    fn missing_timing_on_an_empty_lane_does_not_hide_another_lanes_work() {
-        let mut empty = make_yielded_vcpu(0, 0, 0);
-        empty.inactive_queue_delay_ns = None;
-        let metrics = VmMetrics::from_vcpus(1, vec![empty, make_yielded_vcpu(1, 40_000, 1)]);
-        assert_eq!(metrics.max_inactive_queue_delay_ns, None);
-        assert!(metrics.has_stranded_work());
-        assert!(metrics.needs_cores(10_000, QueueDelaySignal::OldestReadyMax));
-        assert_eq!(metrics.inactive_runnable_pressure_ns(), 40_000);
-        assert_eq!(
-            metrics.grant_pressure_ns(QueueDelaySignal::OldestReadyMax),
-            u64::MAX - 1
-        );
-
-        let zero = VmMetrics::from_vcpus(1, vec![make_yielded_vcpu(0, 0, 0)]);
-        assert_eq!(zero.max_inactive_queue_delay_ns, Some(0));
-        assert!(!zero.has_stranded_work());
     }
 
     fn fixed_bitset(cores: &[usize]) -> FixedBitSet {
@@ -2909,9 +2858,8 @@ mod tests {
             core_id: Some(core),
             runqueue_depth: depth,
             queue_delay_ns: 0,
-            inactive_queue_delay_ns: Some(0),
+            inactive_queue_delay_ns: 0,
             yield_count: 0,
-            steal_count: 0,
             queue_delay_ns_oldest,
         }
     }
@@ -2942,9 +2890,8 @@ mod tests {
                 core_id: None,
                 runqueue_depth: 0,
                 queue_delay_ns: 0,
-                inactive_queue_delay_ns: Some(0),
+                inactive_queue_delay_ns: 0,
                 yield_count: 0,
-                steal_count: 0,
                 // Dormant vCPUs are not guaranteed to carry a sentinel here
                 // — this test asserts the host aggregation ignores them
                 // entirely, regardless of value.
@@ -3033,9 +2980,8 @@ mod tests {
             core_id: Some(0),
             runqueue_depth: 3,
             queue_delay_ns: 20_000,
-            inactive_queue_delay_ns: Some(0),
+            inactive_queue_delay_ns: 0,
             yield_count: 0,
-            steal_count: 0,
             queue_delay_ns_oldest: 0,
         }];
         let metrics = VmMetrics::from_vcpus(0, vcpus);
@@ -3056,9 +3002,8 @@ mod tests {
                 core_id: None,
                 runqueue_depth: 4,
                 queue_delay_ns: 0,
-                inactive_queue_delay_ns: Some(50_000),
+                inactive_queue_delay_ns: 50_000,
                 yield_count: 0,
-                steal_count: 0,
                 queue_delay_ns_oldest: 0,
             },
             make_dormant_vcpu(1),

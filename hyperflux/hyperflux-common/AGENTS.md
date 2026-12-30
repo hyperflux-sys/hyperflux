@@ -24,8 +24,11 @@ maximum-tail helper.
 - The host publishes `command` and the guest takes it with one atomic swap
   (`VcpuControlBlock::take_command`); a separate read and clear would erase a newer
   command. `status` and scheduler metrics are guest-owned.
-  vCPU identity and ABI version are initialization metadata. Extension bytes are
-  version-gated ABI space, not scratch memory. Queue delay is in nanoseconds.
+  vCPU identity and ABI version are initialization metadata. Queue delay is in
+  nanoseconds.
+- `VcpuControlBlock` stays one cache line and holds only what the planner decides by.
+  Its reserved bytes are for such fields. Counters and timings that only people and
+  tests read go to `VcpuStats`, which the planner does not touch.
 - Runtime capacity and progress blocks are host-owned. The two kinds of deadlines are
   guest-owned: `PacketTimerDeadline` has the first Packet TCP timer of the VM, and
   `SleepDeadlines` has the first sleeper of each vCPU, written only by that vCPU.

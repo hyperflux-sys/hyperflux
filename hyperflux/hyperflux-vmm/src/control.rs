@@ -13,8 +13,8 @@ use hyperflux_common::{
     RUNTIME_PROGRESS_SOURCE_PACKET_TX_SPACE, RUNTIME_YIELD_ABI_VERSION, RUNTIME_YIELD_BASE,
     RuntimeCapacityBlock, RuntimeCapacitySnapshot, RuntimeProgressBlock, RuntimeProgressLaneBlock,
     RuntimeProgressLaneSnapshot, RuntimeProgressSnapshot, RuntimeYieldBlock,
-    RuntimeYieldLaneSnapshot, SLEEP_DEADLINES_BASE, SleepDeadlines, VcpuControlBlock,
-    VcpuControlMetrics, VcpuControlTiming,
+    RuntimeYieldLaneSnapshot, SLEEP_DEADLINES_BASE, SleepDeadlines, VCPU_STATS_BASE,
+    VcpuControlBlock, VcpuControlMetrics, VcpuStats,
 };
 use tracing::warn;
 
@@ -47,55 +47,6 @@ fn pack_state(discriminant: u64, core_id: usize) -> u64 {
 #[inline(always)]
 fn unpack_state(val: u64) -> (u64, usize) {
     (val & 0xFF, (val >> 8) as usize)
-}
-
-#[inline]
-fn read_timing_word(block: &VcpuControlBlock, word_idx: usize) -> u32 {
-    let base = ptr::addr_of!(block.extension_bytes).cast::<u8>();
-    unsafe {
-        ptr::read_volatile(
-            base.add(VcpuControlTiming::word_byte_offset(word_idx))
-                .cast::<u32>(),
-        )
-    }
-}
-
-#[inline]
-fn read_raw_timing_seq(block: &VcpuControlBlock) -> u32 {
-    read_timing_word(block, VcpuControlTiming::EVENT_SEQ_WORD_INDEX)
-}
-
-fn read_stable_timing_bytes(block: &VcpuControlBlock) -> Option<[u8; VcpuControlTiming::BYTE_LEN]> {
-    // A stopped guest cannot finish its write until this dataplane runs again.
-    for _ in 0..64 {
-        let seq_before = read_raw_timing_seq(block);
-        if VcpuControlTiming::raw_event_seq_in_progress(seq_before) {
-            std::hint::spin_loop();
-            continue;
-        }
-
-        compiler_fence(Ordering::Acquire);
-
-        let mut bytes = [0u8; VcpuControlTiming::BYTE_LEN];
-        for word_idx in 0..VcpuControlTiming::PAYLOAD_WORD_COUNT {
-            let word = read_timing_word(block, word_idx);
-            let start = VcpuControlTiming::word_byte_offset(word_idx);
-            bytes[start..start + VcpuControlTiming::WORD_BYTE_LEN]
-                .copy_from_slice(&word.to_le_bytes());
-        }
-
-        compiler_fence(Ordering::Acquire);
-
-        let seq_after = read_raw_timing_seq(block);
-        if seq_before == seq_after && !VcpuControlTiming::raw_event_seq_in_progress(seq_after) {
-            bytes[VcpuControlTiming::EVENT_SEQ_OFFSET..VcpuControlTiming::EVENT_SEQ_END]
-                .copy_from_slice(&seq_after.to_le_bytes());
-            return Some(bytes);
-        }
-
-        std::hint::spin_loop();
-    }
-    None
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
@@ -267,6 +218,8 @@ pub struct ControlPlane {
     sleep_deadlines: *mut SleepDeadlines,
     /// Raw pointer to the shared runtime-yield request block in VM memory.
     runtime_yield_region: *mut RuntimeYieldBlock,
+    /// Raw pointer to the guest-owned statistics of the first vCPU in VM memory.
+    vcpu_stats: *mut VcpuStats,
     /// Number of vCPUs managed.
     num_vcpus: usize,
 }
@@ -294,12 +247,14 @@ impl ControlPlane {
             unsafe { memory_base.add(SLEEP_DEADLINES_BASE as usize) as *mut SleepDeadlines };
         let runtime_yield_region =
             unsafe { memory_base.add(RUNTIME_YIELD_BASE as usize) as *mut RuntimeYieldBlock };
+        let vcpu_stats = unsafe { memory_base.add(VCPU_STATS_BASE as usize) as *mut VcpuStats };
 
         for i in 0..num_vcpus {
             let block = unsafe {
                 &mut *(control_region.add(i * CONTROL_BLOCK_SIZE) as *mut VcpuControlBlock)
             };
             *block = VcpuControlBlock::new(i as u8);
+            unsafe { *vcpu_stats.add(i) = VcpuStats::new() };
         }
         unsafe {
             *runtime_capacity_region = RuntimeCapacityBlock::new();
@@ -339,6 +294,7 @@ impl ControlPlane {
             runtime_progress_lane_region,
             sleep_deadlines,
             runtime_yield_region,
+            vcpu_stats,
             num_vcpus,
         }
     }
@@ -360,6 +316,7 @@ impl ControlPlane {
             runtime_progress_lane_region: std::ptr::null_mut(),
             sleep_deadlines: std::ptr::null_mut(),
             runtime_yield_region: std::ptr::null_mut(),
+            vcpu_stats: std::ptr::null_mut(),
             num_vcpus: 0,
         }
     }
@@ -380,6 +337,7 @@ impl ControlPlane {
                 &mut *(self.control_region.add(i * CONTROL_BLOCK_SIZE) as *mut VcpuControlBlock)
             };
             *block = VcpuControlBlock::new(i as u8);
+            unsafe { *self.vcpu_stats.add(i) = VcpuStats::new() };
         }
         if !self.runtime_capacity_region.is_null() {
             unsafe {
@@ -1047,20 +1005,8 @@ impl ControlPlane {
                 runqueue_depth: ptr::read_volatile(&block.runqueue_depth),
                 queue_delay_ns: ptr::read_volatile(&block.queue_delay_ns),
                 yield_count: ptr::read_volatile(&block.yield_count),
-                steal_count: ptr::read_volatile(&block.steal_count),
             }
         }
-    }
-
-    /// Returns (runqueue_depth, queue_delay_ns, yield_count, steal_count).
-    pub fn read_metrics(&self, vcpu_id: usize) -> (u32, u64, u64, u64) {
-        let metrics = self.read_metrics_snapshot(vcpu_id);
-        (
-            metrics.runqueue_depth,
-            metrics.queue_delay_ns,
-            metrics.yield_count,
-            metrics.steal_count,
-        )
     }
 
     /// Wake one voluntarily yielded vCPU that still has guest-published
@@ -1106,37 +1052,12 @@ impl ControlPlane {
         None
     }
 
-    /// The inactive queue delay of [`Self::read_timing_snapshot`], read alone
-    /// under the same sequence check. `None` while the guest is mid-update.
-    pub fn read_inactive_queue_delay_ns(&self, vcpu_id: usize) -> Option<u64> {
+    /// What the guest counts and measures for people and tests. Nothing decides by it.
+    pub fn vcpu_stats(&self, vcpu_id: usize) -> &VcpuStats {
         assert!(vcpu_id < self.num_vcpus);
-        let block = self.get_block(vcpu_id);
-        let first = VcpuControlTiming::word_index(VcpuControlTiming::INACTIVE_QUEUE_DELAY_OFFSET);
-        for _ in 0..64 {
-            let seq_before = read_raw_timing_seq(block);
-            if VcpuControlTiming::raw_event_seq_in_progress(seq_before) {
-                std::hint::spin_loop();
-                continue;
-            }
-            compiler_fence(Ordering::Acquire);
-            let low = read_timing_word(block, first);
-            let high = read_timing_word(block, first + 1);
-            compiler_fence(Ordering::Acquire);
-            if read_raw_timing_seq(block) == seq_before {
-                return Some(u64::from(low) | (u64::from(high) << 32));
-            }
-            std::hint::spin_loop();
-        }
-        None
-    }
-
-    /// Read a coherent timing extension without waiting for guest progress.
-    /// None means the writer did not commit within the bounded read attempts.
-    /// Callers must keep missing timing distinct from a measured zero.
-    pub fn read_timing_snapshot(&self, vcpu_id: usize) -> Option<VcpuControlTiming> {
-        assert!(vcpu_id < self.num_vcpus);
-        let block = self.get_block(vcpu_id);
-        read_stable_timing_bytes(block).map(VcpuControlTiming::from_bytes)
+        // SAFETY: `new` got the VM's memory, which outlives this control plane, and
+        // the guest accesses the block only with atomic operations.
+        unsafe { &*self.vcpu_stats.add(vcpu_id) }
     }
 
     /// Volatile-read the guest-published `oldest_ready_tsc` (raw guest TSC of
@@ -1147,7 +1068,7 @@ impl ControlPlane {
     /// [`crate::metrics::vcpu_queue_delay_ns`].
     pub fn read_oldest_ready_tsc(&self, vcpu_id: usize) -> u64 {
         assert!(vcpu_id < self.num_vcpus);
-        self.get_block(vcpu_id).oldest_ready_tsc()
+        unsafe { ptr::read_volatile(&self.get_block(vcpu_id).oldest_ready_tsc) }
     }
 
     /// When this vCPU, if it is inactive, has to run for a thread that sleeps on
@@ -1719,17 +1640,6 @@ mod tests {
         }
     }
 
-    fn write_timing(cp: &ControlPlane, vcpu_id: usize, timing: VcpuControlTiming) {
-        unsafe {
-            let block_ptr =
-                cp.control_region.add(vcpu_id * CONTROL_BLOCK_SIZE) as *mut VcpuControlBlock;
-            std::ptr::write_volatile(
-                std::ptr::addr_of_mut!((*block_ptr).extension_bytes),
-                timing.to_bytes(),
-            );
-        }
-    }
-
     fn write_runqueue_depth(cp: &ControlPlane, vcpu_id: usize, depth: u32) {
         unsafe {
             let block_ptr =
@@ -2276,83 +2186,6 @@ mod tests {
         let metrics = cp.read_metrics_snapshot(0);
 
         assert_eq!(metrics, VcpuControlMetrics::default());
-        assert_eq!(cp.read_metrics(0), (0, 0, 0, 0));
-    }
-
-    #[test]
-    fn timing_snapshot_reader_does_not_wait_for_a_paused_guest_writer() {
-        let mut memory = AlignedMemory::new(0x100000);
-        let cp = ControlPlane::new(1, memory.as_mut_ptr());
-        let block = cp.control_region.cast::<VcpuControlBlock>();
-        let sequence = unsafe {
-            ptr::addr_of_mut!((*block).extension_bytes)
-                .cast::<u8>()
-                .add(VcpuControlTiming::EVENT_SEQ_OFFSET)
-                .cast::<u32>()
-        };
-        // The guest can be stopped at any instruction between begin and commit.
-        // No writer thread runs here: the reader must return on its own.
-        unsafe { ptr::write_volatile(sequence, VcpuControlTiming::encode_event_seq(9, true)) };
-        assert_eq!(cp.read_timing_snapshot(0), None);
-        assert_eq!(
-            unsafe { ptr::read_volatile(sequence) },
-            VcpuControlTiming::encode_event_seq(9, true)
-        );
-    }
-
-    #[test]
-    fn test_read_timing_snapshot_is_zeroed() {
-        let mut memory = AlignedMemory::new(0x100000);
-        let cp = ControlPlane::new(1, memory.as_mut_ptr());
-
-        let timing = cp.read_timing_snapshot(0).unwrap();
-        assert_eq!(timing.inactive_queue_delay_ns, 0);
-        assert_eq!(timing.last_park_latency_ns, 0);
-        assert_eq!(timing.event_seq, 0);
-    }
-
-    #[test]
-    fn test_read_timing_snapshot_reads_extension_bytes() {
-        let mut memory = AlignedMemory::new(0x100000);
-        let cp = ControlPlane::new(1, memory.as_mut_ptr());
-        let timing = VcpuControlTiming {
-            inactive_queue_delay_ns: 11_000,
-            last_park_latency_ns: 27_000,
-            event_seq: 7,
-            reserved: [0u8; 8],
-        };
-
-        write_timing(&cp, 0, timing);
-
-        assert_eq!(cp.read_timing_snapshot(0), Some(timing));
-        assert_eq!(cp.read_inactive_queue_delay_ns(0), Some(11_000));
-    }
-
-    #[test]
-    fn timing_snapshot_rejects_partial_write_and_accepts_later_commit() {
-        let mut memory = AlignedMemory::new(0x100000);
-        let cp = ControlPlane::new(1, memory.as_mut_ptr());
-        let timing = VcpuControlTiming {
-            inactive_queue_delay_ns: 17_000,
-            last_park_latency_ns: 29_000,
-            event_seq: 9,
-            reserved: [0u8; 8],
-        };
-        write_timing(&cp, 0, timing);
-        let block = cp.control_region.cast::<VcpuControlBlock>();
-        let sequence = unsafe {
-            ptr::addr_of_mut!((*block).extension_bytes)
-                .cast::<u8>()
-                .add(VcpuControlTiming::EVENT_SEQ_OFFSET)
-                .cast::<u32>()
-        };
-        unsafe { ptr::write_volatile(sequence, VcpuControlTiming::encode_event_seq(9, true)) };
-        assert_eq!(cp.read_timing_snapshot(0), None);
-        assert_eq!(cp.read_inactive_queue_delay_ns(0), None);
-        // Resume the paused publisher without introducing a Rust thread data race.
-        unsafe { ptr::write_volatile(sequence, VcpuControlTiming::encode_event_seq(9, false)) };
-        assert_eq!(cp.read_timing_snapshot(0), Some(timing));
-        assert_eq!(cp.read_inactive_queue_delay_ns(0), Some(17_000));
     }
 
     #[test]

@@ -1382,7 +1382,7 @@ impl Dataplane {
             for vcpu in &metric.vcpus {
                 let _ = write!(
                     &mut vcpu_summary,
-                    "{}:{}:c{}:rq{}:q{}:oq{}:iq{:?}:y{}:s{};",
+                    "{}:{}:c{}:rq{}:q{}:oq{}:iq{}:y{};",
                     vcpu.vcpu_id,
                     vcpu_state_profile_label(vcpu.state),
                     vcpu.core_id.unwrap_or(usize::MAX),
@@ -1390,8 +1390,7 @@ impl Dataplane {
                     vcpu.queue_delay_ns,
                     vcpu.queue_delay_ns_oldest,
                     vcpu.inactive_queue_delay_ns,
-                    vcpu.yield_count,
-                    vcpu.steal_count
+                    vcpu.yield_count
                 );
             }
 
@@ -1414,7 +1413,7 @@ impl Dataplane {
                 rq = metric.total_runqueue_depth,
                 avgq = metric.avg_queue_delay_ns,
                 maxq = metric.max_queue_delay_ns,
-                inactiveq = ?metric.max_inactive_queue_delay_ns,
+                inactiveq = metric.max_inactive_queue_delay_ns,
                 threshold_ns = config.queue_delay_grant_threshold_ns,
                 queue_delay_signal = ?config.queue_delay_signal,
                 grant_pressure_ns,
@@ -1423,7 +1422,6 @@ impl Dataplane {
                 runtime_grant_ns = metric.runtime_congestion.max_grant_delay_ns,
                 pending_grants = self.pending_grants.len(),
                 yields = metric.total_yield_count,
-                steals = metric.total_steal_count,
                 vcpus = %vcpu_summary,
                 "HF_TPCH_ALLOC_PROFILE"
             );
@@ -3520,19 +3518,18 @@ impl Dataplane {
                     .collect::<Vec<_>>();
                 let vcpus = (0..vm.control.num_vcpus())
                     .map(|vcpu_id| {
-                        let (runqueue_depth, queue_delay_ns, yield_count, steal_count) =
-                            vm.control.read_metrics(vcpu_id);
-                        let timing = vm.control.read_timing_snapshot(vcpu_id);
+                        let metrics = vm.control.read_metrics_snapshot(vcpu_id);
+                        let stats = vm.control.vcpu_stats(vcpu_id);
                         serde_json::json!({
                             "vcpu_id": vcpu_id,
                             "state": format!("{:?}", vm.control.vcpu_state(vcpu_id)),
                             "control_status": format!("{:?}", vm.control.check_status(vcpu_id)),
                             "core_id": vm.control.core_assignment(vcpu_id),
-                            "runqueue_depth": runqueue_depth,
-                            "queue_delay_ns": queue_delay_ns,
-                            "inactive_queue_delay_ns": timing.map(|sample| sample.inactive_queue_delay_ns),
-                            "yield_count": yield_count,
-                            "steal_count": steal_count,
+                            "runqueue_depth": metrics.runqueue_depth,
+                            "queue_delay_ns": metrics.queue_delay_ns,
+                            "yield_count": metrics.yield_count,
+                            "steal_count": stats.steal_count.load(std::sync::atomic::Ordering::Relaxed),
+                            "last_park_latency_ns": stats.last_park_latency_ns.load(std::sync::atomic::Ordering::Relaxed),
                             "last_active_core": self
                                 .last_active_core_by_vcpu
                                 .get(&(vm.id, vcpu_id))
