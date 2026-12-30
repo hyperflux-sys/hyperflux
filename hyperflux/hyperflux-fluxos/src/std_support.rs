@@ -8,12 +8,14 @@
 use alloc::boxed::Box;
 use core::alloc::{GlobalAlloc, Layout};
 use core::ffi::c_void;
+use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 use core::time::Duration;
 
 use hyperflux_common::{PAGE_SIZE, SHUTDOWN_CODE_OK, SHUTDOWN_CODE_PANIC};
 
 use crate::fluxos::runtime;
+use crate::fs;
 use crate::global_heap::HEAP_ALLOCATOR;
 use crate::thread::JoinHandle;
 use crate::time::Instant;
@@ -212,6 +214,87 @@ fn random_u64() -> u64 {
         }
     }
     panic!("the random number generator of the CPU does not answer");
+}
+
+/// The value of `result`, or the negated number of its error.
+fn value_or_error(result: Result<usize, fs::Error>) -> i32 {
+    match result {
+        // Guest memory is smaller than 2 GB, and so is what a call returns.
+        Ok(value) => value as i32,
+        Err(error) => -(error as i32),
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn fluxos_file_open(path: *const u8, len: usize) -> i32 {
+    let path = unsafe { core::slice::from_raw_parts(path, len) };
+    value_or_error(fs::open(path).map(|handle| handle as usize))
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn fluxos_file_read(
+    file: u32,
+    buffer: *mut MaybeUninit<u8>,
+    len: usize,
+    offset: u64,
+) -> i32 {
+    let buffer = unsafe { core::slice::from_raw_parts_mut(buffer, len) };
+    value_or_error(fs::read_at(file, buffer, offset))
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn fluxos_file_metadata(file: u32, metadata: *mut fs::Metadata) -> i32 {
+    value_or_error(fs::file_metadata(file).map(|result| {
+        unsafe { metadata.write(result) };
+        0
+    }))
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn fluxos_dir_open(path: *const u8, len: usize) -> i32 {
+    let path = unsafe { core::slice::from_raw_parts(path, len) };
+    value_or_error(fs::open_dir(path).map(|handle| handle as usize))
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn fluxos_dir_read(
+    directory: u32,
+    buffer: *mut MaybeUninit<u8>,
+    len: usize,
+) -> i32 {
+    let buffer = unsafe { core::slice::from_raw_parts_mut(buffer, len) };
+    value_or_error(fs::read_dir(directory, buffer))
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn fluxos_close(handle: u32) {
+    fs::close(handle);
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn fluxos_path_metadata(
+    path: *const u8,
+    len: usize,
+    follow_symlink: bool,
+    metadata: *mut fs::Metadata,
+) -> i32 {
+    let path = unsafe { core::slice::from_raw_parts(path, len) };
+    value_or_error(fs::metadata(path, follow_symlink).map(|result| {
+        unsafe { metadata.write(result) };
+        0
+    }))
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn fluxos_path_canonicalize(
+    path: *const u8,
+    len: usize,
+    buffer: *mut u8,
+    buffer_len: usize,
+) -> i32 {
+    let path = unsafe { core::slice::from_raw_parts(path, len) };
+    let buffer = unsafe { core::slice::from_raw_parts_mut(buffer, buffer_len) };
+    value_or_error(fs::canonicalize(path, buffer))
 }
 
 /// Bytes that never change, or null.

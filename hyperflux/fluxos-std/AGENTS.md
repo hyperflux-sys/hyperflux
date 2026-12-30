@@ -39,8 +39,7 @@ together.
 An operation that FluxOS does not have must not fail silently at run time. It goes
 through `unsupported_operation!` with a name that starts with `fluxos_unsupported_`,
 which nothing defines. A program that can reach the operation then does not link, and
-the linker prints the name. Do not return an "unsupported" error without it. Files
-still do, until FluxOS has them.
+the linker prints the name. Do not return an "unsupported" error without it.
 
 Often a package contains such a call but the program never makes it, or copes when it
 fails. After checking that, the program accepts the name, and the call returns an error:
@@ -55,6 +54,18 @@ computation should call `std::thread::yield_now()` now and then.
 
 Some answers are fixed: the current directory is `/`, the first argument is `program`,
 and standard input is empty.
+
+## Files
+
+A directory that is attached to the VM as `LABEL` is `/LABEL`, and `/` lists all of them.
+They are read-only: a change fails with `ErrorKind::ReadOnlyFilesystem`. A path that leads
+out of an attached directory, also through a symlink, fails with
+`ErrorKind::PermissionDenied`, even if it leads into another one. A directory cannot be
+opened as a file, not even to ask for its metadata.
+
+Files of the host can change while the guest reads them, like on a network filesystem.
+Every read leaves the VM, so read in large pieces, and do not ask for metadata that
+`read_dir` has already given.
 
 ## Test
 

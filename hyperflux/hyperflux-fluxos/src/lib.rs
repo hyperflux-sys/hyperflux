@@ -11,6 +11,8 @@ pub mod serial;
 mod context;
 pub mod fluxos;
 #[cfg(feature = "std")]
+mod fs;
+#[cfg(feature = "std")]
 mod futex;
 mod global_heap;
 pub mod hint;

@@ -1,8 +1,8 @@
 //! Uses each part of `std` that FluxOS provides. Prints one line for each check
 //! and a last line when all of them passed. A failed check panics.
 //!
-//! `hyperflux-vmm/tests/fluxos_std.rs` runs it with the arguments and environment
-//! that `arguments_and_environment` expects.
+//! `hyperflux-vmm/tests/fluxos_std.rs` runs it with the arguments, environment and
+//! files that the checks expect.
 
 use hyperflux_fluxos::thread::THREAD_STACK_SIZE;
 
@@ -13,6 +13,8 @@ use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Condvar, LazyLock, Mutex, Once, OnceLock, RwLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+mod files;
 
 // `running_a_process` checks what a program sees that accepts this.
 hyperflux_fluxos::accept_unsupported!(fluxos_unsupported_process_spawn);
@@ -43,6 +45,17 @@ fn main() {
         ("time", time),
         ("wall clock", wall_clock),
         ("running a process", running_a_process),
+        ("reading files", files::reading),
+        ("seeking in files", files::seeking),
+        ("metadata of files", files::metadata),
+        ("symlinks", files::symlinks),
+        ("directories", files::directories),
+        ("names of files", files::names),
+        ("errors of files", files::file_errors),
+        ("what files cannot do", files::what_files_cannot_do),
+        ("files in threads", files::files_in_threads),
+        ("file shared by threads", files::file_shared_by_threads),
+        ("attached directories", files::attached_directories),
     ];
     for (name, check) in checks {
         check();

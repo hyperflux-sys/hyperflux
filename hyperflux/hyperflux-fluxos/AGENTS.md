@@ -118,9 +118,9 @@ BootInfo as evidence. Args/env/blob are immutable boot configuration.
 
 The feature `std` adds what [the library](../fluxos-std/AGENTS.md) asks of FluxOS:
 `src/std_support.rs` (all functions that it calls), `src/futex.rs` (waiting, for its
-locks) and `src/tls.rs` (thread-local variables). Without the feature none of it is in
-a guest, and that must stay so: put new code, fields of `Thread` and parts of
-`fluxos.ld` for it behind the feature.
+locks), `src/tls.rs` (thread-local variables) and `src/fs.rs` (files). Without the
+feature none of it is in a guest, and that must stay so: put new code, fields of
+`Thread` and parts of `fluxos.ld` for it behind the feature.
 
 - The scheduler loop sets the FS base in the one place that resumes threads. Any other
   code that resumes a thread must do it too, or the thread uses the variables of the
@@ -130,6 +130,9 @@ a guest, and that must stay so: put new code, fields of `Thread` and parts of
   After a vCPU has run a thread, a panic outside of threads uses that thread's variables.
 - `main` returning, or `exit(0)`, ends the VM like returning from `entry!(main)` does,
   and another status counts as a crash. Other threads run until the VM is gone.
+- Of the code for `std`, only `src/fs.rs` and the text of one error in the library know
+  that files come from attached directories. Keep it so: another filesystem is to take
+  their place.
 - All threads have stacks of one size (`FLUXOS_THREAD_STACK_KB`). The library refuses to
   start a thread that asks for more.
 
