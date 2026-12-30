@@ -1,0 +1,398 @@
+--- a/sysroot/Cargo.toml
++++ b/sysroot/Cargo.toml
+@@ -32,3 +32,6 @@
+ panic-unwind = ["std/panic-unwind"]
+ profiler = ["dep:profiler_builtins"]
+ windows_raw_dylib = ["std/windows_raw_dylib"]
++
++[lints.cargo]
++unused_dependencies = "allow"
+--- a/std/Cargo.toml
++++ b/std/Cargo.toml
+@@ -10,7 +10,7 @@
+ autobenches = false
+ 
+ [lib]
+-crate-type = ["dylib", "rlib"]
++crate-type = ["rlib"]
+ 
+ [dependencies]
+ alloc = { path = "../alloc", public = true }
+--- a/std/build.rs
++++ b/std/build.rs
+@@ -58,6 +58,7 @@
+         || target_os == "nuttx"
+         || target_os == "cygwin"
+         || target_os == "vexos"
++        || target_os == "fluxos"
+ 
+         // See src/bootstrap/src/core/build_steps/synthetic_targets.rs
+         || env::var("RUSTC_BOOTSTRAP_SYNTHETIC_TARGET").is_ok()
+--- a/std/src/os/mod.rs
++++ b/std/src/os/mod.rs
+@@ -97,6 +97,8 @@
+ pub mod espidf;
+ #[cfg(all(target_vendor = "fortanix", target_env = "sgx"))]
+ pub mod fortanix_sgx;
++#[cfg(target_os = "fluxos")]
++pub mod fluxos;
+ #[cfg(target_os = "freebsd")]
+ pub mod freebsd;
+ #[cfg(target_os = "fuchsia")]
+--- a/std/src/sys/alloc/mod.rs
++++ b/std/src/sys/alloc/mod.rs
+@@ -72,6 +72,10 @@
+         mod windows;
+         use windows as imp;
+     }
++    target_os = "fluxos" => {
++        mod fluxos;
++        use fluxos as imp;
++    }
+     target_os = "hermit" => {
+         mod hermit;
+         use hermit as imp;
+@@ -113,7 +117,13 @@
+ pub use imp::{alloc, dealloc, realloc};
+ 
+ cfg_select! {
+-    any(target_os = "hermit", target_os = "solid_asp3", target_os = "uefi", target_os = "zkvm") => {
++    any(
++        target_os = "fluxos",
++        target_os = "hermit",
++        target_os = "solid_asp3",
++        target_os = "uefi",
++        target_os = "zkvm",
++    ) => {
+         #[inline]
+         pub unsafe fn alloc_zeroed(layout: Layout) -> *mut u8 {
+             let ptr = unsafe { alloc(layout) };
+--- a/std/src/sys/args/mod.rs
++++ b/std/src/sys/args/mod.rs
+@@ -5,6 +5,7 @@
+ #[cfg(any(
+     all(target_family = "unix", not(any(target_os = "espidf", target_os = "vita"))),
+     target_family = "windows",
++    target_os = "fluxos",
+     target_os = "hermit",
+     target_os = "motor",
+     target_os = "uefi",
+@@ -64,6 +65,10 @@
+         mod zkvm;
+         pub use zkvm::*;
+     }
++    target_os = "fluxos" => {
++        mod fluxos;
++        pub use fluxos::*;
++    }
+     _ => {
+         mod unsupported;
+         pub use unsupported::*;
+--- a/std/src/sys/env/mod.rs
++++ b/std/src/sys/env/mod.rs
+@@ -4,6 +4,7 @@
+ 
+ #[cfg(any(
+     target_family = "unix",
++    target_os = "fluxos",
+     target_os = "hermit",
+     target_os = "motor",
+     all(target_vendor = "fortanix", target_env = "sgx"),
+@@ -55,6 +56,10 @@
+         mod zkvm;
+         pub use zkvm::*;
+     }
++    target_os = "fluxos" => {
++        mod fluxos;
++        pub use fluxos::*;
++    }
+     _ => {
+         mod unsupported;
+         pub use unsupported::*;
+--- a/std/src/sys/env_consts.rs
++++ b/std/src/sys/env_consts.rs
+@@ -114,6 +114,17 @@
+     pub const EXE_EXTENSION: &str = "";
+ }
+ 
++#[cfg(target_os = "fluxos")]
++pub mod os {
++    pub const FAMILY: &str = "";
++    pub const OS: &str = "fluxos";
++    pub const DLL_PREFIX: &str = "";
++    pub const DLL_SUFFIX: &str = "";
++    pub const DLL_EXTENSION: &str = "";
++    pub const EXE_SUFFIX: &str = "";
++    pub const EXE_EXTENSION: &str = "";
++}
++
+ #[cfg(target_os = "hermit")]
+ pub mod os {
+     pub const FAMILY: &str = "";
+--- a/std/src/sys/exit.rs
++++ b/std/src/sys/exit.rs
+@@ -93,6 +93,7 @@
+ 
+ pub fn exit(code: i32) -> ! {
+     cfg_select! {
++        target_os = "fluxos" => crate::sys::pal::abi::fluxos_exit(code),
+         target_os = "hermit" => unsafe { hermit_abi::exit(code) },
+         target_os = "linux" => unsafe {
+             unique_thread_exit();
+--- a/std/src/sys/io/error/mod.rs
++++ b/std/src/sys/io/error/mod.rs
+@@ -1,4 +1,8 @@
+ cfg_select! {
++    target_os = "fluxos" => {
++        mod fluxos;
++        pub use fluxos::*;
++    }
+     target_os = "hermit" => {
+         mod hermit;
+         pub use hermit::*;
+--- a/std/src/sys/net/connection/unsupported.rs
++++ b/std/src/sys/net/connection/unsupported.rs
+@@ -1,18 +1,17 @@
+ use crate::fmt;
+ use crate::io::{self, BorrowedCursor, IoSlice, IoSliceMut};
+ use crate::net::{Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, ToSocketAddrs};
+-use crate::sys::unsupported;
+ use crate::time::Duration;
+ 
+ pub struct TcpStream(!);
+ 
+ impl TcpStream {
+     pub fn connect<A: ToSocketAddrs>(_: A) -> io::Result<TcpStream> {
+-        unsupported()
++        Err(crate::sys::pal::unsupported_operation!(fluxos_unsupported_net_tcp_connect))
+     }
+ 
+     pub fn connect_timeout(_: &SocketAddr, _: Duration) -> io::Result<TcpStream> {
+-        unsupported()
++        Err(crate::sys::pal::unsupported_operation!(fluxos_unsupported_net_tcp_connect))
+     }
+ 
+     pub fn set_read_timeout(&self, _: Option<Duration>) -> io::Result<()> {
+@@ -130,7 +129,7 @@
+ 
+ impl TcpListener {
+     pub fn bind<A: ToSocketAddrs>(_: A) -> io::Result<TcpListener> {
+-        unsupported()
++        Err(crate::sys::pal::unsupported_operation!(fluxos_unsupported_net_tcp_bind))
+     }
+ 
+     pub fn socket_addr(&self) -> io::Result<SocketAddr> {
+@@ -180,7 +179,7 @@
+ 
+ impl UdpSocket {
+     pub fn bind<A: ToSocketAddrs>(_: A) -> io::Result<UdpSocket> {
+-        unsupported()
++        Err(crate::sys::pal::unsupported_operation!(fluxos_unsupported_net_udp_bind))
+     }
+ 
+     pub fn peer_addr(&self) -> io::Result<SocketAddr> {
+@@ -320,5 +319,5 @@
+ }
+ 
+ pub fn lookup_host(_host: &str, _port: u16) -> io::Result<LookupHost> {
+-    unsupported()
+-}
++    Err(crate::sys::pal::unsupported_operation!(fluxos_unsupported_net_lookup_host))
++}
+--- a/std/src/sys/pal/mod.rs
++++ b/std/src/sys/pal/mod.rs
+@@ -60,6 +60,10 @@
+         mod zkvm;
+         pub use self::zkvm::*;
+     }
++    target_os = "fluxos" => {
++        mod fluxos;
++        pub use fluxos::*;
++    }
+     _ => {
+         mod unsupported;
+         pub use self::unsupported::*;
+--- a/std/src/sys/paths/mod.rs
++++ b/std/src/sys/paths/mod.rs
+@@ -56,6 +56,10 @@
+         mod windows;
+         use windows as imp;
+     }
++    target_os = "fluxos" => {
++        mod fluxos;
++        use fluxos as imp;
++    }
+     _ => {
+         mod unsupported;
+         use unsupported as imp;
+--- a/std/src/sys/pipe/unsupported.rs
++++ b/std/src/sys/pipe/unsupported.rs
+@@ -5,7 +5,7 @@
+ 
+ #[inline]
+ pub fn pipe() -> io::Result<(Pipe, Pipe)> {
+-    Err(io::Error::UNSUPPORTED_PLATFORM)
++    Err(crate::sys::pal::unsupported_operation!(fluxos_unsupported_io_pipe))
+ }
+ 
+ impl Pipe {
+--- a/std/src/sys/process/unsupported.rs
++++ b/std/src/sys/process/unsupported.rs
+@@ -5,7 +5,6 @@
+ use crate::path::Path;
+ use crate::process::StdioPipes;
+ use crate::sys::fs::File;
+-use crate::sys::unsupported;
+ use crate::{fmt, io};
+ 
+ ////////////////////////////////////////////////////////////////////////////////
+@@ -102,12 +101,12 @@
+         _default: Stdio,
+         _needs_stdin: bool,
+     ) -> io::Result<(Process, StdioPipes)> {
+-        unsupported()
++        Err(crate::sys::pal::unsupported_operation!(fluxos_unsupported_process_spawn))
+     }
+ }
+ 
+ pub fn output(_cmd: &mut Command) -> io::Result<(ExitStatus, Vec<u8>, Vec<u8>)> {
+-    unsupported()
++    Err(crate::sys::pal::unsupported_operation!(fluxos_unsupported_process_spawn))
+ }
+ 
+ impl From<ChildPipe> for Stdio {
+@@ -332,5 +331,6 @@
+ }
+ 
+ pub fn getpid() -> u32 {
+-    panic!("no pids on this platform")
++    let error = crate::sys::pal::unsupported_operation!(fluxos_unsupported_process_id);
++    panic!("a VM has no process IDs: {error}")
+ }
+--- a/std/src/sys/random/mod.rs
++++ b/std/src/sys/random/mod.rs
+@@ -39,6 +39,10 @@
+     target_os = "fuchsia" => {
+         mod fuchsia;
+         pub use fuchsia::fill_bytes;
++    }
++    target_os = "fluxos" => {
++        mod fluxos;
++        pub use fluxos::*;
+     }
+     target_os = "hermit" => {
+         mod hermit;
+--- a/std/src/sys/stdio/mod.rs
++++ b/std/src/sys/stdio/mod.rs
+@@ -45,6 +45,10 @@
+         mod zkvm;
+         pub use zkvm::*;
+     }
++    target_os = "fluxos" => {
++        mod fluxos;
++        pub use fluxos::*;
++    }
+     _ => {
+         mod unsupported;
+         pub use unsupported::*;
+--- a/std/src/sys/sync/condvar/mod.rs
++++ b/std/src/sys/sync/condvar/mod.rs
+@@ -9,6 +9,7 @@
+         target_os = "motor",
+         target_os = "fuchsia",
+         all(target_family = "wasm", target_feature = "atomics"),
++        target_os = "fluxos",
+         target_os = "hermit",
+         all(target_os = "wasi", target_env = "p3"),
+     ) => {
+--- a/std/src/sys/sync/futex/mod.rs
++++ b/std/src/sys/sync/futex/mod.rs
+@@ -14,6 +14,10 @@
+     all(target_os = "windows", not(target_vendor = "win7")) => {
+         mod windows;
+         pub use windows::*;
++    }
++    target_os = "fluxos" => {
++        mod fluxos;
++        pub use fluxos::*;
+     }
+     target_os = "hermit" => {
+         mod hermit;
+--- a/std/src/sys/sync/mutex/mod.rs
++++ b/std/src/sys/sync/mutex/mod.rs
+@@ -8,6 +8,7 @@
+         target_os = "motor",
+         target_os = "dragonfly",
+         all(target_family = "wasm", target_feature = "atomics"),
++        target_os = "fluxos",
+         target_os = "hermit",
+         all(target_os = "wasi", target_env = "p3"),
+     ) => {
+--- a/std/src/sys/sync/once/mod.rs
++++ b/std/src/sys/sync/once/mod.rs
+@@ -18,6 +18,7 @@
+         target_os = "openbsd",
+         target_os = "dragonfly",
+         target_os = "fuchsia",
++        target_os = "fluxos",
+         target_os = "hermit",
+         all(target_os = "wasi", target_env = "p3"),
+     ) => {
+--- a/std/src/sys/sync/rwlock/mod.rs
++++ b/std/src/sys/sync/rwlock/mod.rs
+@@ -8,6 +8,7 @@
+         target_os = "dragonfly",
+         target_os = "fuchsia",
+         all(target_family = "wasm", target_feature = "atomics"),
++        target_os = "fluxos",
+         target_os = "hermit",
+         target_os = "motor",
+         all(target_os = "wasi", target_env = "p3"),
+--- a/std/src/sys/sync/thread_parking/mod.rs
++++ b/std/src/sys/sync/thread_parking/mod.rs
+@@ -9,6 +9,7 @@
+         target_os = "dragonfly",
+         target_os = "fuchsia",
+         target_os = "motor",
++        target_os = "fluxos",
+         target_os = "hermit",
+         all(target_os = "wasi", target_env = "p3"),
+     ) => {
+--- a/std/src/sys/thread/mod.rs
++++ b/std/src/sys/thread/mod.rs
+@@ -1,4 +1,11 @@
+ cfg_select! {
++    target_os = "fluxos" => {
++        mod fluxos;
++        pub use fluxos::*;
++        #[expect(dead_code)]
++        mod unsupported;
++        pub use unsupported::{current_os_id, set_name};
++    }
+     target_os = "hermit" => {
+         mod hermit;
+         pub use hermit::{DEFAULT_MIN_STACK_SIZE, Thread, available_parallelism, sleep, yield_now};
+--- a/std/src/sys/thread_local/mod.rs
++++ b/std/src/sys/thread_local/mod.rs
+@@ -126,7 +126,7 @@
+                 use crate::rt::thread_cleanup;
+             }
+         }
+-        any(target_os = "hermit", target_os = "xous") => {
++        any(target_os = "fluxos", target_os = "hermit", target_os = "xous") => {
+             // `std` is the only runtime, so it just calls the destructor functions
+             // itself when the time comes.
+             pub(crate) fn enable() {}
+--- a/std/src/sys/time/mod.rs
++++ b/std/src/sys/time/mod.rs
+@@ -36,6 +36,10 @@
+         mod xous;
+         use xous as imp;
+     }
++    target_os = "fluxos" => {
++        mod fluxos;
++        use fluxos as imp;
++    }
+     _ => {
+         mod unsupported;
+         use unsupported as imp;

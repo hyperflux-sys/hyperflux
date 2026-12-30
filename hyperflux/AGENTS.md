@@ -2,7 +2,8 @@
 
 Host workspace members are `hyperflux-common`, `hyperflux-vmm`, `fluxion`, and
 `hf-ctl`. FluxOS and guest apps are excluded Cargo projects targeting
-`x86_64-unknown-none`; kFlux is a separate C kernel module.
+`x86_64-unknown-none`; kFlux is a separate C kernel module. Guests that use the Rust
+standard library target `x86_64-unknown-fluxos` instead; see [fluxos-std](fluxos-std/AGENTS.md).
 
 `hyperflux-vmm/build.rs` builds FluxOS, registered guest examples and the TPC-H guests as part of
 host builds. Changes to guest fixtures can therefore affect VMM builds and tests.

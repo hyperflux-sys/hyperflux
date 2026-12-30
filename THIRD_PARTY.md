@@ -23,6 +23,11 @@ Both are used only by the benchmarks. The changes are:
 `bench/firecracker-assets/patches/` holds a patch to the Linux kernel. It is
 under the kernel's license, GPL-2.0.
 
+`hyperflux/fluxos-std/` holds a patch to the
+[Rust standard library](https://github.com/rust-lang/rust/tree/main/library) and files
+to add to it, some of them based on its own. They are under its license, MIT or
+Apache-2.0. The library itself is not in this repository.
+
 ## Git submodules
 
 Git fetches these from their own repositories. None is needed to build or run
