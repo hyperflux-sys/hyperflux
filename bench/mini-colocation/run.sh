@@ -8,6 +8,9 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 # shellcheck source=../lib/cpu-affinity.sh
 # shellcheck disable=SC1091
 source "${REPO_ROOT}/bench/lib/cpu-affinity.sh"
+# shellcheck source=../lib/ch-hugepages.sh
+# shellcheck disable=SC1091
+source "${REPO_ROOT}/bench/lib/ch-hugepages.sh"
 # shellcheck source=../lib/memcached-driver.sh
 # shellcheck disable=SC1091
 source "${REPO_ROOT}/bench/lib/memcached-driver.sh"
@@ -1309,6 +1312,10 @@ run_ch_static() {
   if [[ "${DRY_RUN}" == "1" ]]; then
     note "dry-run complete: ${run_dir}/ch-static.env"
     return 0
+  fi
+
+  if [[ "${CH_NET_MODE}" == "vhost-user-net" && "${CH_VHOST_HUGEPAGES:-0}" == "1" ]]; then
+    ch_require_hugepages "$((lc_memory_mb + be_memory_mb))" || return 1
   fi
 
   local lc_pid be_pid lc_rc be_rc

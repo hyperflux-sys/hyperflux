@@ -8,6 +8,9 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 # shellcheck source=../lib/cpu-affinity.sh
 # shellcheck disable=SC1091
 source "${REPO_ROOT}/bench/lib/cpu-affinity.sh"
+# shellcheck source=../lib/ch-hugepages.sh
+# shellcheck disable=SC1091
+source "${REPO_ROOT}/bench/lib/ch-hugepages.sh"
 # shellcheck source=../lib/memcached-driver.sh
 # shellcheck disable=SC1091
 source "${REPO_ROOT}/bench/lib/memcached-driver.sh"
@@ -46,10 +49,6 @@ default_vhost_user_net_bin() {
   else
     printf '%s\n' "${vendored}"
   fi
-}
-
-default_ch_vhost_hugepages() {
-  awk '/^HugePages_Free:/ { print ($2 > 0) ? 1 : 0; found = 1 } END { if (!found) print 0 }' /proc/meminfo
 }
 
 cleanup() {
@@ -176,7 +175,7 @@ CH_NET_OFFLOAD_CSUM="${CH_NET_OFFLOAD_CSUM:-on}"
 CH_VHOST_USER_NET_BIN="${CH_VHOST_USER_NET_BIN:-$(default_vhost_user_net_bin)}"
 CH_VHOST_SOCKET="${CH_VHOST_SOCKET:-${CH_SOCKET_DIR}/hf-ch-${CH_SOCKET_TAG}.vhu.sock}"
 CH_VHOST_USER_NET_LOG="${CH_VHOST_USER_NET_LOG:-${OUT_ROOT}/vhost-user-net.log}"
-CH_VHOST_HUGEPAGES="${CH_VHOST_HUGEPAGES:-$(default_ch_vhost_hugepages)}"
+CH_VHOST_HUGEPAGES="${CH_VHOST_HUGEPAGES:-0}"
 CH_VHOST_BACKEND_CORES="${CH_VHOST_BACKEND_CORES:-${CH_SERVICE_CORES}}"
 CH_VHOST_MODE="${CH_VHOST_MODE:-client}"
 case "${CH_VHOST_MODE}" in
@@ -554,6 +553,7 @@ build_ch_args() {
   if [[ "${CH_NET_MODE}" == "vhost-user-net" ]]; then
     memory_spec+=",shared=on"
     if [[ "${CH_VHOST_HUGEPAGES}" == "1" ]]; then
+      ch_require_hugepages "${CH_MEMORY_MB}" || exit 1
       memory_spec+=",hugepages=on"
     fi
     net_spec="mac=${GUEST_MAC},vhost_user=true,socket=${CH_VHOST_SOCKET},num_queues=${CH_NET_QUEUES},queue_size=${CH_NET_QUEUE_SIZE},vhost_mode=${CH_VHOST_MODE}"
