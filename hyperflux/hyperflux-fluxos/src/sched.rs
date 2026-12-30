@@ -671,6 +671,8 @@ struct RunQueue {
     rq_overflow_tail: *mut Thread,
     total_len: u32,
     runnable_tsc_sum: u128,
+    // Counts the `QueueSnapshot`s of a vCPU's two queues, in the movable one.
+    snapshots: u64,
 }
 
 impl RunQueue {
@@ -683,6 +685,7 @@ impl RunQueue {
             rq_overflow_tail: ptr::null_mut(),
             total_len: 0,
             runnable_tsc_sum: 0,
+            snapshots: 0,
         }
     }
 
@@ -1254,7 +1257,19 @@ fn write_timing_snapshot(
     );
 }
 
+/// What the host has to know about the two run queues of a vCPU, at one moment.
+struct QueueSnapshot {
+    /// A later snapshot of the same queues has a higher number.
+    number: u64,
+    depth: u32,
+    queue_delay_ns: u64,
+    /// `u64::MAX` if both queues are empty.
+    oldest_ready_tsc: u64,
+}
+
 struct SchedulerMetricsState {
+    /// The number of the newest `QueueSnapshot` that the host got.
+    published_snapshot: u64,
     queue_delay_ns: u64,
     inactive_queue_delay_ns: u64,
     last_park_latency_ns: u64,
@@ -1266,6 +1281,7 @@ struct SchedulerMetricsState {
 impl SchedulerMetricsState {
     const fn new() -> Self {
         Self {
+            published_snapshot: 0,
             queue_delay_ns: 0,
             inactive_queue_delay_ns: 0,
             last_park_latency_ns: 0,
@@ -2033,16 +2049,24 @@ impl Scheduler {
         (depth, queue_delay_ns)
     }
 
+    /// The caller holds the locks of both queues, and publishes the result after it has
+    /// released them.
     fn queue_snapshot(
         &self,
-        movable: &RunQueue,
+        movable: &mut RunQueue,
         pinned: &RunQueue,
         now_tsc: u64,
-    ) -> (u32, u64, u64) {
+    ) -> QueueSnapshot {
+        movable.snapshots += 1;
         let (depth, queue_delay_ns) = self.metric_snapshot(movable, pinned, now_tsc);
         let movable_oldest = movable.head_ready_tsc().unwrap_or(u64::MAX);
         let pinned_oldest = pinned.head_ready_tsc().unwrap_or(u64::MAX);
-        (depth, queue_delay_ns, movable_oldest.min(pinned_oldest))
+        QueueSnapshot {
+            number: movable.snapshots,
+            depth,
+            queue_delay_ns,
+            oldest_ready_tsc: movable_oldest.min(pinned_oldest),
+        }
     }
 
     fn is_thread_pinned(thread: *mut Thread) -> bool {
@@ -2085,7 +2109,7 @@ impl Scheduler {
             }
         }
 
-        let (depth, queue_delay_ns, oldest_ready_tsc) = {
+        let snapshot = {
             let mut movable = self.movable_run_queue.lock();
             let mut pinned = self.pinned_run_queue.lock();
             let target: &mut RunQueue = if Self::is_thread_pinned(thread) {
@@ -2102,10 +2126,9 @@ impl Scheduler {
                 target.enqueue_ready(thread, now_tsc);
             }
 
-            self.queue_snapshot(&movable, &pinned, now_tsc)
+            self.queue_snapshot(&mut movable, &pinned, now_tsc)
         };
-        self.publish_metrics(depth, queue_delay_ns);
-        self.publish_oldest_ready_tsc(oldest_ready_tsc);
+        self.publish_queue_snapshot(snapshot);
     }
 
     pub(crate) fn enqueue(&mut self, thread: *mut Thread) {
@@ -2118,7 +2141,7 @@ impl Scheduler {
         }
         batch.prepare_stolen(self.vcpu_id);
 
-        let (depth, queue_delay_ns, oldest_ready_tsc) = {
+        let snapshot = {
             let now_tsc = read_tsc();
             let mut movable = self.movable_run_queue.lock();
             let pinned = self.pinned_run_queue.lock();
@@ -2133,10 +2156,9 @@ impl Scheduler {
                 }
             }
             movable.merge_batch_by_ready_tsc(batch);
-            self.queue_snapshot(&movable, &pinned, now_tsc)
+            self.queue_snapshot(&mut movable, &pinned, now_tsc)
         };
-        self.publish_metrics(depth, queue_delay_ns);
-        self.publish_oldest_ready_tsc(oldest_ready_tsc);
+        self.publish_queue_snapshot(snapshot);
     }
 
     pub(crate) fn enqueue_preempted(&mut self, thread: *mut Thread) {
@@ -2213,24 +2235,15 @@ impl Scheduler {
     }
 
     pub(crate) fn dequeue(&mut self) -> Option<*mut Thread> {
-        let (result, depth, queue_delay_ns, oldest_ready_tsc) = {
+        let (result, snapshot) = {
             let now_tsc = read_tsc();
             let mut movable = self.movable_run_queue.lock();
             let mut pinned = self.pinned_run_queue.lock();
             let result = Self::dequeue_oldest_ready(&mut movable, &mut pinned);
-
-            // Dequeue always recomputes oldest_ready_tsc. If both
-            // queues are now empty, MIN(u64::MAX, u64::MAX) == u64::MAX — the
-            // empty-queue sentinel — which is exactly what the host expects.
-            let m = movable.head_ready_tsc().unwrap_or(u64::MAX);
-            let p = pinned.head_ready_tsc().unwrap_or(u64::MAX);
-            let oldest_ready_tsc = m.min(p);
-
-            let (depth, queue_delay_ns, _) = self.queue_snapshot(&movable, &pinned, now_tsc);
-            (result, depth, queue_delay_ns, oldest_ready_tsc)
+            let snapshot = self.queue_snapshot(&mut movable, &pinned, now_tsc);
+            (result, snapshot)
         };
-        self.publish_metrics(depth, queue_delay_ns);
-        self.publish_oldest_ready_tsc(oldest_ready_tsc);
+        self.publish_queue_snapshot(snapshot);
         result
     }
 
@@ -2413,32 +2426,51 @@ impl Scheduler {
     }
 
     fn refresh_metrics(&self) {
-        let (depth, queue_delay_ns, oldest_ready_tsc) = {
+        let snapshot = {
             let now_tsc = read_tsc();
-            let movable = self.movable_run_queue.lock();
+            let mut movable = self.movable_run_queue.lock();
             let pinned = self.pinned_run_queue.lock();
-            self.queue_snapshot(&movable, &pinned, now_tsc)
+            self.queue_snapshot(&mut movable, &pinned, now_tsc)
         };
-        self.publish_metrics(depth, queue_delay_ns);
-        self.publish_oldest_ready_tsc(oldest_ready_tsc);
+        self.publish_queue_snapshot(snapshot);
     }
 
-    /// Publish the raw guest-TSC of the oldest runnable thread on this vCPU
-    /// to the shared VcpuControlBlock.
+    /// Publish the state of this vCPU's run queues to the shared VcpuControlBlock.
+    /// The host VMM (Fluxion) reads it for core reallocation decisions.
+    ///
+    /// Several vCPUs can change the same queues and get here in another order. An old
+    /// snapshot must not replace a newer one: the host could then see empty queues while
+    /// a pinned thread waits in them, and not give this vCPU a core.
+    fn publish_queue_snapshot(&self, snapshot: QueueSnapshot) {
+        self.write_queue_snapshot(self.control_block_ptr(), snapshot);
+    }
+
+    fn write_queue_snapshot(
+        &self,
+        block: *mut hyperflux_common::VcpuControlBlock,
+        snapshot: QueueSnapshot,
+    ) {
+        let mut metrics = self.metrics.lock();
+        if snapshot.number < metrics.published_snapshot {
+            return;
+        }
+        metrics.published_snapshot = snapshot.number;
+        Self::write_metrics(block, &mut metrics, snapshot.depth, snapshot.queue_delay_ns);
+        Self::write_oldest_ready_tsc(block, snapshot.oldest_ready_tsc);
+    }
+
+    /// Write the raw guest-TSC of the oldest runnable thread on this vCPU.
     ///
     /// The host reads this via a single volatile u64 load at
     /// `VcpuControlBlock::extension_bytes[OLDEST_READY_TSC_EXT_OFFSET..+8]`
     /// (block offset 56, 8-byte aligned). `u64::MAX` is the empty-queue
     /// sentinel.
     ///
-    /// Relaxed ordering is sufficient because the owner vCPU, or a thief after
-    /// moving work under scheduler queue locks, publishes a complete snapshot.
-    /// Decoupled from `publish_metrics` on purpose: the `event_seq` in-progress
+    /// Not part of `write_metrics` on purpose: the `event_seq` in-progress
     /// protocol guards `VcpuControlTiming` words only, and coupling this field
     /// would force spurious seq bumps on every enqueue/dequeue.
     #[inline]
-    fn publish_oldest_ready_tsc(&self, tsc: u64) {
-        let block = self.control_block_ptr();
+    fn write_oldest_ready_tsc(block: *mut hyperflux_common::VcpuControlBlock, tsc: u64) {
         // SAFETY: `block` points into the cache-line-aligned MMIO shmem region;
         // `extension_bytes + OLDEST_READY_TSC_EXT_OFFSET` lands at block offset
         // 56, 8-byte aligned under `repr(C, align(64))`. A single aligned u64
@@ -2449,11 +2481,12 @@ impl Scheduler {
         }
     }
 
-    /// Publish scheduler metrics to the shared VcpuControlBlock.
-    /// These are read by the host VMM (Fluxion) for core reallocation decisions.
-    fn publish_metrics(&self, depth: u32, queue_delay_ns: u64) {
-        let block = self.control_block_ptr();
-        let mut metrics = self.metrics.lock();
+    fn write_metrics(
+        block: *mut hyperflux_common::VcpuControlBlock,
+        metrics: &mut SchedulerMetricsState,
+        depth: u32,
+        queue_delay_ns: u64,
+    ) {
         metrics.queue_delay_ns = if depth == 0 { 0 } else { queue_delay_ns };
 
         let next_inactive_queue_delay_ns = if depth == 0 {
@@ -5030,22 +5063,52 @@ mod sched_oldest_ready_tests {
     #[test]
     fn empty_run_queues_snapshot_is_zero_depth_zero_delay_and_the_sentinel() {
         let sched = Scheduler::new(0);
-        let movable = RunQueue::new();
+        let mut movable = RunQueue::new();
         let pinned = RunQueue::new();
         let now_tsc = 1_000_000u64;
 
-        let (depth, queue_delay_ns, oldest_ready_tsc) =
-            sched.queue_snapshot(&movable, &pinned, now_tsc);
-        assert_eq!(depth, 0);
-        assert_eq!(queue_delay_ns, 0);
-        assert_eq!(oldest_ready_tsc, u64::MAX);
+        let snapshot = sched.queue_snapshot(&mut movable, &pinned, now_tsc);
+        assert_eq!(snapshot.depth, 0);
+        assert_eq!(snapshot.queue_delay_ns, 0);
+        assert_eq!(snapshot.oldest_ready_tsc, u64::MAX);
 
-        // `metric_snapshot` is the part `publish_metrics` writes, and it must
+        // `metric_snapshot` is the part `write_metrics` writes, and it must
         // not read the clock into a delay when there is nothing queued.
         assert_eq!(sched.metric_snapshot(&movable, &pinned, now_tsc), (0, 0));
         assert_eq!(
             sched.metric_snapshot(&movable, &pinned, now_tsc.wrapping_add(1 << 40)),
             (0, 0)
+        );
+    }
+
+    /// Two vCPUs changed the queues, and the first one was slower to tell the host.
+    #[test]
+    fn an_old_queue_snapshot_does_not_replace_a_newer_one() {
+        let sched = Scheduler::new(0);
+        let mut block = hyperflux_common::VcpuControlBlock::new(0);
+        let snapshot = || {
+            sched.queue_snapshot(
+                &mut sched.movable_run_queue.lock(),
+                &sched.pinned_run_queue.lock(),
+                200,
+            )
+        };
+        let empty = snapshot();
+        sched
+            .pinned_run_queue
+            .lock()
+            .enqueue_preserving_timestamp(mk_thread(100, ThreadPlacement::Pinned));
+        let waiting = snapshot();
+
+        sched.write_queue_snapshot(&mut block, waiting);
+        sched.write_queue_snapshot(&mut block, empty);
+        assert_eq!((block.runqueue_depth, block.oldest_ready_tsc()), (1, 100));
+
+        sched.pinned_run_queue.lock().dequeue();
+        sched.write_queue_snapshot(&mut block, snapshot());
+        assert_eq!(
+            (block.runqueue_depth, block.oldest_ready_tsc()),
+            (0, u64::MAX)
         );
     }
 
