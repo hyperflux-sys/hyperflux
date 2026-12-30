@@ -1,3 +1,7 @@
 [build]
 target = "x86_64-unknown-fluxos"
 rustc-wrapper = "../rustc-wrapper.sh"
+
+[env]
+# Not the default, so that `checks` can see that it is used.
+FLUXOS_THREAD_STACK_KB = "512"

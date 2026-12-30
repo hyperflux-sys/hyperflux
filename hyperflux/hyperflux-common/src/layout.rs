@@ -77,9 +77,9 @@
 //!                     │ Scheduler stacks (N × 128 KB)              │
 //!                     ├ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─  ┤
 //!                     │ Thread stack pool (FluxOS runtime)         │
-//!                     │  ┌─ 256 KB per thread ─────────────────┐   │
+//!                     │  ┌─ 256 KB per thread by default ──────┐   │
 //!                     │  │ guard page (4 KB, unmapped at boot) │   │
-//!                     │  │ usable stack (252 KB)               │   │
+//!                     │  │ usable stack                        │   │
 //!                     │  └─────────────────────────────────────┘   │
 //!                     │ Mapped with 4 KB PTEs (PD[B+1..K])         │
 //!   stack_pd_boundary ├────────────────────────────────────────────┤ ← heap_pool_start

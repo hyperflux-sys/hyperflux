@@ -112,6 +112,9 @@ fn main() {
     rerun_if_changed(common_dir.join("Cargo.toml"));
     rerun_if_changed(common_dir.join("src"));
 
+    // The build script of FluxOS reads it, in the builds below.
+    println!("cargo:rerun-if-env-changed=FLUXOS_THREAD_STACK_KB");
+
     build_fluxos(&fluxos_dir);
     build_guest_apps(&guest_apps_dir);
     if env::var_os("CARGO_FEATURE_STD_GUESTS").is_some() {

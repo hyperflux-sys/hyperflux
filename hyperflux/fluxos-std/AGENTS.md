@@ -23,6 +23,10 @@ A program depends on `hyperflux-fluxos` with the feature `std`, names it once wi
 script, so `.cargo/config.toml` must not. The workspace has the same release profile as
 all guests. [`guests/`](guests) has examples, which test the library.
 
+Threads have stacks of 256 KB, and Rust gives them 2 MB elsewhere. A package that goes
+deeper, for example a parser of nested data, ends the VM. For such a program, set
+`FLUXOS_THREAD_STACK_KB`; see [FluxOS](../hyperflux-fluxos/AGENTS.md#boot-and-memory).
+
 The target differs from `x86_64-unknown-none` in two ways that matter: it uses SSE2
 registers for floating point, and it has thread-local variables.
 
