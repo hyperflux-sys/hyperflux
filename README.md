@@ -30,23 +30,22 @@ tens of microseconds, so they go where the work is.
 - **Tiny, yet multicore.** 3.2 MB of memory per VM and a 1.4 ms cold start.
 - **Isolated by hardware.** Every workload runs in its own KVM virtual machine.
 
-**Ultralight footprint. Multicore performance. Microsecond elasticity.**
-
 <div align="center">
 
-| | <img src="docs/assets/logo.svg" alt="" width="18" height="18" align="middle"> **HyperFlux** | Hyperlight | Firecracker | Cloud Hypervisor |
+**Ultralight&nbsp;footprint. Multicore&nbsp;performance. Microsecond&nbsp;elasticity.**
+
+| Feature | <img src="docs/assets/logo.svg" alt="" width="13" height="13">&nbsp;HyperFlux | Hyperlight | Firecracker | Cloud Hypervisor |
 | :--- | :---: | :---: | :---: | :---: |
 | Memory per VM | **3.2 MB** | 3.6 MB | 50.5 MB | 52.9 MB |
 | Cold start | **1.37 ms** | 4.64 ms | 293 ms | 369 ms |
 | Multicore | ✅ | — | ✅ | ✅ |
 | Dynamic cores | ✅ | — | — | ✅ |
-| Core resizing latency | **Tens of µs** | — | — | 100–200 ms |
+| Core resize time | &nbsp;&nbsp;**Tens&nbsp;of&nbsp;µs**&nbsp;&nbsp; | — | — | 100–200 ms |
+
+Hello World · HyperFlux cold start with 1 vCPU (1.85 ms with 8 vCPUs)<br>
+HyperFlux ran a Rust guest. Firecracker and Cloud Hypervisor ran Linux guests.
 
 </div>
-
-Guest programs are written in Rust for HyperFlux. We measured memory and cold
-starts with a Hello World workload. HyperFlux starts in 1.37 ms with one vCPU
-and 1.85 ms with eight. Firecracker and Cloud Hypervisor ran Linux guests.
 
 > [!NOTE]
 > HyperFlux is under active development. Interfaces and configuration can change.
