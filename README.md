@@ -32,13 +32,17 @@ tens of microseconds, so they go where the work is.
 
 **Ultralight footprint. Multicore performance. Microsecond elasticity.**
 
-| | <img src="docs/assets/logo.svg" alt="" width="18" height="18"> **HyperFlux** | Hyperlight | Firecracker | Cloud Hypervisor |
+<div align="center">
+
+| | <img src="docs/assets/logo.svg" alt="" width="18" height="18" align="middle"> **HyperFlux** | Hyperlight | Firecracker | Cloud Hypervisor |
 | :--- | :---: | :---: | :---: | :---: |
 | Memory per VM | **3.2 MB** | 3.6 MB | 50.5 MB | 52.9 MB |
 | Cold start | **1.37 ms** | 4.64 ms | 293 ms | 369 ms |
 | Multicore | ✅ | — | ✅ | ✅ |
 | Dynamic cores | ✅ | — | — | ✅ |
 | Core resizing latency | **Tens of µs** | — | — | 100–200 ms |
+
+</div>
 
 Guest programs are written in Rust for HyperFlux. We measured memory and cold
 starts with a Hello World workload. HyperFlux starts in 1.37 ms with one vCPU
