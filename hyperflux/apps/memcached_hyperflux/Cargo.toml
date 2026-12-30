@@ -4,6 +4,8 @@ members = [
     "memcached-common",
     "memcached-hyperflux",
     "memcached-integration",
+    "memcached-linux",
+    "memcached-server",
 ]
 
 [profile.release]

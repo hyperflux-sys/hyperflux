@@ -1,0 +1,13 @@
+[package]
+name = "memcached-server"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "The memcached server that the FluxOS and Linux programs share"
+
+[lib]
+name = "memcached_server"
+path = "src/lib.rs"
+
+[dependencies]
+memcached-common = { path = "../memcached-common" }

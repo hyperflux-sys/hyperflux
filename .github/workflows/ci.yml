@@ -104,6 +104,12 @@ jobs:
         if: needs.changes.outputs.rust == 'true'
         working-directory: hyperflux/hyperflux-fluxos
         run: cargo test --locked --target x86_64-unknown-linux-gnu --lib -- --test-threads=1
+      - name: Test the memcached server
+        if: needs.changes.outputs.rust == 'true'
+        working-directory: hyperflux/apps/memcached_hyperflux
+        run: >
+          cargo test --locked --target x86_64-unknown-linux-gnu
+          -p memcached-common -p memcached-server -p memcached-linux
       - name: Test the benchmark crates
         if: needs.changes.outputs.rust == 'true'
         run: |
