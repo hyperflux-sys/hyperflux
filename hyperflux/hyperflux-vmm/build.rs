@@ -32,6 +32,7 @@ const GUEST_APPS_EXAMPLES: &[&str] = &[
     "adversarial_donor_lock_holding",
     "park_ignoring_guest",
     "many_threads",
+    "custom_section_static",
     "panic_probe",
     "stack_guard",
     "work_stealing",
