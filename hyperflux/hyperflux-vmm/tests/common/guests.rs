@@ -5,23 +5,32 @@
 
 use std::path::PathBuf;
 
+const GUEST_APPS: &str = "hyperflux-guest-apps/target/x86_64-unknown-none/release";
+
 /// Path of an example from `hyperflux-guest-apps/examples`.
 #[allow(dead_code)]
 pub fn guest_app_path(name: &str) -> PathBuf {
-    built_guest(&format!("examples/{name}"))
+    built_guest(&format!("{GUEST_APPS}/examples/{name}"))
 }
 
 /// Path of a TPC-H guest, such as `tpch_q1_continuous`.
 #[allow(dead_code)]
 pub fn tpch_guest_path(name: &str) -> PathBuf {
-    built_guest(name)
+    built_guest(&format!("{GUEST_APPS}/{name}"))
+}
+
+/// Path of a guest from `fluxos-std/guests`, which uses the Rust standard library.
+#[allow(dead_code)]
+pub fn std_guest_path(name: &str) -> PathBuf {
+    built_guest(&format!(
+        "fluxos-std/guests/target/x86_64-unknown-fluxos/release/{name}"
+    ))
 }
 
 fn built_guest(program: &str) -> PathBuf {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("crate is in the hyperflux workspace")
-        .join("hyperflux-guest-apps/target/x86_64-unknown-none/release")
         .join(program);
     assert!(
         path.exists(),

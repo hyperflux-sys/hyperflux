@@ -27,6 +27,9 @@ harvest-mechanism-donation = []
 # Compile guest page-table snapshots for KVM shutdown forensics. Runtime use is
 # still env-gated, but default builds omit the walker and extra shutdown path.
 guest-pte-diag = []
+# Build the guests in `fluxos-std/guests` and the Rust standard library that they
+# need, for `tests/fluxos_std.rs`. Needs `rustup component add rust-src`.
+std-guests = []
 
 [dependencies]
 hyperflux-common = { path = "../hyperflux-common" }
@@ -49,3 +52,7 @@ toml = "0.8"
 
 [build-dependencies]
 toml = "0.8"
+
+[[test]]
+name = "fluxos_std"
+required-features = ["std-guests"]

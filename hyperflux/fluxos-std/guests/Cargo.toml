@@ -1,0 +1,20 @@
+[workspace]
+
+[package]
+name = "fluxos-std-guests"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "Guests that test the Rust standard library on FluxOS"
+
+[dependencies]
+hyperflux-fluxos = { path = "../../hyperflux-fluxos", features = ["std"] }
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+opt-level = 3
+codegen-units = 1
+lto = true

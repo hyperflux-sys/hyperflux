@@ -4,11 +4,12 @@ pub mod interactive;
 
 use std::collections::BTreeSet;
 use std::fs;
+use std::path::Path;
 use std::sync::Once;
 
 use hyperflux_vmm::{Vm, VmConfig, VmOutput};
 
-use guests::guest_app_path;
+use guests::{guest_app_path, std_guest_path};
 
 #[allow(dead_code)]
 static INIT: Once = Once::new();
@@ -30,8 +31,17 @@ pub fn init_tracing() {
 /// Load an example from `hyperflux-guest-apps`. Fails the test if it is missing.
 #[allow(dead_code)]
 pub fn load_guest_app_binary(name: &str) -> Vec<u8> {
-    let path = guest_app_path(name);
-    fs::read(&path).unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()))
+    load(&guest_app_path(name))
+}
+
+/// Load a guest from `fluxos-std/guests`. Fails the test if it is missing.
+#[allow(dead_code)]
+pub fn load_std_guest_binary(name: &str) -> Vec<u8> {
+    load(&std_guest_path(name))
+}
+
+fn load(path: &Path) -> Vec<u8> {
+    fs::read(path).unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()))
 }
 
 #[allow(dead_code)]

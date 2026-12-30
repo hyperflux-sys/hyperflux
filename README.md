@@ -182,9 +182,10 @@ and other systems.
 just test
 ```
 
-This needs `/dev/kvm` but not root or kFlux. `just --list test` shows the suites
-for single components, such as `just test fluxion`. `just test live` also tests
-kFlux: it loads a test build of the module and needs `sudo`.
+This needs `/dev/kvm` and the sources of Rust's standard library (`rustup component
+add rust-src`), but not root or kFlux. `just --list test` shows the suites for single
+components, such as `just test fluxion`. `just test live` also tests kFlux: it loads a
+test build of the module and needs `sudo`.
 
 ## Documentation
 

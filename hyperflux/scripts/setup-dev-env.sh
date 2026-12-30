@@ -128,6 +128,11 @@ pinned_toolchain_ready() {
     rustup component list --installed --toolchain "${PINNED_TOOLCHAIN}" | grep '^clippy' >/dev/null
 }
 
+# Only guests that use the Rust standard library need its sources.
+rust_sources_ready() {
+  rustup component list --installed --toolchain "${PINNED_TOOLCHAIN}" 2>/dev/null | grep '^rust-src' >/dev/null
+}
+
 # rust-toolchain.toml pins the compiler, rustfmt, clippy and the guest target.
 ensure_rust_toolchain() {
   if ! command -v rustup >/dev/null 2>&1; then
@@ -139,16 +144,16 @@ ensure_rust_toolchain() {
     warn "RUSTUP_TOOLCHAIN=${RUSTUP_TOOLCHAIN} overrides rust-toolchain.toml (${PINNED_TOOLCHAIN}); unset it for this repository"
   fi
 
-  if pinned_toolchain_ready; then
-    return 0
-  fi
-
   if [[ "${MODE}" != "install" ]]; then
-    return 1
+    pinned_toolchain_ready
+    return
   fi
 
-  log "Installing Rust ${PINNED_TOOLCHAIN} from rust-toolchain.toml"
-  (cd "${REPO_ROOT}" && env -u RUSTUP_TOOLCHAIN rustup toolchain install)
+  if ! pinned_toolchain_ready; then
+    log "Installing Rust ${PINNED_TOOLCHAIN} from rust-toolchain.toml"
+    (cd "${REPO_ROOT}" && env -u RUSTUP_TOOLCHAIN rustup toolchain install)
+  fi
+  rust_sources_ready || rustup component add rust-src --toolchain "${PINNED_TOOLCHAIN}"
 }
 
 check_cmd() {
@@ -220,6 +225,11 @@ else
   build_missing+=("Rust ${PINNED_TOOLCHAIN}")
 fi
 
+rust_sources_state="missing"
+if command -v rustup >/dev/null 2>&1 && rust_sources_ready; then
+  rust_sources_state="ok"
+fi
+
 kvm_state="missing"
 if check_kvm_access; then
   kvm_state="ok"
@@ -248,6 +258,8 @@ for cmd in cargo rustup gcc make; do
 done
 row "Rust ${PINNED_TOOLCHAIN}" "${rust_state}"
 row "/dev/kvm" "${kvm_state}"
+printf '\nFor all tests, and for guests that use the Rust standard library:\n'
+row "rust-src" "${rust_sources_state}"
 printf '\nFor the kFlux kernel module:\n'
 row "headers for $(uname -r)" "${headers_state}"
 printf '\nFor external networking (optional):\n'
