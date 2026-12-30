@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Firecracker upstream memcached baseline driven by the shared workload driver.
+# Firecracker memcached baseline driven by the shared workload driver.
 
 set -euo pipefail
 
@@ -8,6 +8,9 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 # shellcheck source=../lib/common.sh
 # shellcheck disable=SC1091
 source "${REPO_ROOT}/bench/lib/common.sh"
+# shellcheck source=../lib/memcached-server.sh
+# shellcheck disable=SC1091
+source "${REPO_ROOT}/bench/lib/memcached-server.sh"
 # shellcheck source=../lib/memcached-driver.sh
 # shellcheck disable=SC1091
 source "${REPO_ROOT}/bench/lib/memcached-driver.sh"
@@ -43,7 +46,7 @@ trap cleanup EXIT
 
 OUT_ROOT="${OUT_ROOT:-${REPO_ROOT}/results/fc-memcached/$(date -u +%Y%m%dT%H%M%SZ)}"
 DRIVER_OUT="${OUT_ROOT}/driver"
-ROOTFS="${ROOTFS:-${SCRIPT_DIR}/target/rootfs.ext4}"
+ROOTFS="${ROOTFS:-$(memcached_server_rootfs "${SCRIPT_DIR}/target")}"
 CONFIG="${OUT_ROOT}/firecracker.json"
 SERIAL_LOG="${OUT_ROOT}/serial.log"
 FIRECRACKER_STDERR="${OUT_ROOT}/firecracker.stderr.log"
@@ -132,7 +135,9 @@ if [[ -n "${BACKEND_LABEL:-}" ]]; then
   DRIVER_BACKEND_LABEL="${BACKEND_LABEL}"
 else
   DRIVER_BACKEND_LABEL="firecracker"
+  [[ "${FC_GUEST_LOOPBACK}" != "1" ]] || DRIVER_BACKEND_LABEL="firecracker-loopback"
 fi
+DRIVER_BACKEND_LABEL+="$(memcached_server_suffix)"
 DRIVER_AFFINITY_CORES="$(bench_resolve_driver_cores DRIVER_AFFINITY_CORES "${FC_VCPU_CORES:-${FC_CORES}}")"
 # Where the load driver runs (scripts/testbed.sh, eval/common/testbeds/).
 # shellcheck source=../../scripts/testbed.sh
@@ -253,6 +258,7 @@ write_run_env() {
     printf 'net_prefix=%s\n' "${NET_PREFIX}"
     printf 'threads=%s\n' "${THREADS}"
     printf 'max_connections=%s\n' "${MAX_CONNECTIONS}"
+    memcached_server_run_env
     printf 'server_timing=%s\n' "${SERVER_TIMING}"
     printf 'server_timing_rx_source=%s\n' "${SERVER_TIMING_RX_SOURCE}"
     printf 'server_timing_tsc_khz=%s\n' "${SERVER_TIMING_TSC_KHZ}"
@@ -284,6 +290,7 @@ write_firecracker_config() {
   boot_args+=" fc_memcached_driver_warmup_ops=${WARMUP_OPS}"
   boot_args+=" fc_memcached_driver_seed=${SEED}"
   boot_args+=" fc_memcached_backend_label=${DRIVER_BACKEND_LABEL}"
+  boot_args+="$(memcached_server_boot_args)"
   boot_args+=" fc_memcached_server_timing=${SERVER_TIMING}"
   boot_args+=" fc_memcached_server_timing_rx_source=${SERVER_TIMING_RX_SOURCE}"
   if [[ "${SERVER_TIMING}" == "1" ]]; then
@@ -459,17 +466,16 @@ if [[ "${SERVER_TIMING_RX_SOURCE}" == "kernel" ]] \
 fi
 [[ -r /dev/kvm ]] || die "/dev/kvm is required"
 
-note "building upstream memcached"
-UPSTREAM_BIN="$("${REPO_ROOT}/eval/memcached/scripts/build-upstream.sh" 2>"${OUT_ROOT}/build-upstream.log")"
-[[ -x "${UPSTREAM_BIN}" ]] || die "build did not produce an executable memcached binary: ${UPSTREAM_BIN}"
+note "building ${MEMCACHED_SERVER} memcached"
+SERVER_BIN="$(memcached_server_build "${OUT_ROOT}")"
 
 note "building shared memcached driver"
 cargo build --manifest-path "${REPO_ROOT}/eval/memcached/Cargo.toml" --release >/dev/null
 DRIVER_BIN="${REPO_ROOT}/eval/memcached/target/release/memcached-driver"
 [[ -x "${DRIVER_BIN}" ]] || die "driver build did not produce ${DRIVER_BIN}"
-if [[ ! -r "${ROOTFS}" || "${FC_REBUILD_ROOTFS}" == "1" ]]; then
+if [[ "${FC_REBUILD_ROOTFS}" == "1" ]] || memcached_server_rootfs_is_old "${ROOTFS}" "${SERVER_BIN}"; then
   note "building Firecracker rootfs at ${ROOTFS}"
-  rootfs_env=(MEMCACHED_UPSTREAM_BIN="${UPSTREAM_BIN}")
+  rootfs_env=("$(memcached_server_rootfs_env "${SERVER_BIN}")")
   if [[ "${FC_GUEST_LOOPBACK}" == "1" ]]; then
     rootfs_env+=(MEMCACHED_DRIVER_BIN="${DRIVER_BIN}")
   fi

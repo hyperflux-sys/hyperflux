@@ -33,6 +33,9 @@ bench/mini-colocation/run.sh --mode ch-alone --lc memcached \
 
 ## Useful knobs
 
+- `MEMCACHED_SERVER=stock|ours`: stock memcached (default), or the server of the
+  HyperFlux guest. `MEMCACHED_SERVER_MODEL=thread|epoll` sets how ours handles
+  connections.
 - `CH_BIN`: Cloud Hypervisor binary. Defaults to the vendored release build if
   present, then `cloud-hypervisor` in `PATH`.
 - `CH_VHOST_USER_NET_BIN`: vhost-user-net backend binary. Defaults to the

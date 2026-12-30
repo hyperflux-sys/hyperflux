@@ -81,7 +81,7 @@ performance comparisons. Bursty smoke retains complete timing semantics.
 
 ## Campaign matrix and settings
 
-[`campaigns.json`](campaigns.json) lists the cells of each suite: nine
+[`campaigns.json`](campaigns.json) lists the cells of each suite: fifteen
 configurations by eight rates for multi-runtime, four cases for bursty, and the
 rates of each workload pair for colocation-sweep. Edit it, or pass `--cases` and
 `--rates`, to run something else.

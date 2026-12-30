@@ -9,7 +9,13 @@
       "fc-static",
       "ch-static-tap",
       "ch-static-vhost-user-net",
-      "hyperflux-colocated"
+      "hyperflux-colocated",
+      "fc-alone-ours",
+      "ch-alone-tap-ours",
+      "ch-alone-vhost-user-net-ours",
+      "fc-static-ours",
+      "ch-static-tap-ours",
+      "ch-static-vhost-user-net-ours"
     ],
     "rates": [5000, 15000, 25000, 35000, 45000, 55000, 60000, 65000]
   },

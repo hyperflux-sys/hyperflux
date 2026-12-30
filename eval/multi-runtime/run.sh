@@ -39,6 +39,8 @@ Runs the Memcached LC + x264 BE multi-runtime matrix:
   ch-static-tap
   ch-static-vhost-user-net
   hyperflux-colocated
+and the Firecracker and Cloud Hypervisor cases again with -ours at the end. They
+run the memcached server of the HyperFlux guest instead of stock memcached.
 
 Options:
   --campaign ...          Independent five-run campaign; use --campaign --help
@@ -71,6 +73,12 @@ ALL_CASES=(
   ch-static-tap
   ch-static-vhost-user-net
   hyperflux-colocated
+  fc-alone-ours
+  ch-alone-tap-ours
+  ch-alone-vhost-user-net-ours
+  fc-static-ours
+  ch-static-tap-ours
+  ch-static-vhost-user-net-ours
 )
 
 CASE="all"
@@ -208,6 +216,7 @@ hyperflux_allowed_cores=${COLOCATION_ALLOWED_CORES:-${DEFAULT_HF_ALLOWED_CORES}}
 hyperflux_bounded_cores=${COLOCATION_BOUNDED_CORES:-${DEFAULT_HF_BOUNDED_CORES}}
 hyperflux_control_core=${COLOCATION_CONTROL_CORE:-${DEFAULT_HF_CONTROL_CORE}}
 hyperflux_dataplane_core=${COLOCATION_DATAPLANE_CORE:-${DEFAULT_HF_DATAPLANE_CORE}}
+memcached_ours_model=${MEMCACHED_SERVER_MODEL:-thread}
 memcached_connections=${CONNECTIONS:-64}
 memcached_pipeline_window=${PIPELINE_WINDOW:-1}
 memcached_profile=${PROFILE:-ycsb-b}
@@ -227,7 +236,7 @@ EOF
 }
 
 case_args() {
-  local case_name="$1"
+  local case_name="${1%-ours}"
   case "${case_name}" in
     fc-alone)
       printf '%s\n' --mode fc-alone
@@ -269,6 +278,12 @@ run_case() {
   local -a specific_args=()
   mapfile -t specific_args < <(case_args "${case_name}")
 
+  local memcached_server="stock" memcached_server_model="thread"
+  if [[ "${case_name}" == *-ours ]]; then
+    memcached_server="ours"
+    memcached_server_model="${MEMCACHED_SERVER_MODEL:-thread}"
+  fi
+
   mkdir -p "${case_root}"
   note "rep=${rep}/${REPETITIONS} case=${case_name} rates=${RATES}"
 
@@ -295,6 +310,8 @@ run_case() {
   # Each *_VCPU_CORES default repeats the default of its *_CORES.
   # shellcheck disable=SC2097,SC2098
   MINI_SWEEP_STRICT="${STRICT}" \
+  MEMCACHED_SERVER="${memcached_server}" \
+  MEMCACHED_SERVER_MODEL="${memcached_server_model}" \
   FC_REBUILD_ROOTFS="${FC_REBUILD_ROOTFS:-0}" \
   CH_REBUILD_ROOTFS="${CH_REBUILD_ROOTFS:-0}" \
   MINI_FC_ALONE_VCPUS="${MINI_FC_ALONE_VCPUS:-8}" \

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Two-VM Firecracker upstream memcached baseline.
+# Two-VM Firecracker memcached baseline.
 #
-# VM A runs upstream memcached. VM B runs the shared memcached-driver against
+# VM A runs memcached. VM B runs the shared memcached-driver against
 # VM A over a private host bridge, so the load generator and server are isolated
 # by the same kind of VM boundary required for the HyperFlux local-switch
 # comparison.
@@ -13,6 +13,9 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 # shellcheck source=../lib/common.sh
 # shellcheck disable=SC1091
 source "${REPO_ROOT}/bench/lib/common.sh"
+# shellcheck source=../lib/memcached-server.sh
+# shellcheck disable=SC1091
+source "${REPO_ROOT}/bench/lib/memcached-server.sh"
 
 LOG_PREFIX="[fc-memcached-two-vm]"
 SERVER_PID=""
@@ -86,7 +89,7 @@ LOADGEN_METRICS="${OUT_ROOT}/loadgen-firecracker-metrics.json"
 FIRECRACKER_BIN="${FIRECRACKER_BIN:-${REPO_ROOT}/bench/firecracker-assets/bin/firecracker}"
 FIRECRACKER_KERNEL="${FIRECRACKER_KERNEL:-${REPO_ROOT}/bench/firecracker-assets/vmlinux}"
 
-BRIDGE_NAME="${BRIDGE_NAME:-fcmcbr$(id -u)}"
+BRIDGE_NAME="${BRIDGE_NAME:-fcbr$(id -u)}"
 SERVER_TAP="${SERVER_TAP:-fcmcs$(id -u)}"
 LOADGEN_TAP="${LOADGEN_TAP:-fcmcl$(id -u)}"
 HOST_IP="${HOST_IP:-172.31.251.1}"
@@ -396,6 +399,7 @@ write_run_env() {
     printf 'net_prefix=%s\n' "${NET_PREFIX}"
     printf 'server_threads=%s\n' "${SERVER_THREADS}"
     printf 'max_connections=%s\n' "${MAX_CONNECTIONS}"
+    memcached_server_run_env
     printf 'server_timing=%s\n' "${SERVER_TIMING}"
     printf 'server_timing_rx_source=%s\n' "${SERVER_TIMING_RX_SOURCE}"
     printf 'server_timing_tsc_khz=%s\n' "${SERVER_TIMING_TSC_KHZ}"
@@ -438,7 +442,8 @@ write_firecracker_config() {
   boot_args+=" fc_memcached_driver_value_bytes=${VALUE_BYTES}"
   boot_args+=" fc_memcached_driver_warmup_ops=${WARMUP_OPS}"
   boot_args+=" fc_memcached_driver_seed=${SEED}"
-  boot_args+=" fc_memcached_backend_label=firecracker-two-vm"
+  boot_args+=" fc_memcached_backend_label=firecracker-two-vm$(memcached_server_suffix)"
+  boot_args+="$(memcached_server_boot_args)"
   boot_args+=" fc_memcached_server_timing=${SERVER_TIMING}"
   boot_args+=" fc_memcached_server_timing_rx_source=${SERVER_TIMING_RX_SOURCE}"
   if [[ "${SERVER_TIMING}" == "1" ]]; then
@@ -559,9 +564,8 @@ if [[ "${SERVER_TIMING_RX_SOURCE}" == "kernel" ]] \
 fi
 [[ -r /dev/kvm ]] || die "/dev/kvm is required"
 
-note "building upstream memcached"
-UPSTREAM_BIN="$("${REPO_ROOT}/eval/memcached/scripts/build-upstream.sh" 2>"${OUT_ROOT}/build-upstream.log")"
-[[ -x "${UPSTREAM_BIN}" ]] || die "build did not produce an executable memcached binary: ${UPSTREAM_BIN}"
+note "building ${MEMCACHED_SERVER} memcached"
+SERVER_BIN="$(memcached_server_build "${OUT_ROOT}")"
 
 note "building shared memcached driver"
 cargo build --manifest-path "${REPO_ROOT}/eval/memcached/Cargo.toml" --release >/dev/null
@@ -571,7 +575,7 @@ DRIVER_BIN="${REPO_ROOT}/eval/memcached/target/release/memcached-driver"
 note "building Firecracker rootfs with memcached and load generator"
 env \
   FC_MEMCACHED_ROOTFS_MB="${FC_MEMCACHED_ROOTFS_MB}" \
-  MEMCACHED_UPSTREAM_BIN="${UPSTREAM_BIN}" \
+  "$(memcached_server_rootfs_env "${SERVER_BIN}")" \
   MEMCACHED_DRIVER_BIN="${DRIVER_BIN}" \
   "${SCRIPT_DIR}/scripts/build-rootfs.sh" "${BASE_ROOTFS}" >"${OUT_ROOT}/rootfs.path"
 cp --reflink=auto "${BASE_ROOTFS}" "${SERVER_ROOTFS}"
@@ -601,7 +605,7 @@ pin_firecracker_threads "${SERVER_PID}" "${SERVER_FC_VCPUS}" "${SERVER_FC_VCPU_C
 wait_for_tcp "${SERVER_IP}" "${PORT}" "${SERVER_PID}" "${SERVER_SERIAL_LOG}" "${SERVER_STDERR}" || {
   sed 's/^/[server-serial] /' "${SERVER_SERIAL_LOG}" >&2 || true
   sed 's/^/[server-stderr] /' "${SERVER_STDERR}" >&2 || true
-  die "timed out waiting for upstream memcached at ${SERVER_IP}:${PORT}"
+  die "timed out waiting for memcached at ${SERVER_IP}:${PORT}"
 }
 
 note "starting Firecracker loadgen VM on cores ${LOADGEN_FC_CORES}"

@@ -11,6 +11,9 @@ source "${REPO_ROOT}/bench/lib/cpu-affinity.sh"
 # shellcheck source=../lib/ch-hugepages.sh
 # shellcheck disable=SC1091
 source "${REPO_ROOT}/bench/lib/ch-hugepages.sh"
+# shellcheck source=../lib/memcached-server.sh
+# shellcheck disable=SC1091
+source "${REPO_ROOT}/bench/lib/memcached-server.sh"
 # shellcheck source=../lib/memcached-driver.sh
 # shellcheck disable=SC1091
 source "${REPO_ROOT}/bench/lib/memcached-driver.sh"
@@ -477,6 +480,11 @@ write_manifest() {
       printf 'memcached_warmup_ops=%s\n' "${WARMUP_OPS:-0}"
       printf 'memcached_seed=%s\n' "${SEED:-1}"
       printf 'memcached_max_connections=%s\n' "$(memcached_max_connections)"
+      if [[ "${MODE}" == hyperflux* ]]; then
+        printf 'memcached_server=ours\n'
+      else
+        memcached_server_run_env
+      fi
       if [[ "${MODE}" == "ch-alone" || "${MODE}" == "ch-static" ]]; then
         printf 'memcached_server_timing=%s\n' "${SERVER_TIMING:-${CH_MEMCACHED_SERVER_TIMING:-1}}"
         printf 'memcached_server_timing_rx_source=%s\n' "${SERVER_TIMING_RX_SOURCE:-${CH_MEMCACHED_SERVER_TIMING_RX_SOURCE:-kernel}}"

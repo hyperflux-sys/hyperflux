@@ -1,5 +1,5 @@
 #!/bin/sh
-# Minimal Firecracker guest init for the upstream memcached baseline.
+# Minimal guest init for the Linux memcached baselines.
 
 set -eu
 
@@ -44,6 +44,8 @@ driver_warmup_ops="$(cmd_arg fc_memcached_driver_warmup_ops 0)"
 driver_seed="$(cmd_arg fc_memcached_driver_seed 1)"
 backend_label="$(cmd_arg fc_memcached_backend_label firecracker)"
 deprecated_server_kind="$(cmd_arg fc_memcached_server_kind memcached)"
+server="$(cmd_arg fc_memcached_server stock)"
+server_model="$(cmd_arg fc_memcached_server_model thread)"
 server_timing="$(cmd_arg fc_memcached_server_timing 1)"
 server_timing_rx_source="$(cmd_arg fc_memcached_server_timing_rx_source kernel)"
 driver_server_tsc_khz="$(cmd_arg fc_memcached_driver_server_tsc_khz 1000000)"
@@ -91,22 +93,53 @@ case "${server_timing_rx_source}" in
         ;;
 esac
 
+case "${server}" in
+    stock) server_bin="/usr/bin/memcached" ;;
+    ours) server_bin="/usr/bin/memcached-linux" ;;
+    *) server_bin="" ;;
+esac
+if [ "${role}" = "server" ] && [ ! -x "${server_bin}" ]; then
+    echo "[fc-memcached][guest][error] this image does not have the server fc_memcached_server=${server}; rebuild it" >&2
+    poweroff -f
+    exit 1
+fi
+
+# exec_server ADDRESS [COMMAND_PREFIX...]: become the memcached server.
+exec_server() {
+    address="$1"
+    shift
+    if [ "${server}" = "ours" ]; then
+        # Our server takes the arrival time from the kernel or from the read.
+        rx_ready="kernel"
+        [ "${server_timing_rx_source}" != "event" ] || rx_ready="read"
+        exec "$@" "${server_bin}" \
+            --addr "${address}" \
+            --port "${port}" \
+            --cache-mb "${cache_mb}" \
+            --max-connections "${max_connections}" \
+            --model "${server_model}" \
+            --threads "${threads}" \
+            --timing "${server_timing}" \
+            --rx-ready "${rx_ready}"
+    fi
+    export MEMCACHED_BINARY_RESPONSE_TIMING="${server_timing}"
+    export MEMCACHED_BINARY_RESPONSE_TIMING_RX_SOURCE="${server_timing_rx_source}"
+    exec "$@" "${server_bin}" \
+        -u root \
+        -l "${address}" \
+        -p "${port}" \
+        -U 0 \
+        -m "${cache_mb}" \
+        -c "${max_connections}" \
+        -t "${threads}"
+}
+
 ip link set lo up 2>/dev/null || true
 
 if [ "${guest_loopback}" = "1" ]; then
     echo "[fc-memcached][guest] guest-loopback=1 memcached_cpus=${guest_memcached_cpus} driver_cpus=${guest_driver_cpus}"
     echo "[fc-memcached][guest] starting memcached server on 127.0.0.1:${port}"
-    MEMCACHED_BINARY_RESPONSE_TIMING="${server_timing}" \
-    MEMCACHED_BINARY_RESPONSE_TIMING_RX_SOURCE="${server_timing_rx_source}" \
-    taskset -c "${guest_memcached_cpus}" \
-        /usr/bin/memcached \
-        -u root \
-        -l 127.0.0.1 \
-        -p "${port}" \
-        -U 0 \
-        -m "${cache_mb}" \
-        -c "${max_connections}" \
-        -t "${threads}" &
+    exec_server 127.0.0.1 taskset -c "${guest_memcached_cpus}" &
     memcached_pid="$!"
 
     tries=200
@@ -130,7 +163,7 @@ if [ "${guest_loopback}" = "1" ]; then
     mkdir -p /results/driver
     driver_status=0
     echo "[fc-memcached][guest] running memcached-driver rate=${driver_rate_rps} duration=${driver_duration}"
-    driver_cmd="/usr/bin/memcached-driver --addr 127.0.0.1:${port} --profile ${driver_profile} --keyspace ${driver_keyspace} --value-bytes ${driver_value_bytes} --cache-mb ${cache_mb} --connections ${driver_connections} --pipeline-window ${driver_pipeline_window} --rate-rps ${driver_rate_rps} --duration ${driver_duration} --warmup-ops ${driver_warmup_ops} --seed ${driver_seed} --backend-label firecracker-loopback --out /results/driver"
+    driver_cmd="/usr/bin/memcached-driver --addr 127.0.0.1:${port} --profile ${driver_profile} --keyspace ${driver_keyspace} --value-bytes ${driver_value_bytes} --cache-mb ${cache_mb} --connections ${driver_connections} --pipeline-window ${driver_pipeline_window} --rate-rps ${driver_rate_rps} --duration ${driver_duration} --warmup-ops ${driver_warmup_ops} --seed ${driver_seed} --backend-label ${backend_label} --out /results/driver"
     if [ "${server_timing}" = "1" ] && [ "${driver_server_tsc_khz}" != "0" ]; then
         driver_cmd="${driver_cmd} --server-tsc-khz ${driver_server_tsc_khz}"
     fi
@@ -231,15 +264,5 @@ if [ "${role}" != "server" ]; then
     exit 1
 fi
 
-echo "[fc-memcached][guest] starting memcached server"
-
-export MEMCACHED_BINARY_RESPONSE_TIMING="${server_timing}"
-export MEMCACHED_BINARY_RESPONSE_TIMING_RX_SOURCE="${server_timing_rx_source}"
-exec /usr/bin/memcached \
-    -u root \
-    -l "${guest_ip}" \
-    -p "${port}" \
-    -U 0 \
-    -m "${cache_mb}" \
-    -c "${max_connections}" \
-    -t "${threads}"
+echo "[fc-memcached][guest] starting memcached server: ${server}"
+exec_server "${guest_ip}"

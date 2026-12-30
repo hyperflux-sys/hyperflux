@@ -63,7 +63,7 @@ def provenance():
                 affinity=sorted(os.sched_getaffinity(0)),
                 command_line=Path('/proc/cmdline').read_text(),
                 environment={k: v for k, v in os.environ.items() if k.startswith(
-                    ('COLOCATION_', 'MINI_', 'MULTI_RUNTIME_', 'BURSTY_', 'CH_', 'FC_', 'TPCH_', 'X264_', 'FLUXION_'))
+                    ('COLOCATION_', 'MINI_', 'MULTI_RUNTIME_', 'BURSTY_', 'CH_', 'FC_', 'TPCH_', 'X264_', 'FLUXION_', 'MEMCACHED_'))
                     or k in {'SEED', 'CONNECTIONS', 'PIPELINE_WINDOW', 'PROFILE', 'KEYSPACE', 'VALUE_BYTES', 'CACHE_MB', 'COMPUTE_ITERS', 'HF_REPETITION_PHASE_ACCOUNTING', 'LIBRARY_PATH', 'RUSTFLAGS', 'PKG_CONFIG_PATH'}})
 
 
@@ -194,6 +194,7 @@ def binary_hashes():
     paths = ['hyperflux/target/release/fluxion', 'hyperflux/target/release/hf-ctl',
              'eval/scenarios/target/release/colocation-runner',
              'eval/memcached/target/release/memcached-driver',
+             'hyperflux/apps/memcached_hyperflux/target/x86_64-unknown-linux-gnu/release/memcached-linux',
              'eval/x264/target/release/x264-driver', 'hyperflux/kflux/kflux.ko']
     result = {}
     for relative in paths:

@@ -13,6 +13,9 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 # shellcheck source=../../bench/lib/cpu-affinity.sh
 source "${REPO_ROOT}/bench/lib/cpu-affinity.sh"
+# shellcheck source=../../bench/lib/memcached-server.sh
+# shellcheck disable=SC1091
+source "${REPO_ROOT}/bench/lib/memcached-server.sh"
 LOG_PREFIX="[bursty]"
 
 note() {
@@ -602,6 +605,7 @@ write_manifest() {
 suite=bursty
 workload=$(workload_slug)
 be_app=${BE_APP}
+$(memcached_server_run_env)
 fairness_contract=mechanism_comparison_with_best_case_baseline_oracle
 rate_policy=all_cases_share_same_driver_rate_phases
 baseline_actuation_policy=phase_boundary_oracle_for_cgroup_and_ch_hotplug
@@ -826,6 +830,8 @@ run_direct_case() {
 
   local -a env_args=("$@")
   env_args+=(
+    "MEMCACHED_SERVER=${MEMCACHED_SERVER}"
+    "MEMCACHED_SERVER_MODEL=${MEMCACHED_SERVER_MODEL}"
     "OUT_ROOT=${case_root}"
     "RATE_PHASES=${RATE_PHASES}"
     "DURATION=${TOTAL_DURATION}"
@@ -1147,6 +1153,8 @@ run_paired_colocation_case() {
   local lc_script be_script
   local -a lc_env be_env
   lc_env=(
+    "MEMCACHED_SERVER=${MEMCACHED_SERVER}"
+    "MEMCACHED_SERVER_MODEL=${MEMCACHED_SERVER_MODEL}"
     "TAP_NAME=${BURSTY_LC_TAP_NAME:-${vm_kind}lc$(id -u)}"
     "OUT_ROOT=${lc_root}"
     "RATE_PHASES=${RATE_PHASES}"
@@ -1379,6 +1387,8 @@ run_barrier_case() {
 
   local -a env_args=("$@")
   env_args+=(
+    "MEMCACHED_SERVER=${MEMCACHED_SERVER}"
+    "MEMCACHED_SERVER_MODEL=${MEMCACHED_SERVER_MODEL}"
     "OUT_ROOT=${case_root}"
     "RATE_PHASES=${RATE_PHASES}"
     "DURATION=${TOTAL_DURATION}"
