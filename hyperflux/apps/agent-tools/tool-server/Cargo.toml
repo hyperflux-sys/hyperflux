@@ -1,0 +1,18 @@
+[package]
+name = "tool-server"
+description = "Lets an agent call the tools of a VM over the network"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+httparse = "1"
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(target_os = "fluxos")'.dependencies]
+hyperflux-fluxos = { path = "../../../hyperflux-fluxos", features = ["std"] }
+
+# The compiler for Linux, where the tests run, does not know this system.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("fluxos"))'] }

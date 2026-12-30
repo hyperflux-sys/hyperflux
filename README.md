@@ -172,7 +172,8 @@ Use `hf-ctl` as before. After you stop Fluxion, remove the module with
 Start from an example in
 [`hyperflux/hyperflux-guest-apps/examples`](hyperflux/hyperflux-guest-apps/examples);
 its [guide](hyperflux/hyperflux-guest-apps/AGENTS.md) explains how to add one. For a
-program that uses Rust's standard library, read
+program that uses Rust's standard library, start from
+[`hyperflux/apps/agent-tools`](hyperflux/apps/agent-tools) and read
 [how the library works on FluxOS](hyperflux/fluxos-std/AGENTS.md).
 [`configs/hyperflux`](configs/hyperflux) has VM configurations, including ones
 with networking.
@@ -216,7 +217,7 @@ test build of the module and needs `sudo`.
 | [`hyperflux/hf-ctl`](hyperflux/hf-ctl) | The command-line client for Fluxion. |
 | [`toolings/hf-cmon`](toolings/README.md#hf-cmon) | A live view, like htop, of how VMs share the cores. |
 | [`hyperflux/hyperflux-common`](hyperflux/hyperflux-common) | Types and memory layout shared by host and guest. |
-| [`hyperflux/apps`](hyperflux/apps) | Memcached-compatible server, web server and video encoder for FluxOS. |
+| [`hyperflux/apps`](hyperflux/apps) | Memcached-compatible server, web server, video encoder and tools for agents. |
 | [`hyperflux/hyperflux-guest-apps`](hyperflux/hyperflux-guest-apps) | Example guests and test programs. |
 | [`bench`](bench/README.md), [`eval`](eval/README.md) | Benchmarks. |
 

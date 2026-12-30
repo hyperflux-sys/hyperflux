@@ -1,0 +1,24 @@
+[workspace]
+resolver = "3"
+members = ["json-query", "tool-server"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tool-server = { path = "tool-server" }
+
+[profile.release]
+panic = "abort"
+opt-level = 3
+codegen-units = 1
+lto = true
+
+[profile.dev]
+panic = "abort"
+# Without optimization, jaq needs a larger stack than a thread in a VM has.
+opt-level = 1

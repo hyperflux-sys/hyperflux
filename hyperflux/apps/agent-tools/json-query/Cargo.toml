@@ -1,0 +1,21 @@
+[package]
+name = "json-query"
+description = "A tool that runs jq filters"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+jaq-core = "3"
+jaq-json = "2"
+jaq-std = "3"
+serde.workspace = true
+serde_json.workspace = true
+tool-server.workspace = true
+
+[target.'cfg(target_os = "fluxos")'.dependencies]
+hyperflux-fluxos = { path = "../../../hyperflux-fluxos", features = ["std"] }
+
+# The compiler for Linux, where the tests run, does not know this system.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("fluxos"))'] }

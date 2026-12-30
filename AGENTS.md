@@ -23,6 +23,7 @@ through kFlux shared memory or the `sched_setaffinity` fallback.
 | [kFlux](hyperflux/kflux/AGENTS.md) | Kernel arbitration, generations, cpuidle |
 | [Common](hyperflux/hyperflux-common/AGENTS.md) | Host/guest ABI and ownership |
 | [Guest apps](hyperflux/hyperflux-guest-apps/AGENTS.md) | Workloads and guest test fixtures |
+| [Tools for agents](hyperflux/apps/agent-tools/AGENTS.md) | Programs that agents call over the network, on the Rust standard library |
 | [hf-ctl](hyperflux/hf-ctl/AGENTS.md) | CLI and configuration semantics |
 | [Tools](toolings/AGENTS.md) | `hf-cmon` and other tools built on the hf-ctl library |
 

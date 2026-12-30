@@ -36,6 +36,7 @@ const GUEST_ROOTS: &[&str] = &[
     "hyperflux/hyperflux-guest-apps/startup_latency_probe",
     "hyperflux/hyperflux-guest-apps/uthread_spawn_probe",
     "hyperflux/fluxos-std/guests",
+    "hyperflux/apps/agent-tools",
     "hyperflux/apps/memcached_hyperflux",
     "hyperflux/apps/webserver",
     "hyperflux/apps/x264",

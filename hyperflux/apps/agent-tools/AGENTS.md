@@ -1,0 +1,50 @@
+# Tools for agents
+
+Each program here runs in a VM of its own and offers tools to agents on other
+machines. `tool-server` is the part that they share: it speaks the
+[Model Context Protocol](https://modelcontextprotocol.io) over HTTP at `/mcp`, so an
+agent needs only the address of the VM.
+
+| Program | Tools | Built on |
+| --- | --- | --- |
+| `json-query` | `query_json`: runs a jq filter on JSON text | [jaq](https://github.com/01mf02/jaq) |
+
+They are ordinary Rust programs for the [FluxOS standard library](../../fluxos-std/AGENTS.md),
+which has to be built first:
+
+```bash
+rustup component add rust-src
+hyperflux/fluxos-std/build.sh
+cd hyperflux/apps/agent-tools && cargo build --release
+```
+
+They also run on Linux, where they listen on the loopback address only. That is how
+their tests run, without a VM:
+
+```bash
+cd hyperflux/apps/agent-tools
+cargo test --target x86_64-unknown-linux-gnu
+PORT=8080 cargo run --target x86_64-unknown-linux-gnu --bin json-query
+```
+
+## Rules for a tool
+
+- It must not change anything. The server tells agents so, and they rely on it when
+  they call tools without asking, several at a time.
+- Whatever a caller sends must not end the program, because that ends the VM for all
+  other callers. A stack that overflows does: threads have stacks of 1 MB
+  (`FLUXOS_THREAD_STACK_KB` in `.cargo/config.toml`), so limit how deep the input of a
+  recursive library can nest. Running out of memory does too, so limit what one call can
+  use, and what all calls use together with `tool_server::Limit`.
+  At most 16 calls run at the same time. The limits here are for a VM with 1 GB.
+- A thread keeps its vCPU until it waits or yields. In a long loop, call
+  `std::thread::yield_now()`, or other callers wait.
+- Results are for a model to read. Build them with `tool_server::Output`, which stops
+  at a useful length and says that something is missing.
+- An error should tell the model what to do differently.
+
+A client that vanishes without closing its connection keeps one of the 48 until the VM
+ends, because FluxOS has no timeout for receiving.
+
+There is no authentication and no encryption: anyone who can reach the VM can call its
+tools. Use them on a network where that is acceptable.
