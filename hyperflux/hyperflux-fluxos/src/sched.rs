@@ -1826,16 +1826,13 @@ impl Scheduler {
         }
 
         let stack_top = unsafe { stack_base.add(RUNTIME_STACK_SIZE) };
-        let trampoline_rsp = (stack_top as u64) - 16;
-        let ret_addr_ptr = trampoline_rsp as *mut u64;
-        unsafe {
-            ptr::write(ret_addr_ptr, scheduler_trampoline as *const () as u64);
-        }
+        let entry_rsp =
+            unsafe { push_return_address(stack_top, scheduler_trampoline as *const ()) };
 
         self.runtime_stack_base = stack_base;
         get_percpu().runtime_stack_top = stack_top;
         self.scheduler_context = ThreadContext {
-            rsp: trampoline_rsp,
+            rsp: entry_rsp,
             rbx: 0,
             rbp: 0,
             r12: 0,
@@ -4399,6 +4396,22 @@ fn thread_trampoline() -> ! {
     }
 }
 
+/// Makes a new stack look as if a call had just entered the function that runs on
+/// it, and returns the stack pointer. The ABI wants the stack to be aligned to 16
+/// bytes before a call, so it is not after the call pushed the return address. Code
+/// that keeps SSE registers on the stack faults if this is wrong.
+///
+/// # Safety
+/// `stack_top` is the end of a writable stack and aligned to 16 bytes.
+unsafe fn push_return_address(stack_top: *mut u8, function: *const ()) -> u64 {
+    debug_assert!((stack_top as usize).is_multiple_of(16));
+    unsafe {
+        let slot = stack_top.cast::<u64>().sub(1);
+        slot.write(function as u64);
+        slot as u64
+    }
+}
+
 unsafe fn prepare_thread_context(
     thread: *mut Thread,
     entry_register: u64,
@@ -4407,13 +4420,7 @@ unsafe fn prepare_thread_context(
     bound_vcpu: usize,
 ) {
     let stack_top = unsafe { (*thread).stack_base.add((*thread).stack_size) };
-    let trampoline_addr = thread_trampoline as *const () as u64;
-
-    let rsp = (stack_top as u64) - 16;
-    let ret_addr_ptr = rsp as *mut u64;
-    unsafe {
-        ptr::write(ret_addr_ptr, trampoline_addr);
-    }
+    let rsp = unsafe { push_return_address(stack_top, thread_trampoline as *const ()) };
 
     unsafe {
         (*thread).context = ThreadContext {
