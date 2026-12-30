@@ -40,11 +40,10 @@ tens of microseconds, so they go where the work is.
 | Cold start | **1.37 ms** | 4.64 ms | 293 ms | 369 ms |
 | Multicore | ✅ | — | ✅ | ✅ |
 | Dynamic cores | ✅ | — | — | ✅ |
-| Core resize time | &nbsp;&nbsp;**Tens&nbsp;of&nbsp;µs**&nbsp;&nbsp; | — | — | 100–200 ms |
+| Core resize time | **Tens&nbsp;of&nbsp;µs**&nbsp;under&nbsp;load | — | — | 100–200 ms |
 
 Each system ran [Hello World](eval/cold-start/README.md) in its native guest format.<br>
-HyperFlux cold start was 1.37 ms with one vCPU and 1.85 ms with eight.<br>
-We measured HyperFlux core resize time with the donor vCPU under full load.
+HyperFlux cold start was 1.37 ms with one vCPU and 1.85 ms with eight.
 
 </div>
 
