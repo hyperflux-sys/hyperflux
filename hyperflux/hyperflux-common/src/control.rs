@@ -28,24 +28,23 @@ pub const RUNTIME_CAPACITY_BLOCK_SIZE: usize = 64;
 /// Shared ABI version for the runtime-capacity block layout.
 pub const RUNTIME_CAPACITY_ABI_VERSION: u32 = 1;
 
-/// Fixed base address for the guest-owned runtime-deadline block: the first Packet
-/// TCP timer of the VM. Sleeping threads have [`SleepDeadlines`].
-pub const RUNTIME_DEADLINE_BASE: u64 = RUNTIME_CAPACITY_BASE + RUNTIME_CAPACITY_BLOCK_SIZE as u64;
+/// Fixed base address for the guest-owned packet-timer-deadline block. Sleeping
+/// threads have [`SleepDeadlines`].
+pub const PACKET_TIMER_DEADLINE_BASE: u64 =
+    RUNTIME_CAPACITY_BASE + RUNTIME_CAPACITY_BLOCK_SIZE as u64;
 
-/// Size of the runtime-deadline block in bytes (cache-line aligned).
-pub const RUNTIME_DEADLINE_BLOCK_SIZE: usize = 64;
+/// Size of the packet-timer-deadline block in bytes (cache-line aligned).
+pub const PACKET_TIMER_DEADLINE_BLOCK_SIZE: usize = 64;
 
-/// Shared ABI version for the runtime-deadline block layout.
-pub const RUNTIME_DEADLINE_ABI_VERSION: u32 = 1;
+/// Shared ABI version for the packet-timer-deadline block layout.
+pub const PACKET_TIMER_DEADLINE_ABI_VERSION: u32 = 2;
 
-/// Sentinel published when the guest runtime has no host-visible deadline.
-pub const RUNTIME_DEADLINE_NONE: u64 = u64::MAX;
-
-/// Runtime deadline source bit for Packet/smoltcp TCP timers.
-pub const RUNTIME_DEADLINE_SOURCE_PACKET_TCP: u64 = 1 << 0;
+/// Sentinel published when no Packet lane has a TCP timer.
+pub const PACKET_TIMER_DEADLINE_NONE: u64 = u64::MAX;
 
 /// Fixed base address for the host-owned runtime-progress block.
-pub const RUNTIME_PROGRESS_BASE: u64 = RUNTIME_DEADLINE_BASE + RUNTIME_DEADLINE_BLOCK_SIZE as u64;
+pub const RUNTIME_PROGRESS_BASE: u64 =
+    PACKET_TIMER_DEADLINE_BASE + PACKET_TIMER_DEADLINE_BLOCK_SIZE as u64;
 
 /// Size of the runtime-progress block in bytes (cache-line aligned).
 pub const RUNTIME_PROGRESS_BLOCK_SIZE: usize = 64;
@@ -470,33 +469,31 @@ pub struct RuntimeCapacitySnapshot {
     pub generation: u64,
 }
 
-/// Guest-published runtime deadline snapshot.
+/// Guest-published Packet timer deadline snapshot.
 ///
-/// `next_deadline_guest_tsc == RUNTIME_DEADLINE_NONE` means no deadline is
+/// `next_deadline_guest_tsc == PACKET_TIMER_DEADLINE_NONE` means no deadline is
 /// currently armed. Otherwise the value is a raw guest TSC deadline in the
 /// same guest clock domain used by vCPU metrics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RuntimeDeadlineSnapshot {
+pub struct PacketTimerDeadlineSnapshot {
     pub next_deadline_guest_tsc: u64,
-    pub source_mask: u64,
     pub armed_count: u64,
     pub fired_count: u64,
     pub cleared_count: u64,
     pub generation: u64,
 }
 
-impl RuntimeDeadlineSnapshot {
+impl PacketTimerDeadlineSnapshot {
     #[inline]
     pub const fn no_deadline(&self) -> bool {
-        self.next_deadline_guest_tsc == RUNTIME_DEADLINE_NONE || self.source_mask == 0
+        self.next_deadline_guest_tsc == PACKET_TIMER_DEADLINE_NONE
     }
 }
 
-impl Default for RuntimeDeadlineSnapshot {
+impl Default for PacketTimerDeadlineSnapshot {
     fn default() -> Self {
         Self {
-            next_deadline_guest_tsc: RUNTIME_DEADLINE_NONE,
-            source_mask: 0,
+            next_deadline_guest_tsc: PACKET_TIMER_DEADLINE_NONE,
             armed_count: 0,
             fired_count: 0,
             cleared_count: 0,
@@ -602,7 +599,7 @@ impl Default for RuntimeCapacityBlock {
     }
 }
 
-/// Guest-owned runtime deadline block shared with the host.
+/// Guest-owned Packet timer deadline block shared with the host.
 ///
 /// It holds one deadline for the whole VM, the first TCP timer of all Packet lanes,
 /// and the host reads it only for VMs in `Packet` mode. It does not name a vCPU: the
@@ -611,30 +608,28 @@ impl Default for RuntimeCapacityBlock {
 /// `raw_generation` implements a seqlock-style stable snapshot protocol:
 /// even values are stable snapshots, odd values indicate an in-progress write.
 #[repr(C, align(64))]
-pub struct RuntimeDeadlineBlock {
+pub struct PacketTimerDeadline {
     pub raw_generation: AtomicU64,
     pub next_deadline_guest_tsc: AtomicU64,
-    pub source_mask: AtomicU64,
     pub armed_count: AtomicU64,
     pub fired_count: AtomicU64,
     pub cleared_count: AtomicU64,
     pub abi_version: u32,
     pub flags: u32,
-    pub reserved: [u8; 8],
+    pub reserved: [u8; 16],
 }
 
-impl RuntimeDeadlineBlock {
+impl PacketTimerDeadline {
     pub const fn new() -> Self {
         Self {
             raw_generation: AtomicU64::new(0),
-            next_deadline_guest_tsc: AtomicU64::new(RUNTIME_DEADLINE_NONE),
-            source_mask: AtomicU64::new(0),
+            next_deadline_guest_tsc: AtomicU64::new(PACKET_TIMER_DEADLINE_NONE),
             armed_count: AtomicU64::new(0),
             fired_count: AtomicU64::new(0),
             cleared_count: AtomicU64::new(0),
-            abi_version: RUNTIME_DEADLINE_ABI_VERSION,
+            abi_version: PACKET_TIMER_DEADLINE_ABI_VERSION,
             flags: 0,
-            reserved: [0u8; 8],
+            reserved: [0u8; 16],
         }
     }
 
@@ -657,7 +652,7 @@ impl RuntimeDeadlineBlock {
     ///
     /// Host dataplanes use this for guest-owned publications so a guest that is
     /// parked or preempted mid-write cannot spin the host forever.
-    pub fn try_stable_snapshot(&self) -> Option<RuntimeDeadlineSnapshot> {
+    pub fn try_stable_snapshot(&self) -> Option<PacketTimerDeadlineSnapshot> {
         for _ in 0..RUNTIME_SEQLOCK_SNAPSHOT_RETRIES {
             let raw_before = self.raw_generation.load(Ordering::Acquire);
             if Self::raw_generation_in_progress(raw_before) {
@@ -667,7 +662,6 @@ impl RuntimeDeadlineBlock {
 
             compiler_fence(Ordering::Acquire);
             let next_deadline_guest_tsc = self.next_deadline_guest_tsc.load(Ordering::Relaxed);
-            let source_mask = self.source_mask.load(Ordering::Relaxed);
             let armed_count = self.armed_count.load(Ordering::Relaxed);
             let fired_count = self.fired_count.load(Ordering::Relaxed);
             let cleared_count = self.cleared_count.load(Ordering::Relaxed);
@@ -675,9 +669,8 @@ impl RuntimeDeadlineBlock {
 
             let raw_after = self.raw_generation.load(Ordering::Acquire);
             if raw_before == raw_after && !Self::raw_generation_in_progress(raw_after) {
-                return Some(RuntimeDeadlineSnapshot {
+                return Some(PacketTimerDeadlineSnapshot {
                     next_deadline_guest_tsc,
-                    source_mask,
                     armed_count,
                     fired_count,
                     cleared_count,
@@ -690,7 +683,7 @@ impl RuntimeDeadlineBlock {
         None
     }
 
-    pub fn stable_snapshot(&self) -> RuntimeDeadlineSnapshot {
+    pub fn stable_snapshot(&self) -> PacketTimerDeadlineSnapshot {
         loop {
             if let Some(snapshot) = self.try_stable_snapshot() {
                 return snapshot;
@@ -699,7 +692,7 @@ impl RuntimeDeadlineBlock {
     }
 }
 
-impl Default for RuntimeDeadlineBlock {
+impl Default for PacketTimerDeadline {
     fn default() -> Self {
         Self::new()
     }
@@ -1270,8 +1263,8 @@ impl Default for VcpuControlBlock {
 /// Only the vCPU itself writes its entry, before it reports that it stops and
 /// after it resumes. The queue metrics are not suited for this: other vCPUs write
 /// them too when they enqueue or steal threads, and could erase the deadline.
-/// Neither is [`RuntimeDeadlineBlock`]: it has one deadline for the whole VM, so it
-/// cannot tell which vCPU has to run, and it exists only for Packet TCP timers.
+/// Neither is [`PacketTimerDeadline`]: it has one deadline for the whole VM, so it
+/// cannot tell which vCPU has to run.
 #[repr(C, align(64))]
 pub struct SleepDeadlines {
     by_vcpu: [AtomicU64; SLEEP_DEADLINE_COUNT],
@@ -1311,10 +1304,10 @@ pub const fn runtime_capacity_block_addr() -> u64 {
     RUNTIME_CAPACITY_BASE
 }
 
-/// Return the fixed address of the runtime-deadline block.
+/// Return the fixed address of the packet-timer-deadline block.
 #[inline]
-pub const fn runtime_deadline_block_addr() -> u64 {
-    RUNTIME_DEADLINE_BASE
+pub const fn packet_timer_deadline_block_addr() -> u64 {
+    PACKET_TIMER_DEADLINE_BASE
 }
 
 /// Return the fixed address of the runtime-progress block.
@@ -1410,16 +1403,16 @@ mod tests {
     }
 
     #[test]
-    fn test_runtime_deadline_block_size() {
+    fn test_packet_timer_deadline_block_size() {
         assert_eq!(
-            core::mem::size_of::<RuntimeDeadlineBlock>(),
-            RUNTIME_DEADLINE_BLOCK_SIZE
+            core::mem::size_of::<PacketTimerDeadline>(),
+            PACKET_TIMER_DEADLINE_BLOCK_SIZE
         );
     }
 
     #[test]
-    fn test_runtime_deadline_block_alignment() {
-        assert_eq!(core::mem::align_of::<RuntimeDeadlineBlock>(), 64);
+    fn test_packet_timer_deadline_block_alignment() {
+        assert_eq!(core::mem::align_of::<PacketTimerDeadline>(), 64);
     }
 
     #[test]
@@ -1560,9 +1553,9 @@ mod tests {
     }
 
     #[test]
-    fn test_runtime_deadline_block_addr() {
+    fn test_packet_timer_deadline_block_addr() {
         assert_eq!(
-            runtime_deadline_block_addr(),
+            packet_timer_deadline_block_addr(),
             RUNTIME_CAPACITY_BASE + RUNTIME_CAPACITY_BLOCK_SIZE as u64
         );
     }
@@ -1571,7 +1564,7 @@ mod tests {
     fn test_runtime_progress_block_addr() {
         assert_eq!(
             runtime_progress_block_addr(),
-            RUNTIME_DEADLINE_BASE + RUNTIME_DEADLINE_BLOCK_SIZE as u64
+            PACKET_TIMER_DEADLINE_BASE + PACKET_TIMER_DEADLINE_BLOCK_SIZE as u64
         );
     }
 
@@ -1781,52 +1774,48 @@ mod tests {
     }
 
     #[test]
-    fn test_runtime_deadline_generation_encoding() {
-        let raw = RuntimeDeadlineBlock::encode_generation(11, true);
-        assert_eq!(RuntimeDeadlineBlock::decode_generation(raw), 11);
-        assert!(RuntimeDeadlineBlock::raw_generation_in_progress(raw));
-        assert!(!RuntimeDeadlineBlock::raw_generation_in_progress(
-            RuntimeDeadlineBlock::encode_generation(11, false)
+    fn test_packet_timer_deadline_generation_encoding() {
+        let raw = PacketTimerDeadline::encode_generation(11, true);
+        assert_eq!(PacketTimerDeadline::decode_generation(raw), 11);
+        assert!(PacketTimerDeadline::raw_generation_in_progress(raw));
+        assert!(!PacketTimerDeadline::raw_generation_in_progress(
+            PacketTimerDeadline::encode_generation(11, false)
         ));
     }
 
     #[test]
-    fn test_runtime_deadline_block_defaults_to_no_deadline() {
-        let block = RuntimeDeadlineBlock::new();
+    fn test_packet_timer_deadline_block_defaults_to_no_deadline() {
+        let block = PacketTimerDeadline::new();
         let snapshot = block.stable_snapshot();
 
-        assert_eq!(block.abi_version, RUNTIME_DEADLINE_ABI_VERSION);
-        assert_eq!(snapshot, RuntimeDeadlineSnapshot::default());
+        assert_eq!(block.abi_version, PACKET_TIMER_DEADLINE_ABI_VERSION);
+        assert_eq!(snapshot, PacketTimerDeadlineSnapshot::default());
         assert!(snapshot.no_deadline());
     }
 
     #[test]
-    fn test_runtime_deadline_block_stable_snapshot_reads_published_state() {
-        let block = RuntimeDeadlineBlock::new();
+    fn test_packet_timer_deadline_block_stable_snapshot_reads_published_state() {
+        let block = PacketTimerDeadline::new();
 
         block.raw_generation.store(
-            RuntimeDeadlineBlock::encode_generation(2, true),
+            PacketTimerDeadline::encode_generation(2, true),
             Ordering::Release,
         );
         block
             .next_deadline_guest_tsc
             .store(123_456, Ordering::Relaxed);
-        block
-            .source_mask
-            .store(RUNTIME_DEADLINE_SOURCE_PACKET_TCP, Ordering::Relaxed);
         block.armed_count.store(3, Ordering::Relaxed);
         block.fired_count.store(1, Ordering::Relaxed);
         block.cleared_count.store(2, Ordering::Relaxed);
         block.raw_generation.store(
-            RuntimeDeadlineBlock::encode_generation(2, false),
+            PacketTimerDeadline::encode_generation(2, false),
             Ordering::Release,
         );
 
         assert_eq!(
             block.stable_snapshot(),
-            RuntimeDeadlineSnapshot {
+            PacketTimerDeadlineSnapshot {
                 next_deadline_guest_tsc: 123_456,
-                source_mask: RUNTIME_DEADLINE_SOURCE_PACKET_TCP,
                 armed_count: 3,
                 fired_count: 1,
                 cleared_count: 2,
@@ -1836,10 +1825,10 @@ mod tests {
     }
 
     #[test]
-    fn test_runtime_deadline_try_stable_snapshot_returns_none_while_writer_active() {
-        let block = RuntimeDeadlineBlock::new();
+    fn test_packet_timer_deadline_try_stable_snapshot_returns_none_while_writer_active() {
+        let block = PacketTimerDeadline::new();
         block.raw_generation.store(
-            RuntimeDeadlineBlock::encode_generation(3, true),
+            PacketTimerDeadline::encode_generation(3, true),
             Ordering::Release,
         );
 

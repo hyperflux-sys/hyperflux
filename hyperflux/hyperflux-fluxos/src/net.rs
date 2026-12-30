@@ -2724,12 +2724,12 @@ fn publish_packet_timer_deadline_from_shards(shard_count: usize) {
     }
 
     if min_deadline == u64::MAX {
-        crate::runtime_deadline::clear_packet_tcp_deadline();
+        crate::packet_timer_deadline::clear();
         profile_inc!(timer_deadline_clears);
         return;
     }
 
-    crate::runtime_deadline::publish_packet_tcp_deadline(min_deadline);
+    crate::packet_timer_deadline::publish(min_deadline);
     if min_deadline <= crate::metrics::read_tsc_serialized() {
         profile_inc!(timer_immediate_deadlines);
     } else {
@@ -4878,7 +4878,7 @@ pub(crate) fn has_due_timer() -> bool {
     if !packet_mode_active() {
         return false;
     }
-    crate::runtime_deadline::has_due_deadline()
+    crate::packet_timer_deadline::has_due_deadline()
 }
 
 fn configured_packet_lane_count() -> usize {
@@ -5188,7 +5188,7 @@ pub fn init_net(base: u64, size: u64, host_initialized: bool) {
         lane.progress_timer_seq_seen.store(0, Ordering::Release);
     }
     if !packet_mode_active() {
-        crate::runtime_deadline::clear_packet_tcp_deadline();
+        crate::packet_timer_deadline::clear();
     }
 }
 

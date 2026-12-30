@@ -21,7 +21,7 @@ consumption precedes ParkAck, so host acknowledgement must not clear `Activate`.
 Use `needs_explicit_wake`, `is_reclaim_safe_for_transfer`, and `is_voluntary_idle`
 in policy code rather than treating all inactive states alike.
 
-Shared control-block reads validate the ABI. Runtime deadline polling uses bounded,
+Shared control-block reads validate the ABI. Packet timer deadline polling uses bounded,
 fallible snapshots and skips in-progress writers. Packet progress publication uses
 the selected lane when valid, falling back to the global block only when unscoped
 or unavailable. See [common ABI ownership](../hyperflux-common/AGENTS.md).

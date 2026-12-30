@@ -36,9 +36,9 @@
 //!         0x000D_0000 ├────────────────────────────────────────────┤ ← RUNTIME_CAPACITY_BASE
 //!                     │ Host-owned runtime-capacity block          │
 //!                     │ (stable live-capacity snapshot for guest)  │ 64 B
-//!         0x000D_0040 ├────────────────────────────────────────────┤ ← RUNTIME_DEADLINE_BASE
-//!                     │ Guest-owned runtime-deadline block         │
-//!                     │ (first Packet TCP timer, one per VM)       │ 64 B
+//!         0x000D_0040 ├────────────────────────────────────────────┤ ← PACKET_TIMER_DEADLINE_BASE
+//!                     │ Guest-owned Packet timer deadline          │
+//!                     │ (first TCP timer, one per VM)              │ 64 B
 //!         0x000D_0080 ├────────────────────────────────────────────┤ ← RUNTIME_PROGRESS_BASE
 //!                     │ Host-owned runtime-progress block          │
 //!                     │ (guest-visible runtime work sequences)     │ 64 B
@@ -304,12 +304,13 @@ const _: () = assert!(GDT_ADDR + GDT_SIZE as u64 <= BOOT_CONFIG_BASE);
 const _: () = assert!(crate::control::RUNTIME_CAPACITY_BASE >= GDT_ADDR + GDT_SIZE as u64);
 const _: () = assert!(crate::control::RUNTIME_CAPACITY_BASE + PAGE_SIZE as u64 <= BOOT_CONFIG_BASE);
 const _: () = assert!(
-    crate::control::RUNTIME_DEADLINE_BASE
+    crate::control::PACKET_TIMER_DEADLINE_BASE
         == crate::control::RUNTIME_CAPACITY_BASE
             + crate::control::RUNTIME_CAPACITY_BLOCK_SIZE as u64
 );
 const _: () = assert!(
-    crate::control::RUNTIME_DEADLINE_BASE + crate::control::RUNTIME_DEADLINE_BLOCK_SIZE as u64
+    crate::control::PACKET_TIMER_DEADLINE_BASE
+        + crate::control::PACKET_TIMER_DEADLINE_BLOCK_SIZE as u64
         == crate::control::RUNTIME_PROGRESS_BASE
 );
 const _: () = assert!(

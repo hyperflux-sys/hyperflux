@@ -1,31 +1,29 @@
 use core::sync::atomic::{Ordering, compiler_fence};
 
 use hyperflux_common::{
-    RUNTIME_DEADLINE_ABI_VERSION, RUNTIME_DEADLINE_BASE, RUNTIME_DEADLINE_NONE,
-    RUNTIME_DEADLINE_SOURCE_PACKET_TCP, RuntimeDeadlineBlock, RuntimeDeadlineSnapshot,
+    PACKET_TIMER_DEADLINE_ABI_VERSION, PACKET_TIMER_DEADLINE_BASE, PACKET_TIMER_DEADLINE_NONE,
+    PacketTimerDeadline, PacketTimerDeadlineSnapshot,
 };
 
-fn block() -> &'static RuntimeDeadlineBlock {
-    let block = unsafe { &*(RUNTIME_DEADLINE_BASE as *const RuntimeDeadlineBlock) };
+fn block() -> &'static PacketTimerDeadline {
+    let block = unsafe { &*(PACKET_TIMER_DEADLINE_BASE as *const PacketTimerDeadline) };
     assert_eq!(
-        block.abi_version, RUNTIME_DEADLINE_ABI_VERSION,
-        "runtime-deadline ABI version mismatch"
+        block.abi_version, PACKET_TIMER_DEADLINE_ABI_VERSION,
+        "packet-timer-deadline ABI version mismatch"
     );
     block
 }
 
-fn publish_deadline(source_mask: u64, deadline_guest_tsc: u64) {
+pub(crate) fn publish(deadline_guest_tsc: u64) {
     let block = block();
     loop {
         let raw_generation = block.raw_generation.load(Ordering::Acquire);
-        if RuntimeDeadlineBlock::raw_generation_in_progress(raw_generation) {
+        if PacketTimerDeadline::raw_generation_in_progress(raw_generation) {
             core::hint::spin_loop();
             continue;
         }
 
-        let current_deadline = block.next_deadline_guest_tsc.load(Ordering::Relaxed);
-        let current_source = block.source_mask.load(Ordering::Relaxed);
-        if current_deadline == deadline_guest_tsc && current_source == source_mask {
+        if block.next_deadline_guest_tsc.load(Ordering::Relaxed) == deadline_guest_tsc {
             return;
         }
 
@@ -46,7 +44,6 @@ fn publish_deadline(source_mask: u64, deadline_guest_tsc: u64) {
                 block
                     .next_deadline_guest_tsc
                     .store(deadline_guest_tsc, Ordering::Relaxed);
-                block.source_mask.store(source_mask, Ordering::Relaxed);
                 block.armed_count.store(armed_count, Ordering::Relaxed);
                 block.fired_count.store(fired_count, Ordering::Relaxed);
                 compiler_fence(Ordering::Release);
@@ -60,18 +57,16 @@ fn publish_deadline(source_mask: u64, deadline_guest_tsc: u64) {
     }
 }
 
-fn clear_deadline_source(source_mask: u64) {
+pub(crate) fn clear() {
     let block = block();
     loop {
         let raw_generation = block.raw_generation.load(Ordering::Acquire);
-        if RuntimeDeadlineBlock::raw_generation_in_progress(raw_generation) {
+        if PacketTimerDeadline::raw_generation_in_progress(raw_generation) {
             core::hint::spin_loop();
             continue;
         }
 
-        let current_source = block.source_mask.load(Ordering::Relaxed);
-        let new_source = current_source & !source_mask;
-        if current_source == new_source {
+        if block.next_deadline_guest_tsc.load(Ordering::Relaxed) == PACKET_TIMER_DEADLINE_NONE {
             return;
         }
 
@@ -83,17 +78,11 @@ fn clear_deadline_source(source_mask: u64) {
         ) {
             Ok(_) => {
                 let cleared_count = block.cleared_count.load(Ordering::Relaxed).wrapping_add(1);
-                let next_deadline = if new_source == 0 {
-                    RUNTIME_DEADLINE_NONE
-                } else {
-                    block.next_deadline_guest_tsc.load(Ordering::Relaxed)
-                };
 
                 compiler_fence(Ordering::Release);
                 block
                     .next_deadline_guest_tsc
-                    .store(next_deadline, Ordering::Relaxed);
-                block.source_mask.store(new_source, Ordering::Relaxed);
+                    .store(PACKET_TIMER_DEADLINE_NONE, Ordering::Relaxed);
                 block.cleared_count.store(cleared_count, Ordering::Relaxed);
                 compiler_fence(Ordering::Release);
                 block
@@ -106,15 +95,7 @@ fn clear_deadline_source(source_mask: u64) {
     }
 }
 
-pub(crate) fn publish_packet_tcp_deadline(deadline_guest_tsc: u64) {
-    publish_deadline(RUNTIME_DEADLINE_SOURCE_PACKET_TCP, deadline_guest_tsc);
-}
-
-pub(crate) fn clear_packet_tcp_deadline() {
-    clear_deadline_source(RUNTIME_DEADLINE_SOURCE_PACKET_TCP);
-}
-
-pub(crate) fn snapshot() -> RuntimeDeadlineSnapshot {
+pub(crate) fn snapshot() -> PacketTimerDeadlineSnapshot {
     block().stable_snapshot()
 }
 

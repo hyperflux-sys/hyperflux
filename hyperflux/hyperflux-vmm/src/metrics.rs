@@ -90,7 +90,7 @@ pub struct StartupSchedulerAdmissionTrace {
     pub vcpu_waiter_ready_tsc: u64,
     pub vcpu_kflux_start_enter_tsc: u64,
     pub first_slow_pass_tsc: u64,
-    pub after_runtime_deadline_wakes_tsc: u64,
+    pub after_packet_timer_deadline_wakes_tsc: u64,
     pub after_cleanup_tsc: u64,
     pub metrics_collected_tsc: u64,
     pub after_rebuild_pool_tsc: u64,
