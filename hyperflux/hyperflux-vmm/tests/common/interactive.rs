@@ -5,10 +5,12 @@ use std::sync::{Arc, Mutex, Once, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use hyperflux_common::{CONTROL_PLANE_BASE, CONTROL_PORT, ControlCommand, ControlStatus};
+use hyperflux_common::{
+    ATTACHED_DIR_PORT, CONTROL_PLANE_BASE, CONTROL_PORT, ControlCommand, ControlStatus,
+};
 use hyperflux_vmm::control::{ControlPlane, TransitionError};
 use hyperflux_vmm::vcpu::VcpuRunResult;
-use hyperflux_vmm::{ForcedPreemption, VcpuState, Vm, VmConfig};
+use hyperflux_vmm::{AttachedDirState, ForcedPreemption, VcpuState, Vm, VmConfig};
 
 static SIGUSR1_INIT: Once = Once::new();
 const TEST_PROBE_PORT: u16 = 0x511;
@@ -157,6 +159,7 @@ impl InteractiveVm {
     fn spawn_vcpu_threads(
         vcpus: Vec<hyperflux_vmm::VCpu>,
         control: Arc<ControlPlane>,
+        attached_dir: Arc<AttachedDirState>,
         serial_output: Arc<Mutex<Vec<u8>>>,
         probe_events: Arc<Mutex<Vec<ProbeEvent>>>,
         shutdown: Arc<AtomicBool>,
@@ -167,6 +170,7 @@ impl InteractiveVm {
 
         for mut vcpu in vcpus {
             let control = control.clone();
+            let attached_dir = attached_dir.clone();
             let serial_output = serial_output.clone();
             let probe_events = probe_events.clone();
             let shutdown = shutdown.clone();
@@ -257,6 +261,8 @@ impl InteractiveVm {
                                 Ok(VcpuRunResult::IoOut { port, data }) => {
                                     if port == 0x3f8 {
                                         serial_output.lock().unwrap().extend_from_slice(&data);
+                                    } else if port == ATTACHED_DIR_PORT {
+                                        attached_dir.handle_doorbell(&data);
                                     } else if port == TEST_PROBE_PORT && data.len() >= 2 {
                                         let value = u16::from_le_bytes([data[0], data[1]]);
                                         if let Some(kind) =
@@ -375,6 +381,7 @@ impl InteractiveVm {
         let (tids, handles) = Self::spawn_vcpu_threads(
             vcpus,
             control.clone(),
+            vm.attached_dir().clone(),
             serial_output.clone(),
             probe_events.clone(),
             shutdown.clone(),

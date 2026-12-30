@@ -31,7 +31,7 @@ pub use hyperflux_common::attached_dir::AttachedDirError;
 ///
 /// Every call is on the stack of its thread, so threads need no lock, and one can move
 /// to another vCPU between any two instructions.
-fn call_host(
+pub(crate) fn call_host(
     call: &mut AttachedDirCall,
     buffer: &mut [MaybeUninit<u8>],
 ) -> Result<(), AttachedDirError> {
@@ -55,7 +55,7 @@ fn call_host(
     }
 }
 
-fn close(handle: u32) {
+pub(crate) fn close(handle: u32) {
     let mut call = AttachedDirCall::new(OP_CLOSE);
     call.request.file_handle = handle;
     // It fails only for a handle that is not open.

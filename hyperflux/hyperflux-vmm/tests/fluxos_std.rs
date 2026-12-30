@@ -2,10 +2,13 @@
 //! `fluxos-std/guests`; the feature `std-guests` builds them.
 
 use std::fs;
+use std::os::unix::fs::symlink;
+use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hyperflux_vmm::control::TransitionError;
-use hyperflux_vmm::{ShutdownReason, VcpuState, Vm, VmConfig, VmOutput};
+use hyperflux_vmm::{AttachedDirSpec, ShutdownReason, VcpuState, VmConfig, VmOutput};
 
 mod common;
 use common::interactive::InteractiveVm;
@@ -22,12 +25,62 @@ fn config(num_vcpus: usize, args: &[&str]) -> VmConfig {
     }
 }
 
+/// The two directories that the guest `checks` reads.
+static FILES: LazyLock<[PathBuf; 2]> = LazyLock::new(|| {
+    make_files(&Path::new(env!("CARGO_TARGET_TMPDIR")).join("fluxos-std"))
+        .expect("make the files for the guest")
+});
+
+fn make_files(root: &Path) -> std::io::Result<[PathBuf; 2]> {
+    if root.exists() {
+        fs::remove_dir_all(root)?;
+    }
+    let (files, other) = (root.join("files"), root.join("other"));
+    for directory in [
+        &files.join("deep/er"),
+        &files.join("none"),
+        &files.join("many"),
+        &other,
+    ] {
+        fs::create_dir_all(directory)?;
+    }
+
+    fs::write(files.join("hello"), "hello\nworld\n")?;
+    fs::File::options()
+        .write(true)
+        .open(files.join("hello"))?
+        .set_modified(UNIX_EPOCH + Duration::new(1_700_000_000, 123_456_789))?;
+    fs::write(files.join("empty"), "")?;
+    fs::write(files.join("naïve [name]"), "name")?;
+    fs::write(files.join("deep/er/file"), "deep")?;
+    fs::write(other.join("hello"), "other")?;
+    let big: Vec<u8> = (0..(20 << 20) + 123).map(|i| (i % 251) as u8).collect();
+    fs::write(files.join("big"), big)?;
+    for number in 0..3000 {
+        let name = format!("a file with number {number}");
+        fs::write(files.join("many").join(&name), &name)?;
+    }
+
+    symlink("deep", files.join("to-deep"))?;
+    symlink("../other/hello", files.join("to-other"))?;
+    symlink("loop", files.join("loop"))?;
+    Ok([files, other])
+}
+
 /// What the guest `checks` expects.
 fn config_for_checks(num_vcpus: usize) -> VmConfig {
     VmConfig {
         env: [("GREETING", "hello world"), ("EMPTY", "")]
             .map(|(name, value)| (name.to_string(), value.to_string()))
             .to_vec(),
+        attached_dirs: ["files", "other"]
+            .into_iter()
+            .zip(&*FILES)
+            .map(|(label, host_path)| AttachedDirSpec {
+                label: label.to_string(),
+                host_path: host_path.clone(),
+            })
+            .collect(),
         ..config(num_vcpus, &["first", "two words"])
     }
 }
@@ -220,11 +273,12 @@ fn std_checks_pass_while_the_host_takes_cores() {
     let deadline = Instant::now() + Duration::from_secs(60);
     let mut cycles = 0;
     while !vm.serial_text().contains("all checks passed") {
-        let text = vm.serial_text();
-        assert!(
-            !text.contains("PANIC") && Instant::now() < deadline,
-            "after {cycles} preemptions of each vCPU:\n{text}"
-        );
+        if vm.serial_text().contains("PANIC") || Instant::now() > deadline {
+            // Let the guest finish its message.
+            std::thread::sleep(Duration::from_millis(100));
+            let text = vm.serial_text();
+            panic!("after {cycles} preemptions of each vCPU:\n{text}");
+        }
         for vcpu in 0..4 {
             preempt(&vm, vcpu);
         }

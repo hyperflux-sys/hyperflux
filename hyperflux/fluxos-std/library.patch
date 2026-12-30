@@ -139,6 +139,19 @@
          target_os = "hermit" => unsafe { hermit_abi::exit(code) },
          target_os = "linux" => unsafe {
              unique_thread_exit();
+--- a/std/src/sys/fs/mod.rs
++++ b/std/src/sys/fs/mod.rs
+@@ -46,6 +46,10 @@
+     target_os = "vexos" => {
+         mod vexos;
+         use vexos as imp;
++    }
++    target_os = "fluxos" => {
++        mod fluxos;
++        use fluxos as imp;
+     }
+     _ => {
+         mod unsupported;
 --- a/std/src/sys/io/error/mod.rs
 +++ b/std/src/sys/io/error/mod.rs
 @@ -1,4 +1,8 @@

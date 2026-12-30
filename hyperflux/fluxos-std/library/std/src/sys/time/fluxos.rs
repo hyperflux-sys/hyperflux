@@ -35,6 +35,10 @@ impl SystemTime {
         SystemTime(Duration::from_nanos(abi::fluxos_system_time()))
     }
 
+    pub const fn from_nanos(since_1970: u64) -> SystemTime {
+        SystemTime(Duration::from_nanos(since_1970))
+    }
+
     pub fn sub_time(&self, other: &SystemTime) -> Result<Duration, Duration> {
         self.0.checked_sub(other.0).ok_or_else(|| other.0 - self.0)
     }
