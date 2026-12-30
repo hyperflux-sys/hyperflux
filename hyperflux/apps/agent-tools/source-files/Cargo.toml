@@ -1,0 +1,17 @@
+[package]
+name = "source-files"
+description = "Finds the files that a tool works on"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+testing = []
+
+[dependencies]
+ignore = "0.4"
+serde_json.workspace = true
+
+# The compiler for Linux, where the tests run, does not know this system.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("fluxos"))'] }

@@ -1,0 +1,25 @@
+[package]
+name = "code-search"
+description = "Tools that search and read source code"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+encoding_rs_io = "0.1"
+grep-regex = "0.1"
+grep-searcher = "0.1"
+serde.workspace = true
+serde_json.workspace = true
+source-files.workspace = true
+tool-server.workspace = true
+
+[dev-dependencies]
+source-files = { workspace = true, features = ["testing"] }
+
+[target.'cfg(target_os = "fluxos")'.dependencies]
+hyperflux-fluxos = { path = "../../../hyperflux-fluxos", features = ["std"] }
+
+# The compiler for Linux, where the tests run, does not know this system.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("fluxos"))'] }
