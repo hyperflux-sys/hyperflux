@@ -27,7 +27,7 @@ maximum-tail helper.
   vCPU identity and ABI version are initialization metadata. Extension bytes are
   version-gated ABI space, not scratch memory. Queue delay is in nanoseconds.
 - Runtime capacity and progress blocks are host-owned. The two kinds of deadlines are
-  guest-owned: `RuntimeDeadlineBlock` has the first Packet TCP timer of the VM, and
+  guest-owned: `PacketTimerDeadline` has the first Packet TCP timer of the VM, and
   `SleepDeadlines` has the first sleeper of each vCPU, written only by that vCPU.
   Seqlock readers need stable snapshots; dataplane reads must skip
   in-progress writers instead of spinning without bound.

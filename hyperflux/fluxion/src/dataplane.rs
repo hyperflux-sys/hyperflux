@@ -681,9 +681,9 @@ pub struct Dataplane {
     /// still delivers the accepted request through KVM, so completion latency is
     /// tracked explicitly.
     pub runtime_timeshare_yield_generation_enabled: bool,
-    /// Due guest runtime deadlines observed by the dataplane.
+    /// Due guest Packet timer deadlines observed by the dataplane.
     pub runtime_timer_due_observations: u64,
-    /// Zero-core VM wake requests enqueued from due runtime deadlines.
+    /// Zero-core VM wake requests enqueued from due Packet timer deadlines.
     pub runtime_timer_wake_enqueues: u64,
     /// Runtime-deadline snapshots ignored because the guest ABI was invalid.
     pub runtime_timer_invalid_snapshots: u64,
@@ -707,14 +707,14 @@ pub struct Dataplane {
     pub runtime_progress_packet_tx_space_lane_publications: u64,
     /// Lane-scoped Packet timer progress publications.
     pub runtime_progress_packet_timer_lane_publications: u64,
-    /// Last due runtime-deadline generation published for each VM.
+    /// Last due packet-timer-deadline generation published for each VM.
     ///
-    /// Runtime deadlines are guest-owned publications. Treat each generation as
+    /// Packet timer deadlines are guest-owned publications. Treat each generation as
     /// a single host-visible event; repeated dataplane scans of the same due
     /// generation must not manufacture an unbounded Packet timer wake stream
     /// while a zero-core VM is still waiting to run and republish the deadline.
     pub runtime_timer_last_due_generation: HashMap<VmId, u64>,
-    /// Due runtime-deadline scans suppressed because the same VM generation was
+    /// Due packet-timer-deadline scans suppressed because the same VM generation was
     /// already published.
     pub runtime_timer_duplicate_due_suppressed: u64,
     /// Packet-mode local switch and external-backend queue.
@@ -852,7 +852,7 @@ fn vcpu_state_profile_label(state: VcpuState) -> &'static str {
 #[derive(Debug, Clone, Copy)]
 enum StartupAdmissionCheckpoint {
     FirstSlowPass,
-    AfterRuntimeDeadlineWakes,
+    AfterPacketTimerDeadlineWakes,
     AfterCleanup,
     MetricsCollected,
     AfterRebuildPool,
@@ -1465,9 +1465,9 @@ impl Dataplane {
                         trace.first_slow_pass_tsc = tsc;
                     }
                 }
-                StartupAdmissionCheckpoint::AfterRuntimeDeadlineWakes => {
-                    if trace.after_runtime_deadline_wakes_tsc == 0 {
-                        trace.after_runtime_deadline_wakes_tsc = tsc;
+                StartupAdmissionCheckpoint::AfterPacketTimerDeadlineWakes => {
+                    if trace.after_packet_timer_deadline_wakes_tsc == 0 {
+                        trace.after_packet_timer_deadline_wakes_tsc = tsc;
                     }
                 }
                 StartupAdmissionCheckpoint::AfterCleanup => {
@@ -1636,13 +1636,13 @@ impl Dataplane {
                 self.slow_pass_executions = self.slow_pass_executions.wrapping_add(1);
                 self.record_startup_admission_checkpoint(StartupAdmissionCheckpoint::FirstSlowPass);
 
-                // Runtime deadline wakes use generation-tracked dedup in
-                // `process_runtime_deadline_wakes`; guests are packet-I/O bound
+                // Packet timer deadline wakes use generation-tracked dedup in
+                // `process_packet_timer_deadline_wakes`; guests are packet-I/O bound
                 // with no sub-10µs deadline requirement, so slow-pass placement
                 // is safe.
-                self.process_runtime_deadline_wakes();
+                self.process_packet_timer_deadline_wakes();
                 self.record_startup_admission_checkpoint(
-                    StartupAdmissionCheckpoint::AfterRuntimeDeadlineWakes,
+                    StartupAdmissionCheckpoint::AfterPacketTimerDeadlineWakes,
                 );
 
                 // Housekeeping that does not need every-iter cadence.
@@ -3322,7 +3322,7 @@ impl Dataplane {
                         "vcpu_waiter_ready": admission_trace.vcpu_waiter_ready_tsc,
                         "vcpu_kflux_start_enter": admission_trace.vcpu_kflux_start_enter_tsc,
                         "first_slow_pass": admission_trace.first_slow_pass_tsc,
-                        "after_runtime_deadline_wakes": admission_trace.after_runtime_deadline_wakes_tsc,
+                        "after_packet_timer_deadline_wakes": admission_trace.after_packet_timer_deadline_wakes_tsc,
                         "after_cleanup": admission_trace.after_cleanup_tsc,
                         "metrics_collected": admission_trace.metrics_collected_tsc,
                         "after_rebuild_pool": admission_trace.after_rebuild_pool_tsc,
@@ -3540,9 +3540,9 @@ impl Dataplane {
                         })
                     })
                     .collect::<Vec<_>>();
-                let runtime_deadline =
+                let packet_timer_deadline =
                     vm.control
-                        .try_read_runtime_deadline_snapshot()
+                        .try_read_packet_timer_deadline_snapshot()
                         .map(|snapshot| {
                             let tsc_offset =
                                 vm.vm.tsc_offsets().first().copied().unwrap_or_default();
@@ -3555,7 +3555,6 @@ impl Dataplane {
                             };
                             serde_json::json!({
                                 "next_deadline_guest_tsc": snapshot.next_deadline_guest_tsc,
-                                "source_mask": snapshot.source_mask,
                                 "armed_count": snapshot.armed_count,
                                 "fired_count": snapshot.fired_count,
                                 "cleared_count": snapshot.cleared_count,
@@ -3638,7 +3637,7 @@ impl Dataplane {
                         "pending_network_wake": self.pending_network_wake_for_vm(vm.id),
                         "pending_network_wakes": pending_network_wakes,
                     },
-                    "runtime_deadline": runtime_deadline,
+                    "packet_timer_deadline": packet_timer_deadline,
                     "vcpus": vcpus,
                     "profile": profile.map(packet_profile_json),
                 }))
@@ -4626,7 +4625,7 @@ impl Dataplane {
                 serde_json::json!(packet_stats.zero_core_preferred_wakes),
             );
         }
-        let runtime_deadlines = serde_json::json!({
+        let packet_timer_deadlines = serde_json::json!({
             "due_observations": self.runtime_timer_due_observations,
             "wake_enqueues": self.runtime_timer_wake_enqueues,
             "invalid_snapshots": self.runtime_timer_invalid_snapshots,
@@ -4711,7 +4710,7 @@ impl Dataplane {
                 "packet_service": packet_service,
                 "core_policy": core_policy,
                 "kflux": kflux,
-                "runtime_deadlines": runtime_deadlines,
+                "packet_timer_deadlines": packet_timer_deadlines,
                 "runtime_progress": runtime_progress,
                 "runtime_congestion": runtime_congestion,
                 "packet_vms": packet_vms,
@@ -5029,7 +5028,7 @@ impl Dataplane {
     }
 
     #[doc(hidden)]
-    pub fn process_runtime_deadline_wakes(&mut self) {
+    pub fn process_packet_timer_deadline_wakes(&mut self) {
         let host_now_tsc = host_tsc_now_fence();
         for vm_idx in 0..self.vms.len() {
             if self.vms[vm_idx].status != VmStatus::Running
@@ -5040,7 +5039,7 @@ impl Dataplane {
 
             let Some(snapshot) = self.vms[vm_idx]
                 .control
-                .try_read_runtime_deadline_snapshot()
+                .try_read_packet_timer_deadline_snapshot()
             else {
                 self.runtime_timer_invalid_snapshots =
                     self.runtime_timer_invalid_snapshots.wrapping_add(1);
@@ -5550,7 +5549,7 @@ impl Dataplane {
         }
         let Some(snapshot) = self.vms[vm_idx]
             .control
-            .try_read_runtime_deadline_snapshot()
+            .try_read_packet_timer_deadline_snapshot()
         else {
             return 0;
         };

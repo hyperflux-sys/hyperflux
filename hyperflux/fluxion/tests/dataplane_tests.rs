@@ -24,10 +24,9 @@ use fluxion::monitor::{MonitorConfig, MonitorWriter};
 use fluxion::packet_service::PacketService;
 use fluxion::vcpu_spawner::VcpuThreadSpawner;
 use hyperflux_common::{
-    ControlCommand, ControlStatus, NET_DEFAULT_MTU, RUNTIME_DEADLINE_ABI_VERSION,
-    RUNTIME_DEADLINE_BASE, RUNTIME_DEADLINE_SOURCE_PACKET_TCP, RUNTIME_PROGRESS_BASE,
-    RUNTIME_YIELD_BASE, RuntimeDeadlineBlock, RuntimeProgressBlock, RuntimeYieldBlock,
-    VcpuControlBlock, control_block_addr,
+    ControlCommand, ControlStatus, NET_DEFAULT_MTU, PACKET_TIMER_DEADLINE_ABI_VERSION,
+    PACKET_TIMER_DEADLINE_BASE, PacketTimerDeadline, RUNTIME_PROGRESS_BASE, RUNTIME_YIELD_BASE,
+    RuntimeProgressBlock, RuntimeYieldBlock, VcpuControlBlock, control_block_addr,
 };
 use hyperflux_vmm::VCpu;
 use hyperflux_vmm::control::{ControlPlane, VcpuState};
@@ -221,44 +220,41 @@ fn publish_test_running(vm: &ManagedVm, vcpu_id: usize) {
         .expect("test vCPU should accept Running status");
 }
 
-fn runtime_deadline_block_ptr(fixture: &mut TestVmFixture) -> *mut RuntimeDeadlineBlock {
+fn packet_timer_deadline_block_ptr(fixture: &mut TestVmFixture) -> *mut PacketTimerDeadline {
     unsafe {
         fixture
             ._memory
             .as_mut_ptr()
-            .add(RUNTIME_DEADLINE_BASE as usize)
-            .cast::<RuntimeDeadlineBlock>()
+            .add(PACKET_TIMER_DEADLINE_BASE as usize)
+            .cast::<PacketTimerDeadline>()
     }
 }
 
-fn runtime_deadline_block(fixture: &mut TestVmFixture) -> &RuntimeDeadlineBlock {
-    unsafe { &*runtime_deadline_block_ptr(fixture) }
+fn packet_timer_deadline_block(fixture: &mut TestVmFixture) -> &PacketTimerDeadline {
+    unsafe { &*packet_timer_deadline_block_ptr(fixture) }
 }
 
 fn publish_packet_deadline_to_block(
-    block: &RuntimeDeadlineBlock,
+    block: &PacketTimerDeadline,
     deadline_guest_tsc: u64,
     generation: u64,
 ) {
     block.raw_generation.store(
-        RuntimeDeadlineBlock::encode_generation(generation, true),
+        PacketTimerDeadline::encode_generation(generation, true),
         Ordering::Release,
     );
     block
         .next_deadline_guest_tsc
         .store(deadline_guest_tsc, Ordering::Relaxed);
-    block
-        .source_mask
-        .store(RUNTIME_DEADLINE_SOURCE_PACKET_TCP, Ordering::Relaxed);
     block.armed_count.store(generation, Ordering::Relaxed);
     block.raw_generation.store(
-        RuntimeDeadlineBlock::encode_generation(generation, false),
+        PacketTimerDeadline::encode_generation(generation, false),
         Ordering::Release,
     );
 }
 
 fn publish_packet_deadline(fixture: &mut TestVmFixture, deadline_guest_tsc: u64) {
-    publish_packet_deadline_to_block(runtime_deadline_block(fixture), deadline_guest_tsc, 1);
+    publish_packet_deadline_to_block(packet_timer_deadline_block(fixture), deadline_guest_tsc, 1);
 }
 
 fn runtime_progress_block_ptr(fixture: &mut TestVmFixture) -> *mut RuntimeProgressBlock {
@@ -7211,12 +7207,12 @@ fn test_packet_parked_executor_busy_wake_skips_a_stale_pool_entry_for_an_occupie
 }
 
 #[test]
-fn test_due_runtime_deadline_enqueues_zero_core_packet_vm_wake() {
+fn test_due_packet_timer_deadline_enqueues_zero_core_packet_vm_wake() {
     let mut packet = test_packet_vm(1, 202);
     publish_packet_deadline(&mut packet, 0);
     let mut dataplane = test_dataplane(vec![7], vec![packet.vm]);
 
-    dataplane.process_runtime_deadline_wakes();
+    dataplane.process_packet_timer_deadline_wakes();
 
     assert!(dataplane.pending_network_wakes.contains_key(&(1, Some(0))));
     assert_eq!(dataplane.runtime_timer_due_observations, 1);
@@ -7236,15 +7232,15 @@ fn test_due_runtime_deadline_enqueues_zero_core_packet_vm_wake() {
 }
 
 #[test]
-fn test_due_runtime_deadline_generation_is_one_shot_until_republished() {
+fn test_due_packet_timer_deadline_generation_is_one_shot_until_republished() {
     let mut packet = test_packet_vm(1, 202);
     publish_packet_deadline(&mut packet, 0);
-    let deadline_block = runtime_deadline_block_ptr(&mut packet);
+    let deadline_block = packet_timer_deadline_block_ptr(&mut packet);
     let mut dataplane = test_dataplane(vec![7], vec![packet.vm]);
 
-    dataplane.process_runtime_deadline_wakes();
+    dataplane.process_packet_timer_deadline_wakes();
     dataplane.pending_network_wakes.clear();
-    dataplane.process_runtime_deadline_wakes();
+    dataplane.process_packet_timer_deadline_wakes();
 
     assert_eq!(dataplane.runtime_timer_due_observations, 1);
     assert_eq!(dataplane.runtime_timer_wake_enqueues, 1);
@@ -7258,7 +7254,7 @@ fn test_due_runtime_deadline_generation_is_one_shot_until_republished() {
     unsafe {
         publish_packet_deadline_to_block(&*deadline_block, 0, 2);
     }
-    dataplane.process_runtime_deadline_wakes();
+    dataplane.process_packet_timer_deadline_wakes();
 
     assert!(dataplane.pending_network_wakes.contains_key(&(1, Some(0))));
     assert_eq!(dataplane.runtime_timer_due_observations, 2);
@@ -7267,12 +7263,12 @@ fn test_due_runtime_deadline_generation_is_one_shot_until_republished() {
 }
 
 #[test]
-fn test_future_runtime_deadline_does_not_wake_zero_core_packet_vm() {
+fn test_future_packet_timer_deadline_does_not_wake_zero_core_packet_vm() {
     let mut packet = test_packet_vm(1, 202);
     publish_packet_deadline(&mut packet, u64::MAX - 1);
     let mut dataplane = test_dataplane(vec![7], vec![packet.vm]);
 
-    dataplane.process_runtime_deadline_wakes();
+    dataplane.process_packet_timer_deadline_wakes();
 
     assert!(!dataplane.pending_network_wakes.contains_key(&(1, Some(0))));
     assert_eq!(dataplane.runtime_timer_due_observations, 0);
@@ -7281,7 +7277,7 @@ fn test_future_runtime_deadline_does_not_wake_zero_core_packet_vm() {
 }
 
 #[test]
-fn test_due_runtime_deadline_does_not_duplicate_wake_for_active_vm() {
+fn test_due_packet_timer_deadline_does_not_duplicate_wake_for_active_vm() {
     let mut packet = test_packet_vm(1, 202);
     publish_packet_deadline(&mut packet, 0);
     packet
@@ -7291,7 +7287,7 @@ fn test_due_runtime_deadline_does_not_duplicate_wake_for_active_vm() {
         .expect("activate packet VM");
     let mut dataplane = test_dataplane(vec![7], vec![packet.vm]);
 
-    dataplane.process_runtime_deadline_wakes();
+    dataplane.process_packet_timer_deadline_wakes();
 
     assert!(!dataplane.pending_network_wakes.contains_key(&(1, Some(0))));
     assert_eq!(dataplane.runtime_timer_due_observations, 1);
@@ -7301,14 +7297,15 @@ fn test_due_runtime_deadline_does_not_duplicate_wake_for_active_vm() {
 }
 
 #[test]
-fn test_invalid_runtime_deadline_snapshot_is_ignored() {
+fn test_invalid_packet_timer_deadline_snapshot_is_ignored() {
     let mut packet = test_packet_vm(1, 202);
     unsafe {
-        (*runtime_deadline_block_ptr(&mut packet)).abi_version = RUNTIME_DEADLINE_ABI_VERSION + 1;
+        (*packet_timer_deadline_block_ptr(&mut packet)).abi_version =
+            PACKET_TIMER_DEADLINE_ABI_VERSION + 1;
     }
     let mut dataplane = test_dataplane(vec![7], vec![packet.vm]);
 
-    dataplane.process_runtime_deadline_wakes();
+    dataplane.process_packet_timer_deadline_wakes();
 
     assert!(!dataplane.pending_network_wakes.contains_key(&(1, Some(0))));
     assert_eq!(dataplane.runtime_timer_due_observations, 0);
@@ -7317,7 +7314,7 @@ fn test_invalid_runtime_deadline_snapshot_is_ignored() {
 }
 
 #[test]
-fn test_due_runtime_deadline_with_invalid_progress_abi_still_enqueues_core_wake() {
+fn test_due_packet_timer_deadline_with_invalid_progress_abi_still_enqueues_core_wake() {
     let mut packet = test_packet_vm(1, 202);
     publish_packet_deadline(&mut packet, 0);
     unsafe {
@@ -7326,7 +7323,7 @@ fn test_due_runtime_deadline_with_invalid_progress_abi_still_enqueues_core_wake(
     }
     let mut dataplane = test_dataplane(vec![7], vec![packet.vm]);
 
-    dataplane.process_runtime_deadline_wakes();
+    dataplane.process_packet_timer_deadline_wakes();
 
     assert!(dataplane.pending_network_wakes.contains_key(&(1, Some(0))));
     assert_eq!(dataplane.runtime_timer_due_observations, 1);
