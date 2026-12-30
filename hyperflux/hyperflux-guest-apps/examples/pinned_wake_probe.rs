@@ -1,8 +1,10 @@
 //! A thread pinned to a sleeping vCPU has to run after another vCPU wakes it.
 //!
 //! The coordinator is pinned to vCPU 0 and the worker to vCPU 1. They take
-//! turns, and nothing else in the VM is ready to run. The test leaves the VM one
-//! core, so the host has to give it to the vCPU that has the ready thread.
+//! turns, and nothing else in the VM is ready to run. In the first turn, the
+//! coordinator computes until the worker has run, so each of them needs a core.
+//! Then the test leaves the VM one core, and the host has to give it to the vCPU
+//! that has the ready thread.
 
 #![no_std]
 #![no_main]
@@ -16,10 +18,13 @@ use core::time::Duration;
 
 use hyperflux_fluxos::fluxos::experimental::current_vcpu_id;
 use hyperflux_fluxos::sync::Semaphore;
-use hyperflux_fluxos::time::Instant;
+use hyperflux_fluxos::time::{Instant, sleep};
 use hyperflux_fluxos::{hint, serial_println, spawn_closure, spawn_pinned_closure, yield_now};
 
 hyperflux_fluxos::entry!(main);
+
+/// Long enough for a vCPU that has nothing to run to give up its core.
+const PAUSE: Duration = Duration::from_millis(100);
 
 /// Long enough for the test to take one of the cores away meanwhile.
 const DURATION: Duration = Duration::from_secs(1);
@@ -27,6 +32,7 @@ const DURATION: Duration = Duration::from_secs(1);
 struct Turns {
     /// Whether the vCPU has its pinned thread.
     taken: [AtomicBool; 2],
+    worker_ran: AtomicBool,
     coordinator: Semaphore,
     worker: Semaphore,
     done: Semaphore,
@@ -40,6 +46,14 @@ fn take_turns(turns: &Turns) {
     }
     if vcpu == 0 {
         turns.coordinator.acquire();
+        sleep(PAUSE);
+        turns.worker.release();
+        while !turns.worker_ran.load(Ordering::Acquire) {
+            hint::spin_loop();
+        }
+        turns.coordinator.acquire();
+        serial_println!("pinned_wake_probe: ready");
+
         let start = Instant::now();
         while start.elapsed() < DURATION {
             turns.worker.release();
@@ -49,6 +63,7 @@ fn take_turns(turns: &Turns) {
     } else {
         loop {
             turns.worker.acquire();
+            turns.worker_ran.store(true, Ordering::Release);
             turns.coordinator.release();
         }
     }
@@ -57,6 +72,7 @@ fn take_turns(turns: &Turns) {
 fn main() {
     let turns = Arc::new(Turns {
         taken: [AtomicBool::new(false), AtomicBool::new(false)],
+        worker_ran: AtomicBool::new(false),
         coordinator: Semaphore::new(0),
         worker: Semaphore::new(0),
         done: Semaphore::new(0),
@@ -81,7 +97,7 @@ fn main() {
         yield_now();
     }
 
-    serial_println!("pinned_wake_probe: ready");
+    serial_println!("pinned_wake_probe: started");
     turns.coordinator.release();
     turns.done.acquire();
     serial_println!("pinned_wake_probe: ok");
