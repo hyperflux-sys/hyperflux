@@ -294,13 +294,7 @@ impl SocketAccess {
     /// this returns.
     fn bind(self, path: &Path) -> std::io::Result<UnixListener> {
         let denied = if self.group.is_some() { 0o117 } else { 0o177 };
-        // SAFETY: umask cannot fail. It is process-wide, so a file that another
-        // thread creates in between gets the stricter mode too.
-        let previous = unsafe { libc::umask(denied) };
-        let listener = UnixListener::bind(path);
-        // SAFETY: as above.
-        unsafe { libc::umask(previous) };
-        let listener = listener?;
+        let listener = bind_with_umask(path, denied)?;
         // Not `chown`: that would follow a link put in the socket's place.
         if let Err(error) = lchown(path, self.owner, self.group) {
             let _ = std::fs::remove_file(path);
@@ -315,6 +309,21 @@ impl SocketAccess {
         }
         Ok(listener)
     }
+}
+
+/// All threads of a process share one umask, so changing it would also change the mode
+/// of files that others create meanwhile. This uses a thread with a umask of its own.
+fn bind_with_umask(path: &Path, umask: libc::mode_t) -> std::io::Result<UnixListener> {
+    let bind = || {
+        // SAFETY: this only gives the thread its own umask and current directory.
+        if unsafe { libc::unshare(libc::CLONE_FS) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: umask cannot fail.
+        unsafe { libc::umask(umask) };
+        UnixListener::bind(path)
+    };
+    thread::scope(|scope| scope.spawn(bind).join()).expect("binding a socket does not panic")
 }
 
 /// Look up a group by name or number, for `--socket-group`.
@@ -597,6 +606,33 @@ mod tests {
         assert_eq!(socket.mode() & 0o777, 0o660);
         assert_eq!(socket.gid(), gid);
         drop(server);
+        std::fs::remove_dir(&dir).expect("server removes its socket and pidfile");
+    }
+
+    #[test]
+    fn creating_the_socket_does_not_affect_other_threads() {
+        let dir = socket_dir("socket-umask");
+        let mode = |name: &str| {
+            let path = dir.join(name);
+            std::fs::write(&path, "").expect("create a file");
+            let mode = std::fs::metadata(&path).expect("stat the file").mode();
+            std::fs::remove_file(&path).expect("remove the file");
+            mode
+        };
+        let expected = mode("file");
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        thread::scope(|scope| {
+            let files = scope.spawn(|| {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    assert_eq!(mode("other-file"), expected);
+                }
+            });
+            for _ in 0..200 {
+                drop(bind_in(&dir, SocketAccess::default()).expect("bind"));
+            }
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            files.join().expect("the mode stays the same");
+        });
         std::fs::remove_dir(&dir).expect("server removes its socket and pidfile");
     }
 
