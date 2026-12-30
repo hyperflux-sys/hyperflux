@@ -23,8 +23,18 @@ CASE_LABELS = {
         "cloud-hypervisor",
         "cgroup-colocation",
     ),
+    "ch-cgroup-tap-colocated": (
+        "CH cgroup tap Memcached+x264",
+        "cloud-hypervisor",
+        "cgroup-colocation",
+    ),
     "ch-hotplug-vhost-colocated": (
         "CH hotplug vhost Memcached+x264",
+        "cloud-hypervisor",
+        "hotplug-colocation",
+    ),
+    "ch-hotplug-tap-colocated": (
+        "CH hotplug tap Memcached+x264",
         "cloud-hypervisor",
         "hotplug-colocation",
     ),

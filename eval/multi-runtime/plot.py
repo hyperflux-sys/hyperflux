@@ -149,6 +149,16 @@ def plot_latency(
                     markersize=4,
                     label=spec["label"],
                 )
+                low, high = f"{metric}_min", f"{metric}_max"
+                if low in series and high in series:  # from campaign_medians.py
+                    ax.vlines(
+                        series["rate_krps"],
+                        series[low],
+                        series[high],
+                        color=spec["color"],
+                        linewidth=1.2,
+                        zorder=1,  # behind the markers
+                    )
             ax.set_yscale("log")
             ax.grid(True, which="major", axis="both", linestyle=":", linewidth=0.7, alpha=0.55)
             ax.grid(True, which="minor", axis="y", linestyle=":", linewidth=0.4, alpha=0.25)

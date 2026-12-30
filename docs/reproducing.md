@@ -172,7 +172,7 @@ A latency-critical VM shares a pool of cores with a best-effort VM.
 | How do the latency-critical programs behave alone? | [`eval/alone-measure/run.sh`](../eval/alone-measure/README.md) | kFlux, Packet, TPC-H | 1 hour |
 | How do they behave with a best-effort VM? | [`eval/colocation-sweep/run.sh`](../eval/colocation-sweep/README.md) | kFlux, Packet, TPC-H | 30 minutes |
 | How does that compare with Firecracker and Cloud Hypervisor? | [`eval/multi-runtime/run.sh`](../eval/multi-runtime/README.md) | kFlux, Packet, both systems | 2 hours |
-| What happens when load jumps? | [`eval/bursty/run.sh`](../eval/bursty/README.md) | kFlux, Packet, both systems | 5 minutes |
+| What happens when load jumps? | [`eval/bursty/run.sh`](../eval/bursty/README.md) | kFlux, Packet, both systems | 15 minutes |
 | What about two of each kind of VM? | [`eval/colocation-2x2/run.sh`](../eval/colocation-2x2/README.md) | kFlux, Packet, TPC-H | 3 minutes |
 | Can idle waiting time be lent to another VM? | [`eval/resource-efficiency/run.py`](../eval/resource-efficiency/README.md) | kFlux | See its README |
 

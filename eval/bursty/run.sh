@@ -37,6 +37,8 @@ Cases:
   fc-cgroup-colocated
   ch-cgroup-vhost-colocated
   ch-hotplug-vhost-colocated
+  ch-cgroup-tap-colocated
+  ch-hotplug-tap-colocated
   hyperflux-elastic
   fc-cgroup
   ch-cgroup-vhost
@@ -94,6 +96,8 @@ ALL_CASES=(
   fc-cgroup-colocated
   ch-cgroup-vhost-colocated
   ch-hotplug-vhost-colocated
+  ch-cgroup-tap-colocated
+  ch-hotplug-tap-colocated
 )
 OPTIONAL_CASES=(
   hyperflux-elastic
@@ -617,7 +621,7 @@ ch_vhost_backend_scope=exclusive_service_cores
 hyperflux_service_cores_outside_vm_envelope=1
 hyperflux_network_mode=packet_af_packet
 firecracker_network_mode=tap
-cloud_hypervisor_network_mode=vhost_user_net
+cloud_hypervisor_network_mode=from_case_name
 baseline_boot_vcpus=${BOOT_VCPUS}
 baseline_low_lc_cores=${LOW_CORES}
 baseline_mid_lc_cores=${MID_CORES}
@@ -700,7 +704,7 @@ value_bytes=${VALUE_BYTES:-256}
 cache_mb=${CACHE_MB:-64}
 seed=${SEED:-1}
 max_connections=${MAX_CONNECTIONS:-4096}
-ch_net_mode=vhost-user-net
+ch_net_mode=from_case_name
 x264_connections=${X264_CONNECTIONS:-4}
 x264_width=${X264_WIDTH:-352}
 x264_height=${X264_HEIGHT:-288}
@@ -762,9 +766,9 @@ $(baseline_schedule_description)
   the cgroup baseline focused on core-budget actuation rather than the default
   100 ms CFS bandwidth period.
 - Cloud Hypervisor hotplug: both LC and BE VMs boot ${BOOT_VCPUS} vCPUs with
-  ${CH_QUEUE_COUNT} vhost queues ($((CH_QUEUE_COUNT / 2)) queue pairs). Before
-  either driver starts, the paired actuator resizes LC to ${LOW_CORES} vCPUs
-  and BE to ${BE_LOW_CORES} vCPUs. At each phase boundary it applies the shared
+  ${CH_QUEUE_COUNT} vhost queues ($((CH_QUEUE_COUNT / 2)) queue pairs), or one TAP queue pair
+  in the tap cases. Before either driver starts, the paired actuator resizes LC to
+  ${LOW_CORES} vCPUs and BE to ${BE_LOW_CORES} vCPUs. At each phase boundary it applies the shared
   LC:BE schedule (${LOW_CORES}:${BE_LOW_CORES}, ${MID_CORES}:${BE_MID_CORES},
   ${HIGH_CORES}:${BE_HIGH_CORES}), shrinking the donor before growing the recipient.
 
@@ -1131,6 +1135,7 @@ run_paired_colocation_case() {
   local case_name="$2"
   local vm_kind="$3"
   local actuator_mode="$4"
+  local ch_net="${5:-vhost}"
   local rep_dir
   rep_dir="$(printf '%02d' "${rep}")"
   local case_root="${OUT_ROOT}/rep-${rep_dir}/${case_name}"
@@ -1219,8 +1224,7 @@ run_paired_colocation_case() {
       lc_script="bench/ch-memcached/run.sh"
       be_script="bench/ch-x264/run.sh"
       lc_env+=(
-        "BACKEND_LABEL=cloud-hypervisor-${actuator_mode}-colocated-vhost"
-        "CH_NET_MODE=vhost-user-net"
+        "BACKEND_LABEL=cloud-hypervisor-${actuator_mode}-colocated-${ch_net}"
         "CH_VCPUS=${BOOT_VCPUS}"
         "CH_MAX_VCPUS=${BOOT_VCPUS}"
         "CH_CORES=${DEFAULT_VM_HOST_CORES}"
@@ -1229,11 +1233,9 @@ run_paired_colocation_case() {
         "CH_STARTED_FILE=${lc_started}"
         "CH_START_POLL_SEC=0.001"
         "CH_REBUILD_ROOTFS=${CH_REBUILD_ROOTFS:-0}"
-        "CH_NET_QUEUES=${CH_QUEUE_COUNT}"
       )
       be_env+=(
-        "BACKEND_LABEL=cloud-hypervisor-${actuator_mode}-colocated-vhost"
-        "CH_NET_MODE=vhost-user-net"
+        "BACKEND_LABEL=cloud-hypervisor-${actuator_mode}-colocated-${ch_net}"
         "CH_VCPUS=${BOOT_VCPUS}"
         "CH_MAX_VCPUS=${BOOT_VCPUS}"
         "CH_CORES=${DEFAULT_VM_HOST_CORES}"
@@ -1242,10 +1244,21 @@ run_paired_colocation_case() {
         "CH_STARTED_FILE=${be_started}"
         "CH_START_POLL_SEC=0.001"
         "CH_REBUILD_ROOTFS=${CH_REBUILD_ROOTFS:-0}"
-        "CH_NET_QUEUES=${CH_QUEUE_COUNT}"
       )
-      lc_env+=("CH_VHOST_BACKEND_CORES=${DEFAULT_SERVICE_CORES}")
-      be_env+=("CH_VHOST_BACKEND_CORES=${DEFAULT_SERVICE_CORES}")
+      local -a net_env
+      case "${ch_net}" in
+        vhost)
+          net_env=(
+            "CH_NET_MODE=vhost-user-net"
+            "CH_NET_QUEUES=${CH_QUEUE_COUNT}"
+            "CH_VHOST_BACKEND_CORES=${DEFAULT_SERVICE_CORES}"
+          )
+          ;;
+        tap) net_env=("CH_NET_MODE=tap" "CH_NET_QUEUES=2") ;;
+        *) die "unknown Cloud Hypervisor network ${ch_net}" ;;
+      esac
+      lc_env+=("${net_env[@]}")
+      be_env+=("${net_env[@]}")
       if [[ "${actuator_mode}" == "hotplug" ]]; then
         lc_env+=("CH_ONLINE_HOTPLUG_CPUS=1")
         be_env+=("CH_ONLINE_HOTPLUG_CPUS=1")
@@ -1514,6 +1527,12 @@ run_case() {
       ;;
     ch-hotplug-vhost-colocated)
       run_paired_colocation_case "${rep}" "${case_name}" ch hotplug || rc=$?
+      ;;
+    ch-cgroup-tap-colocated)
+      run_paired_colocation_case "${rep}" "${case_name}" ch cgroup tap || rc=$?
+      ;;
+    ch-hotplug-tap-colocated)
+      run_paired_colocation_case "${rep}" "${case_name}" ch hotplug tap || rc=$?
       ;;
     hyperflux-elastic)
       run_direct_case "${rep}" "${case_name}" bench/memcached-hyperflux/run.sh \

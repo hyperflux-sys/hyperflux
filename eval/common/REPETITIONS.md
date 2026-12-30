@@ -45,7 +45,7 @@ eval/multi-runtime/run.sh --campaign --mode pilot \
 # Every configuration and load in campaigns.json.
 eval/multi-runtime/run.sh --campaign --out-root /tmp/hyperflux-repetitions/multi-full
 
-# Four complete 10K/30K/50K cycles per repetition, all four configurations.
+# Four complete 10K/30K/50K cycles per repetition, every configuration.
 eval/bursty/run.sh --campaign --out-root /tmp/hyperflux-repetitions/bursty-full
 
 # Three pairs at selected loads, then the full paired sweep.
@@ -69,6 +69,9 @@ eval/multi-runtime/run.sh --campaign --resume --out-root /tmp/hyperflux-repetiti
 eval/multi-runtime/run.sh --campaign --analysis-only --out-root /tmp/hyperflux-repetitions/multi-full
 # Figures; needs a Python with matplotlib.
 python3 eval/common/repetition_plot.py --root /tmp/hyperflux-repetitions/multi-full
+# The multi-runtime latency figure, from the medians of a campaign.
+python3 eval/multi-runtime/campaign_medians.py --root /tmp/hyperflux-repetitions/multi-full --out medians.csv
+python3 eval/multi-runtime/plot.py --csv medians.csv --out-dir .
 
 python3 -m unittest discover -s eval/common -p test_repetitions.py -v
 ```
@@ -82,7 +85,7 @@ performance comparisons. Bursty smoke retains complete timing semantics.
 ## Campaign matrix and settings
 
 [`campaigns.json`](campaigns.json) lists the cells of each suite: fifteen
-configurations by eight rates for multi-runtime, four cases for bursty, and the
+configurations by eight rates for multi-runtime, six cases for bursty, and the
 rates of each workload pair for colocation-sweep. Edit it, or pass `--cases` and
 `--rates`, to run something else.
 
