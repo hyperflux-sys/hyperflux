@@ -1,10 +1,11 @@
 pub mod guests;
+#[allow(dead_code)]
+pub mod interactive;
 
 use std::collections::BTreeSet;
 use std::fs;
 use std::sync::Once;
 
-use hyperflux_common::DEFAULT_VM_MEMORY_SIZE;
 use hyperflux_vmm::{Vm, VmConfig, VmOutput};
 
 use guests::guest_app_path;
@@ -34,12 +35,16 @@ pub fn load_guest_app_binary(name: &str) -> Vec<u8> {
 }
 
 #[allow(dead_code)]
-fn build_vm(binary: &[u8], num_vcpus: usize) -> Vm {
-    let config = VmConfig {
+fn with_vcpus(num_vcpus: usize) -> VmConfig {
+    VmConfig {
         num_vcpus,
-        memory_size: DEFAULT_VM_MEMORY_SIZE,
         ..VmConfig::default()
-    };
+    }
+}
+
+/// Creates a VM that is ready to run `binary`. No vCPU is active yet.
+#[allow(dead_code)]
+pub fn build_vm(binary: &[u8], config: VmConfig) -> Vm {
     let mut vm = Vm::new(config).expect("Failed to create VM");
     let loaded = vm.load_elf(binary).expect("Failed to load ELF");
     vm.setup_vcpus(loaded.entry_point)
@@ -78,7 +83,7 @@ pub fn run_app_unmanaged(binary: &[u8], num_vcpus: usize) -> VmOutput {
 
 #[allow(dead_code)]
 pub fn run_app_with_vm_unmanaged(binary: &[u8], num_vcpus: usize) -> (VmOutput, Vm) {
-    let mut vm = build_vm(binary, num_vcpus);
+    let mut vm = build_vm(binary, with_vcpus(num_vcpus));
     let output = vm.run().expect("Failed to run VM");
     (output, vm)
 }
@@ -110,7 +115,7 @@ pub fn run_app_with_vm_active_vcpus(
     num_vcpus: usize,
     active_vcpus: &[(usize, usize)],
 ) -> (VmOutput, Vm) {
-    let mut vm = build_vm(binary, num_vcpus);
+    let mut vm = build_vm(binary, with_vcpus(num_vcpus));
     activate_vcpus(&mut vm, num_vcpus, active_vcpus);
     let output = vm.run().expect("Failed to run VM");
     (output, vm)
