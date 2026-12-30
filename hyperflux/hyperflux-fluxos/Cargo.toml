@@ -32,6 +32,9 @@ debug = []
 # For guests that use the Rust standard library, which defines part of what
 # `entry!` does. Needs the target x86_64-unknown-fluxos; see ../fluxos-std.
 std = []
+# Lets the program use AVX and AVX2, by saving their registers when the host takes a
+# core. Without it, AVX instructions stop the VM with a message.
+avx2 = []
 stack-diag = ["hyperflux-common/diagnostics"]
 # No-op: allows `--features testing` passed globally by rust-analyzer without error.
 testing = []

@@ -11,6 +11,9 @@ description = "Guests that test the Rust standard library on FluxOS"
 fluxos-c-library = { path = "../c-library" }
 hyperflux-fluxos = { path = "../../hyperflux-fluxos", features = ["std"] }
 
+[features]
+avx2 = ["hyperflux-fluxos/avx2"]
+
 [build-dependencies]
 cc = "1"
 

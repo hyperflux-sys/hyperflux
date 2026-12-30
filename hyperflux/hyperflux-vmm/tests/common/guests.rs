@@ -27,6 +27,12 @@ pub fn std_guest_path(name: &str) -> PathBuf {
     ))
 }
 
+/// Path of the guest `avx2`, built with the feature of the same name.
+#[allow(dead_code)]
+pub fn avx2_guest_path() -> PathBuf {
+    built_guest("fluxos-std/guests/target/avx2/x86_64-unknown-fluxos/release/avx2")
+}
+
 fn built_guest(program: &str) -> PathBuf {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()

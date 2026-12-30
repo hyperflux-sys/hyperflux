@@ -307,6 +307,21 @@ fn build_std_guests(std_dir: &Path) {
         &["build", "--release"],
         "fluxos-std/guests",
     );
+    // A program with the feature, next to the same one without it.
+    cargo_build(
+        &std_dir.join("guests"),
+        &[
+            "build",
+            "--release",
+            "--bin",
+            "avx2",
+            "--features",
+            "avx2",
+            "--target-dir",
+            "target/avx2",
+        ],
+        "fluxos-std/guests with AVX2",
+    );
 }
 
 fn verify_guest_app_manifest_examples(guest_apps_dir: &Path) {

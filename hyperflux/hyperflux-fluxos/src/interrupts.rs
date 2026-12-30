@@ -9,6 +9,8 @@ use crate::sched::complete_forced_preempt;
 use crate::thread::{AsyncThreadContext, Thread};
 
 const KERNEL_CODE_SELECTOR: u16 = 0x8;
+/// The CPU does not know an instruction, or FluxOS has not turned it on.
+const INVALID_OPCODE_VECTOR: usize = 6;
 const INTERRUPT_GATE_TYPE: u8 = 0x8F;
 
 const PREEMPT_PENDING_OFFSET: usize = offset_of!(PerVcpu, preempt_pending);
@@ -16,8 +18,8 @@ const PREEMPT_HANDLER_ACTIVE_OFFSET: usize = offset_of!(PerVcpu, preempt_handler
 const PREEMPT_OWNER_STATE_OFFSET: usize = offset_of!(PerVcpu, preempt_owner_state);
 const THREAD_ASYNC_STACK_PTR_OFFSET: usize =
     offset_of!(Thread, async_context) + offset_of!(AsyncThreadContext, stack_ptr);
-const THREAD_ASYNC_FXSAVE_OFFSET: usize =
-    offset_of!(Thread, async_context) + offset_of!(AsyncThreadContext, fxsave);
+const THREAD_ASYNC_VECTORS_OFFSET: usize =
+    offset_of!(Thread, async_context) + offset_of!(AsyncThreadContext, vectors);
 const THREAD_STACK_BASE_OFFSET: usize = offset_of!(Thread, stack_base);
 const THREAD_STACK_SIZE_OFFSET: usize = offset_of!(Thread, stack_size);
 const PREEMPT_STACK_TOP_OFFSET: usize = offset_of!(PerVcpu, preempt_stack_top);
@@ -125,6 +127,7 @@ pub fn init_interrupts() {
     ) {
         Ok(_) => unsafe {
             IDT[FORCED_PREEMPT_VECTOR as usize] = IdtEntry::new(handler_addr);
+            IDT[INVALID_OPCODE_VECTOR] = IdtEntry::new(invalid_opcode_entry as *const () as usize);
             IDT_INIT.store(IDT_READY, Ordering::Release);
         },
         Err(IDT_READY) => {}
@@ -154,6 +157,52 @@ pub fn init_interrupts() {
 #[unsafe(naked)]
 unsafe extern "C" fn forced_preempt_handler_inert() -> ! {
     core::arch::naked_asm!("iretq")
+}
+
+/// The stack pointer points to the address of the instruction. The CPU aligned the
+/// stack before it pushed five words.
+#[unsafe(naked)]
+unsafe extern "C" fn invalid_opcode_entry() -> ! {
+    core::arch::naked_asm!(
+        "cli",
+        "cld",
+        "mov rdi, [rsp]",
+        "and rsp, -16",
+        "call {report}",
+        "ud2",
+        report = sym report_invalid_opcode,
+    )
+}
+
+/// Without this, the VM would end without a message.
+extern "C" fn report_invalid_opcode(instruction: *const u8) -> ! {
+    // SAFETY: the CPU has just fetched the instruction from there.
+    let code = (0..15).map(|index| unsafe { instruction.add(index).read_volatile() });
+    let explanation = crate::avx::explain_invalid_instruction(code);
+    crate::crash(format_args!(
+        "the program used {explanation} (at {instruction:p})"
+    ))
+}
+
+/// Saves the vector registers of the thread in `rax`. The interrupted code's `rcx` and
+/// `rdx` are on the stack.
+#[cfg(not(feature = "avx2"))]
+macro_rules! save_vectors {
+    () => {
+        "fxsave64 [rax + {vectors}]"
+    };
+}
+// Not `xsaveopt64`: it leaves out what it thinks is still in memory since this vCPU
+// loaded it. Threads move between vCPUs, and their memory is used again.
+#[cfg(feature = "avx2")]
+macro_rules! save_vectors {
+    () => {
+        "mov rcx, rax
+         mov eax, {saved}
+         xor edx, edx
+         xsave64 [rcx + {vectors}]
+         mov rax, rcx"
+    };
 }
 
 #[unsafe(naked)]
@@ -201,7 +250,7 @@ unsafe extern "C" fn forced_preempt_handler_entry() -> ! {
         "ja 3f",
         "mov byte ptr gs:[{handler_active}], 1",
         "mov byte ptr gs:[{preempt_pending}], 0",
-        "fxsave64 [rax + {fxsave}]",
+        save_vectors!(),
         "mov [rax + {stack_ptr}], rsp",
         "mov rdi, rax",
         "mov rdx, gs:[{preempt_stack_top}]",
@@ -238,7 +287,9 @@ unsafe extern "C" fn forced_preempt_handler_entry() -> ! {
         owner_state = const PREEMPT_OWNER_STATE_OFFSET,
         owner_thread = const PREEMPT_OWNER_THREAD,
         stack_ptr = const THREAD_ASYNC_STACK_PTR_OFFSET,
-        fxsave = const THREAD_ASYNC_FXSAVE_OFFSET,
+        vectors = const THREAD_ASYNC_VECTORS_OFFSET,
+        #[cfg(feature = "avx2")]
+        saved = const crate::avx::SAVED_REGISTERS,
         stack_base = const THREAD_STACK_BASE_OFFSET,
         stack_size = const THREAD_STACK_SIZE_OFFSET,
         preempt_stack_top = const PREEMPT_STACK_TOP_OFFSET,

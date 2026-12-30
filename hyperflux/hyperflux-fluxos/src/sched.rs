@@ -4352,6 +4352,8 @@ pub unsafe extern "C" fn complete_forced_preempt(thread: *mut Thread) -> ! {
     }
     #[cfg(feature = "std")]
     reset_floating_point();
+    #[cfg(feature = "avx2")]
+    crate::avx::clear_upper_halves();
     Scheduler::mark_preempt_owner_switching_to_scheduler();
     sched.post_switch_current = thread;
     sched.current = ptr::null_mut();

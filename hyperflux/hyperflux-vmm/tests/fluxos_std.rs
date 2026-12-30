@@ -12,7 +12,7 @@ use hyperflux_vmm::{AttachedDirSpec, ShutdownReason, VcpuState, VmConfig, VmOutp
 
 mod common;
 use common::interactive::InteractiveVm;
-use common::{build_vm, init_tracing, load_std_guest_binary};
+use common::{build_vm, init_tracing, load_avx2_guest_binary, load_std_guest_binary};
 
 const MEMORY_SIZE: u64 = 256 << 20;
 
@@ -86,9 +86,13 @@ fn config_for_checks(num_vcpus: usize) -> VmConfig {
 }
 
 fn run(name: &str, config: VmConfig) -> VmOutput {
+    run_program(&load_std_guest_binary(name), config)
+}
+
+fn run_program(program: &[u8], config: VmConfig) -> VmOutput {
     init_tracing();
     let num_vcpus = config.num_vcpus;
-    let mut vm = build_vm(&load_std_guest_binary(name), config);
+    let mut vm = build_vm(program, config);
     for vcpu in 0..num_vcpus {
         vm.activate_on_core(vcpu, vcpu);
     }
@@ -186,6 +190,47 @@ fn std_stack_overflow_stops_the_vm() {
     );
 }
 
+#[test]
+fn programs_use_avx2_only_with_the_feature() {
+    if !is_x86_feature_detected!("avx2") {
+        eprintln!("SKIP: this CPU has no AVX2");
+        return;
+    }
+    let (with, without) = (load_avx2_guest_binary(), load_std_guest_binary("avx2"));
+    let run = |program, arg| run_program(program, config(2, &[arg]));
+
+    let output = run(&with, "use");
+    let text = &output.serial_output;
+    assert!(
+        matches!(output.shutdown_reason, ShutdownReason::Halted)
+            && text.contains("AVX2 detected: true")
+            && text.contains("sum: 42"),
+        "{:?}:\n{text}",
+        output.shutdown_reason
+    );
+
+    // Libraries that ask the CPU first use something else.
+    let output = run(&without, "detect");
+    let text = &output.serial_output;
+    assert!(
+        matches!(output.shutdown_reason, ShutdownReason::Halted)
+            && text.contains("AVX2 detected: false"),
+        "{:?}:\n{text}",
+        output.shutdown_reason
+    );
+
+    // A program that does not ask must not go on with wrong registers.
+    let output = run(&without, "use");
+    let text = &output.serial_output;
+    assert!(
+        matches!(output.shutdown_reason, ShutdownReason::Panicked)
+            && text.contains("PANIC: the program used an AVX instruction")
+            && text.contains("Enable the feature `avx2` of hyperflux-fluxos"),
+        "{:?}:\n{text}",
+        output.shutdown_reason
+    );
+}
+
 /// Takes the core of a vCPU at the instruction that it is at, and gives it back.
 fn preempt(vm: &InteractiveVm, vcpu: usize) {
     let mut parking = false;
@@ -224,10 +269,23 @@ fn preempt(vm: &InteractiveVm, vcpu: usize) {
 /// taken its core at any instruction and other threads ran on the vCPU since.
 #[test]
 fn std_threads_survive_forced_preemption() {
+    assert_threads_survive_forced_preemption(&load_std_guest_binary("preempted"), &[]);
+}
+
+#[test]
+fn avx_registers_survive_forced_preemption() {
+    if !is_x86_feature_detected!("avx2") {
+        eprintln!("SKIP: this CPU has no AVX2");
+        return;
+    }
+    assert_threads_survive_forced_preemption(&load_avx2_guest_binary(), &["preempted"]);
+}
+
+fn assert_threads_survive_forced_preemption(program: &[u8], args: &[&str]) {
     init_tracing();
     let vm = InteractiveVm::boot_with_active_vcpus_and_config(
-        &load_std_guest_binary("preempted"),
-        config(2, &[]),
+        program,
+        config(2, args),
         &[(0, 0), (1, 1)],
     );
     // FluxOS has no time slices: a thread that waits for a vCPU gets one only when
