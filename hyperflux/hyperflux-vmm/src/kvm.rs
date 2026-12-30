@@ -1,9 +1,16 @@
+use std::os::fd::AsRawFd;
 use std::sync::OnceLock;
 
-use kvm_bindings::{CpuId, KVM_MAX_CPUID_ENTRIES, kvm_userspace_memory_region};
+use kvm_bindings::{
+    CpuId, KVM_MAX_CPUID_ENTRIES, KVM_MSR_FILTER_DEFAULT_DENY, KVM_MSR_FILTER_READ,
+    KVM_MSR_FILTER_WRITE, kvm_msr_filter, kvm_msr_filter_range, kvm_userspace_memory_region,
+};
 use kvm_ioctls::{Kvm, VmFd};
 
 use crate::{Error, Result};
+
+/// `kvm_ioctls` does not wrap it.
+const KVM_X86_SET_MSR_FILTER: libc::c_ulong = libc::_IOW::<kvm_msr_filter>(0xae, 0xc6);
 
 static SUPPORTED_CPUID: OnceLock<CpuId> = OnceLock::new();
 
@@ -30,8 +37,13 @@ impl KvmContext {
         Ok(Self { kvm })
     }
 
+    /// Creates a VM whose guest cannot access model-specific registers (MSRs). FluxOS
+    /// needs none. A VM that is recycled would keep what a guest writes to them, and
+    /// with some of them a guest asks KVM to keep writing to an address in its memory.
     pub fn create_vm(&self) -> Result<VmFd> {
-        self.kvm.create_vm().map_err(Error::from)
+        let vm = self.kvm.create_vm()?;
+        refuse_msr_access(&vm)?;
+        Ok(vm)
     }
 
     pub fn max_vcpus(&self) -> usize {
@@ -52,6 +64,34 @@ impl KvmContext {
 
     pub fn kvm(&self) -> &Kvm {
         &self.kvm
+    }
+}
+
+/// From now on, the instructions `rdmsr` and `wrmsr` are a fault in the guest. The host
+/// can still access all MSRs.
+fn refuse_msr_access(vm: &VmFd) -> Result<()> {
+    // KVM wants at least one range, with a bit for each MSR that is allowed.
+    let mut allowed = 0_u64;
+    let mut filter = kvm_msr_filter {
+        flags: KVM_MSR_FILTER_DEFAULT_DENY,
+        ..Default::default()
+    };
+    filter.ranges[0] = kvm_msr_filter_range {
+        flags: KVM_MSR_FILTER_READ | KVM_MSR_FILTER_WRITE,
+        nmsrs: 1,
+        base: 0,
+        bitmap: (&raw mut allowed).cast(),
+    };
+    // SAFETY: KVM only reads `filter` and `allowed`, which it takes in units of 8 bytes.
+    let result = unsafe { libc::ioctl(vm.as_raw_fd(), KVM_X86_SET_MSR_FILTER, &filter) };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(Error::CreateVm(format!(
+            "KVM cannot keep guests from accessing model-specific registers, which needs \
+             Linux 5.10 or newer: {}",
+            std::io::Error::last_os_error()
+        )))
     }
 }
 
