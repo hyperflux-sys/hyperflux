@@ -1,0 +1,7 @@
+[build]
+target = "x86_64-unknown-fluxos"
+rustc-wrapper = "../../fluxos-std/rustc-wrapper.sh"
+
+[env]
+# jaq needs more than the usual 256 KB for data that nests deeply.
+FLUXOS_THREAD_STACK_KB = "1024"

@@ -4,6 +4,8 @@
 # because they need a source checkout under deps/ (see THIRD_PARTY.md):
 # hyperlight-hello, hyperlight-runner and dandelion-kvm-runner.
 #
+# Needs the sources of the Rust standard library: rustup component add rust-src
+#
 # Usage: scripts/build-small-crates.sh
 set -euo pipefail
 
@@ -25,6 +27,8 @@ build hyperflux/hyperflux-guest-apps/rdtsc_trap_probe --release
 build hyperflux/hyperflux-guest-apps/startup_latency_probe --release
 build hyperflux/hyperflux-guest-apps/uthread_spawn_probe --release
 build hyperflux/hyperflux-guest-apps/uthread_spawn_probe_common --release
+hyperflux/fluxos-std/build.sh
+build hyperflux/apps/agent-tools --release
 build hyperflux/apps/memcached_hyperflux -p memcached-hyperflux "${GUEST[@]}"
 build hyperflux/apps/memcached_hyperflux -p memcached-linux "${HOST[@]}"
 build hyperflux/apps/webserver -p webserver-hyperflux "${GUEST[@]}"
