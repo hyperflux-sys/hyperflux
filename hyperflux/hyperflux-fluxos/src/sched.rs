@@ -672,6 +672,8 @@ struct RunQueue {
     runnable_tsc_sum: u128,
     // Counts the `QueueSnapshot`s of a vCPU's two queues, in the movable one.
     snapshots: u64,
+    // The pinned thread that this vCPU runs now, or null. In the pinned queue only.
+    running: *mut Thread,
 }
 
 impl RunQueue {
@@ -685,6 +687,7 @@ impl RunQueue {
             total_len: 0,
             runnable_tsc_sum: 0,
             snapshots: 0,
+            running: ptr::null_mut(),
         }
     }
 
@@ -1199,6 +1202,8 @@ struct QueueSnapshot {
     /// A later snapshot of the same queues has a higher number.
     number: u64,
     depth: u32,
+    /// Threads that no other vCPU can run, with the one that runs now.
+    pinned_depth: u32,
     queue_delay_ns: u64,
     /// `u64::MAX` if both queues are empty.
     oldest_ready_tsc: u64,
@@ -1994,6 +1999,7 @@ impl Scheduler {
         QueueSnapshot {
             number: movable.snapshots,
             depth,
+            pinned_depth: pinned.len() + u32::from(!pinned.running.is_null()),
             queue_delay_ns,
             oldest_ready_tsc: movable_oldest.min(pinned_oldest),
         }
@@ -2039,26 +2045,37 @@ impl Scheduler {
             }
         }
 
-        let snapshot = {
-            let mut movable = self.movable_run_queue.lock();
-            let mut pinned = self.pinned_run_queue.lock();
-            let target: &mut RunQueue = if Self::is_thread_pinned(thread) {
-                &mut pinned
-            } else {
-                &mut movable
-            };
-
-            if push_front {
-                target.enqueue_front_preserving_timestamp(thread);
-            } else if preserve_timestamp {
-                target.enqueue_preserving_timestamp(thread);
-            } else {
-                target.enqueue_ready(thread, now_tsc);
-            }
-
-            self.queue_snapshot(&mut movable, &pinned, now_tsc)
-        };
+        let snapshot = self.put_in_queue(thread, now_tsc, push_front, preserve_timestamp);
         self.publish_queue_snapshot(snapshot);
+    }
+
+    fn put_in_queue(
+        &self,
+        thread: *mut Thread,
+        now_tsc: u64,
+        push_front: bool,
+        preserve_timestamp: bool,
+    ) -> QueueSnapshot {
+        let mut movable = self.movable_run_queue.lock();
+        let mut pinned = self.pinned_run_queue.lock();
+        let target: &mut RunQueue = if Self::is_thread_pinned(thread) {
+            if pinned.running == thread {
+                pinned.running = ptr::null_mut();
+            }
+            &mut pinned
+        } else {
+            &mut movable
+        };
+
+        if push_front {
+            target.enqueue_front_preserving_timestamp(thread);
+        } else if preserve_timestamp {
+            target.enqueue_preserving_timestamp(thread);
+        } else {
+            target.enqueue_ready(thread, now_tsc);
+        }
+
+        self.queue_snapshot(&mut movable, &pinned, now_tsc)
     }
 
     pub(crate) fn enqueue(&mut self, thread: *mut Thread) {
@@ -2165,16 +2182,19 @@ impl Scheduler {
     }
 
     pub(crate) fn dequeue(&mut self) -> Option<*mut Thread> {
-        let (result, snapshot) = {
-            let now_tsc = read_tsc();
-            let mut movable = self.movable_run_queue.lock();
-            let mut pinned = self.pinned_run_queue.lock();
-            let result = Self::dequeue_oldest_ready(&mut movable, &mut pinned);
-            let snapshot = self.queue_snapshot(&mut movable, &pinned, now_tsc);
-            (result, snapshot)
-        };
+        let (result, snapshot) = self.take_next(read_tsc());
         self.publish_queue_snapshot(snapshot);
         result
+    }
+
+    fn take_next(&self, now_tsc: u64) -> (Option<*mut Thread>, QueueSnapshot) {
+        let mut movable = self.movable_run_queue.lock();
+        let mut pinned = self.pinned_run_queue.lock();
+        let result = Self::dequeue_oldest_ready(&mut movable, &mut pinned);
+        pinned.running = result
+            .filter(|&thread| Self::is_thread_pinned(thread))
+            .unwrap_or(ptr::null_mut());
+        (result, self.queue_snapshot(&mut movable, &pinned, now_tsc))
     }
 
     fn get_or_create_thread(
@@ -2389,6 +2409,7 @@ impl Scheduler {
         // belongs to a test. Its fields are naturally aligned.
         unsafe {
             ptr::write_volatile(&raw mut (*block).runqueue_depth, snapshot.depth);
+            ptr::write_volatile(&raw mut (*block).pinned_depth, snapshot.pinned_depth);
             ptr::write_volatile(&raw mut (*block).queue_delay_ns, snapshot.queue_delay_ns);
             ptr::write_volatile(&raw mut (*block).yield_count, metrics.yield_count);
             ptr::write_volatile(
@@ -5008,6 +5029,35 @@ mod sched_oldest_ready_tests {
             (block.runqueue_depth, block.oldest_ready_tsc),
             (0, u64::MAX)
         );
+    }
+
+    #[test]
+    fn the_host_sees_the_pinned_thread_that_waits_or_runs() {
+        let sched = Scheduler::new(0);
+        let pinned_depth = || {
+            sched
+                .queue_snapshot(
+                    &mut sched.movable_run_queue.lock(),
+                    &sched.pinned_run_queue.lock(),
+                    300,
+                )
+                .pinned_depth
+        };
+        let pinned = mk_thread(100, ThreadPlacement::Pinned);
+        let movable = mk_thread(200, ThreadPlacement::Movable);
+        sched.put_in_queue(pinned, 300, false, true);
+        sched.put_in_queue(movable, 300, false, true);
+        assert_eq!(pinned_depth(), 1, "it waits");
+
+        assert_eq!(sched.take_next(300).0, Some(pinned));
+        assert_eq!(pinned_depth(), 1, "it runs");
+
+        sched.put_in_queue(pinned, 300, true, false);
+        assert_eq!(pinned_depth(), 1, "it lost its turn");
+
+        assert_eq!(sched.take_next(300).0, Some(pinned));
+        assert_eq!(sched.take_next(300).0, Some(movable));
+        assert_eq!(pinned_depth(), 0, "it does not wait or run");
     }
 
     #[test]

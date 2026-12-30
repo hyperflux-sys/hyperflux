@@ -258,6 +258,8 @@ pub struct VcpuMetrics {
     pub state: VcpuState,
     pub core_id: Option<usize>,
     pub runqueue_depth: u32,
+    /// Threads that only this vCPU can run, also one that runs now.
+    pub pinned_depth: u32,
     pub queue_delay_ns: u64,
     /// How long work has waited on this vCPU, if it has no core. It can cover threads
     /// that are in no queue; see [`Self::count_unqueued_thread`].
@@ -272,6 +274,14 @@ pub struct VcpuMetrics {
 }
 
 impl VcpuMetrics {
+    /// The vCPU with the lowest cost is the best one to take a core from.
+    ///
+    /// Other vCPUs of the VM take over its movable threads. Its pinned ones wait until
+    /// it gets a core again, so one of these costs more than any number of movable ones.
+    fn parking_cost(&self) -> (u32, u32) {
+        (self.pinned_depth, self.runqueue_depth)
+    }
+
     /// An inactive vCPU can hold a thread that has to run but is in no run queue.
     /// Report it as work that has waited for `delay_ns`, so that this vCPU gets a
     /// core.
@@ -664,7 +674,7 @@ impl VmMetrics {
         self.vcpus
             .iter()
             .filter(|v| matches!(v.state, VcpuState::Active(_)))
-            .min_by_key(|v| v.runqueue_depth)
+            .min_by_key(|v| v.parking_cost())
             .map(|v| v.vcpu_id)
     }
 
@@ -924,7 +934,7 @@ fn pick_donor_vcpu_for_recipient(
         .filter(|v| !excluded.contains(&v.vcpu_id))
         .filter_map(|v| v.core_id.map(|core_id| (v, core_id)))
         .filter(|(_, core_id)| core_allowed_for_vm(allowed_by_vm, recipient_vm_id, *core_id))
-        .min_by_key(|(v, _)| v.runqueue_depth)
+        .min_by_key(|(v, _)| v.parking_cost())
         .map(|(v, core_id)| (v.vcpu_id, core_id))
 }
 
@@ -1197,6 +1207,7 @@ impl Orchestrator {
             let core_id = control.core_assignment(i);
             let VcpuControlMetrics {
                 runqueue_depth,
+                pinned_depth,
                 queue_delay_ns,
                 yield_count,
             } = control.read_metrics_snapshot(i);
@@ -1214,6 +1225,7 @@ impl Orchestrator {
                 state,
                 core_id,
                 runqueue_depth,
+                pinned_depth,
                 queue_delay_ns,
                 inactive_queue_delay_ns: queue_delay_ns,
                 yield_count,
@@ -2287,6 +2299,7 @@ mod tests {
             state: VcpuState::Active(core),
             core_id: Some(core),
             runqueue_depth: depth,
+            pinned_depth: 0,
             queue_delay_ns: queue_delay,
             inactive_queue_delay_ns: queue_delay,
             yield_count: 0,
@@ -2302,6 +2315,7 @@ mod tests {
             state: VcpuState::Dormant,
             core_id: None,
             runqueue_depth: 0,
+            pinned_depth: 0,
             queue_delay_ns: 0,
             inactive_queue_delay_ns: 0,
             yield_count: 0,
@@ -2315,6 +2329,7 @@ mod tests {
             state: VcpuState::Yielded,
             core_id: None,
             runqueue_depth: depth,
+            pinned_depth: 0,
             queue_delay_ns: 0,
             inactive_queue_delay_ns: inactive_delay,
             yield_count: 1,
@@ -2559,6 +2574,26 @@ mod tests {
         ];
         let metrics = VmMetrics::from_vcpus(0, vcpus);
         assert_eq!(metrics.pick_donor_vcpu(), Some(1));
+    }
+
+    #[test]
+    fn a_vcpu_with_a_pinned_thread_keeps_its_core() {
+        let pinned = VcpuMetrics {
+            pinned_depth: 1,
+            ..make_active_vcpu(0, 4, 0, 0)
+        };
+        let donor = VmMetrics::from_vcpus(1, vec![pinned, make_active_vcpu(1, 5, 0, 3)]);
+        assert_eq!(donor.pick_donor_vcpu(), Some(1));
+        let pick = |excluded: &[usize]| {
+            pick_donor_vcpu_for_recipient(
+                &donor,
+                &excluded.iter().copied().collect(),
+                &HashMap::new(),
+                0,
+            )
+        };
+        assert_eq!(pick(&[]), Some((1, 5)));
+        assert_eq!(pick(&[1]), Some((0, 4)), "there is no other one");
     }
 
     #[test]
@@ -2857,6 +2892,7 @@ mod tests {
             state: VcpuState::Active(core),
             core_id: Some(core),
             runqueue_depth: depth,
+            pinned_depth: 0,
             queue_delay_ns: 0,
             inactive_queue_delay_ns: 0,
             yield_count: 0,
@@ -2889,6 +2925,7 @@ mod tests {
                 state: VcpuState::Dormant,
                 core_id: None,
                 runqueue_depth: 0,
+                pinned_depth: 0,
                 queue_delay_ns: 0,
                 inactive_queue_delay_ns: 0,
                 yield_count: 0,
@@ -2979,6 +3016,7 @@ mod tests {
             state: VcpuState::Active(0),
             core_id: Some(0),
             runqueue_depth: 3,
+            pinned_depth: 0,
             queue_delay_ns: 20_000,
             inactive_queue_delay_ns: 0,
             yield_count: 0,
@@ -3001,6 +3039,7 @@ mod tests {
                 state: VcpuState::Parked,
                 core_id: None,
                 runqueue_depth: 4,
+                pinned_depth: 0,
                 queue_delay_ns: 0,
                 inactive_queue_delay_ns: 50_000,
                 yield_count: 0,

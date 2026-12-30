@@ -77,7 +77,9 @@ collection. Host startup markers and warm provenance own startup timing;
   before progress/wake accounting, and retry suffixes need owned storage.
 - `src/orchestrator.rs` owns priority, donor/recipient selection, floors, limits,
   hysteresis, and reservation rollback. Respect recipient placement constraints
-  on both free-pool and donor grants. An LC VM under ordinary pressure gets one
+  on both free-pool and donor grants. Take a core from the vCPU with the fewest pinned
+  threads: running siblings take over its movable ones, but nothing else can run these.
+  An LC VM under ordinary pressure gets one
   grant per pass and none while a granted vCPU is still `Activating`: the delay
   it was granted for stays visible until that vCPU runs. Delay at the
   fast-reclaim level keeps the multi-core burst response.

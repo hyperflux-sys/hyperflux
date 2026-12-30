@@ -377,7 +377,7 @@ fn test_memory_zeroed_after_release() {
     control_block.queue_delay_ns = 0xCAFEBABECAFED00D;
     control_block.yield_count = 0x1111_2222_3333_4444;
     control_block.oldest_ready_tsc = 0x5555_6666_7777_8888;
-    control_block.reserved = [0xAA; 28];
+    control_block.reserved = [0xAA; 24];
     let stats = unsafe {
         &*(mem_slice
             .as_ptr()
@@ -478,7 +478,7 @@ fn test_memory_zeroed_after_release() {
     );
     // No thread waits. Zero would mean one that waits since the guest started.
     assert_eq!(control_block.oldest_ready_tsc, u64::MAX);
-    assert_eq!(control_block.reserved, [0; 28]);
+    assert_eq!(control_block.reserved, [0; 24]);
     let stats = unsafe {
         &*(mem_slice
             .as_ptr()

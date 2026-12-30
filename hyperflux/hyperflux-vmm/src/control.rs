@@ -1003,6 +1003,7 @@ impl ControlPlane {
         unsafe {
             VcpuControlMetrics {
                 runqueue_depth: ptr::read_volatile(&block.runqueue_depth),
+                pinned_depth: ptr::read_volatile(&block.pinned_depth),
                 queue_delay_ns: ptr::read_volatile(&block.queue_delay_ns),
                 yield_count: ptr::read_volatile(&block.yield_count),
             }

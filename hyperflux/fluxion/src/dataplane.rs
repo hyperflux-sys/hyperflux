@@ -3526,6 +3526,7 @@ impl Dataplane {
                             "control_status": format!("{:?}", vm.control.check_status(vcpu_id)),
                             "core_id": vm.control.core_assignment(vcpu_id),
                             "runqueue_depth": metrics.runqueue_depth,
+                            "pinned_depth": metrics.pinned_depth,
                             "queue_delay_ns": metrics.queue_delay_ns,
                             "yield_count": metrics.yield_count,
                             "steal_count": stats.steal_count.load(std::sync::atomic::Ordering::Relaxed),
