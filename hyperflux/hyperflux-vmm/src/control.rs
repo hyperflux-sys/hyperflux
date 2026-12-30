@@ -1,5 +1,5 @@
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering, compiler_fence};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering, compiler_fence};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -220,6 +220,9 @@ pub struct ControlPlane {
     runtime_yield_region: *mut RuntimeYieldBlock,
     /// Raw pointer to the guest-owned statistics of the first vCPU in VM memory.
     vcpu_stats: *mut VcpuStats,
+    /// The vCPU that got a core last. The planner goes on from there, so that all vCPUs
+    /// with waiting threads have a turn.
+    last_woken: AtomicUsize,
     /// Number of vCPUs managed.
     num_vcpus: usize,
 }
@@ -295,6 +298,7 @@ impl ControlPlane {
             sleep_deadlines,
             runtime_yield_region,
             vcpu_stats,
+            last_woken: AtomicUsize::new(num_vcpus.saturating_sub(1)),
             num_vcpus,
         }
     }
@@ -317,6 +321,7 @@ impl ControlPlane {
             sleep_deadlines: std::ptr::null_mut(),
             runtime_yield_region: std::ptr::null_mut(),
             vcpu_stats: std::ptr::null_mut(),
+            last_woken: AtomicUsize::new(0),
             num_vcpus: 0,
         }
     }
@@ -914,6 +919,7 @@ impl ControlPlane {
                         LifecycleOp::WakeOnCore(core_id),
                     ));
                 }
+                self.last_woken.store(vcpu_id, Ordering::Relaxed);
                 self.write_status(vcpu_id, ControlStatus::Idle);
                 self.write_command(vcpu_id, ControlCommand::Activate);
                 // A stopped guest may have read the park request already and
@@ -1051,6 +1057,10 @@ impl ControlPlane {
             }
         }
         None
+    }
+
+    pub fn last_woken(&self) -> usize {
+        self.last_woken.load(Ordering::Relaxed)
     }
 
     /// What the guest counts and measures for people and tests. Nothing decides by it.
