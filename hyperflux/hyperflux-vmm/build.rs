@@ -40,6 +40,7 @@ const GUEST_APPS_EXAMPLES: &[&str] = &[
     "barrier_waiter_takeover_probe",
     "runtime_capacity_change_probe",
     "pinned_task_probe",
+    "pinned_sleep_probe",
     "pinned_wake_probe",
     "percpu_test",
     "closure_spawn",

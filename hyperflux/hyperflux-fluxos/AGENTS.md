@@ -12,8 +12,12 @@ own scheduling and context transitions. Per-vCPU state uses GS after initializat
 early boot derives vCPU identity from the initial stack.
 
 - Movable work on parked or yielded vCPUs must remain stealable. Hard-pinned work
-  is not stolen and can strand until its vCPU resumes. Local movable/pinned queue
-  selection uses oldest `runnable_tsc` across the two heads.
+  is not stolen, so it waits until the host wakes its vCPU: the queue metrics tell
+  the host about ready threads. Local movable/pinned queue selection uses oldest
+  `runnable_tsc` across the two heads.
+- Only the vCPU on which a thread sleeps ends its timed wait. Before a vCPU reports
+  that it parks or yields, it writes the first deadline to `SleepDeadlines`, and the
+  host wakes it then. A new way to stop a vCPU has to do the same.
 - A thread's descriptor is freed when its last `ThreadRef` goes. Anything that stores
   a thread for another vCPU to use holds one, and whoever takes the thread out drops
   it after the wake. A wait removes its own entry from every list before it returns.

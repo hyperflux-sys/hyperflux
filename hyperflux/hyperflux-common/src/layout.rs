@@ -38,13 +38,16 @@
 //!                     │ (stable live-capacity snapshot for guest)  │ 64 B
 //!         0x000D_0040 ├────────────────────────────────────────────┤ ← RUNTIME_DEADLINE_BASE
 //!                     │ Guest-owned runtime-deadline block         │
-//!                     │ (host-visible timer wake deadlines)        │ 64 B
+//!                     │ (first Packet TCP timer, one per VM)       │ 64 B
 //!         0x000D_0080 ├────────────────────────────────────────────┤ ← RUNTIME_PROGRESS_BASE
 //!                     │ Host-owned runtime-progress block          │
 //!                     │ (guest-visible runtime work sequences)     │ 64 B
 //!         0x000D_00C0 ├────────────────────────────────────────────┤ ← RUNTIME_PROGRESS_LANE_BASE
 //!                     │ Host-owned lane runtime-progress block     │
 //!                     │ (64 vCPU lanes × Packet source sequences)  │ 1600 B
+//!         0x000D_0700 ├────────────────────────────────────────────┤ ← SLEEP_DEADLINES_BASE
+//!                     │ Guest-owned sleep deadlines                │
+//!                     │ (first sleeper, one per vCPU, 64 × 8 B)    │ 512 B
 //!                     │                                            │
 //!         0x000D_1000 ├────────────────────────────────────────────┤ ← BOOT_CONFIG_BASE
 //!                     │ Boot config region (args/env/blob)         │ 16 KB
@@ -315,8 +318,15 @@ const _: () = assert!(
 const _: () = assert!(
     crate::control::RUNTIME_PROGRESS_LANE_BASE
         + crate::control::RUNTIME_PROGRESS_LANE_BLOCK_SIZE as u64
+        == crate::control::SLEEP_DEADLINES_BASE
+);
+const _: () = assert!(crate::control::SLEEP_DEADLINES_BASE == 0x000D_0700);
+const _: () = assert!(
+    crate::control::SLEEP_DEADLINES_BASE
+        + core::mem::size_of::<crate::control::SleepDeadlines>() as u64
         <= BOOT_CONFIG_BASE
 );
+const _: () = assert!(MAX_SUPPORTED_VCPUS <= crate::control::SLEEP_DEADLINE_COUNT);
 // Update the memory map above when one of these addresses changes.
 const _: () = assert!(crate::control::RUNTIME_YIELD_BASE == 0x000D_5000);
 const _: () = assert!(crate::control::CONTROL_PLANE_BASE == 0x000F_0000);

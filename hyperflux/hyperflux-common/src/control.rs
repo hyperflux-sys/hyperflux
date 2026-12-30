@@ -28,7 +28,8 @@ pub const RUNTIME_CAPACITY_BLOCK_SIZE: usize = 64;
 /// Shared ABI version for the runtime-capacity block layout.
 pub const RUNTIME_CAPACITY_ABI_VERSION: u32 = 1;
 
-/// Fixed base address for the guest-owned runtime-deadline block.
+/// Fixed base address for the guest-owned runtime-deadline block: the first Packet
+/// TCP timer of the VM. Sleeping threads have [`SleepDeadlines`].
 pub const RUNTIME_DEADLINE_BASE: u64 = RUNTIME_CAPACITY_BASE + RUNTIME_CAPACITY_BLOCK_SIZE as u64;
 
 /// Size of the runtime-deadline block in bytes (cache-line aligned).
@@ -79,6 +80,17 @@ pub const RUNTIME_PROGRESS_LANE_BLOCK_SIZE: usize = 64 + RUNTIME_PROGRESS_LANE_C
 
 /// Shared ABI version for the lane-scoped runtime-progress block layout.
 pub const RUNTIME_PROGRESS_LANE_ABI_VERSION: u32 = 1;
+
+/// Fixed base address for the guest-owned sleep deadlines, right after the
+/// lane-scoped runtime-progress block.
+pub const SLEEP_DEADLINES_BASE: u64 =
+    RUNTIME_PROGRESS_LANE_BASE + RUNTIME_PROGRESS_LANE_BLOCK_SIZE as u64;
+
+/// Number of vCPUs that have a sleep deadline.
+pub const SLEEP_DEADLINE_COUNT: usize = 64;
+
+/// No thread sleeps on the vCPU, or the vCPU runs and watches the time itself.
+pub const SLEEP_DEADLINE_NONE: u64 = u64::MAX;
 
 /// Fixed base address for the host-requested runtime-yield block, right after
 /// the boot configuration.
@@ -586,6 +598,10 @@ impl Default for RuntimeCapacityBlock {
 }
 
 /// Guest-owned runtime deadline block shared with the host.
+///
+/// It holds one deadline for the whole VM, the first TCP timer of all Packet lanes,
+/// and the host reads it only for VMs in `Packet` mode. It does not name a vCPU: the
+/// host picks a lane to wake. For threads that sleep, see [`SleepDeadlines`].
 ///
 /// `raw_generation` implements a seqlock-style stable snapshot protocol:
 /// even values are stable snapshots, odd values indicate an in-progress write.
@@ -1239,6 +1255,45 @@ impl Default for VcpuControlBlock {
     }
 }
 
+/// When an inactive vCPU has to run again for a thread that sleeps on it, in
+/// guest TSC.
+///
+/// A vCPU ends the timed waits of its threads itself, and no other vCPU can do it
+/// for the pinned ones. While it has no core it cannot see that the time is up,
+/// so the host has to wake it then.
+///
+/// Only the vCPU itself writes its entry, before it reports that it stops and
+/// after it resumes. The queue metrics are not suited for this: other vCPUs write
+/// them too when they enqueue or steal threads, and could erase the deadline.
+/// Neither is [`RuntimeDeadlineBlock`]: it has one deadline for the whole VM, so it
+/// cannot tell which vCPU has to run, and it exists only for Packet TCP timers.
+#[repr(C, align(64))]
+pub struct SleepDeadlines {
+    by_vcpu: [AtomicU64; SLEEP_DEADLINE_COUNT],
+}
+
+impl SleepDeadlines {
+    pub const fn new() -> Self {
+        Self {
+            by_vcpu: [const { AtomicU64::new(SLEEP_DEADLINE_NONE) }; SLEEP_DEADLINE_COUNT],
+        }
+    }
+
+    pub fn get(&self, vcpu_id: usize) -> u64 {
+        self.by_vcpu[vcpu_id].load(Ordering::Acquire)
+    }
+
+    pub fn set(&self, vcpu_id: usize, deadline_guest_tsc: u64) {
+        self.by_vcpu[vcpu_id].store(deadline_guest_tsc, Ordering::Release);
+    }
+}
+
+impl Default for SleepDeadlines {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Calculate the address of a vCPU's control block
 #[inline]
 pub const fn control_block_addr(vcpu_id: usize) -> u64 {
@@ -1521,6 +1576,14 @@ mod tests {
             runtime_progress_lane_block_addr(),
             RUNTIME_PROGRESS_BASE + RUNTIME_PROGRESS_BLOCK_SIZE as u64
         );
+    }
+
+    #[test]
+    fn sleep_deadlines_start_empty_and_are_per_vcpu() {
+        let deadlines = SleepDeadlines::new();
+        deadlines.set(SLEEP_DEADLINE_COUNT - 1, 7);
+        assert_eq!(deadlines.get(SLEEP_DEADLINE_COUNT - 1), 7);
+        assert_eq!(deadlines.get(0), SLEEP_DEADLINE_NONE);
     }
 
     #[test]
