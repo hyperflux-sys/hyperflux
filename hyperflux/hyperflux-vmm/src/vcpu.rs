@@ -6,10 +6,11 @@ use kvm_ioctls::{VcpuExit, VcpuFd, VmFd};
 use std::os::fd::AsRawFd;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::regs::setup_long_mode_sregs;
 use crate::{Error, Result};
-use hyperflux_common::{FORCED_PREEMPT_VECTOR, GDT_ADDR};
+use hyperflux_common::{CLOCK_PORT, FORCED_PREEMPT_VECTOR, GDT_ADDR};
 
 /// Maximum number of cores we support for affinity operations.
 const MAX_CPUS: usize = 1024;
@@ -202,6 +203,8 @@ impl VCpu {
         Ok(())
     }
 
+    /// Runs the guest until it needs the host. Reads of the wall clock are
+    /// already answered then.
     pub fn run(&mut self) -> Result<VcpuRunResult> {
         match self.vcpu_fd.run() {
             Ok(VcpuExit::Hlt) => Ok(VcpuRunResult::Halt),
@@ -210,7 +213,12 @@ impl VCpu {
                 port,
                 data: data.to_vec(),
             }),
-            Ok(VcpuExit::IoIn(port, _)) => Ok(VcpuRunResult::IoIn { port }),
+            Ok(VcpuExit::IoIn(port, data)) => {
+                if port == CLOCK_PORT {
+                    read_clock(data);
+                }
+                Ok(VcpuRunResult::IoIn { port })
+            }
             Ok(VcpuExit::MmioRead(addr, _)) => Ok(VcpuRunResult::MmioRead { addr }),
             Ok(VcpuExit::MmioWrite(addr, data)) => Ok(VcpuRunResult::MmioWrite {
                 addr,
@@ -441,6 +449,16 @@ impl VcpuResetState {
 
         Ok(())
     }
+}
+
+/// Answers a guest that reads the wall clock: nanoseconds since 1970.
+fn read_clock(data: &mut [u8]) {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let nanoseconds = (now.as_nanos() as u64).to_le_bytes();
+    let len = data.len().min(nanoseconds.len());
+    data[..len].copy_from_slice(&nanoseconds[..len]);
 }
 
 #[derive(Debug)]

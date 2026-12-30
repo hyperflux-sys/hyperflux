@@ -167,6 +167,11 @@ extern "C" fn fluxos_monotonic_time() -> u64 {
 }
 
 #[unsafe(no_mangle)]
+extern "C" fn fluxos_system_time() -> u64 {
+    crate::time::unix_time().as_nanos() as u64
+}
+
+#[unsafe(no_mangle)]
 unsafe extern "C" fn fluxos_random(data: *mut u8, len: usize) {
     let data = unsafe { core::slice::from_raw_parts_mut(data, len) };
     for chunk in data.chunks_mut(size_of::<u64>()) {

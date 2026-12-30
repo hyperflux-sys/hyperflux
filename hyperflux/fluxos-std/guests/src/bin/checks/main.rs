@@ -12,7 +12,7 @@ use std::io::{ErrorKind, Read, Write};
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Condvar, LazyLock, Mutex, Once, OnceLock, RwLock, mpsc};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 // `running_a_process` checks what a program sees that accepts this.
 hyperflux_fluxos::accept_unsupported!(fluxos_unsupported_process_spawn);
@@ -41,6 +41,7 @@ fn main() {
         ("park", park),
         ("unpark during park", unpark_during_park),
         ("time", time),
+        ("wall clock", wall_clock),
         ("running a process", running_a_process),
     ];
     for (name, check) in checks {
@@ -388,6 +389,18 @@ fn time() {
 
     let times: Vec<Instant> = (0..1_000).map(|_| Instant::now()).collect();
     assert!(times.is_sorted());
+}
+
+/// The host compares the printed time with its own.
+fn wall_clock() {
+    let first = SystemTime::now();
+    println!(
+        "nanoseconds since 1970: {}",
+        first.duration_since(UNIX_EPOCH).unwrap().as_nanos()
+    );
+    thread::sleep(SHORT);
+    // The host's clock may be adjusted a little meanwhile.
+    assert!(first.elapsed().unwrap() >= SHORT / 2);
 }
 
 fn running_a_process() {

@@ -52,6 +52,23 @@ impl Instant {
     }
 }
 
+/// The time since 1970-01-01 00:00 UTC, from the host's clock. It can jump when
+/// the host's clock is set; measure durations with [`Instant`]. Each call leaves
+/// the VM, which takes a few microseconds.
+pub fn unix_time() -> Duration {
+    let mut nanoseconds = 0_u64;
+    unsafe {
+        core::arch::asm!(
+            "rep insd",
+            in("dx") hyperflux_common::CLOCK_PORT,
+            inout("rdi") &raw mut nanoseconds => _,
+            inout("rcx") size_of::<u64>() / size_of::<u32>() => _,
+            options(nostack, preserves_flags),
+        );
+    }
+    Duration::from_nanos(nanoseconds)
+}
+
 fn tsc_khz() -> u64 {
     crate::sched::current_tsc_khz().max(1)
 }
