@@ -19,6 +19,7 @@ through kFlux shared memory or the `sched_setaffinity` fallback.
 | [Fluxion](hyperflux/fluxion/AGENTS.md) | Dataplane, VM lifecycle, core policy, Packet routing |
 | [VMM](hyperflux/hyperflux-vmm/AGENTS.md) | KVM, memory, control plane, kFlux bindings |
 | [FluxOS](hyperflux/hyperflux-fluxos/AGENTS.md) | Guest scheduling, preemption, allocation, TCP/IP |
+| [Standard library](hyperflux/fluxos-std/AGENTS.md) | Rust `std` for guests |
 | [kFlux](hyperflux/kflux/AGENTS.md) | Kernel arbitration, generations, cpuidle |
 | [Common](hyperflux/hyperflux-common/AGENTS.md) | Host/guest ABI and ownership |
 | [Guest apps](hyperflux/hyperflux-guest-apps/AGENTS.md) | Workloads and guest test fixtures |
