@@ -41,6 +41,10 @@ per-vCPU stack bounds both during creation and vCPU setup. Keep low-GPA and stac
 guard pages under 4 KiB mappings; binary/heap/network mappings use the configured
 huge-page layout. Program cached supported CPUID into every vCPU.
 
+A recycled VM must not show a guest anything of the previous one. Guests cannot access
+MSRs at all (`KvmContext::create_vm`), and `VcpuResetState` restores every other register
+that a guest can change. If guests start to use another part of the CPU, add it there.
+
 `BOOT_INFO_FLAG_STACK_POOL_CLEAN` is a one-time assertion about the final stack-pool
 range. Full reset establishes cleanliness; warm reset requires a pre-cleaned shell.
 `load_elf()`/layout finalization rewrites BootInfo for the final range. Mark guest

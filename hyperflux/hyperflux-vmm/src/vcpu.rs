@@ -1,6 +1,6 @@
 use kvm_bindings::{
-    KVM_MP_STATE_RUNNABLE, kvm_debugregs, kvm_interrupt, kvm_mp_state, kvm_regs, kvm_sregs,
-    kvm_xsave,
+    KVM_MP_STATE_RUNNABLE, Msrs, kvm_debugregs, kvm_interrupt, kvm_mp_state, kvm_msr_entry,
+    kvm_regs, kvm_sregs, kvm_vcpu_events, kvm_xcrs, kvm_xsave,
 };
 use kvm_ioctls::{VcpuExit, VcpuFd, VmFd};
 use std::os::fd::AsRawFd;
@@ -396,16 +396,23 @@ impl VCpu {
 
 /// Golden vCPU state template for warm pool reset.
 /// Captures special registers (sregs) after setup_long_mode so they can be
-/// re-applied without re-running the full setup sequence, and the floating-point
-/// and debug registers, which would otherwise keep what the previous guest left in
-/// them.
+/// re-applied without re-running the full setup sequence, and everything else that a
+/// guest can change, which would otherwise stay as the previous guest left it. That
+/// is no MSR except one, because guests cannot access them (see
+/// `KvmContext::create_vm`).
 #[derive(Clone)]
 pub struct VcpuResetState {
     sregs: kvm_sregs,
     /// x87, SSE and AVX registers.
     xsave: Arc<kvm_xsave>,
+    /// Which of these the guest has turned on.
+    xcrs: kvm_xcrs,
     /// Hardware breakpoints.
     debug_regs: kvm_debugregs,
+    /// Interrupts and exceptions that wait for the guest to run.
+    events: kvm_vcpu_events,
+    /// The instruction `swapgs` changes this MSR.
+    kernel_gs_base: Msrs,
 }
 
 impl VcpuResetState {
@@ -416,15 +423,25 @@ impl VcpuResetState {
         // Where XSAVE data lists the register groups it has values for.
         const XSTATE_BV: usize = 512 / size_of::<u32>();
         const X87_AND_SSE: u32 = 0b11;
+        const IA32_KERNEL_GS_BASE: u32 = 0xc000_0102;
 
         let mut xsave = vcpu.vcpu_fd.get_xsave()?;
         // An unused group is not listed. It then becomes unused again, but KVM
         // keeps its old bytes, and some CPUs load MXCSR from them.
         xsave.region[XSTATE_BV] |= X87_AND_SSE;
+        let mut kernel_gs_base = Msrs::from_entries(&[kvm_msr_entry {
+            index: IA32_KERNEL_GS_BASE,
+            ..Default::default()
+        }])
+        .expect("one MSR is not too many");
+        vcpu.vcpu_fd.get_msrs(&mut kernel_gs_base)?;
         Ok(Self {
             sregs: vcpu.get_sregs()?,
             xsave: Arc::new(xsave),
+            xcrs: vcpu.vcpu_fd.get_xcrs()?,
             debug_regs: vcpu.vcpu_fd.get_debug_regs()?,
+            events: vcpu.vcpu_fd.get_vcpu_events()?,
+            kernel_gs_base,
         })
     }
 
@@ -437,8 +454,11 @@ impl VcpuResetState {
         // without executing any guest code.
         vcpu.set_mp_state(KVM_MP_STATE_RUNNABLE)?;
         vcpu.set_sregs(&self.sregs)?;
+        vcpu.vcpu_fd.set_xcrs(&self.xcrs)?;
         vcpu.vcpu_fd.set_xsave(&self.xsave)?;
         vcpu.vcpu_fd.set_debug_regs(&self.debug_regs)?;
+        vcpu.vcpu_fd.set_vcpu_events(&self.events)?;
+        vcpu.vcpu_fd.set_msrs(&self.kernel_gs_base)?;
         vcpu.set_regs(&kvm_regs {
             rip: entry_point,
             rsp: stack_top,
@@ -477,9 +497,10 @@ pub enum VcpuRunResult {
 
 #[cfg(test)]
 mod tests {
-    use super::{ForcedPreemption, VcpuResetState};
+    use super::{ForcedPreemption, VCpu, VcpuResetState, VcpuRunResult};
+    use crate::kvm::KvmContext;
     use crate::{Vm, VmConfig};
-    use hyperflux_common::GUEST_CODE_START;
+    use hyperflux_common::{GUEST_CODE_START, PML4_ADDR, STACK_TOP};
 
     #[test]
     fn reset_removes_what_a_guest_left_in_registers() {
@@ -489,6 +510,10 @@ mod tests {
         let fd = vcpu.vcpu_fd();
         let golden = VcpuResetState::capture(vcpu).expect("capture registers");
         let clean = (fd.get_fpu().unwrap(), fd.get_debug_regs().unwrap());
+        let clean_xcrs = fd.get_xcrs().unwrap();
+        let clean_events = fd.get_vcpu_events().unwrap();
+        let clean_kernel_gs_base = golden.kernel_gs_base.as_slice()[0];
+        assert_eq!(clean_kernel_gs_base.data, 0);
 
         let (mut fpu, mut debug_regs) = clean;
         fpu.fpr[0] = [0x5a; 16];
@@ -499,14 +524,57 @@ mod tests {
         debug_regs.db[0] = GUEST_CODE_START;
         debug_regs.dr7 |= 1;
         fd.set_debug_regs(&debug_regs).unwrap();
+        // Turns AVX on.
+        let mut xcrs = clean_xcrs;
+        xcrs.xcrs[0].value = 0b111;
+        fd.set_xcrs(&xcrs).unwrap();
+        vcpu.inject_forced_preempt_interrupt().unwrap();
+        let mut kernel_gs_base = golden.kernel_gs_base.clone();
+        kernel_gs_base.as_mut_slice()[0].data = GUEST_CODE_START;
+        assert_eq!(fd.set_msrs(&kernel_gs_base).unwrap(), 1);
         assert_ne!(fd.get_fpu().unwrap(), clean.0);
         assert_ne!(fd.get_debug_regs().unwrap(), clean.1);
+        assert_ne!(fd.get_xcrs().unwrap(), clean_xcrs);
+        assert_ne!(fd.get_vcpu_events().unwrap(), clean_events);
 
         golden
             .apply(vcpu, GUEST_CODE_START, 0x20_0000)
             .expect("reset registers");
         assert_eq!(fd.get_fpu().unwrap(), clean.0);
         assert_eq!(fd.get_debug_regs().unwrap(), clean.1);
+        assert_eq!(fd.get_xcrs().unwrap(), clean_xcrs);
+        assert_eq!(fd.get_vcpu_events().unwrap(), clean_events);
+        fd.get_msrs(&mut kernel_gs_base).unwrap();
+        assert_eq!(kernel_gs_base.as_slice()[0].data, 0);
+    }
+
+    #[test]
+    fn guests_cannot_access_msrs() {
+        let kvm = KvmContext::new().expect("open KVM");
+        let cpuid = kvm.supported_cpuid().expect("get the CPUID");
+        let run = |instruction: [u8; 2]| {
+            // mov ecx, IA32_LSTAR; xor eax, eax; xor edx, edx; INSTRUCTION; hlt
+            let mut code = vec![0xb9, 0x82, 0x00, 0x00, 0xc0, 0x31, 0xc0, 0x31, 0xd2];
+            code.extend(instruction);
+            code.push(0xf4);
+            let mut vm = Vm::new(VmConfig::default()).expect("create the VM");
+            vm.load_code(&code).expect("load the code");
+            // One that the test can run itself.
+            let mut vcpu = VCpu::new(vm.vm_fd(), 1).expect("create a vCPU");
+            vcpu.vcpu_fd().set_cpuid2(cpuid).expect("set the CPUID");
+            vcpu.setup_long_mode(PML4_ADDR, GUEST_CODE_START, STACK_TOP)
+                .expect("set up the vCPU");
+            vcpu.run().expect("run the vCPU")
+        };
+        assert!(matches!(run([0x90, 0x90]), VcpuRunResult::Halt));
+        // Nothing handles the fault, so the vCPU shuts down.
+        for (name, instruction) in [("rdmsr", [0x0f, 0x32]), ("wrmsr", [0x0f, 0x30])] {
+            let result = run(instruction);
+            assert!(
+                matches!(result, VcpuRunResult::Shutdown),
+                "{name}: {result:?}"
+            );
+        }
     }
 
     #[test]
