@@ -245,9 +245,9 @@ For `ch-alone`, `MINI_CH_ALONE_CORES`, `MINI_CH_ALONE_VCPU_CORES`,
 `MINI_CH_ALONE_VCPUS`, `MINI_CH_ALONE_SERVICE_CORES`, and
 `MINI_CH_ALONE_DRIVER_CORES` mirror the Firecracker standalone knobs. The
 vhost-user-net mode uses Cloud Hypervisor `--net vhost_user=true` plus the
-vendored `vhost_user_net` backend; it enables shared memory and hugepages by
-default. Set `CH_VHOST_HUGEPAGES=0` if the host is not configured with
-hugepages. Set `CH_NET_QUEUES` and `CH_NET_QUEUE_SIZE` to force a common
+vendored `vhost_user_net` backend; it enables shared memory. Set
+`CH_VHOST_HUGEPAGES=1` to back both guests with 2 MiB pages that the host has
+reserved. Set `CH_NET_QUEUES` and `CH_NET_QUEUE_SIZE` to force a common
 guest-facing queue shape across TAP and vhost-user-net. The
 multi-runtime wrapper pins this to 16 virtio queues and queue size 1024.
 For `ch-static`, `MINI_CH_STATIC_CORES`, `MINI_CH_STATIC_VCPU_CORES`,

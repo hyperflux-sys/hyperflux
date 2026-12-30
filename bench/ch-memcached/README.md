@@ -44,8 +44,8 @@ bench/mini-colocation/run.sh --mode ch-alone --lc memcached \
 - `CH_NET_QUEUES`, `CH_NET_QUEUE_SIZE`: virtio-net queue shape. The TAP mode
   defaults to two queues; vhost-user-net defaults to one queue pair per vCPU
   and queue size 1024.
-- `CH_VHOST_HUGEPAGES=0`: disable hugepages for vhost-user-net when the host
-  has not reserved/mounted hugepages.
+- `CH_VHOST_HUGEPAGES=1`: back a vhost-user-net guest with 2 MiB pages, which the
+  host must have reserved. Off by default, as for the other baselines.
 - `TAP_TUNING_PRESET=frozen|stock|custom`: TAP qdisc/offload preset. The
   default is `stock`; use `frozen` when you want Firecracker-style qdisc/offload
   controls for reproducibility.
