@@ -739,7 +739,8 @@ impl KfluxHandle {
         }
     }
 
-    /// Query whether a given thread currently owns the kernel parked marker.
+    /// Query whether a given thread currently owns the kernel parked marker. A thread
+    /// that has exited does not.
     pub fn is_parked_tid(&self, vcpu_tid: i32) -> Result<bool> {
         let ret = unsafe {
             libc::ioctl(
@@ -750,10 +751,12 @@ impl KfluxHandle {
         };
 
         if ret < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::ESRCH) {
+                return Ok(false);
+            }
             return Err(Error::InvalidConfig(format!(
-                "KFLUX_IOC_IS_PARKED failed for tid {}: {}",
-                vcpu_tid,
-                std::io::Error::last_os_error()
+                "KFLUX_IOC_IS_PARKED failed for tid {vcpu_tid}: {error}"
             )));
         }
 
