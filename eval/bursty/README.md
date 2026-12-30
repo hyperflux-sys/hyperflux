@@ -213,3 +213,10 @@ small guest loop that onlines newly visible CPUs for this lane.
 See [the repetition workflow](../common/REPETITIONS.md) for five-run campaigns,
 seeded ordering, immutable attempts, paired isolated references, resume and
 analysis-only commands. Existing workload launch and reset paths are retained.
+
+`plot_campaign.py` combines the runs of one or more campaigns, for example with stock
+memcached and with ours, into `medians.csv`, a figure of all cases and one over time:
+
+```bash
+eval/bursty/plot_campaign.py --root <campaign> [<campaign> ...] --out-dir <dir>
+```

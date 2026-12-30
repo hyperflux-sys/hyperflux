@@ -69,6 +69,9 @@ eval/multi-runtime/run.sh --campaign --resume --out-root /tmp/hyperflux-repetiti
 eval/multi-runtime/run.sh --campaign --analysis-only --out-root /tmp/hyperflux-repetitions/multi-full
 # Figures; needs a Python with matplotlib.
 python3 eval/common/repetition_plot.py --root /tmp/hyperflux-repetitions/multi-full
+# The multi-runtime latency figure, from the medians of a campaign.
+python3 eval/multi-runtime/campaign_medians.py --root /tmp/hyperflux-repetitions/multi-full --out medians.csv
+python3 eval/multi-runtime/plot.py --csv medians.csv --out-dir .
 
 python3 -m unittest discover -s eval/common -p test_repetitions.py -v
 ```
