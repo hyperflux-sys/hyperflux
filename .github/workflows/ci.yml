@@ -127,6 +127,8 @@ jobs:
           sudo udevadm trigger --name-match=kvm --settle
       - name: Install the pinned toolchain
         run: rustup toolchain install --no-self-update
+      - name: Install the sources of the Rust standard library
+        run: rustup component add rust-src
       - name: Run the tests in VMs
         run: scripts/vm-tests.sh
 

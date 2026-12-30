@@ -18,6 +18,11 @@ The wrapper uses the library in `target/sysroot` for that target only. Build scr
 and procedural macros get the compiler as it is. If the library is missing or older
 than its sources, the wrapper says which command to run.
 
+A program depends on `hyperflux-fluxos` with the feature `std`, names it once with
+`use hyperflux_fluxos as _;`, and has an ordinary `main`. The target names the linker
+script, so `.cargo/config.toml` must not. The workspace has the same release profile as
+all guests. [`guests/`](guests) has examples, which test the library.
+
 The target differs from `x86_64-unknown-none` in two ways that matter: it uses SSE2
 registers for floating point, and it has thread-local variables.
 
@@ -32,6 +37,26 @@ through `unsupported_operation!` with a name that starts with `fluxos_unsupporte
 which nothing defines. A program that can reach the operation then does not link, and
 the linker prints the name. Do not return an "unsupported" error without it. Files
 still do, until FluxOS has them.
+
+Often a package contains such a call but the program never makes it, or copes when it
+fails. After checking that, the program accepts the name, and the call returns an error:
+
+```rust
+hyperflux_fluxos::accept_unsupported!(fluxos_unsupported_process_spawn);
+```
+
+A thread keeps its vCPU until it waits or yields. The time limits of the threads that
+began to wait on the same vCPU, also of `sleep`, are noticed only then. So a long
+computation should call `std::thread::yield_now()` now and then.
+
+Some answers are fixed: the current directory is `/`, the first argument is `program`,
+and standard input is empty.
+
+## Test
+
+`just test fluxos` builds the library and the guests, and runs them in VMs, also while
+the host takes cores from them (`hyperflux-vmm/tests/fluxos_std.rs`). It needs the
+sources of the library: `rustup component add rust-src`.
 
 ## Change the library
 

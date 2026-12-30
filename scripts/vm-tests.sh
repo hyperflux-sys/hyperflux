@@ -22,6 +22,8 @@ fi
 if ((cpus < 4)); then
   skip+=(
     cross_vm_benchmark_both_workloads_affinity
+    std_checks_pass_on_4_vcpus
+    std_checks_pass_while_the_host_takes_cores
     test_actuate_live_affinity_transfer
     test_daemon_e2e_create_list_info_destroy_affinity
     test_daemon_e2e_info_reflects_state
@@ -41,5 +43,6 @@ fi
 
 args=()
 for name in "${skip[@]}"; do args+=(--skip "${name}"); done
-cargo test --locked --workspace --all-targets --features fluxion/testing --no-fail-fast -- \
+cargo test --locked --workspace --all-targets --no-fail-fast \
+  --features fluxion/testing,hyperflux-vmm/std-guests -- \
   --test-threads=1 "${args[@]}"

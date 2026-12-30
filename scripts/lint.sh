@@ -27,9 +27,12 @@ lint_rust() {
   (cd hyperflux && cargo fmt --all --check &&
     cargo clippy --workspace --all-targets --features fluxion/testing -- -D warnings)
   (cd hyperflux/hyperflux-fluxos && cargo fmt --check &&
-    cargo clippy --target x86_64-unknown-none -- -D warnings)
+    cargo clippy --target x86_64-unknown-none -- -D warnings &&
+    cargo clippy --target x86_64-unknown-none --features std -- -D warnings)
   (cd hyperflux/hyperflux-guest-apps && cargo fmt --all --check &&
     cargo clippy --release --bins --examples -- -D warnings)
+  # Clippy for FluxOS's own target would first need its standard library.
+  (cd hyperflux/fluxos-std/guests && cargo fmt --check)
   (cd toolings && cargo fmt --all --check &&
     cargo clippy --locked --all-targets -- -D warnings)
   # Files to be added to Rust's own sources, not a crate that cargo fmt can find.

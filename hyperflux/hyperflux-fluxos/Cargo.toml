@@ -29,6 +29,9 @@ default = ["alloc-slab"]
 alloc-slab = []
 alloc-buddy = []
 debug = []
+# For guests that use the Rust standard library, which defines part of what
+# `entry!` does. Needs the target x86_64-unknown-fluxos; see ../fluxos-std.
+std = []
 stack-diag = ["hyperflux-common/diagnostics"]
 # No-op: allows `--features testing` passed globally by rust-analyzer without error.
 testing = []

@@ -98,6 +98,7 @@ const GUEST_APPS_EXAMPLES: &[&str] = &[
     "heap_bootstrap_allocator_path",
     "heap_dealloc_edge_defenses",
 ];
+const FLUXOS_STD_DIR: &str = "fluxos-std";
 const TPCH_PACKAGES: &[&str] = &["tpch_q1", "tpch_q6"];
 
 fn main() {
@@ -113,6 +114,9 @@ fn main() {
 
     build_fluxos(&fluxos_dir);
     build_guest_apps(&guest_apps_dir);
+    if env::var_os("CARGO_FEATURE_STD_GUESTS").is_some() {
+        build_std_guests(&workspace_dir.join(FLUXOS_STD_DIR));
+    }
 }
 
 fn rerun_if_changed(path: PathBuf) {
@@ -139,6 +143,9 @@ fn cargo_build(dir: &Path, args: &[&str], label: &str) -> bool {
         // `cargo clippy` lints through this wrapper. Guests are linted in
         // their own workspace; here they are only built.
         .env_remove("RUSTC_WORKSPACE_WRAPPER")
+        // It would replace the wrapper that gives a guest its standard library.
+        .env_remove("RUSTC_WRAPPER")
+        .env_remove("CARGO_BUILD_RUSTC_WRAPPER")
         .status()
         .unwrap_or_else(|_| panic!("Failed to run cargo build for {}", label));
 
@@ -264,6 +271,34 @@ fn build_tpch_guests(guest_apps_dir: &Path) {
     let mut args = vec!["build", "--release"];
     args.extend(TPCH_PACKAGES.iter().flat_map(|package| ["-p", package]));
     cargo_build(guest_apps_dir, &args, "TPC-H guests");
+}
+
+/// Guests that use the Rust standard library, and the library.
+fn build_std_guests(std_dir: &Path) {
+    // Changes of these rebuild the library; `build.sh` has the same list. Not
+    // `rustc-wrapper.sh`, which `build.sh` touches.
+    for input in [
+        "build.sh",
+        "library",
+        "library.patch",
+        "x86_64-unknown-fluxos.json",
+        "guests/.cargo/config.toml",
+        "guests/Cargo.toml",
+        "guests/src",
+    ] {
+        rerun_if_changed(std_dir.join(input));
+    }
+
+    println!("cargo:warning=Building guests that use the standard library...");
+    let status = Command::new(std_dir.join("build.sh"))
+        .status()
+        .expect("Failed to run fluxos-std/build.sh");
+    assert!(status.success(), "Failed to build the standard library");
+    cargo_build(
+        &std_dir.join("guests"),
+        &["build", "--release"],
+        "fluxos-std/guests",
+    );
 }
 
 fn verify_guest_app_manifest_examples(guest_apps_dir: &Path) {

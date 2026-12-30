@@ -1826,16 +1826,13 @@ impl Scheduler {
         }
 
         let stack_top = unsafe { stack_base.add(RUNTIME_STACK_SIZE) };
-        let trampoline_rsp = (stack_top as u64) - 16;
-        let ret_addr_ptr = trampoline_rsp as *mut u64;
-        unsafe {
-            ptr::write(ret_addr_ptr, scheduler_trampoline as *const () as u64);
-        }
+        let entry_rsp =
+            unsafe { push_return_address(stack_top, scheduler_trampoline as *const ()) };
 
         self.runtime_stack_base = stack_base;
         get_percpu().runtime_stack_top = stack_top;
         self.scheduler_context = ThreadContext {
-            rsp: trampoline_rsp,
+            rsp: entry_rsp,
             rbx: 0,
             rbp: 0,
             r12: 0,
@@ -2366,6 +2363,10 @@ impl Scheduler {
                     sleep_prev: ptr::null_mut(),
                     sleep_vcpu: AtomicUsize::new(NOT_SLEEPING),
                     home_vcpu_hint: core::sync::atomic::AtomicUsize::new(self.vcpu_id),
+                    #[cfg(feature = "std")]
+                    tls_base: 0,
+                    #[cfg(feature = "std")]
+                    futex_address: 0,
                 },
             );
         }
@@ -3785,6 +3786,9 @@ impl Scheduler {
                     unsafe { (*next).resume_kind == ThreadResumeKind::AsyncInterrupt };
                 unsafe {
                     Self::validate_runnable_context(next, (*next).resume_kind);
+                    // This is the only place that resumes threads.
+                    #[cfg(feature = "std")]
+                    crate::tls::set_base((*next).tls_base);
                     match (*next).resume_kind {
                         ThreadResumeKind::Cooperative => {
                             let from = &mut self.scheduler_context as *mut ThreadContext;
@@ -4311,6 +4315,8 @@ pub unsafe extern "C" fn complete_forced_preempt(thread: *mut Thread) -> ! {
     {
         transfer_probe().publish_forced_preempt();
     }
+    #[cfg(feature = "std")]
+    reset_floating_point();
     Scheduler::mark_preempt_owner_switching_to_scheduler();
     sched.post_switch_current = thread;
     sched.current = ptr::null_mut();
@@ -4321,6 +4327,24 @@ pub unsafe extern "C" fn complete_forced_preempt(thread: *mut Thread) -> ! {
         crate::context::context_switch_nosave_noirq(to);
         #[allow(unreachable_code)]
         core::hint::unreachable_unchecked();
+    }
+}
+
+/// Gives the next thread what the ABI promises when a function is called: an empty x87
+/// stack and the default rounding mode. The state of the interrupted thread is saved.
+#[cfg(feature = "std")]
+fn reset_floating_point() {
+    const DEFAULT_MXCSR: u32 = 0x1f80;
+    // SAFETY: nothing here uses these registers.
+    unsafe {
+        core::arch::asm!(
+            "fninit",
+            "ldmxcsr [{mxcsr}]",
+            mxcsr = in(reg) &DEFAULT_MXCSR,
+            out("st(0)") _, out("st(1)") _, out("st(2)") _, out("st(3)") _,
+            out("st(4)") _, out("st(5)") _, out("st(6)") _, out("st(7)") _,
+            options(nostack, readonly),
+        );
     }
 }
 
@@ -4399,6 +4423,22 @@ fn thread_trampoline() -> ! {
     }
 }
 
+/// Makes a new stack look as if a call had just entered the function that runs on
+/// it, and returns the stack pointer. The ABI wants the stack to be aligned to 16
+/// bytes before a call, so it is not after the call pushed the return address. Code
+/// that keeps SSE registers on the stack faults if this is wrong.
+///
+/// # Safety
+/// `stack_top` is the end of a writable stack and aligned to 16 bytes.
+unsafe fn push_return_address(stack_top: *mut u8, function: *const ()) -> u64 {
+    debug_assert!((stack_top as usize).is_multiple_of(16));
+    unsafe {
+        let slot = stack_top.cast::<u64>().sub(1);
+        slot.write(function as u64);
+        slot as u64
+    }
+}
+
 unsafe fn prepare_thread_context(
     thread: *mut Thread,
     entry_register: u64,
@@ -4407,13 +4447,13 @@ unsafe fn prepare_thread_context(
     bound_vcpu: usize,
 ) {
     let stack_top = unsafe { (*thread).stack_base.add((*thread).stack_size) };
-    let trampoline_addr = thread_trampoline as *const () as u64;
-
-    let rsp = (stack_top as u64) - 16;
-    let ret_addr_ptr = rsp as *mut u64;
-    unsafe {
-        ptr::write(ret_addr_ptr, trampoline_addr);
-    }
+    #[cfg(feature = "std")]
+    let stack_top = unsafe {
+        let (tls_base, stack_top) = crate::tls::init_block(stack_top);
+        (*thread).tls_base = tls_base;
+        stack_top
+    };
+    let rsp = unsafe { push_return_address(stack_top, thread_trampoline as *const ()) };
 
     unsafe {
         (*thread).context = ThreadContext {

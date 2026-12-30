@@ -584,6 +584,12 @@ impl JoinHandle {
         drop(self);
     }
 
+    /// Gives the handle up as a pointer, for `new`.
+    #[cfg(feature = "std")]
+    pub(crate) fn into_raw(self) -> *mut JoinState {
+        core::mem::ManuallyDrop::new(self).join_state
+    }
+
     pub fn join(self) {
         let _ = self.wait_done(None, None);
     }
@@ -752,6 +758,13 @@ pub(crate) struct Thread {
     pub(crate) sleep_prev: *mut Thread,
     pub(crate) sleep_vcpu: AtomicUsize,
     pub home_vcpu_hint: AtomicUsize,
+    /// Where the thread's thread-local variables are, for the FS base register.
+    #[cfg(feature = "std")]
+    pub(crate) tls_base: usize,
+    /// What the thread waits for while it is in a list of `futex`, whose lock
+    /// guards this.
+    #[cfg(feature = "std")]
+    pub(crate) futex_address: usize,
 }
 
 pub(crate) const NOT_SLEEPING: usize = usize::MAX;

@@ -21,6 +21,7 @@ const GUEST_RELEASE_PROFILE: &[(&str, &str)] = &[
 const GUEST_DIRS: &[&str] = &[
     "hyperflux/hyperflux-fluxos",
     "hyperflux/hyperflux-guest-apps",
+    "hyperflux/fluxos-std/guests",
     "hyperflux/apps",
     "eval/tpch/tpch-q1-common",
     "eval/common/guests",
@@ -34,6 +35,7 @@ const GUEST_ROOTS: &[&str] = &[
     "hyperflux/hyperflux-guest-apps/rdtsc_trap_probe",
     "hyperflux/hyperflux-guest-apps/startup_latency_probe",
     "hyperflux/hyperflux-guest-apps/uthread_spawn_probe",
+    "hyperflux/fluxos-std/guests",
     "hyperflux/apps/memcached_hyperflux",
     "hyperflux/apps/webserver",
     "hyperflux/apps/x264",
@@ -108,7 +110,8 @@ fn every_guest_manifest_uses_the_guest_release_profile() {
 }
 
 /// Directories a guest is built from. Each must link with FluxOS's `fluxos.ld`
-/// exactly once. `eval/common/guests/hyperflux-hello` keeps its own script.
+/// exactly once. `eval/common/guests/hyperflux-hello` keeps its own script. Guests
+/// with the standard library are not here: their target names the script.
 const GUEST_BUILD_DIRS: &[&str] = &[
     "hyperflux/hyperflux-fluxos",
     "hyperflux/hyperflux-guest-apps",

@@ -1,8 +1,8 @@
 use tracing::info;
 
 mod common;
-use common::{init_tracing, load_guest_app_binary, run_app_all_active};
-use hyperflux_vmm::{Vm, VmConfig};
+use common::{build_vm, init_tracing, load_guest_app_binary, run_app_all_active};
+use hyperflux_vmm::VmConfig;
 
 fn run_guest_and_assert_marker(name: &str, vcpus: usize, marker: &str) {
     init_tracing();
@@ -30,10 +30,7 @@ fn run_guest_with_config_and_assert_marker(name: &str, config: VmConfig, marker:
 
     let binary = load_guest_app_binary(name);
 
-    let mut vm = Vm::new(config).expect("Failed to create VM");
-    let loaded = vm.load_elf(&binary).expect("Failed to load ELF");
-    vm.setup_vcpus(loaded.entry_point)
-        .expect("Failed to setup vCPUs");
+    let mut vm = build_vm(&binary, config);
     vm.activate_on_core(0, 0);
     let output = vm.run().expect("Failed to run VM");
 
