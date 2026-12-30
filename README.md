@@ -42,8 +42,8 @@ tens of microseconds, so they go where the work is.
 | Dynamic cores | ✅ | — | — | ✅ |
 | Core resize time | &nbsp;&nbsp;**Tens&nbsp;of&nbsp;µs**&nbsp;&nbsp; | — | — | 100–200 ms |
 
-Hello World · HyperFlux cold start with 1 vCPU (1.85 ms with 8 vCPUs)<br>
-HyperFlux ran a Rust guest. Firecracker and Cloud Hypervisor ran Linux guests.
+Each system ran [Hello World](eval/cold-start/README.md) in its native guest format.<br>
+HyperFlux cold start was 1.37 ms with one vCPU and 1.85 ms with eight.
 
 </div>
 
