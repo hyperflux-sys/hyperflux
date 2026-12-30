@@ -42,8 +42,13 @@ SECTIONS
         *(.data .data.*)
     }
 
-    __bss_start = .;
+    /*
+     * Boot clears everything from __bss_start to __bss_end. Set the start inside
+     * the section: the linker puts writable sections that this script does not
+     * list right before .bss, and they must keep their contents.
+     */
     .bss : {
+        __bss_start = .;
         . += @FLUXOS_LAYOUT_BSS_PAD@;
         *(.bss .bss.*)
         *(COMMON)

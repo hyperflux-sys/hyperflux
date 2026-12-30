@@ -35,6 +35,21 @@ fn test_fluxos_boot() {
 }
 
 #[test]
+fn test_boot_keeps_statics_in_custom_sections() {
+    let binary = load_guest_app_binary("custom_section_static");
+
+    let output = run_app_all_active(&binary, 1);
+
+    assert!(
+        output
+            .serial_output
+            .contains("custom_section_static: value=0x1122334455667788"),
+        "the static should still have its initial value after boot. Got: '{}'",
+        output.serial_output
+    );
+}
+
+#[test]
 fn test_multi_vcpu_boot() {
     let binary = load_guest_app_binary("percpu_test");
 
