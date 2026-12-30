@@ -114,7 +114,7 @@ pub enum AttachedDirError {
     PermissionDenied = 2,
     /// An unclassified host I/O error occurred (catch-all).
     HostIoError = 3,
-    /// A symlink was encountered; symlink following is disabled (`O_NOFOLLOW`).
+    /// A symlink on the path leads out of the attached directory, or in a loop.
     SymlinkRejected = 4,
     /// The host has exhausted its file-descriptor budget (`EMFILE`/`ENFILE`).
     HostOutOfFds = 5,

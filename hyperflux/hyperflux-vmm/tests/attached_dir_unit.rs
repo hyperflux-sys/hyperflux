@@ -467,21 +467,90 @@ fn test_is_directory() {
     );
 }
 
-#[test]
-fn test_symlink_rejected() {
-    let d = TempDir::new("symlink");
-    fs::write(d.path().join("real.bin"), b"content").unwrap();
-    std::os::unix::fs::symlink("real.bin", d.path().join("link.bin")).unwrap();
+/// Attaches `inside`, which has a file and a directory next to it, `outside`.
+fn harness_with_outside(d: &TempDir) -> (PathBuf, Harness, u8) {
+    let (inside, outside) = (d.path().join("inside"), d.path().join("outside"));
+    for directory in [&inside, &outside] {
+        fs::create_dir(directory).unwrap();
+        fs::write(directory.join("file"), directory.to_str().unwrap()).unwrap();
+    }
+    let mut h = Harness::new(&[AttachedDirSpec {
+        label: "data".into(),
+        host_path: inside.clone(),
+    }]);
+    let dir_h = h.issue(req_open_dir("data")).boh as u8;
+    (inside, h, dir_h)
+}
 
+#[test]
+fn test_symlink_inside_the_directory_is_followed() {
+    let d = TempDir::new("symlink-in");
+    let (inside, mut h, dir_h) = harness_with_outside(&d);
+    fs::create_dir(inside.join("sub")).unwrap();
+    std::os::unix::fs::symlink("../file", inside.join("sub/link")).unwrap();
+    std::os::unix::fs::symlink("sub", inside.join("sub-link")).unwrap();
+
+    for path in ["/sub/link", "/sub-link/link"] {
+        let r = h.issue(req_open(dir_h, path));
+        assert_eq!(r.error, AttachedDirError::Ok, "{path}");
+        assert_eq!(r.file_size, inside.to_str().unwrap().len() as u64);
+    }
+}
+
+#[test]
+fn test_symlink_out_of_the_directory_is_rejected() {
+    let d = TempDir::new("symlink-out");
+    let (inside, mut h, dir_h) = harness_with_outside(&d);
+    let outside = d.path().join("outside");
+    std::os::unix::fs::symlink("../outside/file", inside.join("relative")).unwrap();
+    std::os::unix::fs::symlink(outside.join("file"), inside.join("absolute")).unwrap();
+    std::os::unix::fs::symlink("../outside", inside.join("directory")).unwrap();
+    std::os::unix::fs::symlink("loop", inside.join("loop")).unwrap();
+
+    for path in ["/relative", "/absolute", "/directory/file", "/loop"] {
+        let r = h.issue(req_open(dir_h, path));
+        assert_eq!(r.error, AttachedDirError::SymlinkRejected, "{path}");
+    }
+}
+
+#[test]
+fn test_open_does_not_touch_what_is_not_a_file() {
+    let d = TempDir::new("pipe");
     let mut h = harness_with_dir(&d);
     let dir_h = h.issue(req_open_dir("data")).boh as u8;
+    let _socket = std::os::unix::net::UnixListener::bind(d.path().join("socket")).unwrap();
+    let pipe = d.path().join("pipe");
+    let path = std::ffi::CString::new(pipe.to_str().unwrap()).unwrap();
+    // SAFETY: `path` is a C string.
+    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
 
-    let r = h.issue(req_open(dir_h, "/link.bin"));
-    assert_eq!(
-        r.error,
-        AttachedDirError::SymlinkRejected,
-        "symlink path → SymlinkRejected"
-    );
+    // Waits until someone opens the pipe for reading.
+    let to_pipe = pipe.clone();
+    let writer = std::thread::spawn(move || drop(fs::File::options().write(true).open(to_pipe)));
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    for path in ["/pipe", "/socket"] {
+        let r = h.issue(req_open(dir_h, path));
+        assert_eq!(r.error, AttachedDirError::PermissionDenied, "{path}");
+    }
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    assert!(!writer.is_finished());
+    fs::File::open(pipe).unwrap();
+    writer.join().unwrap();
+}
+
+/// There, `/proc/self/mem` would be the memory of the process that runs the VMs.
+#[test]
+fn test_proc_is_out_of_reach() {
+    let mut h = Harness::new(&[AttachedDirSpec {
+        label: "all".into(),
+        host_path: "/".into(),
+    }]);
+    let dir_h = h.issue(req_open_dir("all")).boh as u8;
+    let own = format!("/proc/{}/mem", std::process::id());
+    for path in ["/proc/self/mem", "/proc/self/maps", "/proc/version", &own] {
+        let r = h.issue(req_open(dir_h, path));
+        assert_eq!(r.error, AttachedDirError::PermissionDenied, "{path}");
+    }
 }
 
 // ── Handle-table capacity ────────────────────────────────────────────────────

@@ -3,8 +3,9 @@
 //! Services the guest's PIO-doorbell hypercall at `ATTACHED_DIR_PORT` against
 //! a bounded set of operator-attached host directories.
 //!
-//! The host never exposes host paths to the guest, never follows symlinks, and
-//! enforces a strict path grammar + GPA-range check before any syscall runs.
+//! The host never exposes host paths to the guest, never opens a file outside
+//! the attached directory, not even through a symlink, and enforces a strict path
+//! grammar + GPA-range check before any syscall runs.
 //! The wire types (`AttachedDirRequest`, `AttachedDirResponse`, `AttachedDirError`,
 //! op codes, size constants) are defined in `hyperflux_common::attached_dir` —
 //! this module does NOT redeclare them.
@@ -14,15 +15,18 @@
 //! - `attachments` is immutable after `AttachedDirState::new` returns; shared
 //!   via `Arc` across vCPU threads without a lock.
 //! - The `file_handles` `Mutex` is held **only** during slot manipulation.
-//!   `openat` / `pread` / `close` always run with the lock released: we copy
-//!   out the `RawFd`, drop the guard, then syscall.
+//!   Opening, reading and closing run with the lock released. A read holds a
+//!   reference to the file, so a close at the same time cannot give the file
+//!   descriptor to another file before the read ends.
 //! - The doorbell handler runs in the vCPU thread that took the VMEXIT, after
 //!   `VcpuRunResult::IoOut`. Different vCPUs may service hypercalls concurrently;
 //!   the handle-table mutex is the only cross-vCPU serialization point.
 
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
+use std::fs::{File, Metadata};
 use std::io;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -42,7 +46,7 @@ pub const RESERVED_LABELS: &[&str] = &["host", "system", "boot", "self", "root"]
 
 /// Operator-supplied attachment specification: a label plus a host-side
 /// directory path. The label is what the guest will request via
-/// `open_attached_dir(label)`; the path is what the host chroots into.
+/// `open_attached_dir(label)`; what the guest opens is always inside `host_path`.
 ///
 /// Implements `Serialize`/`Deserialize` so the spec can travel over the
 /// Fluxion control-plane JSON wire as part of `ApiCommand::Boot`.
@@ -116,12 +120,6 @@ struct AttachmentEntry {
     dirfd: OwnedFd, // O_PATH | O_DIRECTORY | O_CLOEXEC
 }
 
-struct HostFile {
-    file: std::fs::File,
-    #[allow(dead_code)] // reserved for per-attachment accounting / debug logs
-    attachment_idx: u8,
-}
-
 /// Per-VM runtime state for the `attached_dir` subsystem.
 ///
 /// Held inside `Vm` as an `Arc` so the IoOut dispatch arm can service
@@ -132,7 +130,7 @@ struct HostFile {
 /// MADV_DONTNEED's pages).
 pub struct AttachedDirState {
     attachments: Vec<AttachmentEntry>,
-    file_handles: Mutex<Vec<Option<HostFile>>>,
+    file_handles: Mutex<Vec<Option<Arc<File>>>>,
     guest_mem_base: *mut u8,
     guest_mem_size: u64,
     guest_heap_end: u64,
@@ -309,47 +307,13 @@ impl AttachedDirState {
             Err(_) => return make_response(AttachedDirError::InvalidPath, 0, 0),
         };
 
-        // SAFETY: openat with the mandatory safety flags. `dirfd` is
-        // owned by `self.attachments` and valid for the state's lifetime.
-        let fd = unsafe {
-            libc::openat(
-                dir.dirfd.as_raw_fd(),
-                cpath.as_ptr(),
-                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            )
+        let (file, metadata) = match open_file_beneath(&dir.dirfd, &cpath) {
+            Ok(opened) => opened,
+            Err(e) => return make_response(e, 0, 0),
         };
-        if fd < 0 {
-            return make_response(map_io_error(io::Error::last_os_error()), 0, 0);
-        }
+        let file_size = metadata.len();
 
-        // fstat for size + regular-file check. Close the fd on any failure.
-        let mut stat: libc::stat = unsafe { core::mem::zeroed() };
-        // SAFETY: `fd` was just returned successfully by openat.
-        let rc = unsafe { libc::fstat(fd, &mut stat as *mut libc::stat) };
-        if rc < 0 {
-            let err = io::Error::last_os_error();
-            unsafe {
-                libc::close(fd);
-            }
-            return make_response(map_io_error(err), 0, 0);
-        }
-        if (stat.st_mode & libc::S_IFMT) != libc::S_IFREG {
-            unsafe {
-                libc::close(fd);
-            }
-            return make_response(AttachedDirError::IsDirectory, 0, 0);
-        }
-        let file_size = stat.st_size.max(0) as u64;
-
-        // Ownership transfer: raw fd → File. Drop on any subsequent failure
-        // closes the fd via the File::Drop impl.
-        let file = unsafe { std::fs::File::from_raw_fd(fd) };
-        let host_file = HostFile {
-            file,
-            attachment_idx: dir_handle as u8,
-        };
-
-        match self.allocate_handle(host_file) {
+        match self.allocate_handle(file) {
             Ok(handle) => make_response(AttachedDirError::Ok, handle as u64, file_size),
             Err(e) => make_response(e, 0, 0),
         }
@@ -368,41 +332,35 @@ impl AttachedDirState {
             return make_response(e, 0, 0);
         }
 
-        // Snapshot the raw fd under the lock, then release. pread runs lock-free.
-        let raw_fd = {
+        let open_file = {
             let guard = self.file_handles.lock().unwrap();
-            let slot = match guard.get(file_handle as usize) {
-                Some(s) => s,
-                None => return make_response(AttachedDirError::InvalidHandle, 0, 0),
-            };
-            match slot.as_ref() {
-                Some(host_file) => host_file.file.as_raw_fd(),
-                None => return make_response(AttachedDirError::InvalidHandle, 0, 0),
-            }
+            guard.get(file_handle as usize).cloned().flatten()
+        };
+        let Some(file) = open_file else {
+            return make_response(AttachedDirError::InvalidHandle, 0, 0);
         };
 
         // SAFETY: `gpa..gpa+len` is inside the guest heap (verified above), and
         // `guest_heap_end <= guest_mem_size`; therefore `guest_mem_base.add(gpa)`
         // is a valid mutable pointer into the per-VM mapping.
-        let dst_ptr = unsafe { self.guest_mem_base.add(gpa as usize) };
-        let ret = unsafe {
+        let read = repeat(|| unsafe {
             libc::pread(
-                raw_fd,
-                dst_ptr as *mut libc::c_void,
+                file.as_raw_fd(),
+                self.guest_mem_base.add(gpa as usize) as *mut libc::c_void,
                 len as libc::size_t,
                 offset as libc::off_t,
-            )
-        };
-        if ret < 0 {
-            return make_response(map_io_error(io::Error::last_os_error()), 0, 0);
+            ) as libc::c_long
+        });
+        match read {
+            Ok(read) => make_response(AttachedDirError::Ok, read as u64, 0),
+            Err(e) => make_response(map_io_error(e), 0, 0),
         }
-        make_response(AttachedDirError::Ok, ret as u64, 0)
     }
 
     fn op_close(&self, req: &AttachedDirRequest) -> AttachedDirResponse {
         let file_handle = req.file_handle;
-        // Take the HostFile out under the lock, release, then drop. `close(2)`
-        // runs inside File::Drop with the lock already released.
+        // Take the file out under the lock, release, then drop. `close(2)` runs
+        // inside File::Drop with the lock already released.
         let taken = {
             let mut guard = self.file_handles.lock().unwrap();
             match guard.get_mut(file_handle as usize) {
@@ -411,8 +369,8 @@ impl AttachedDirState {
             }
         };
         match taken {
-            Some(host_file) => {
-                drop(host_file);
+            Some(file) => {
+                drop(file);
                 make_response(AttachedDirError::Ok, 0, 0)
             }
             None => make_response(AttachedDirError::InvalidHandle, 0, 0),
@@ -421,13 +379,13 @@ impl AttachedDirState {
 
     // ── Handle-table primitives ─────────────────────────────────────
 
-    fn allocate_handle(&self, file: HostFile) -> Result<u32, AttachedDirError> {
+    fn allocate_handle(&self, file: File) -> Result<u32, AttachedDirError> {
         let mut guard = self.file_handles.lock().unwrap();
         let idx = guard
             .iter()
             .position(|slot| slot.is_none())
             .ok_or(AttachedDirError::HandleTableFull)?;
-        guard[idx] = Some(file);
+        guard[idx] = Some(Arc::new(file));
         Ok(idx as u32)
     }
 
@@ -462,6 +420,82 @@ fn open_dirfd(path: &Path) -> io::Result<OwnedFd> {
     }
     // SAFETY: fd was just returned successfully; ownership transfers to OwnedFd.
     Ok(unsafe { OwnedFd::from_raw_fd(fd as RawFd) })
+}
+
+/// Repeats a system call that a signal interrupted, or that the kernel asks to repeat.
+fn repeat(mut call: impl FnMut() -> libc::c_long) -> io::Result<usize> {
+    const ATTEMPTS: usize = 32;
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        if let Ok(result) = usize::try_from(call()) {
+            return Ok(result);
+        }
+        let error = io::Error::last_os_error();
+        let again = matches!(error.raw_os_error(), Some(libc::EAGAIN | libc::EINTR));
+        if !again || attempt == ATTEMPTS {
+            return Err(error);
+        }
+    }
+}
+
+/// Opens `path` in `dir`. Neither the path nor a symlink on it may lead out of
+/// `dir`.
+fn open_beneath(dir: &impl AsRawFd, path: &CStr, flags: libc::c_int) -> io::Result<OwnedFd> {
+    // SAFETY: zero is valid for every field.
+    let mut how: libc::open_how = unsafe { core::mem::zeroed() };
+    how.flags = (flags | libc::O_CLOEXEC) as u64;
+    how.resolve = libc::RESOLVE_BENEATH | libc::RESOLVE_NO_MAGICLINKS;
+
+    // The kernel gives up with EAGAIN when it follows `..` while something in the
+    // same filesystem is renamed.
+    // SAFETY: `path` and `how` are valid for the call.
+    let fd = repeat(|| unsafe {
+        libc::syscall(
+            libc::SYS_openat2,
+            dir.as_raw_fd(),
+            path.as_ptr(),
+            &how as *const libc::open_how,
+            core::mem::size_of::<libc::open_how>(),
+        )
+    })?;
+    // SAFETY: the kernel just returned it, and nothing else owns it.
+    let file = unsafe { OwnedFd::from_raw_fd(fd as RawFd) };
+
+    // `/proc` can be mounted in `dir`, and `/proc/self/mem` is the memory of this
+    // process, with that of all VMs.
+    // SAFETY: zero is valid for every field, and the call only writes to `filesystem`.
+    let filesystem = unsafe {
+        let mut filesystem: libc::statfs = core::mem::zeroed();
+        repeat(|| libc::fstatfs(file.as_raw_fd(), &raw mut filesystem).into())?;
+        filesystem
+    };
+    if filesystem.f_type == libc::PROC_SUPER_MAGIC {
+        return Err(io::Error::from_raw_os_error(libc::EACCES));
+    }
+    Ok(file)
+}
+
+/// Opens the file `path` in `dir` for reading.
+fn open_file_beneath(dir: &OwnedFd, path: &CStr) -> Result<(File, Metadata), AttachedDirError> {
+    // Opening a named pipe or a device already affects other programs or the hardware.
+    // With O_PATH, the kernel only looks the path up.
+    let found = File::from(open_beneath(dir, path, libc::O_PATH).map_err(map_io_error)?);
+    let metadata = found.metadata().map_err(map_io_error)?;
+    if metadata.is_dir() {
+        return Err(AttachedDirError::IsDirectory);
+    }
+    if !metadata.is_file() {
+        return Err(AttachedDirError::PermissionDenied);
+    }
+    // This is the same file, whatever is at `path` by now. O_NONBLOCK is for files that
+    // another program has a lease on.
+    let file = File::options()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(format!("/proc/self/fd/{}", found.as_raw_fd()))
+        .map_err(map_io_error)?;
+    Ok((file, metadata))
 }
 
 fn make_response(
@@ -592,7 +626,7 @@ fn map_io_error(err: io::Error) -> AttachedDirError {
         PermissionDenied => AttachedDirError::PermissionDenied,
         _ => match err.raw_os_error() {
             Some(libc::ENOTDIR) => AttachedDirError::NotFound,
-            Some(libc::ELOOP) => AttachedDirError::SymlinkRejected,
+            Some(libc::ELOOP | libc::EXDEV) => AttachedDirError::SymlinkRejected,
             Some(libc::EMFILE) | Some(libc::ENFILE) => AttachedDirError::HostOutOfFds,
             Some(libc::EISDIR) => AttachedDirError::IsDirectory,
             Some(libc::EIO) => AttachedDirError::HostIoError,
@@ -787,6 +821,10 @@ mod tests {
     fn errno_mapping_covers_table() {
         assert_eq!(
             map_io_error(io::Error::from_raw_os_error(libc::ELOOP)),
+            AttachedDirError::SymlinkRejected
+        );
+        assert_eq!(
+            map_io_error(io::Error::from_raw_os_error(libc::EXDEV)),
             AttachedDirError::SymlinkRejected
         );
         assert_eq!(
