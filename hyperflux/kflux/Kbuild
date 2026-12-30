@@ -1,3 +1,8 @@
 # SPDX-License-Identifier: GPL-2.0-only
 obj-m := kflux.o
 kflux-objs := kflux_main.o
+
+# From `make TEST_MODE=1`: skip the privilege checks, for the live tests.
+ifeq ($(TEST_MODE),1)
+ccflags-y += -DKFLUX_TEST_MODE
+endif
