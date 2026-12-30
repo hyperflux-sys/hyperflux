@@ -1,0 +1,33 @@
+[package]
+name = "code-definitions"
+description = "Tools that find where names in source code are defined"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+memchr = "2"
+serde.workspace = true
+serde_json.workspace = true
+source-files.workspace = true
+tool-server.workspace = true
+tree-sitter = "0.27"
+tree-sitter-c = "0.24"
+tree-sitter-cpp = "0.23"
+tree-sitter-go = "0.25"
+tree-sitter-java = "0.23"
+tree-sitter-javascript = "0.25"
+tree-sitter-python = "0.25"
+tree-sitter-rust = "0.24"
+tree-sitter-typescript = "0.23"
+
+[dev-dependencies]
+source-files = { workspace = true, features = ["testing"] }
+
+[target.'cfg(target_os = "fluxos")'.dependencies]
+fluxos-c-library = { path = "../../../fluxos-std/c-library" }
+hyperflux-fluxos = { path = "../../../hyperflux-fluxos", features = ["std"] }
+
+# The compiler for Linux, where the tests run, does not know this system.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("fluxos"))'] }

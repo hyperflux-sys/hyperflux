@@ -8,6 +8,7 @@ agent needs only the address of the VM.
 | Program | Tools | Built on |
 | --- | --- | --- |
 | `code-search` | `search_code`, `find_files` and `read_file`, for the directories that are attached to the VM | [ripgrep's libraries](https://github.com/BurntSushi/ripgrep/tree/master/crates) |
+| `code-definitions` | `find_definitions` and `outline_file`, for the same directories, in C, C++, Go, Java, JavaScript, Python, Rust and TypeScript | [tree-sitter](https://github.com/tree-sitter/tree-sitter) |
 | `json-query` | `query_json`: runs a jq filter on JSON text | [jaq](https://github.com/01mf02/jaq) |
 
 They are ordinary Rust programs for the [FluxOS standard library](../../fluxos-std/AGENTS.md),
@@ -37,6 +38,10 @@ other Git repositories inside, with `rg` installed:
 COMPARE_WITH_RIPGREP=DIRECTORY cargo test --release --target x86_64-unknown-linux-gnu \
   ripgrep -- --ignored
 ```
+
+`code-definitions` contains C code; see how [the standard library](../../fluxos-std/AGENTS.md#packages-with-c-code)
+compiles it. The files in its `queries/` say what a definition is in each language. The
+parser does not expand macros, so it misses some definitions that macros hide.
 
 ## Rules for a tool
 
