@@ -2720,6 +2720,7 @@ fn test_live_kflux_shutdown_aborts_never_granted_bootstrap_waiter() {
         "never-granted bootstrap waiter tid {} should exit during shutdown",
         tid
     );
+    assert!(!kflux.is_parked_tid(tid).expect("query an exited thread"));
 }
 
 #[test]
