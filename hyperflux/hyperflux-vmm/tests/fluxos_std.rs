@@ -2,7 +2,7 @@
 //! `fluxos-std/guests`; the feature `std-guests` builds them.
 
 use std::fs;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hyperflux_vmm::control::TransitionError;
 use hyperflux_vmm::{ShutdownReason, VcpuState, Vm, VmConfig, VmOutput};
@@ -43,7 +43,10 @@ fn run(name: &str, config: VmConfig) -> VmOutput {
 }
 
 fn run_checks(num_vcpus: usize) {
+    let now = || SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let before = now();
     let output = run("checks", config_for_checks(num_vcpus));
+    let after = now();
     let text = &output.serial_output;
     assert!(
         matches!(output.shutdown_reason, ShutdownReason::Halted),
@@ -57,6 +60,17 @@ fn run_checks(num_vcpus: usize) {
     ] {
         assert!(text.contains(line), "no '{line}' in:\n{text}");
     }
+
+    let guest_time = text
+        .lines()
+        .find_map(|line| line.strip_prefix("nanoseconds since 1970: "))
+        .and_then(|time| time.parse().ok())
+        .map(Duration::from_nanos)
+        .expect("the guest prints the time");
+    assert!(
+        (before..=after).contains(&guest_time),
+        "the guest's clock shows {guest_time:?}, not between {before:?} and {after:?}"
+    );
 }
 
 #[test]

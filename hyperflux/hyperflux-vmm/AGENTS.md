@@ -28,7 +28,9 @@ or unavailable. See [common ABI ownership](../hyperflux-common/AGENTS.md).
 
 Guest `HLT` is an idle yield, including on the BSP. Guest shutdown uses
 `SHUTDOWN_PORT`, with a code that tells a returned `main()` from a panic.
-`Vm::run()` ends for both; Fluxion ends a VM only for a panic. Forced-preempt
+`Vm::run()` ends for both; Fluxion ends a VM only for a panic. `VCpu::run` answers
+reads of the wall clock (`CLOCK_PORT`) itself, so run loops need no code for it.
+Forced-preempt
 state in `vcpu.rs` stages the interrupt before re-entering `KVM_RUN` and handles
 interrupt-window readiness.
 
@@ -83,8 +85,9 @@ collection. Host startup markers and warm provenance own startup timing;
 
 ## Build and tests
 
-`build.rs` builds FluxOS and registered guest examples. See
-[guest apps](../hyperflux-guest-apps/AGENTS.md) when adding a fixture.
+`build.rs` builds FluxOS and registered guest examples, and with the feature `std-guests`
+those in `fluxos-std/guests`. See [guest apps](../hyperflux-guest-apps/AGENTS.md) when
+adding a fixture.
 Use `just test vmm` from the root or a focused Cargo test here in the host workspace.
 KVM tests require `--test-threads=1`; they cannot run concurrently on the same host.
 `tests/common/mod.rs` distinguishes unmanaged execution from explicitly active-vCPU

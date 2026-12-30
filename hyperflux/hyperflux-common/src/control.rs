@@ -251,6 +251,11 @@ pub const SHUTDOWN_CODE_OK: u8 = 0;
 /// The guest panicked. Its message is on the serial port.
 pub const SHUTDOWN_CODE_PANIC: u8 = 1;
 
+/// I/O port of the host's wall clock (host -> guest). One read of two 32-bit
+/// values (`rep insd`) returns the nanoseconds since 1970-01-01 00:00 UTC as a
+/// little-endian `u64`.
+pub const CLOCK_PORT: u16 = 0x530;
+
 /// Guest-published metrics snapshot for a vCPU's control block.
 ///
 /// The fields are guest-owned and host-readable:
