@@ -196,6 +196,41 @@ pub fn poisson_interval_ns(rate: f64, rng: &mut XorShift64) -> u64 {
     (seconds * 1_000_000_000.0).max(0.0).min(u64::MAX as f64) as u64
 }
 
+/// A stretch of the schedule with one arrival rate. Times are since the run began.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RateSpan {
+    pub start_ns: u64,
+    pub end_ns: u64,
+    /// The rate of one connection.
+    pub rate_rps: f64,
+    pub measured: bool,
+}
+
+/// Draws the arrivals after `from_ns` and before `until_ns` that a load generator
+/// did not send because it was behind, and adds those of each measured span to the
+/// count with its index.
+pub fn count_unsent_arrivals(
+    spans: &[RateSpan],
+    from_ns: u64,
+    until_ns: u64,
+    rng: &mut XorShift64,
+    counts: &mut [u64],
+) {
+    for (span, count) in spans.iter().zip(counts) {
+        if !span.measured || span.rate_rps <= 0.0 {
+            continue;
+        }
+        let end = span.end_ns.min(until_ns);
+        let mut at = span.start_ns.max(from_ns);
+        while at < end {
+            at = at.saturating_add(poisson_interval_ns(span.rate_rps, rng));
+            if at < end {
+                *count += 1;
+            }
+        }
+    }
+}
+
 pub fn poisson_interval(rate: f64, rng: &mut XorShift64) -> Duration {
     Duration::from_nanos(poisson_interval_ns(rate, rng))
 }
@@ -215,6 +250,36 @@ mod tests {
         for i in 0..100 {
             assert_eq!(a.next(i), b.next(i));
         }
+    }
+
+    #[test]
+    fn unsent_arrivals_follow_the_rate_of_each_measured_span() {
+        let span = |start_s: u64, rate_rps, measured| RateSpan {
+            start_ns: start_s * 1_000_000_000,
+            end_ns: (start_s + 1) * 1_000_000_000,
+            rate_rps,
+            measured,
+        };
+        let spans = [
+            span(0, 50_000.0, false),
+            span(1, 10_000.0, true),
+            span(2, 0.0, false),
+            span(3, 40_000.0, true),
+        ];
+        let count = |from_ns, until_ns| {
+            let mut counts = [0; 4];
+            let mut rng = XorShift64::new(5);
+            count_unsent_arrivals(&spans, from_ns, until_ns, &mut rng, &mut counts);
+            counts
+        };
+        // Half of the second span and a quarter of the last one.
+        let counts = count(1_500_000_000, 3_250_000_000);
+        assert_eq!((counts[0], counts[2]), (0, 0));
+        assert!((4_500..5_500).contains(&counts[1]), "{counts:?}");
+        assert!((9_000..11_000).contains(&counts[3]), "{counts:?}");
+        assert_eq!(count(0, 1_000_000_000), [0; 4]);
+        assert_eq!(count(3_500_000_000, 3_500_000_000), [0; 4]);
+        assert_eq!(count(3_500_000_000, 1_500_000_000), [0; 4]);
     }
 
     #[test]

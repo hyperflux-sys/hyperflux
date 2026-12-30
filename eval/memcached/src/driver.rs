@@ -10,8 +10,9 @@ use std::time::{Duration, Instant};
 use hyperflux_common::telemetry::{WorkloadMetric, WorkloadMetricSink};
 use memcached_common::protocol::Status;
 use memcached_common::workload::{
-    OperationGenerator, OperationKind, WorkloadProfile, XorShift64, default_zipf_theta, key_for_id,
-    poisson_interval, value_for_key, warmup_key_count,
+    OperationGenerator, OperationKind, RateSpan, WorkloadProfile, XorShift64,
+    count_unsent_arrivals, default_zipf_theta, key_for_id, poisson_interval, value_for_key,
+    warmup_key_count,
 };
 use memcached_common::{DEFAULT_KEYSPACE, DEFAULT_SEED, DEFAULT_VALUE_BYTES};
 
@@ -92,6 +93,10 @@ pub struct LatencyRecord {
     pub server_exec_cycles: u64,
     pub status: Status,
     pub bytes: usize,
+    /// When the schedule wanted the request sent. `submit_ns` is when the sender
+    /// got to it, which is later if earlier requests held it up.
+    pub scheduled_ns: u128,
+    pub scheduled_latency_ns: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -99,6 +104,7 @@ struct PendingOperation {
     request_id: u64,
     op: OperationKind,
     key_id: u64,
+    scheduled_at: Instant,
     submit_at: Instant,
     submit_tsc: u64,
     wire_submit_at: Instant,
@@ -133,14 +139,17 @@ struct RunAccountingSnapshot {
     scheduled_ops: u64,
     sent_ops: u64,
     late_schedule_miss_ops: u64,
+    /// Requests that were due but never sent, `late_schedule_miss_ops` included.
+    unsent_arrivals: u64,
 }
 
 impl RunAccounting {
-    fn snapshot(&self) -> RunAccountingSnapshot {
+    fn snapshot(&self, unsent_arrivals: u64) -> RunAccountingSnapshot {
         RunAccountingSnapshot {
             scheduled_ops: self.scheduled_ops.load(Ordering::Relaxed),
             sent_ops: self.sent_ops.load(Ordering::Relaxed),
             late_schedule_miss_ops: self.late_schedule_miss_ops.load(Ordering::Relaxed),
+            unsent_arrivals,
         }
     }
 }
@@ -179,6 +188,15 @@ pub struct RunSummary {
     pub p999_ns: u64,
     pub p99_loss_adjusted_ns: Option<u64>,
     pub p999_loss_adjusted_ns: Option<u64>,
+    /// Requests that were due, whether or not the driver sent them.
+    pub arrivals: u64,
+    pub unsent_arrivals: u64,
+    /// Latency from the scheduled time over all arrivals. `None` if the percentile
+    /// falls on a request that was never answered.
+    pub scheduled_p50_ns: Option<u64>,
+    pub scheduled_p95_ns: Option<u64>,
+    pub scheduled_p99_ns: Option<u64>,
+    pub scheduled_p999_ns: Option<u64>,
     pub wire_p50_ns: u64,
     pub wire_p95_ns: u64,
     pub wire_p99_ns: u64,
@@ -216,9 +234,15 @@ pub struct RunSummary {
     pub server_exec_p999_ns: u64,
 }
 
+/// The requests that a connection sent, and those it dropped, per rate phase.
+type PhaseCounts = (Vec<u64>, Vec<u64>);
+
+/// A connection, and the source of its requests.
+type PreparedClient = (MemcachedClient, OperationGenerator);
+
 pub struct PreparedRun {
     cfg: DriverConfig,
-    clients: Vec<MemcachedClient>,
+    clients: Vec<PreparedClient>,
     records: Vec<LatencyRecord>,
 }
 
@@ -269,7 +293,7 @@ pub fn prepare_measured(cfg: &DriverConfig) -> Result<PreparedRun, String> {
     for thread_idx in 0..cfg.connections {
         let cfg_t = cfg.clone();
         handles.push(thread::spawn(
-            move || -> Result<(usize, MemcachedClient), String> {
+            move || -> Result<(usize, PreparedClient), String> {
                 let local_port = local_port_for_connection(&cfg_t, thread_idx)?;
                 let client = MemcachedClient::connect_with_local_port(
                     &cfg_t.addr,
@@ -282,7 +306,14 @@ pub fn prepare_measured(cfg: &DriverConfig) -> Result<PreparedRun, String> {
                         .unwrap_or_default();
                     format!("driver connect {}{} failed: {e}", cfg_t.addr, binding)
                 })?;
-                Ok((thread_idx, client))
+                // Building it takes milliseconds: do it before the clock starts.
+                let op_gen = OperationGenerator::new(
+                    cfg_t.profile,
+                    cfg_t.keyspace,
+                    cfg_t.seed ^ (thread_idx as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15),
+                    default_zipf_theta(),
+                );
+                Ok((thread_idx, (client, op_gen)))
             },
         ));
     }
@@ -339,7 +370,7 @@ pub fn run_prepared(
     let mut handles = Vec::new();
     let cpus = allowed_cpus()?;
 
-    for (thread_idx, mut client) in prepared.clients.into_iter().enumerate() {
+    for (thread_idx, (mut client, mut op_gen)) in prepared.clients.into_iter().enumerate() {
         let cpu = cpus[thread_idx % cpus.len()];
         let cfg_t = cfg.clone();
         let records_t = records.clone();
@@ -347,11 +378,12 @@ pub fn run_prepared(
         let sink_t = sink.clone();
         let stop_t = stop_flag.clone();
         let next_id_t = next_request_id.clone();
-        handles.push(thread::spawn(move || -> Result<Vec<u64>, String> {
+        handles.push(thread::spawn(move || -> Result<PhaseCounts, String> {
             // The kernel does not balance threads across isolated CPUs, so
             // unplaced connections would all share the CPU the process
             // started on. The reader thread spawned below inherits this.
             pin_current_thread(cpu)?;
+            sleep_precisely()?;
             let mut reader = client
                 .try_clone_stream()
                 .map_err(|e| format!("clone driver stream failed: {e}"))?;
@@ -373,17 +405,26 @@ pub fn run_prepared(
                     run_start,
                 )
             });
-            let mut op_gen = OperationGenerator::new(
-                cfg_t.profile,
-                cfg_t.keyspace,
-                cfg_t.seed ^ (thread_idx as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15),
-                default_zipf_theta(),
-            );
             let mut rng = XorShift64::new(cfg_t.seed ^ thread_idx as u64 ^ 0xa5a5_5a5a);
             let mut next_send = run_start;
             let mut current_phase = None;
             // Per-connection counters avoid another shared atomic on each request.
             let mut phase_sent = vec![0u64; cfg_t.rate_phases.len().max(1)];
+            let spans = connection_rate_spans(&cfg_t);
+            // The requests that the sender drops to catch up with the schedule. They
+            // have their own generator, so that counting them does not change the
+            // requests that are sent.
+            let mut phase_unsent = vec![0u64; spans.len()];
+            let mut unsent_rng = XorShift64::new(cfg_t.seed ^ thread_idx as u64 ^ 0x5a5a_a5a5);
+            let mut count_unsent = |from: Instant, until: Instant, counts: &mut [u64]| {
+                count_unsent_arrivals(
+                    &spans,
+                    nanos(from.duration_since(run_start)),
+                    nanos(until.duration_since(run_start)),
+                    &mut unsent_rng,
+                    counts,
+                );
+            };
 
             loop {
                 if Instant::now() >= run_deadline {
@@ -402,7 +443,9 @@ pub fn run_prepared(
                 let Some(schedule) = rate_schedule_for_elapsed(&cfg_t, elapsed) else {
                     break;
                 };
+                let last_arrival = next_send;
                 align_send_schedule(schedule, run_start, now, &mut current_phase, &mut next_send);
+                count_unsent(last_arrival, next_send, &mut phase_unsent);
                 let phase_end = run_start + schedule.phase_end;
                 if schedule.rate_rps == 0.0 {
                     sleep_until_or_stop(phase_end, run_deadline, &stop_t);
@@ -418,15 +461,12 @@ pub fn run_prepared(
                 if next_send > now {
                     thread::sleep(next_send.duration_since(now));
                 }
-                let now = Instant::now();
-                if now >= run_deadline {
-                    break;
-                }
-                if now >= phase_end {
+                let measured_schedule = schedule_is_measured(&cfg_t, schedule.phase_index);
+                if Instant::now() >= phase_end {
+                    phase_unsent[schedule.phase_index] += measured_schedule as u64;
                     continue;
                 }
 
-                let measured_schedule = schedule_is_measured(&cfg_t, schedule.phase_index);
                 let request_id = next_id_t.fetch_add(1, Ordering::Relaxed);
                 let op = op_gen.next(request_id);
                 let submit_tsc = read_host_tsc();
@@ -438,6 +478,7 @@ pub fn run_prepared(
                 let wire_submit_at = Instant::now();
                 if wire_submit_at >= run_deadline {
                     if measured_schedule {
+                        phase_unsent[schedule.phase_index] += 1;
                         accounting_t
                             .late_schedule_miss_ops
                             .fetch_add(1, Ordering::Relaxed);
@@ -446,6 +487,7 @@ pub fn run_prepared(
                 }
                 if wire_submit_at >= phase_end {
                     if measured_schedule {
+                        phase_unsent[schedule.phase_index] += 1;
                         accounting_t
                             .late_schedule_miss_ops
                             .fetch_add(1, Ordering::Relaxed);
@@ -456,6 +498,7 @@ pub fn run_prepared(
                     request_id,
                     op: op.kind,
                     key_id: op.key_id,
+                    scheduled_at: next_send,
                     submit_at,
                     submit_tsc,
                     wire_submit_at,
@@ -486,16 +529,22 @@ pub fn run_prepared(
                     break;
                 }
             }
+            let end = Instant::now().min(run_deadline);
+            count_unsent(next_send, end, &mut phase_unsent);
             finish_connection(thread_idx, state, reader_handle)?;
-            Ok(phase_sent)
+            Ok((phase_sent, phase_unsent))
         }));
     }
 
     let mut phase_sent = vec![0u64; cfg.rate_phases.len().max(1)];
+    let mut phase_unsent = phase_sent.clone();
     for handle in handles {
         match handle.join() {
-            Ok(Ok(counts)) => {
-                for (total, count) in phase_sent.iter_mut().zip(counts) {
+            Ok(Ok((sent, unsent))) => {
+                for (total, count) in phase_sent.iter_mut().zip(sent) {
+                    *total += count;
+                }
+                for (total, count) in phase_unsent.iter_mut().zip(unsent) {
                     *total += count;
                 }
             }
@@ -514,7 +563,7 @@ pub fn run_prepared(
         &cfg,
         &records,
         elapsed,
-        accounting.snapshot(),
+        accounting.snapshot(phase_unsent.iter().sum()),
         Some((prepared_capacity, records.capacity())),
     )?;
     if !collect_phase_accounting {
@@ -524,9 +573,9 @@ pub fn run_prepared(
     let path = cfg.out_dir.join("phase-accounting.csv");
     let file = File::create(&path).map_err(|e| format!("create {} failed: {e}", path.display()))?;
     let mut out = BufWriter::new(file);
-    writeln!(out, "phase_index,sent_ops").map_err(|e| e.to_string())?;
-    for (index, sent) in phase_sent.iter().enumerate() {
-        writeln!(out, "{index},{sent}").map_err(|e| e.to_string())?;
+    writeln!(out, "phase_index,sent_ops,unsent_arrivals").map_err(|e| e.to_string())?;
+    for (index, (sent, unsent)) in phase_sent.iter().zip(&phase_unsent).enumerate() {
+        writeln!(out, "{index},{sent},{unsent}").map_err(|e| e.to_string())?;
     }
     out.flush().map_err(|e| e.to_string())?;
     Ok(summary)
@@ -795,6 +844,8 @@ fn record_completed_response(
         server_exec_cycles,
         status: rsp.status,
         bytes,
+        scheduled_ns: pending.scheduled_at.duration_since(run_start).as_nanos(),
+        scheduled_latency_ns: nanos(complete_at.duration_since(pending.scheduled_at)),
     };
     records
         .lock()
@@ -912,6 +963,38 @@ fn measured_duration(cfg: &DriverConfig) -> Duration {
     }
 }
 
+/// The schedule of one connection.
+fn connection_rate_spans(cfg: &DriverConfig) -> Vec<RateSpan> {
+    let connections = cfg.connections as f64;
+    if cfg.rate_phases.is_empty() {
+        return vec![RateSpan {
+            start_ns: 0,
+            end_ns: nanos(cfg.duration),
+            rate_rps: cfg.rate_rps / connections,
+            measured: true,
+        }];
+    }
+    let mut start = Duration::ZERO;
+    cfg.rate_phases
+        .iter()
+        .map(|phase| {
+            let end = start + phase.duration;
+            let span = RateSpan {
+                start_ns: nanos(start),
+                end_ns: nanos(end),
+                rate_rps: phase.rate_rps / connections,
+                measured: phase.measured,
+            };
+            start = end;
+            span
+        })
+        .collect()
+}
+
+fn nanos(duration: Duration) -> u64 {
+    duration.as_nanos() as u64
+}
+
 #[derive(Clone, Copy, Debug)]
 struct RateSchedule {
     phase_index: usize,
@@ -980,14 +1063,13 @@ pub fn write_run_outputs(
     cfg: &DriverConfig,
     records: &[LatencyRecord],
     elapsed: Duration,
+    unsent_arrivals: u64,
 ) -> Result<RunSummary, String> {
-    write_run_outputs_with_accounting(
-        cfg,
-        records,
-        elapsed,
-        RunAccountingSnapshot::default(),
-        None,
-    )
+    let accounting = RunAccountingSnapshot {
+        unsent_arrivals,
+        ..RunAccountingSnapshot::default()
+    };
+    write_run_outputs_with_accounting(cfg, records, elapsed, accounting, None)
 }
 
 fn write_run_outputs_with_accounting(
@@ -1029,13 +1111,13 @@ fn write_latency_csv(cfg: &DriverConfig, records: &[LatencyRecord]) -> Result<()
     let mut w = BufWriter::new(file);
     writeln!(
         w,
-        "request_id,op,key_id,submit_ns,wire_submit_ns,complete_ns,rtt_ns,pipeline_wait_ns,wire_rtt_ns,server_rx_ready_tsc,server_recv_done_tsc,server_exec_start_tsc,server_exec_end_tsc,server_reply_start_tsc,server_rx_ready_to_reply_start_cycles,server_rx_ready_to_reply_start_ns,server_recv_to_reply_start_cycles,server_recv_to_reply_start_ns,server_exec_cycles,server_exec_ns,status,bytes"
+        "request_id,op,key_id,submit_ns,wire_submit_ns,complete_ns,rtt_ns,pipeline_wait_ns,wire_rtt_ns,server_rx_ready_tsc,server_recv_done_tsc,server_exec_start_tsc,server_exec_end_tsc,server_reply_start_tsc,server_rx_ready_to_reply_start_cycles,server_rx_ready_to_reply_start_ns,server_recv_to_reply_start_cycles,server_recv_to_reply_start_ns,server_exec_cycles,server_exec_ns,status,bytes,scheduled_ns,scheduled_latency_ns"
     )
     .map_err(|e| format!("write {} failed: {e}", path.display()))?;
     for r in records {
         writeln!(
             w,
-            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
             r.request_id,
             r.op.as_str(),
             r.key_id,
@@ -1057,7 +1139,9 @@ fn write_latency_csv(cfg: &DriverConfig, records: &[LatencyRecord]) -> Result<()
             r.server_exec_cycles,
             cycles_to_ns(r.server_exec_cycles, cfg.server_tsc_khz),
             r.status.as_str(),
-            r.bytes
+            r.bytes,
+            r.scheduled_ns,
+            r.scheduled_latency_ns
         )
         .map_err(|e| format!("write {} failed: {e}", path.display()))?;
     }
@@ -1081,6 +1165,11 @@ fn summarize_with_accounting(
         .collect();
     let mut latencies: Vec<u64> = measured_records.iter().map(|r| r.rtt_ns).collect();
     latencies.sort_unstable();
+    let mut scheduled_latencies: Vec<u64> = measured_records
+        .iter()
+        .map(|r| r.scheduled_latency_ns)
+        .collect();
+    scheduled_latencies.sort_unstable();
     let mut wire_latencies: Vec<u64> = measured_records.iter().map(|r| r.wire_rtt_ns).collect();
     wire_latencies.sort_unstable();
     let mut pipeline_waits: Vec<u64> = measured_records
@@ -1164,6 +1253,9 @@ fn summarize_with_accounting(
     let p99_loss_adjusted_ns = loss_adjusted_percentile(&latencies, offered_ops, 0.99);
     let p999_loss_adjusted_ns = loss_adjusted_percentile(&latencies, offered_ops, 0.999);
     let latency_valid = p99_loss_adjusted_ns.is_some();
+    let unsent_arrivals = accounting.unsent_arrivals;
+    let arrivals = sent_ops + unsent_arrivals;
+    let scheduled = |q| loss_adjusted_percentile(&scheduled_latencies, arrivals, q);
     let measured_s = measured_duration(cfg).as_secs_f64().max(1e-9);
     let elapsed_s = if cfg.rate_phases.is_empty() {
         elapsed.as_secs_f64().max(1e-9)
@@ -1203,6 +1295,12 @@ fn summarize_with_accounting(
         p999_ns: percentile(&latencies, 0.999),
         p99_loss_adjusted_ns,
         p999_loss_adjusted_ns,
+        arrivals,
+        unsent_arrivals,
+        scheduled_p50_ns: scheduled(0.50),
+        scheduled_p95_ns: scheduled(0.95),
+        scheduled_p99_ns: scheduled(0.99),
+        scheduled_p999_ns: scheduled(0.999),
         wire_p50_ns: percentile(&wire_latencies, 0.50),
         wire_p95_ns: percentile(&wire_latencies, 0.95),
         wire_p99_ns: percentile(&wire_latencies, 0.99),
@@ -1429,6 +1527,17 @@ fn write_summary_json(cfg: &DriverConfig, summary: &RunSummary) -> Result<(), St
         optional_u64(summary.p999_loss_adjusted_ns)
     )
     .map_err(|e| format!("write {} failed: {e}", path.display()))?;
+    for (name, value) in [
+        ("arrivals", Some(summary.arrivals)),
+        ("unsent_arrivals", Some(summary.unsent_arrivals)),
+        ("scheduled_p50_ns", summary.scheduled_p50_ns),
+        ("scheduled_p95_ns", summary.scheduled_p95_ns),
+        ("scheduled_p99_ns", summary.scheduled_p99_ns),
+        ("scheduled_p999_ns", summary.scheduled_p999_ns),
+    ] {
+        writeln!(w, "  \"{name}\": {},", optional_u64(value))
+            .map_err(|e| format!("write {} failed: {e}", path.display()))?;
+    }
     writeln!(w, "  \"wire_p50_ns\": {},", summary.wire_p50_ns)
         .map_err(|e| format!("write {} failed: {e}", path.display()))?;
     writeln!(w, "  \"wire_p95_ns\": {},", summary.wire_p95_ns)
@@ -1716,6 +1825,19 @@ fn pin_current_thread(cpu: usize) -> Result<(), String> {
     Ok(())
 }
 
+/// Let the calling thread wake from a sleep as soon as the time is up. By default
+/// the kernel may add 50 us, and requests would go out that much behind schedule.
+fn sleep_precisely() -> Result<(), String> {
+    // SAFETY: this only changes the timer slack of the calling thread.
+    if unsafe { libc::prctl(libc::PR_SET_TIMERSLACK, 1 as libc::c_ulong) } != 0 {
+        return Err(format!(
+            "set driver timer slack failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}
+
 #[inline]
 fn read_host_tsc() -> u64 {
     #[cfg(target_arch = "x86_64")]
@@ -1921,6 +2043,8 @@ mod tests {
             server_exec_cycles: 1_500,
             status: Status::NoError,
             bytes: 32,
+            scheduled_ns: 0,
+            scheduled_latency_ns: 100,
         }];
 
         let summary = summarize(&cfg, &records, Duration::from_millis(1));
@@ -1984,6 +2108,8 @@ mod tests {
                 server_exec_cycles: 0,
                 status: Status::NoError,
                 bytes: 32,
+                scheduled_ns: submit_ns,
+                scheduled_latency_ns: rtt_ns,
             });
         }
 
@@ -2027,6 +2153,8 @@ mod tests {
                 server_exec_cycles: 0,
                 status: Status::NoError,
                 bytes: 32,
+                scheduled_ns: idx as u128 * 1_000_000,
+                scheduled_latency_ns: 10 * (idx + 1),
             })
             .collect();
 
@@ -2037,7 +2165,8 @@ mod tests {
             RunAccountingSnapshot {
                 scheduled_ops: 950,
                 sent_ops: 950,
-                late_schedule_miss_ops: 0,
+                late_schedule_miss_ops: 1,
+                unsent_arrivals: 5,
             },
         );
 
@@ -2050,6 +2179,11 @@ mod tests {
         assert!(!summary.latency_valid);
         assert!(summary.p99_ns > 0);
         assert_eq!(summary.p99_loss_adjusted_ns, None);
+        // 950 of 955 requests that were due have a reply, so rank 946 has one.
+        assert_eq!(summary.arrivals, 955);
+        assert_eq!(summary.unsent_arrivals, 5);
+        assert_eq!(summary.scheduled_p99_ns, Some(9_460));
+        assert_eq!(summary.scheduled_p999_ns, None);
     }
 
     #[test]
@@ -2352,6 +2486,86 @@ mod tests {
             .expect("mock server thread should join")
             .expect("mock server should not fail");
         let _ = std::fs::remove_dir_all(out_dir);
+    }
+
+    #[test]
+    fn scheduled_latency_counts_the_wait_behind_a_slow_server() {
+        const RATE_RPS: f64 = 1000.0;
+        const DURATION: Duration = Duration::from_millis(500);
+        const STALL: Duration = Duration::from_millis(200);
+
+        // Answers at once, except that the tenth reply takes `STALL`.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let server = thread::spawn(move || {
+            // The first connection is the warmup, the second one the measurement.
+            for connection in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut requests = 0;
+                let mut header = [0u8; HEADER_LEN];
+                while stream.read_exact(&mut header).is_ok() {
+                    let header = RequestHeader::decode(&header).unwrap();
+                    let mut body = vec![0u8; header.total_body_len as usize];
+                    stream.read_exact(&mut body).unwrap();
+                    requests += 1;
+                    if connection == 1 && requests == 10 {
+                        thread::sleep(STALL);
+                    }
+                    let status = Status::NoError;
+                    let reply = build_response(header.opcode, status, header.opaque, &[], &[], &[]);
+                    if stream.write_all(&reply).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+
+        let out_dir = std::env::temp_dir().join(format!(
+            "eval-memcached-scheduled-latency-{}",
+            std::process::id()
+        ));
+        let cfg = DriverConfig {
+            addr,
+            keyspace: 1,
+            value_bytes: 8,
+            connections: 1,
+            pipeline_window: 1,
+            rate_rps: RATE_RPS,
+            duration: DURATION,
+            warmup_ops: 1,
+            out_dir: out_dir.clone(),
+            ..DriverConfig::default()
+        };
+        let summary = run_workload(&cfg, None, None).unwrap();
+        server.join().unwrap();
+
+        // About 200 requests come due during the stall. The driver sends one of them
+        // late and drops the others, so `p95_ns` sees two slow requests.
+        assert!(summary.unsent_arrivals > 100, "{summary:?}");
+        assert_eq!(summary.arrivals, summary.sent_ops + summary.unsent_arrivals);
+        assert!(summary.p95_ns < STALL.as_nanos() as u64 / 2, "{summary:?}");
+        assert_eq!(summary.scheduled_p95_ns, None, "{summary:?}");
+
+        let csv = fs::read_to_string(out_dir.join("raw/latency.csv")).unwrap();
+        let mut lines = csv.lines();
+        assert!(
+            lines
+                .next()
+                .unwrap()
+                .ends_with(",scheduled_ns,scheduled_latency_ns")
+        );
+        for line in lines {
+            let columns: Vec<&str> = line.split(',').collect();
+            let number = |index: usize| columns[index].parse::<u64>().unwrap();
+            let (submit, complete, rtt) = (number(3), number(5), number(6));
+            let (scheduled, latency) = (number(22), number(23));
+            assert!(scheduled <= submit);
+            assert!(latency >= rtt);
+            assert!(latency.abs_diff(complete - scheduled) <= 1);
+        }
+        let json = fs::read_to_string(out_dir.join("summary.json")).unwrap();
+        assert!(json.contains("\"scheduled_p95_ns\": null"));
+        fs::remove_dir_all(out_dir).unwrap();
     }
 
     type MockStore = Arc<Mutex<HashMap<Vec<u8>, (u32, Vec<u8>)>>>;

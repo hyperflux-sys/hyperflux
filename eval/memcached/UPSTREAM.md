@@ -110,6 +110,22 @@ Canonical defaults:
 
 Linux upstream memcached and `hyperflux/apps/memcached_hyperflux` are both driven by `eval/memcached/src/bin/memcached-driver.rs`. Backend labels are metadata only; request generation, key distribution, YCSB mix, warmup, pacing, and output schema must remain identical.
 
+## Latency Metrics
+
+`summary.json` has two latencies:
+
+- `p50_ns` to `p999_ns` (`rtt_ns` in `latency.csv`) start when the sender gets to a
+  request. If the server falls behind, so does the sender: later requests start
+  late, and this latency does not show the wait. After 20 ms of delay the sender
+  also drops the requests that are due. Older results have only this latency.
+- `scheduled_p50_ns` to `scheduled_p999_ns` (`scheduled_latency_ns`) start when the
+  schedule wanted the request sent. They rank all `arrivals`: the `unsent_arrivals`
+  that the sender dropped count as slower than any reply. `null` means that the
+  percentile falls on a request without a reply. Use this one to compare systems
+  near or above their capacity.
+
+`phase-accounting.csv` has the sent and unsent requests of each phase.
+
 ## Verification
 
 ```bash

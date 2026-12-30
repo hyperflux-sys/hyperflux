@@ -3,7 +3,7 @@ use alloc::vec::Vec;
 use core::time::Duration;
 
 use crate::protocol::Status;
-use crate::workload::{OperationKind, WorkloadProfile};
+use crate::workload::{OperationKind, RateSpan, WorkloadProfile};
 use crate::{DEFAULT_CACHE_MB, DEFAULT_KEYSPACE, DEFAULT_SEED, DEFAULT_VALUE_BYTES};
 
 pub const DEFAULT_SERVER_IP: [u8; 4] = [10, 77, 0, 40];
@@ -14,9 +14,9 @@ pub const DEFAULT_RATE_RPS: f64 = 64_000.0;
 pub const DEFAULT_DURATION_NS: u64 = 10_000_000_000;
 
 pub const DRAIN_MAGIC: [u8; 8] = *b"HFMCLOAD";
-pub const DRAIN_SCHEMA_VERSION: u32 = 1;
+pub const DRAIN_SCHEMA_VERSION: u32 = 2;
 pub const DRAIN_HEADER_LEN: usize = 32;
-pub const DRAIN_RECORD_LEN: usize = 120;
+pub const DRAIN_RECORD_LEN: usize = 128;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct LoadgenRatePhase {
@@ -89,6 +89,8 @@ impl LoadgenConfig {
 pub struct DrainHeader {
     pub record_count: u32,
     pub elapsed_ns: u64,
+    /// Requests that were due in measured time but never sent.
+    pub unsent_arrivals: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,6 +98,8 @@ pub struct DrainRecord {
     pub request_id: u64,
     pub op: OperationKind,
     pub key_id: u64,
+    /// When the schedule wanted the request sent.
+    pub scheduled_ns: u64,
     pub submit_ns: u64,
     pub wire_submit_ns: u64,
     pub complete_ns: u64,
@@ -206,12 +210,40 @@ pub fn rate_for_elapsed_ns(cfg: &LoadgenConfig, elapsed_ns: u64) -> Option<f64> 
     None
 }
 
+/// The schedule of one connection.
+pub fn connection_rate_spans(cfg: &LoadgenConfig) -> Vec<RateSpan> {
+    let connections = cfg.connections as f64;
+    if cfg.rate_phases.is_empty() {
+        return alloc::vec![RateSpan {
+            start_ns: 0,
+            end_ns: cfg.duration_ns,
+            rate_rps: cfg.rate_rps / connections,
+            measured: true,
+        }];
+    }
+    let mut start_ns = 0u64;
+    cfg.rate_phases
+        .iter()
+        .map(|phase| {
+            let span = RateSpan {
+                start_ns,
+                end_ns: start_ns.saturating_add(phase.duration_ns),
+                rate_rps: phase.rate_rps / connections,
+                measured: phase.measured,
+            };
+            start_ns = span.end_ns;
+            span
+        })
+        .collect()
+}
+
 pub fn encode_drain_header(header: DrainHeader) -> [u8; DRAIN_HEADER_LEN] {
     let mut out = [0u8; DRAIN_HEADER_LEN];
     out[0..8].copy_from_slice(&DRAIN_MAGIC);
     out[8..12].copy_from_slice(&DRAIN_SCHEMA_VERSION.to_le_bytes());
     out[12..16].copy_from_slice(&header.record_count.to_le_bytes());
     out[16..24].copy_from_slice(&header.elapsed_ns.to_le_bytes());
+    out[24..32].copy_from_slice(&header.unsent_arrivals.to_le_bytes());
     out
 }
 
@@ -228,7 +260,8 @@ pub fn decode_drain_header(bytes: &[u8]) -> Result<DrainHeader, &'static str> {
     }
     Ok(DrainHeader {
         record_count: u32::from_le_bytes(bytes[12..16].try_into().map_err(|_| "bad record_count")?),
-        elapsed_ns: u64::from_le_bytes(bytes[16..24].try_into().map_err(|_| "bad elapsed_ns")?),
+        elapsed_ns: get_u64(bytes, 16)?,
+        unsent_arrivals: get_u64(bytes, 24)?,
     })
 }
 
@@ -250,6 +283,7 @@ pub fn encode_drain_record(record: DrainRecord) -> [u8; DRAIN_RECORD_LEN] {
     put_u64(&mut out, 96, record.server_reply_start_tsc);
     put_u64(&mut out, 104, record.bytes);
     put_u64(&mut out, 112, record.server_rx_ready_tsc);
+    put_u64(&mut out, 120, record.scheduled_ns);
     out
 }
 
@@ -274,6 +308,7 @@ pub fn decode_drain_record(bytes: &[u8]) -> Result<DrainRecord, &'static str> {
         server_reply_start_tsc: get_u64(bytes, 96)?,
         bytes: get_u64(bytes, 104)?,
         server_rx_ready_tsc: get_u64(bytes, 112)?,
+        scheduled_ns: get_u64(bytes, 120)?,
     })
 }
 
@@ -426,11 +461,46 @@ mod tests {
     }
 
     #[test]
+    fn rate_spans_split_the_rate_over_the_connections() {
+        let cfg = parse_loadgen_cfg(
+            b"connections=4\nrate_phase=warmup:1:10000:false\nrate_phase=high:2:40000\n",
+        )
+        .unwrap();
+        let span = |start_ns, end_ns, rate_rps, measured| RateSpan {
+            start_ns,
+            end_ns,
+            rate_rps,
+            measured,
+        };
+        assert_eq!(
+            connection_rate_spans(&cfg),
+            [
+                span(0, 1_000_000_000, 2_500.0, false),
+                span(1_000_000_000, 3_000_000_000, 10_000.0, true),
+            ]
+        );
+    }
+
+    #[test]
+    fn drain_header_round_trips() {
+        let header = DrainHeader {
+            record_count: 3,
+            elapsed_ns: 4,
+            unsent_arrivals: 5,
+        };
+        assert_eq!(
+            decode_drain_header(&encode_drain_header(header)).unwrap(),
+            header
+        );
+    }
+
+    #[test]
     fn drain_record_round_trips() {
         let record = DrainRecord {
             request_id: 7,
             op: OperationKind::Get,
             key_id: 9,
+            scheduled_ns: 14,
             submit_ns: 1,
             wire_submit_ns: 2,
             complete_ns: 3,
