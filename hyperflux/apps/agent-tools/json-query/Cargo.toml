@@ -11,7 +11,11 @@ jaq-json = "2"
 jaq-std = "3"
 serde.workspace = true
 serde_json.workspace = true
+source-files.workspace = true
 tool-server.workspace = true
+
+[dev-dependencies]
+source-files = { workspace = true, features = ["testing"] }
 
 [target.'cfg(target_os = "fluxos")'.dependencies]
 hyperflux-fluxos = { path = "../../../hyperflux-fluxos", features = ["std"] }

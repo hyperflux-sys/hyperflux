@@ -9,7 +9,7 @@ agent needs only the address of the VM.
 | --- | --- | --- |
 | `code-search` | `search_code`, `find_files` and `read_file`, for the directories that are attached to the VM | [ripgrep's libraries](https://github.com/BurntSushi/ripgrep/tree/master/crates) |
 | `code-definitions` | `find_definitions` and `outline_file`, for the same directories, in C, C++, Go, Java, JavaScript, Python, Rust and TypeScript | [tree-sitter](https://github.com/tree-sitter/tree-sitter) |
-| `json-query` | `query_json`: runs a jq filter on JSON text | [jaq](https://github.com/01mf02/jaq) |
+| `json-query` | `query_json`: runs a jq filter on JSON text, or on JSON files in the same directories | [jaq](https://github.com/01mf02/jaq) |
 
 They are ordinary Rust programs for the [FluxOS standard library](../../fluxos-std/AGENTS.md),
 which has to be built first:

@@ -1,4 +1,9 @@
-//! Runs a jq filter on JSON text, with jaq.
+//! Runs a jq filter on JSON text or files, with jaq.
+
+use std::fs::File;
+use std::io::{self, Read};
+use std::iter;
+use std::path::Path;
 
 use jaq_core::data::JustLut;
 use jaq_core::load::{self, Arena, Loader};
@@ -24,6 +29,10 @@ const SMALL_LEVELS_PER_LEVEL: usize = 4;
 const MAX_JSON_BYTES: usize = 8 << 20;
 static JSON_BYTES: Limit = Limit::new(MAX_JSON_BYTES);
 
+/// jaq leaves this function to the program. The variable is set for each file.
+const FILE_NAME: &str = "$__input_filename";
+const FILE_NAME_FUNCTION: &str = "def input_filename: $__input_filename;";
+
 /// Errors can quote the value that they are about.
 const MAX_ERROR_LEN: usize = 500;
 
@@ -34,7 +43,11 @@ const ADVICE: &str = "Select less with the filter, for example with limit(10; .i
 #[serde(deny_unknown_fields)]
 pub struct Query {
     filter: String,
-    json: String,
+    json: Option<String>,
+    path: Option<String>,
+    glob: Option<String>,
+    #[serde(default)]
+    all_files: bool,
     #[serde(default)]
     raw: bool,
 }
@@ -44,26 +57,38 @@ type Filter = jaq_core::Filter<JustLut<Val>>;
 /// Returns one result per line, or what is wrong.
 pub fn run(query: Query) -> Result<String, String> {
     let filter = compile(&query.filter)?;
-    let json = &query.json;
-    let results = JSON_BYTES.run(json.len(), || apply(&filter, json, query.raw));
+    let results = match (&query.json, &query.path) {
+        (Some(json), None) => JSON_BYTES.run(json.len(), || apply(&filter, json, None, query.raw)),
+        (None, Some(path)) => {
+            let resolved = source_files::resolve(Some(path))?;
+            if resolved.is_dir() {
+                return apply_to_files(&filter, &resolved, &query);
+            }
+            apply_to_file(&filter, &resolved, query.raw)
+                .map_err(|error| format!("Cannot read {path}: {error}"))?
+        }
+        _ => return Err("Give either json or path.".into()),
+    };
     match results.error {
         None => Ok(results.text),
         Some(error) => Err(results.text + &error),
     }
 }
 
-/// Of one text.
+/// Of one text or file.
 struct Results {
     text: String,
     /// Why there are no more.
     error: Option<String>,
 }
 
-/// Runs the filter once for each value in `json`.
-fn apply(filter: &Filter, json: &str, raw: bool) -> Results {
+/// Runs the filter once for each value in `json`, which is from the file `path`.
+fn apply(filter: &Filter, json: &str, path: Option<&Path>, raw: bool) -> Results {
+    let path = path.map_or(Val::Null, |path| path.display().to_string().into());
+    let variables = Vars::new([path]);
     let mut output = Output::new();
     let error = check_json(json)
-        .and_then(|()| push_results(filter, json, raw, &mut output))
+        .and_then(|()| push_results(filter, json, &variables, raw, &mut output))
         .err();
     Results {
         text: output.finish(ADVICE),
@@ -71,10 +96,16 @@ fn apply(filter: &Filter, json: &str, raw: bool) -> Results {
     }
 }
 
-fn push_results(filter: &Filter, json: &str, raw: bool, output: &mut Output) -> Result<(), String> {
+fn push_results(
+    filter: &Filter,
+    json: &str,
+    variables: &Vars<Val>,
+    raw: bool,
+    output: &mut Output,
+) -> Result<(), String> {
     for input in jaq_json::read::parse_many(json.as_bytes()) {
         let input = input.map_err(|error| format!("The JSON is not valid: {error}"))?;
-        let context = Ctx::<JustLut<Val>>::new(&filter.lut, Vars::new([]));
+        let context = Ctx::<JustLut<Val>>::new(&filter.lut, variables.clone());
         for result in filter.id.run((context, input)) {
             match result {
                 Ok(value) => {
@@ -98,6 +129,85 @@ fn push_results(filter: &Filter, json: &str, raw: bool, output: &mut Output) -> 
     Ok(())
 }
 
+fn apply_to_file(filter: &Filter, path: &Path, raw: bool) -> io::Result<Results> {
+    let file = File::open(path)?;
+    let size = usize::try_from(file.metadata()?.len()).unwrap_or(usize::MAX);
+    if size > MAX_JSON_BYTES {
+        let limit = MAX_JSON_BYTES >> 20;
+        return Err(io::Error::other(format!("it is larger than {limit} MB")));
+    }
+    JSON_BYTES.run(size, || {
+        let mut json = String::with_capacity(size);
+        // Without the limit, a file that grows now could use up the memory.
+        file.take(size as u64).read_to_string(&mut json)?;
+        Ok(apply(filter, &json, Some(path), raw))
+    })
+}
+
+/// Runs the filter on each JSON file in a directory. Shows the paths of those that have
+/// results.
+fn apply_to_files(filter: &Filter, directory: &Path, query: &Query) -> Result<String, String> {
+    let glob = query.glob.as_deref();
+    let is_selected = glob.is_some_and(|glob| !glob.starts_with('!'));
+    let is_wanted = |path: &Path| is_selected || is_json(path);
+    let files = source_files::list(directory, glob, query.all_files, is_wanted)?;
+    let all_results = source_files::map(
+        &files.paths,
+        || (),
+        |(), path| apply_to_file(filter, path, query.raw),
+        |results| results.as_ref().map_or(0, |results| results.text.len()),
+        Output::MAX_BYTES,
+    );
+
+    let used = all_results.len();
+    let (mut with_results, mut failed, mut unreadable) = (0, 0, 0);
+    let mut first_error = String::new();
+    let mut problems = files.problems;
+    let mut output = Output::new();
+    for (path, results) in iter::zip(&files.paths, all_results) {
+        let results = match results {
+            Ok(results) => results,
+            Err(error) => {
+                unreadable += 1;
+                problems.add(path, &error);
+                continue;
+            }
+        };
+        if let Some(error) = results.error {
+            if failed == 0 {
+                first_error = format!("{}: {error}", path.display());
+            }
+            failed += 1;
+        }
+        if !results.text.is_empty() {
+            with_results += 1;
+            output.push_lines(&format!("{}\n{}\n", path.display(), results.text));
+        }
+    }
+    output.push(&format!("[{with_results} of {used} files have results]"));
+    if failed > 0 {
+        output.push(&format!(
+            "[{failed} files failed. The first is {first_error}]"
+        ));
+    }
+    if let Some(problems) = problems.describe() {
+        output.push(&problems);
+    }
+    let text = output.finish(ADVICE);
+    if with_results == 0 && failed + unreadable == used {
+        return Err(text);
+    }
+    Ok(text)
+}
+
+fn is_json(path: &Path) -> bool {
+    path.extension().is_some_and(|extension| {
+        ["json", "jsonl", "ndjson"]
+            .iter()
+            .any(|name| extension == *name)
+    })
+}
+
 fn compile(text: &str) -> Result<Filter, String> {
     if most_filter_depth(text) > MAX_FILTER_DEPTH {
         return Err(
@@ -106,7 +216,8 @@ fn compile(text: &str) -> Result<Filter, String> {
     }
     let definitions = jaq_core::defs()
         .chain(jaq_std::defs())
-        .chain(jaq_json::defs());
+        .chain(jaq_json::defs())
+        .chain(load::parse(FILE_NAME_FUNCTION, |parser| parser.defs()).expect("this is valid"));
     let functions = jaq_core::funs()
         .chain(jaq_std::funs())
         .chain(jaq_json::funs());
@@ -141,7 +252,9 @@ fn compile(text: &str) -> Result<Filter, String> {
         }
         wrong_filter(&problems)
     })?;
-    let compiler = Compiler::default().with_funs(functions);
+    let compiler = Compiler::default()
+        .with_funs(functions)
+        .with_global_vars([FILE_NAME]);
     compiler.compile(modules).map_err(|errors| {
         let undefined = errors.into_iter().flat_map(|(_, errors)| errors);
         let problems: Vec<_> = undefined
@@ -226,12 +339,14 @@ fn shorten(mut text: String) -> String {
 
 #[cfg(test)]
 mod tests {
+    use source_files::testing::TestDirectory;
+
     use super::*;
 
     fn query(filter: &str, json: &str) -> Result<String, String> {
         run(Query {
             filter: filter.into(),
-            json: json.into(),
+            json: Some(json.into()),
             ..Query::default()
         })
     }
@@ -252,6 +367,7 @@ mod tests {
         check("test(\"^a+$\")", "\"aaa\"", "true\n");
         check("todate", "0", "\"1970-01-01T00:00:00Z\"\n");
         check("empty", "1", "");
+        check("input_filename", "1", "null\n");
     }
 
     #[test]
@@ -272,8 +388,9 @@ mod tests {
         let raw = |filter: &str, json: &str| {
             run(Query {
                 filter: filter.into(),
-                json: json.into(),
+                json: Some(json.into()),
                 raw: true,
+                ..Query::default()
             })
         };
         assert_eq!(
@@ -327,6 +444,110 @@ mod tests {
         assert!(text.contains("There is more"));
         let error = query("error(\"é\" * 1000)", "null").unwrap_err();
         assert!(error.len() < 600 && error.ends_with("..."));
+    }
+
+    /// Leaves the path of the directory out of the result.
+    fn query_files(
+        directory: &TestDirectory,
+        path: &str,
+        filter: &str,
+        glob: Option<&str>,
+    ) -> Result<String, String> {
+        let root = format!("{}/", directory.0.display());
+        let result = run(Query {
+            filter: filter.into(),
+            path: Some(format!("{root}{path}")),
+            glob: glob.map(str::to_owned),
+            ..Query::default()
+        });
+        let shorten = |text: String| text.replace(&root, "");
+        result.map(shorten).map_err(shorten)
+    }
+
+    #[test]
+    fn reads_files() {
+        let directory = TestDirectory::new(&[
+            ("a.json", r#"{"name": "a", "size": 3}"#),
+            (
+                "b/c.jsonl",
+                "{\"name\": \"c\", \"size\": 5}\n{\"name\": \"d\"}\n",
+            ),
+            ("b/notes.txt", "7"),
+            ("list.json", "[]"),
+        ]);
+        let query = |path, filter, glob| query_files(&directory, path, filter, glob);
+        assert_eq!(query("a.json", ".size", None).unwrap(), "3\n");
+        assert_eq!(query("b/notes.txt", ".", None).unwrap(), "7\n");
+        assert_eq!(
+            query("list.json", ".name", None).unwrap_err(),
+            "The filter failed: cannot index [] with \"name\""
+        );
+        assert_eq!(
+            query("", ".size // empty", None).unwrap(),
+            "a.json\n3\n\nb/c.jsonl\n5\n\n[2 of 3 files have results]\n\
+             [1 files failed. The first is list.json: The filter failed: cannot index [] \
+             with \"size\"]\n"
+        );
+        assert_eq!(
+            query("", ".", Some("*.txt")).unwrap(),
+            "b/notes.txt\n7\n\n[1 of 1 files have results]\n"
+        );
+        assert_eq!(
+            query("", "length", Some("!a*")).unwrap(),
+            "b/c.jsonl\n2\n1\n\nlist.json\n0\n\n[2 of 2 files have results]\n"
+        );
+        assert_eq!(
+            query("a.json", "input_filename, .name", None).unwrap(),
+            "\"a.json\"\n\"a\"\n"
+        );
+        assert!(query("", ".x.y.z", Some("list.json")).is_err());
+        // Finding nothing is not an error, even if some files fail.
+        let nothing = query("", ".x // empty", None).unwrap();
+        assert!(nothing.starts_with("[0 of 3 files have results]\n[1 files failed."));
+        assert!(
+            query("missing", ".", None)
+                .unwrap_err()
+                .starts_with("There is no ")
+        );
+    }
+
+    #[test]
+    fn says_why_a_file_is_not_usable() {
+        let directory = TestDirectory::new(&[]);
+        directory.write("binary.json", [0xff]);
+        directory.write("large.json", " ".repeat(MAX_JSON_BYTES + 1));
+        directory.write("largest.json", " ".repeat(MAX_JSON_BYTES));
+        let query = |path| query_files(&directory, path, ".", None);
+        assert_eq!(query("largest.json").unwrap(), "");
+        assert_eq!(
+            query("large.json").unwrap_err(),
+            "Cannot read large.json: it is larger than 8 MB"
+        );
+        let binary = query("binary.json").unwrap_err();
+        assert!(binary.starts_with("Cannot read binary.json: "));
+        assert_eq!(
+            query("").unwrap(),
+            "[0 of 3 files have results]\n[Could not read 2 paths. The first is \
+             binary.json: stream did not contain valid UTF-8]\n"
+        );
+        let neither = run(Query {
+            filter: ".".into(),
+            ..Query::default()
+        });
+        assert_eq!(neither.unwrap_err(), "Give either json or path.");
+    }
+
+    #[test]
+    fn cuts_long_results_of_many_files() {
+        let directory = TestDirectory::new(&[]);
+        for file in 0..20 {
+            directory.write(&format!("{file:02}.json"), file.to_string());
+        }
+        let text = query_files(&directory, "", "range(. * 1000)", None).unwrap();
+        assert!(text.starts_with("01.json\n0\n1\n2\n"));
+        assert!(text.contains("\n02.json\n0\n"));
+        assert!(text.ends_with("limit(10; .items[]).]\n"));
+        assert!(text.len() < Output::MAX_BYTES + 200);
     }
 
     /// With stacks as small as in a VM.
