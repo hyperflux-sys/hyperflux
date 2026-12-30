@@ -24,7 +24,9 @@
       "hyperflux-colocated",
       "fc-cgroup-colocated",
       "ch-cgroup-vhost-colocated",
-      "ch-hotplug-vhost-colocated"
+      "ch-hotplug-vhost-colocated",
+      "ch-cgroup-tap-colocated",
+      "ch-hotplug-tap-colocated"
     ]
   },
   "colocation-sweep": {

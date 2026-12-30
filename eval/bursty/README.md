@@ -32,6 +32,7 @@ Default cases:
 | `fc-cgroup-colocated` | paired host cgroup v2 `cpu.max` changes | Two Firecracker VMs, each boot 8 vCPUs; LC quota 2/6, BE quota 6/2 |
 | `ch-cgroup-vhost-colocated` | paired host cgroup v2 `cpu.max` changes | Two Cloud Hypervisor VMs, boot 8 vCPUs, 16 `vhost-user-net` queues; LC quota 2/6, BE quota 6/2; vhost backends on service cores |
 | `ch-hotplug-vhost-colocated` | paired Cloud Hypervisor `/vm.resize` | Two Cloud Hypervisor VMs, boot 8 vCPUs with 16 queues; initial resize LC/BE to 2/6, high/peak resize to 6/2; vhost backends on service cores |
+| `ch-cgroup-tap-colocated`, `ch-hotplug-tap-colocated` | as the two cases above | The same VMs with TAP and one queue pair, as in `eval/multi-runtime` |
 
 `--be tpch` runs only `hyperflux-colocated`; the Firecracker and Cloud
 Hypervisor cases support x264 only. The
@@ -114,8 +115,8 @@ Compare a shorter phase duration while keeping the measured window at 60s:
 eval/bursty/run.sh --phase-sec 2 --out-root eval/bursty/results/<run-2s>
 ```
 
-The Cloud Hypervisor lanes intentionally use `CH_NET_MODE=vhost-user-net`; TAP
-is not part of this harness.
+Cloud Hypervisor runs with both of its network modes, because vhost-user was the slower
+one in `eval/multi-runtime`. The case name says which mode it uses.
 
 ## Outputs
 

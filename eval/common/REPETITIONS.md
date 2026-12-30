@@ -45,7 +45,7 @@ eval/multi-runtime/run.sh --campaign --mode pilot \
 # Every configuration and load in campaigns.json.
 eval/multi-runtime/run.sh --campaign --out-root /tmp/hyperflux-repetitions/multi-full
 
-# Four complete 10K/30K/50K cycles per repetition, all four configurations.
+# Four complete 10K/30K/50K cycles per repetition, every configuration.
 eval/bursty/run.sh --campaign --out-root /tmp/hyperflux-repetitions/bursty-full
 
 # Three pairs at selected loads, then the full paired sweep.
@@ -82,7 +82,7 @@ performance comparisons. Bursty smoke retains complete timing semantics.
 ## Campaign matrix and settings
 
 [`campaigns.json`](campaigns.json) lists the cells of each suite: fifteen
-configurations by eight rates for multi-runtime, four cases for bursty, and the
+configurations by eight rates for multi-runtime, six cases for bursty, and the
 rates of each workload pair for colocation-sweep. Edit it, or pass `--cases` and
 `--rates`, to run something else.
 
