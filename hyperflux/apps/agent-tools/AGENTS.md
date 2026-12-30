@@ -11,6 +11,9 @@ agent needs only the address of the VM.
 | `code-definitions` | `find_definitions` and `outline_file`, for the same directories, in C, C++, Go, Java, JavaScript, Python, Rust and TypeScript | [tree-sitter](https://github.com/tree-sitter/tree-sitter) |
 | `json-query` | `query_json`: runs a jq filter on JSON text, or on JSON files in the same directories | [jaq](https://github.com/01mf02/jaq) |
 
+[`demo/agent-tools`](../../../demo/agent-tools/README.md) starts all of them and connects an
+agent.
+
 They are ordinary Rust programs for the [FluxOS standard library](../../fluxos-std/AGENTS.md),
 which has to be built first:
 
