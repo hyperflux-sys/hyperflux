@@ -3,5 +3,6 @@ target = "x86_64-unknown-fluxos"
 rustc-wrapper = "../rustc-wrapper.sh"
 
 [env]
+CC_x86_64_unknown_fluxos = { value = "../c-library/cc.sh", relative = true }
 # Not the default, so that `checks` can see that it is used.
 FLUXOS_THREAD_STACK_KB = "512"

@@ -14,6 +14,7 @@ use std::sync::{Arc, Barrier, Condvar, LazyLock, Mutex, Once, OnceLock, RwLock, 
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+mod c;
 mod files;
 
 // `running_a_process` checks what a program sees that accepts this.
@@ -45,6 +46,7 @@ fn main() {
         ("time", time),
         ("wall clock", wall_clock),
         ("running a process", running_a_process),
+        ("C code", c::code),
         ("reading files", files::reading),
         ("seeking in files", files::seeking),
         ("metadata of files", files::metadata),
