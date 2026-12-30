@@ -680,14 +680,9 @@ impl VmMetrics {
             .map(|v| v.vcpu_id)
     }
 
-    /// Pick the best inactive vCPU to wake. A stopped one goes first: no other
-    /// vCPU can finish the thread frozen on it.
+    /// Pick the best inactive vCPU to wake.
     pub fn pick_dormant_vcpu(&self) -> Option<usize> {
-        self.vcpus
-            .iter()
-            .filter(|v| v.state == VcpuState::Dormant || v.state.needs_explicit_wake())
-            .min_by_key(|v| v.state != VcpuState::Stopped)
-            .map(|v| v.vcpu_id)
+        pick_dormant_vcpu_excluding(self, &HashSet::new())
     }
 
     pub fn can_receive_preempted_core_from(&self, donor: &Self) -> bool {
@@ -904,7 +899,13 @@ fn wants_more_effective(
     }
 }
 
-/// Pick the next dormant vCPU on `vm` whose `vcpu_id` is not in `excluded`.
+/// Pick the best inactive vCPU on `vm` whose `vcpu_id` is not in `excluded`.
+///
+/// Some threads can only run on one vCPU, so the order matters. A stopped vCPU
+/// goes first: no other one can finish the thread frozen on it. Next are those
+/// with queued threads, because some of these may be pinned. If another vCPU got
+/// the core, it would find nothing to run and yield, and the next pass would
+/// wake it again.
 ///
 /// Skips vCPUs that have already been allocated pool cores earlier in the
 /// current tick (tracked in `excluded`). Used by the Phase 2 loop so a
@@ -917,7 +918,7 @@ fn pick_dormant_vcpu_excluding(vm: &VmMetrics, excluded: &HashSet<usize>) -> Opt
         .iter()
         .filter(|v| v.state == VcpuState::Dormant || v.state.needs_explicit_wake())
         .filter(|v| !excluded.contains(&v.vcpu_id))
-        .min_by_key(|v| v.state != VcpuState::Stopped)
+        .min_by_key(|v| (v.state != VcpuState::Stopped, v.runqueue_depth == 0))
         .map(|v| v.vcpu_id)
 }
 
@@ -2341,6 +2342,27 @@ mod tests {
             pick_dormant_vcpu_excluding(&metrics, &HashSet::new()),
             Some(1)
         );
+    }
+
+    #[test]
+    fn a_vcpu_with_queued_threads_is_woken_before_an_empty_one() {
+        let metrics = VmMetrics::from_vcpus(
+            1,
+            vec![
+                make_yielded_vcpu(0, 0, 0),
+                make_dormant_vcpu(1),
+                make_yielded_vcpu(2, 25_000, 1),
+                make_yielded_vcpu(3, 50_000, 2),
+            ],
+        );
+
+        assert_eq!(metrics.pick_dormant_vcpu(), Some(2));
+        let pick = |excluded: &[usize]| {
+            pick_dormant_vcpu_excluding(&metrics, &excluded.iter().copied().collect())
+        };
+        assert_eq!(pick(&[]), Some(2));
+        assert_eq!(pick(&[2]), Some(3));
+        assert_eq!(pick(&[2, 3]), Some(0));
     }
 
     #[test]
