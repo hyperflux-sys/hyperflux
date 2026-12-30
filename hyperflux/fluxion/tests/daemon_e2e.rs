@@ -738,6 +738,57 @@ fn test_daemon_e2e_wake_cmd_activates_dormant_vcpu() {
     daemon.stop();
 }
 
+/// Threads pinned to two vCPUs take turns on one core. The planner has to give it
+/// to the vCPU whose thread is ready: no other vCPU can run that thread.
+#[test]
+fn test_daemon_e2e_wakes_the_vcpu_that_has_the_pinned_thread() {
+    init_test_tracing();
+    let probe = guest_app_path("pinned_wake_probe");
+
+    let cores = available_cores();
+    if cores.len() < 2 {
+        eprintln!("SKIP: need at least 2 VM-safe cores for the pinned wake test");
+        return;
+    }
+    let only_core = cores[0];
+    let daemon = FluxionDaemonHandle::spawn(cores[..2].to_vec());
+    let (vm, _vm_id, _vm_uuid) = create_vm(&daemon, "pinned-wake", 2, 32);
+    let boot_resp = daemon.send_cmd(&ApiCommand::Boot {
+        vm: vm.as_str().into(),
+        elf_path: probe.to_str().unwrap().to_owned(),
+        attached_dirs: Vec::new(),
+        args: Vec::new(),
+        env: Vec::new(),
+    });
+    assert!(boot_resp.success, "Boot failed: {:?}", boot_resp.message);
+
+    // The guest needs both cores until each vCPU has its thread.
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            serial_output(&daemon, &vm).contains("pinned_wake_probe: ready")
+        }),
+        "the guest did not start: {}",
+        serial_output(&daemon, &vm)
+    );
+    let resp = daemon.send_cmd(&ApiCommand::SetCoreSet {
+        vm: vm.as_str().into(),
+        allowed_cores: Some(only_core.to_string()),
+    });
+    assert!(resp.success, "SetCoreSet failed: {:?}", resp.message);
+
+    let finished = wait_until(Duration::from_secs(30), || {
+        serial_output(&daemon, &vm).contains("pinned_wake_probe: ok")
+    });
+    let metrics = daemon.send_cmd(&ApiCommand::Metrics {
+        vm: Some(vm.as_str().into()),
+    });
+    assert!(finished, "a pinned thread never ran: {:?}", metrics.data);
+
+    let resp = daemon.send_cmd(&ApiCommand::Destroy { vm: vm.into() });
+    assert!(resp.success, "Destroy failed: {:?}", resp.message);
+    daemon.stop();
+}
+
 // ---------------------------------------------------------------------------
 // Test 5 — Info command returns daemon state
 // ---------------------------------------------------------------------------
