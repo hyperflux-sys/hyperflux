@@ -1,8 +1,12 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use eval_memcached::{DriverConfig, RatePhase, run_workload};
+use eval_memcached::{DriverConfig, RatePhase, prepare_measured, run_prepared, warmup};
 use memcached_common::workload::WorkloadProfile;
+
+/// Announces on stderr that the first rate phase starts now.
+/// `bench/lib/memcached-driver.sh` waits for exactly this line.
+const WORKLOAD_STARTED: &str = "memcached-driver: workload started";
 
 fn main() {
     if let Err(e) = real_main() {
@@ -64,7 +68,13 @@ fn real_main() -> Result<(), String> {
         }
     }
 
-    let summary = run_workload(&cfg, None, None)?;
+    warmup(&cfg)?;
+    let prepared = prepare_measured(&cfg)?;
+    // The scripts time other work, such as a second VM's load, from this line.
+    // Loading the keys takes seconds and depends on the VM's round-trip time, so
+    // the launch of this process is not a usable origin.
+    eprintln!("{WORKLOAD_STARTED}");
+    let summary = run_prepared(prepared, None, None)?;
     let or_inf = |value: Option<u64>| value.map_or("inf".to_string(), |value| value.to_string());
     println!(
         "memcached-driver: backend={} profile={} ops={} offered_ops={} sent_ops={} goodput={:.3}% schedule_adherence={:.3}% latency_valid={} throughput={:.2}ops/s p99={}ns p99_loss_adjusted={}ns arrivals={} unsent_arrivals={} scheduled_p99={}ns wire_p99={}ns pipeline_wait_p99={}ns server_rx_ready_to_reply_start_p99={}ns server_recv_to_reply_start_p99={}ns server_exec_p99={}ns server_timing_samples={} server_rx_ready_timing_samples={} errors={}",

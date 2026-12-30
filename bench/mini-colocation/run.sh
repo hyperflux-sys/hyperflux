@@ -8,6 +8,9 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 # shellcheck source=../lib/cpu-affinity.sh
 # shellcheck disable=SC1091
 source "${REPO_ROOT}/bench/lib/cpu-affinity.sh"
+# shellcheck source=../lib/memcached-driver.sh
+# shellcheck disable=SC1091
+source "${REPO_ROOT}/bench/lib/memcached-driver.sh"
 
 LOG_PREFIX="[mini-colocation]"
 RUNTIME_TRANSFER_TELEMETRY=false
@@ -1093,6 +1096,7 @@ run_fc_static() {
   local be_ready="${barrier_dir}/be.ready"
   local lc_start_file="${barrier_dir}/lc.start"
   local be_start_file="${barrier_dir}/be.start"
+  local lc_started_file="${barrier_dir}/lc.started"
   local shared_vcpus="${MINI_FC_STATIC_VCPUS:-8}"
   local shared_cores="${MINI_FC_STATIC_CORES:-0-7}"
   local shared_vcpu_cores="${MINI_FC_STATIC_VCPU_CORES:-${shared_cores}}"
@@ -1124,7 +1128,7 @@ run_fc_static() {
   [[ "${ready_timeout}" =~ ^[1-9][0-9]*$ ]] || die "MINI_FC_STATIC_READY_TIMEOUT_SECONDS must be a positive integer"
 
   mkdir -p "${barrier_dir}"
-  rm -f "${lc_ready}" "${be_ready}" "${lc_start_file}" "${be_start_file}"
+  rm -f "${lc_ready}" "${be_ready}" "${lc_start_file}" "${be_start_file}" "${lc_started_file}"
   if [[ "${BE_PHASE}" == "burst" ]]; then
     be_duration="$(be_active_duration_s)"
   fi
@@ -1154,6 +1158,7 @@ run_fc_static() {
     DRIVER_AFFINITY_CORES="${lc_driver_cores}" \
     FC_READY_FILE="${lc_ready}" \
     FC_START_FILE="${lc_start_file}" \
+    FC_STARTED_FILE="${lc_started_file}" \
     FC_START_TIMEOUT_SECONDS="${MINI_FC_STATIC_START_TIMEOUT_SECONDS:-240}" \
     RATE_RPS="${RATE_HIGH_QPS}" \
     RATE_PHASES="${lc_rate_phases}" \
@@ -1207,6 +1212,14 @@ run_fc_static() {
 
   date +%s >"${lc_start_file}"
   note "released Firecracker static LC start barrier: ${lc_start_file}"
+  # The LC driver loads its keys before its first phase. Count the BE's delay from
+  # that phase, so that both loads run during the measured window.
+  if ! memcached_wait_workload_start "${lc_started_file}" "${lc_pid}" "${MINI_LC_LOAD_TIMEOUT_SECONDS:-120}"; then
+    kill "${lc_pid}" "${be_pid}" >/dev/null 2>&1 || true
+    wait "${lc_pid}" >/dev/null 2>&1 || true
+    wait "${be_pid}" >/dev/null 2>&1 || true
+    return 1
+  fi
   if [[ "${BE_PHASE}" == "burst" ]]; then
     sleep "$(be_active_start_s)"
   fi
@@ -1247,6 +1260,7 @@ run_ch_static() {
   local be_ready="${barrier_dir}/be.ready"
   local lc_start_file="${barrier_dir}/lc.start"
   local be_start_file="${barrier_dir}/be.start"
+  local lc_started_file="${barrier_dir}/lc.started"
   local shared_vcpus="${MINI_CH_STATIC_VCPUS:-8}"
   local shared_cores="${MINI_CH_STATIC_CORES:-0-7}"
   local shared_vcpu_cores="${MINI_CH_STATIC_VCPU_CORES:-${shared_cores}}"
@@ -1278,7 +1292,7 @@ run_ch_static() {
   [[ "${ready_timeout}" =~ ^[1-9][0-9]*$ ]] || die "MINI_CH_STATIC_READY_TIMEOUT_SECONDS must be a positive integer"
 
   mkdir -p "${barrier_dir}"
-  rm -f "${lc_ready}" "${be_ready}" "${lc_start_file}" "${be_start_file}"
+  rm -f "${lc_ready}" "${be_ready}" "${lc_start_file}" "${be_start_file}" "${lc_started_file}"
   if [[ "${BE_PHASE}" == "burst" ]]; then
     be_duration="$(be_active_duration_s)"
   fi
@@ -1315,6 +1329,7 @@ run_ch_static() {
     DRIVER_AFFINITY_CORES="${lc_driver_cores}" \
     CH_READY_FILE="${lc_ready}" \
     CH_START_FILE="${lc_start_file}" \
+    CH_STARTED_FILE="${lc_started_file}" \
     CH_START_TIMEOUT_SECONDS="${MINI_CH_STATIC_START_TIMEOUT_SECONDS:-240}" \
     RATE_RPS="${RATE_HIGH_QPS}" \
     RATE_PHASES="${lc_rate_phases}" \
@@ -1376,6 +1391,14 @@ run_ch_static() {
 
   date +%s >"${lc_start_file}"
   note "released Cloud Hypervisor static LC start barrier: ${lc_start_file}"
+  # The LC driver loads its keys before its first phase. Count the BE's delay from
+  # that phase, so that both loads run during the measured window.
+  if ! memcached_wait_workload_start "${lc_started_file}" "${lc_pid}" "${MINI_LC_LOAD_TIMEOUT_SECONDS:-120}"; then
+    kill "${lc_pid}" "${be_pid}" >/dev/null 2>&1 || true
+    wait "${lc_pid}" >/dev/null 2>&1 || true
+    wait "${be_pid}" >/dev/null 2>&1 || true
+    return 1
+  fi
   if [[ "${BE_PHASE}" == "burst" ]]; then
     sleep "$(be_active_start_s)"
   fi

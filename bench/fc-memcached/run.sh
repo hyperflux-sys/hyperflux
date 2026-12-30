@@ -8,6 +8,9 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 # shellcheck source=../lib/common.sh
 # shellcheck disable=SC1091
 source "${REPO_ROOT}/bench/lib/common.sh"
+# shellcheck source=../lib/memcached-driver.sh
+# shellcheck disable=SC1091
+source "${REPO_ROOT}/bench/lib/memcached-driver.sh"
 # shellcheck source=../lib/cpu-affinity.sh
 # shellcheck disable=SC1091
 source "${REPO_ROOT}/bench/lib/cpu-affinity.sh"
@@ -195,19 +198,6 @@ signal_ready_and_wait_for_start() {
     sleep "${FC_START_POLL_SEC}"
   done
   die "timed out waiting for start barrier ${FC_START_FILE}"
-}
-
-signal_driver_started() {
-  local driver_pid="$1"
-  if [[ -z "${FC_STARTED_FILE}" ]]; then
-    return 0
-  fi
-  mkdir -p "$(dirname "${FC_STARTED_FILE}")"
-  {
-    printf 'started_at_epoch=%s\n' "$(date +%s.%N)"
-    printf 'start_file=%s\n' "${FC_START_FILE}"
-    printf 'driver_pid=%s\n' "${driver_pid}"
-  } >"${FC_STARTED_FILE}"
 }
 
 rate_phase_args=()
@@ -588,9 +578,9 @@ if [[ -n "${LOCAL_PORT_BASE}" ]]; then
   driver_cmd+=(--local-port-base "${LOCAL_PORT_BASE}")
 fi
 
-testbed_spawn_driver "${driver_cmd[@]}"
+testbed_spawn_driver "${driver_cmd[@]}" \
+  2> >(memcached_watch_workload_start "${FC_STARTED_FILE}" "${FC_START_FILE}")
 driver_pid="${TESTBED_DRIVER_PID}"
-signal_driver_started "${driver_pid}"
 driver_rc=0
 wait "${driver_pid}" || driver_rc=$?
 if [[ "${driver_rc}" -ne 0 ]]; then

@@ -203,18 +203,23 @@ def wait_for_path(path: Path, timeout_s: float) -> None:
 
 
 def release_start_barriers(
-    start_files: list[Path],
-    started_files: list[Path],
-    started_timeout_s: float,
-    phase_start_slack_s: float,
+    barriers: list[tuple[Path, Path | None]], started_timeout_s: float
 ) -> float:
-    for path in start_files:
-        touch(path)
-    for path in started_files:
-        wait_for_path(path, started_timeout_s)
-    if phase_start_slack_s > 0:
-        time.sleep(phase_start_slack_s)
-    return time.monotonic()
+    """Start the workloads in order and return when the first one started.
+
+    A barrier is a file that releases a workload, and the file that the workload
+    writes once its first phase runs. memcached loads its keys in between, which
+    takes seconds. The next workload waits for that, and the schedule counts from it.
+    """
+    start_mono: float | None = None
+    for start_file, started_file in barriers:
+        touch(start_file)
+        if started_file is not None:
+            wait_for_path(started_file, started_timeout_s)
+        if start_mono is None:
+            start_mono = time.monotonic()
+    assert start_mono is not None
+    return start_mono
 
 
 def cgroup_mode(args: argparse.Namespace) -> int:
@@ -260,21 +265,16 @@ def cgroup_mode(args: argparse.Namespace) -> int:
                 },
             )
             if idx == 0:
-                started_files = [args.started_file] if args.started_file else []
                 start_mono = release_start_barriers(
-                    [args.start_file],
-                    started_files,
+                    [(args.start_file, args.started_file)],
                     args.started_timeout_s,
-                    args.phase_start_slack_s,
                 )
                 log_event(
                     args.events,
                     {
                         "mode": "cgroup",
                         "event": "phase-clock-start",
-                        "monotonic_ns": time.monotonic_ns(),
-                        "started_files": [str(path) for path in started_files],
-                        "phase_start_slack_s": args.phase_start_slack_s,
+                        "monotonic_ns": int(start_mono * 1e9),
                     },
                 )
         if args.hold_s is not None and start_mono is not None:
@@ -364,25 +364,19 @@ def paired_cgroup_mode(args: argparse.Namespace) -> int:
                 },
             )
             if idx == 0:
-                started_files = [
-                    path
-                    for path in (args.lc_started_file, args.be_started_file)
-                    if path is not None
-                ]
                 start_mono = release_start_barriers(
-                    [args.lc_start_file, args.be_start_file],
-                    started_files,
+                    [
+                        (args.lc_start_file, args.lc_started_file),
+                        (args.be_start_file, args.be_started_file),
+                    ],
                     args.started_timeout_s,
-                    args.phase_start_slack_s,
                 )
                 log_event(
                     args.events,
                     {
                         "mode": "paired-cgroup",
                         "event": "phase-clock-start",
-                        "monotonic_ns": time.monotonic_ns(),
-                        "started_files": [str(path) for path in started_files],
-                        "phase_start_slack_s": args.phase_start_slack_s,
+                        "monotonic_ns": int(start_mono * 1e9),
                     },
                 )
         if args.hold_s is not None and start_mono is not None:
@@ -483,21 +477,16 @@ def hotplug_mode(args: argparse.Namespace) -> int:
             },
         )
         if idx == 0:
-            started_files = [args.started_file] if args.started_file else []
             start_mono = release_start_barriers(
-                [args.start_file],
-                started_files,
+                [(args.start_file, args.started_file)],
                 args.started_timeout_s,
-                args.phase_start_slack_s,
             )
             log_event(
                 args.events,
                 {
                     "mode": "cloud-hypervisor-hotplug",
                     "event": "phase-clock-start",
-                    "monotonic_ns": time.monotonic_ns(),
-                    "started_files": [str(path) for path in started_files],
-                    "phase_start_slack_s": args.phase_start_slack_s,
+                    "monotonic_ns": int(start_mono * 1e9),
                 },
             )
     return 0
@@ -567,25 +556,19 @@ def paired_hotplug_mode(args: argparse.Namespace) -> int:
         lc_prev = lc_cores
         be_prev = be_cores
         if idx == 0:
-            started_files = [
-                path
-                for path in (args.lc_started_file, args.be_started_file)
-                if path is not None
-            ]
             start_mono = release_start_barriers(
-                [args.lc_start_file, args.be_start_file],
-                started_files,
+                [
+                    (args.lc_start_file, args.lc_started_file),
+                    (args.be_start_file, args.be_started_file),
+                ],
                 args.started_timeout_s,
-                args.phase_start_slack_s,
             )
             log_event(
                 args.events,
                 {
                     "mode": "paired-cloud-hypervisor-hotplug",
                     "event": "phase-clock-start",
-                    "monotonic_ns": time.monotonic_ns(),
-                    "started_files": [str(path) for path in started_files],
-                    "phase_start_slack_s": args.phase_start_slack_s,
+                    "monotonic_ns": int(start_mono * 1e9),
                 },
             )
     return 0
@@ -603,7 +586,6 @@ def parse_args() -> argparse.Namespace:
         p.add_argument("--started-file", type=Path)
         p.add_argument("--schedule", required=True)
         p.add_argument("--started-timeout-s", type=float, default=120.0)
-        p.add_argument("--phase-start-slack-s", type=float, default=0.002)
 
     cgroup = sub.add_parser("cgroup", help="apply cgroup v2 cpu.max changes")
     common(cgroup)
@@ -647,7 +629,6 @@ def parse_args() -> argparse.Namespace:
     paired_cgroup.add_argument("--period-us", type=int, default=100000)
     paired_cgroup.add_argument("--hold-s", type=float)
     paired_cgroup.add_argument("--started-timeout-s", type=float, default=120.0)
-    paired_cgroup.add_argument("--phase-start-slack-s", type=float, default=0.002)
     paired_cgroup.add_argument("--cleanup-wait-s", type=float, default=10.0)
     paired_cgroup.add_argument(
         "--cleanup-mode", choices=("remove", "reset"), default="remove"
@@ -670,7 +651,6 @@ def parse_args() -> argparse.Namespace:
     paired_hotplug.add_argument("--resize-attempts", type=int, default=5)
     paired_hotplug.add_argument("--resize-retry-s", type=float, default=0.1)
     paired_hotplug.add_argument("--started-timeout-s", type=float, default=120.0)
-    paired_hotplug.add_argument("--phase-start-slack-s", type=float, default=0.002)
 
     cleanup_cgroups = sub.add_parser(
         "cleanup-cgroups", help="reset and remove bursty cgroups after VM exit"
