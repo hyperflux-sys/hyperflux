@@ -3922,9 +3922,9 @@ impl TcpListener {
     /// returns only when `accept` fails, with that error.
     ///
     /// If `max_open` connections are open, or there is no stack for another
-    /// thread, it closes the new connection and goes on. Every thread has a
-    /// stack of 256 KB, and all of them have to fit in a quarter of the VM's
-    /// memory.
+    /// thread, it closes the new connection and goes on. The stacks of all
+    /// threads have to fit in a quarter of the VM's memory. Each has
+    /// [`THREAD_STACK_SIZE`](crate::thread::THREAD_STACK_SIZE) bytes.
     pub fn serve(
         &self,
         max_open: usize,

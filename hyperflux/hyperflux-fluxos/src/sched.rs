@@ -1536,7 +1536,9 @@ impl Scheduler {
         let usable_addr = usable as usize;
         let base = stack_base as usize;
         let page_misaligned = (usable_addr & (PAGE_SIZE - 1)) != 0 || (base & (PAGE_SIZE - 1)) != 0;
-        let allocation_misaligned = (base & (RUNTIME_STACK_SIZE - 1)) != 0;
+        let allocation_misaligned = !base
+            .wrapping_sub(STACK_ALLOCATOR.start())
+            .is_multiple_of(THREAD_STACK_SIZE);
         if !page_misaligned && !allocation_misaligned {
             return;
         }

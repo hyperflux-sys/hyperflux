@@ -4,7 +4,7 @@
 //! `hyperflux-vmm/tests/fluxos_std.rs` runs it with the arguments and environment
 //! that `arguments_and_environment` expects.
 
-use hyperflux_fluxos as _;
+use hyperflux_fluxos::thread::THREAD_STACK_SIZE;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -119,8 +119,17 @@ fn scoped_threads() {
 }
 
 fn thread_stack_size() {
-    let small = thread::Builder::new().stack_size(64 * 1024).spawn(|| 1);
+    let small = thread::Builder::new().stack_size(16 * 1024).spawn(|| 1);
     assert_eq!(small.unwrap().join().unwrap(), 1);
+
+    let configured: usize = env!("FLUXOS_THREAD_STACK_KB").parse().unwrap();
+    assert_eq!(THREAD_STACK_SIZE, configured * 1024);
+    // The rest is for the guard page, thread-local variables and calls.
+    let deep = thread::spawn(|| {
+        let block = [1_u8; THREAD_STACK_SIZE - (32 << 10)];
+        std::hint::black_box(&block)[block.len() - 1]
+    });
+    assert_eq!(deep.join().unwrap(), 1);
     let large = thread::Builder::new().stack_size(8 << 20).spawn(|| 1);
     assert_eq!(large.unwrap_err().kind(), ErrorKind::InvalidInput);
 }

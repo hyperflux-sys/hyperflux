@@ -80,6 +80,20 @@ set once and then read on hot paths with
 `#[unsafe(link_section = ".data.fluxos_read_mostly")]`; `fluxos.ld` gives those
 cache lines of their own.
 
+`FLUXOS_THREAD_STACK_KB` sets the size of all thread stacks when a guest is built: a
+multiple of 4, at least 64, and 256 if it is not set. The guard page and thread-local
+variables are part of it. A program that needs another size sets it in the
+`.cargo/config.toml` of its workspace, and a variable in the shell overrides that:
+
+```toml
+[env]
+FLUXOS_THREAD_STACK_KB = "1024"
+```
+
+A thread that overflows its stack ends the VM. Memory that a thread does not touch costs
+nothing, but all stacks have to fit in a quarter of the VM's memory, so larger stacks
+mean fewer threads.
+
 Free thread stacks sit in per-vCPU caches, and there are few of them. A vCPU puts
 its cached stacks where the others can take them (`share_cached_stacks`) before it
 shows as parked or yielded. A running one does so in its scheduler loop after
@@ -116,8 +130,8 @@ a guest, and that must stay so: put new code, fields of `Thread` and parts of
   After a vCPU has run a thread, a panic outside of threads uses that thread's variables.
 - `main` returning, or `exit(0)`, ends the VM like returning from `entry!(main)` does,
   and another status counts as a crash. Other threads run until the VM is gone.
-- All threads have stacks of one size. The library refuses to start a thread that asks
-  for more.
+- All threads have stacks of one size (`FLUXOS_THREAD_STACK_KB`). The library refuses to
+  start a thread that asks for more.
 
 `hyperflux-vmm/tests/fluxos_std.rs` tests it with the guests in `../fluxos-std/guests`.
 

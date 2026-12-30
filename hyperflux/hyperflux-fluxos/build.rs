@@ -1,4 +1,4 @@
-//! Build-time checks and the guest linker script.
+//! Build-time checks and settings, and the guest linker script.
 //!
 //! FluxOS takes the optimization level of the application it is linked into,
 //! because Cargo reads `[profile]` only from the workspace root. A guest built
@@ -23,6 +23,13 @@ const LAYOUT_PADS: [&str; 3] = [
 /// Larger offsets would only repeat cache-set and page placements.
 const MAX_LAYOUT_PAD: u64 = 4096;
 
+/// Environment variable with the size of every thread's stack in KB.
+const THREAD_STACK_KB: &str = "FLUXOS_THREAD_STACK_KB";
+const DEFAULT_THREAD_STACK_KB: u32 = 256;
+/// A forced preemption also saves the thread's registers on its stack.
+const MIN_THREAD_STACK_KB: u32 = 64;
+const PAGE_KB: u32 = 4;
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     let level = env::var("OPT_LEVEL").unwrap_or_default();
@@ -34,7 +41,35 @@ fn main() {
         );
     }
 
+    write_thread_stack_size();
     write_linker_script();
+}
+
+/// Writes the size in bytes, which `src/thread.rs` includes.
+fn write_thread_stack_size() {
+    println!("cargo:rerun-if-env-changed={THREAD_STACK_KB}");
+    let kb = match env::var(THREAD_STACK_KB) {
+        Err(env::VarError::NotPresent) => DEFAULT_THREAD_STACK_KB,
+        value => thread_stack_kb(&value.unwrap_or_default()),
+    };
+    let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
+    let bytes = u64::from(kb) * 1024;
+    fs::write(out_dir.join("thread_stack_size"), bytes.to_string())
+        .expect("write thread_stack_size");
+}
+
+fn thread_stack_kb(value: &str) -> u32 {
+    match value.parse() {
+        Ok(kb) if kb >= MIN_THREAD_STACK_KB && kb % PAGE_KB == 0 => kb,
+        _ => {
+            // Cargo prints this below the name of this script.
+            eprintln!(
+                "{THREAD_STACK_KB}={value:?} must be a number of KB, such as 1024 for 1 MB: \
+                 a multiple of {PAGE_KB}, and at least {MIN_THREAD_STACK_KB}"
+            );
+            std::process::exit(1);
+        }
+    }
 }
 
 fn write_linker_script() {

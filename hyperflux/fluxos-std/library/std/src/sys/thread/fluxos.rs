@@ -23,7 +23,8 @@ impl Thread {
         if stack_size > abi::fluxos_thread_stack_size() {
             return Err(io::const_error!(
                 io::ErrorKind::InvalidInput,
-                "FluxOS threads have a fixed stack, which is smaller than requested",
+                "FluxOS threads have a fixed stack, which is smaller than requested; \
+                 FLUXOS_THREAD_STACK_KB sets its size when the program is built",
             ));
         }
 

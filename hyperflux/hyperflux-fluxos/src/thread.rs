@@ -16,10 +16,13 @@ use crate::tcache::{
 use crate::time::Instant;
 use crate::wait_list::ThreadRef;
 
+/// Bytes of every thread's stack, with its guard page and thread-local variables.
+/// `FLUXOS_THREAD_STACK_KB` sets it when the guest is built; see `build.rs`.
+//
 // x264 and Packet-heavy paths can take forced-preempt interrupts while already
 // deep in Rust encode/network frames. Keep enough headroom for the saved async
 // frame and scheduler handoff so a normal yield does not enter the guard page.
-pub const THREAD_STACK_SIZE: usize = 256 * 1024;
+pub const THREAD_STACK_SIZE: usize = include!(concat!(env!("OUT_DIR"), "/thread_stack_size"));
 const CAPACITY_WAIT_POLL_INTERVAL: Duration = Duration::from_micros(50);
 
 #[unsafe(link_section = ".data.fluxos_read_mostly")]
