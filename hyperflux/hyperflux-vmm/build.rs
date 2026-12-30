@@ -226,14 +226,19 @@ fn build_guest_apps(guest_apps_dir: &Path) {
 
     verify_guest_app_manifest_examples(guest_apps_dir);
 
+    // One cargo for all of them, because optimizing a guest keeps only one CPU busy.
+    println!("cargo:warning=Building guest-apps examples...");
+    let needs_feature = "core_transfer_probe";
+    let mut args = vec!["build", "--release"];
     for example in GUEST_APPS_EXAMPLES {
-        println!("cargo:warning=Building guest-apps example: {}...", example);
-        let mut args = vec!["build", "--release", "--example", example];
-        if *example == "core_transfer_probe" {
-            args.extend(["--features", "core-transfer-probe"]);
+        if *example != needs_feature {
+            args.extend(["--example", example]);
         }
-        cargo_build(guest_apps_dir, &args, &format!("guest-apps/{}", example));
     }
+    cargo_build(guest_apps_dir, &args, "guest-apps examples");
+    let mut args = vec!["build", "--release", "--example", needs_feature];
+    args.extend(["--features", "core-transfer-probe"]);
+    cargo_build(guest_apps_dir, &args, needs_feature);
 
     build_tpch_guests(guest_apps_dir);
 }
