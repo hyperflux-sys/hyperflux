@@ -17,11 +17,15 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
 
-# A repository can set the variable CI_FAST_ONLY to `true` to run only the lints
-# and the fast tests, for example in a private copy with limited minutes.
+# A repository can set two variables to `true`, for example a private copy with
+# limited minutes:
+#   CI_FAST_ONLY  run only the lints and the fast tests
+#   CI_ON_DEMAND  skip the jobs of a pull request or push until someone re-runs
+#                 them, on the page of a check or with `gh run rerun`
 jobs:
   changes:
     name: Changes
+    if: vars.CI_ON_DEMAND != 'true' || github.run_attempt > 1
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -188,7 +192,7 @@ jobs:
   passed:
     name: CI passed
     needs: [changes, lint, test, vm, build, kflux]
-    if: always()
+    if: always() && needs.changes.result != 'skipped'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
