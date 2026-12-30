@@ -38,6 +38,12 @@ CONFIGS: list[tuple[str, str, str, str, str]] = [
     ),
     ("hyperflux-colocated", "HyperFlux+x264", "colocated", "hyperflux", "packet"),
 ]
+# The other systems again, with the memcached server of the HyperFlux guest.
+CONFIGS += [
+    (f"{key}-ours", f"{label}, our memcached", placement, runtime, network)
+    for key, label, placement, runtime, network in CONFIGS
+    if runtime != "hyperflux"
+]
 
 CONFIG_META = {
     key: {
@@ -340,6 +346,7 @@ def hyperflux_paths(result_dir: Path, config: str) -> tuple[Path | None, Path | 
 
 
 def paths_for(result_dir: Path, config: str) -> tuple[Path | None, Path | None, Path | None]:
+    config = config.removesuffix("-ours")
     if config.startswith("fc-"):
         return fc_paths(result_dir, config)
     if config.startswith("ch-"):
@@ -502,6 +509,9 @@ def build_rows(root: Path, rates: list[int]) -> list[dict[str, str]]:
     rows: list[dict[str, str]] = []
     for repetition, rep_root in repetition_roots(root):
         for config, _label, _placement, _runtime, _network in CONFIGS:
+            # Older results have no such cases, which is no failure.
+            if config.endswith("-ours") and not (rep_root / config).is_dir():
+                continue
             config_rows = sweep_rows(rep_root / config)
             for rate in rates:
                 rows.append(row_for(rep_root, repetition, config, rate, config_rows.get(rate)))

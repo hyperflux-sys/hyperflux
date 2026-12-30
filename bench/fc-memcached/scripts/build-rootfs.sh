@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# Build an ext4 rootfs containing busybox, upstream memcached, and runtime libs.
+# Build an ext4 rootfs containing busybox, a memcached server, and runtime libs.
+# The server is our memcached-linux if MEMCACHED_LINUX_BIN gives its path, or else
+# upstream memcached, from MEMCACHED_UPSTREAM_BIN or built here.
 
 set -euo pipefail
 
@@ -11,6 +13,11 @@ OUT="${1:-${BENCH_DIR}/target/rootfs.ext4}"
 ROOT="${BENCH_DIR}/target/rootfs-root"
 ROOTFS_MB="${FC_MEMCACHED_ROOTFS_MB:-256}"
 MEMCACHED_BIN="${MEMCACHED_UPSTREAM_BIN:-}"
+MEMCACHED_NAME="memcached"
+if [[ -n "${MEMCACHED_LINUX_BIN:-}" ]]; then
+  MEMCACHED_BIN="${MEMCACHED_LINUX_BIN}"
+  MEMCACHED_NAME="memcached-linux"
+fi
 MEMCACHED_DRIVER_BIN="${MEMCACHED_DRIVER_BIN:-}"
 
 die() {
@@ -77,8 +84,8 @@ done
 ln -sf /bin/busybox "${ROOT}/sbin/poweroff"
 ln -sf /bin/busybox "${ROOT}/sbin/reboot"
 
-cp "${MEMCACHED_BIN}" "${ROOT}/usr/bin/memcached"
-chmod +x "${ROOT}/usr/bin/memcached"
+cp "${MEMCACHED_BIN}" "${ROOT}/usr/bin/${MEMCACHED_NAME}"
+chmod +x "${ROOT}/usr/bin/${MEMCACHED_NAME}"
 if [[ -n "${MEMCACHED_DRIVER_BIN}" ]]; then
   [[ -x "${MEMCACHED_DRIVER_BIN}" ]] || die "memcached driver binary not executable: ${MEMCACHED_DRIVER_BIN}"
   cp "${MEMCACHED_DRIVER_BIN}" "${ROOT}/usr/bin/memcached-driver"

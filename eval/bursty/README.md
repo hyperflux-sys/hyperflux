@@ -146,6 +146,9 @@ eval/bursty/run.sh --extract-only --out-root eval/bursty/results/<run>
   size, cache size, connection count, pipeline window, seed, and selected
   phase model. The default phase model is the 5K warmup plus repeated measured
   5K/30K/60K burst shape.
+- Firecracker and Cloud Hypervisor run stock memcached by default. Set
+  `MEMCACHED_SERVER=ours` to run the [server of the HyperFlux
+  guest](../../hyperflux/apps/memcached_hyperflux/README.md) there too. `run.env` records it.
 - `--phase-model clean-window` switches the phase plan to the colocation-sweep
   shape: unmeasured prime, unmeasured drain, measured steady window, unmeasured
   cooldown. This is intended for diagnosis and sweep alignment, not for the

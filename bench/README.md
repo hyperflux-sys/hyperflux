@@ -33,6 +33,12 @@ Hypervisor. Most experiments in `eval/` call it.
 | Video encoder | [`hyperflux-x264/`](hyperflux-x264/README.md) | [`fc-x264/`](fc-x264/README.md) | [`ch-x264/`](ch-x264/README.md) | |
 | TPC-H Q1 | [`hyperflux-tpch/`](hyperflux-tpch/README.md) | [`fc-tpch/`](fc-tpch/README.md) | | |
 
+The Firecracker, Cloud Hypervisor and Linux runners for Memcached start stock
+memcached. Set `MEMCACHED_SERVER=ours` to run [the server of the HyperFlux
+guest](../hyperflux/apps/memcached_hyperflux/README.md) instead, to compare systems
+with the same server code. `MEMCACHED_SERVER_MODEL=epoll` makes that server share
+connections between threads.
+
 [`tpch-open-loop/`](tpch-open-loop/README.md) runs both TPC-H versions over a range
 of loads. [`firecracker-assets/`](firecracker-assets/README.md) and `qemu-assets/`
 hold scripts that fetch or build guest kernels.

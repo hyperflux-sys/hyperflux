@@ -20,12 +20,17 @@ LC+BE colocation:
 - `ch-static-vhost-user-net`
 - `hyperflux-colocated`
 
-Cloud Hypervisor `tap` is the default network path. Cloud Hypervisor
-`vhost-user-net` is the best-network path exposed by the CH runners.
+The Firecracker and Cloud Hypervisor cases above run stock memcached. Each has a
+second case with `-ours` at the end, such as `fc-alone-ours`, that runs the
+[server of the HyperFlux guest](../../hyperflux/apps/memcached_hyperflux/README.md) instead.
+Compare HyperFlux with these to compare systems with the same server code.
+
+Cloud Hypervisor `tap` is the default network path, and `vhost-user-net` is the
+alternative. Which one is faster depends on the load and the host, so show both.
 
 If `vhost-user-net` fails in the local environment, the extractor keeps the
 corresponding rows as `missing` rather than silently substituting `tap`. Check
-the result root for `CH_VHOST_USER_NET_BLOCKER.md` when best-network rows are
+the result root for `CH_VHOST_USER_NET_BLOCKER.md` when these rows are
 absent.
 
 ## Fairness Contract
@@ -51,6 +56,8 @@ The default CPU shape is fixed across the matrix:
 - Memcached driver shape is normalized through the mini-colocation runner:
   YCSB-B, 64 connections, pipeline 1, keyspace 100000, 256-byte values, 64 MiB
   cache, seed 1, and max server connections 4096.
+- `-ours` cases use a thread per connection, as the HyperFlux guest does. Set
+  `MEMCACHED_SERVER_MODEL=epoll` to run them with 8 threads that share connections.
 - x264 uses the existing mini-colocation defaults: 4 client connections, 8
   workers for 8-vCPU VMs, 352x288, 8 frames, QP 26, search range 16, seed 1.
 
@@ -103,7 +110,7 @@ The runner writes:
 - `figures/multi_runtime_memcached_latency.{png,pdf}`: p50/p99/p999 trend
   plots split into alone and colocated panels.
 - `CH_VHOST_USER_NET_BLOCKER.md`, when present: local evidence for skipped
-  Cloud Hypervisor best-network rows.
+  Cloud Hypervisor vhost-user-net rows.
 
 ## Independent repeated campaigns
 

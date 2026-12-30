@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Cloud Hypervisor upstream memcached baseline driven by the shared workload driver.
+# Cloud Hypervisor memcached baseline driven by the shared workload driver.
 
 set -euo pipefail
 
@@ -11,6 +11,9 @@ source "${REPO_ROOT}/bench/lib/cpu-affinity.sh"
 # shellcheck source=../lib/ch-hugepages.sh
 # shellcheck disable=SC1091
 source "${REPO_ROOT}/bench/lib/ch-hugepages.sh"
+# shellcheck source=../lib/memcached-server.sh
+# shellcheck disable=SC1091
+source "${REPO_ROOT}/bench/lib/memcached-server.sh"
 # shellcheck source=../lib/memcached-driver.sh
 # shellcheck disable=SC1091
 source "${REPO_ROOT}/bench/lib/memcached-driver.sh"
@@ -82,7 +85,7 @@ trap cleanup EXIT
 
 OUT_ROOT="${OUT_ROOT:-${REPO_ROOT}/results/ch-memcached/$(date -u +%Y%m%dT%H%M%SZ)}"
 DRIVER_OUT="${OUT_ROOT}/driver"
-ROOTFS="${ROOTFS:-${SCRIPT_DIR}/target/rootfs.ext4}"
+ROOTFS="${ROOTFS:-$(memcached_server_rootfs "${SCRIPT_DIR}/target")}"
 SERIAL_LOG="${OUT_ROOT}/serial.log"
 CH_STDERR="${OUT_ROOT}/cloud-hypervisor.stderr.log"
 CH_LOG="${OUT_ROOT}/cloud-hypervisor.stdout.log"
@@ -215,6 +218,7 @@ if [[ -n "${BACKEND_LABEL:-}" ]]; then
 else
   DRIVER_BACKEND_LABEL="cloud-hypervisor-${CH_NET_MODE}"
 fi
+DRIVER_BACKEND_LABEL+="$(memcached_server_suffix)"
 DRIVER_AFFINITY_CORES="$(bench_resolve_driver_cores DRIVER_AFFINITY_CORES "${CH_VCPU_CORES:-${CH_CORES}}")"
 # Where the load driver runs (scripts/testbed.sh, eval/common/testbeds/).
 # shellcheck source=../../scripts/testbed.sh
@@ -406,6 +410,7 @@ write_run_env() {
     printf 'net_mask=%s\n' "${NET_MASK}"
     printf 'threads=%s\n' "${THREADS}"
     printf 'max_connections=%s\n' "${MAX_CONNECTIONS}"
+    memcached_server_run_env
     printf 'server_timing=%s\n' "${SERVER_TIMING}"
     printf 'server_timing_rx_source=%s\n' "${SERVER_TIMING_RX_SOURCE}"
     printf 'server_timing_tsc_khz=%s\n' "${SERVER_TIMING_TSC_KHZ}"
@@ -540,6 +545,7 @@ build_ch_args() {
   boot_args+=" fc_memcached_max_connections=${MAX_CONNECTIONS}"
   boot_args+=" fc_memcached_guest_memcached_cpus=${GUEST_MEMCACHED_CPUS}"
   boot_args+=" fc_memcached_backend_label=${DRIVER_BACKEND_LABEL}"
+  boot_args+="$(memcached_server_boot_args)"
   boot_args+=" fc_memcached_server_timing=${SERVER_TIMING}"
   boot_args+=" fc_memcached_server_timing_rx_source=${SERVER_TIMING_RX_SOURCE}"
   boot_args+=" fc_memcached_online_hotplug_cpus=${CH_ONLINE_HOTPLUG_CPUS}"
@@ -662,18 +668,17 @@ if [[ "${SERVER_TIMING_RX_SOURCE}" == "kernel" ]] \
   die "SERVER_TIMING_RX_SOURCE=kernel requires a kernel built by bench/firecracker-assets/build-memcached-timing-kernel.sh; set CH_KERNEL to that artifact or use SERVER_TIMING_RX_SOURCE=event/socket"
 fi
 
-note "building upstream memcached"
-UPSTREAM_BIN="$("${REPO_ROOT}/eval/memcached/scripts/build-upstream.sh" 2>"${OUT_ROOT}/build-upstream.log")"
-[[ -x "${UPSTREAM_BIN}" ]] || die "build did not produce an executable memcached binary: ${UPSTREAM_BIN}"
+note "building ${MEMCACHED_SERVER} memcached"
+SERVER_BIN="$(memcached_server_build "${OUT_ROOT}")"
 
 note "building shared memcached driver"
 cargo build --manifest-path "${REPO_ROOT}/eval/memcached/Cargo.toml" --release >/dev/null
 DRIVER_BIN="${REPO_ROOT}/eval/memcached/target/release/memcached-driver"
 [[ -x "${DRIVER_BIN}" ]] || die "driver build did not produce ${DRIVER_BIN}"
-if [[ ! -r "${ROOTFS}" || "${CH_REBUILD_ROOTFS}" == "1" ]]; then
+if [[ "${CH_REBUILD_ROOTFS}" == "1" ]] || memcached_server_rootfs_is_old "${ROOTFS}" "${SERVER_BIN}"; then
   note "building memcached rootfs at ${ROOTFS}"
   env \
-    MEMCACHED_UPSTREAM_BIN="${UPSTREAM_BIN}" \
+    "$(memcached_server_rootfs_env "${SERVER_BIN}")" \
     FC_MEMCACHED_ROOTFS_MB="${CH_MEMCACHED_ROOTFS_MB:-256}" \
     "${REPO_ROOT}/bench/fc-memcached/scripts/build-rootfs.sh" "${ROOTFS}" >"${OUT_ROOT}/rootfs.path"
 fi

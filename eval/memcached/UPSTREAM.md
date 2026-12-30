@@ -1,7 +1,8 @@
 # Memcached on Linux
 
 This directory has the shared memcached load generator and the scripts that build
-memcached for the Linux, Firecracker and Cloud Hypervisor baselines.
+memcached for the Linux, Firecracker and Cloud Hypervisor baselines. Those can also
+run [our own server](../../hyperflux/apps/memcached_hyperflux/README.md).
 
 ## Source
 
@@ -88,7 +89,7 @@ SERVER_CORES=0-3 THREADS=4 \
   bench/memcached-linux/run.sh
 ```
 
-It checks dependencies, builds upstream memcached, builds `memcached-driver`, starts the daemon, runs the shared generator with `--backend-label linux`, and writes results under `results/memcached-linux/<timestamp>/`.
+It checks dependencies, builds upstream memcached (or our server with `MEMCACHED_SERVER=ours`), builds `memcached-driver`, starts the daemon, runs the shared generator with `--backend-label linux`, and writes results under `results/memcached-linux/<timestamp>/`.
 
 Canonical defaults:
 
@@ -108,7 +109,7 @@ Canonical defaults:
 
 ## Comparison Contract
 
-Linux upstream memcached and `hyperflux/apps/memcached_hyperflux` are both driven by `eval/memcached/src/bin/memcached-driver.rs`. Backend labels are metadata only; request generation, key distribution, YCSB mix, warmup, pacing, and output schema must remain identical.
+To compare systems, run the same server on each: `MEMCACHED_SERVER=ours` on the Linux systems. Stock memcached there shows how our server compares with a well-known one. The same client drives both servers: `eval/memcached/src/bin/memcached-driver.rs`. Backend labels are metadata only; request generation, key distribution, YCSB mix, warmup, pacing, and output schema must remain identical.
 
 ## Latency Metrics
 

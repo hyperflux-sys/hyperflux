@@ -1,12 +1,17 @@
 # Firecracker Memcached Baseline
 
-This benchmark runs upstream memcached inside Firecracker microVMs and drives it
+This benchmark runs memcached inside Firecracker microVMs and drives it
 with the shared `eval/memcached` binary-protocol generator. The
 HyperFlux local-switch comparator is the two-VM mode in `run-two-vm.sh`: one
 Firecracker VM runs memcached and a second Firecracker VM runs the load
 generator.
 
-This lane builds the local `deps/memcached` checkout through
+`MEMCACHED_SERVER=ours` runs the server of the HyperFlux guest, built for Linux,
+instead of stock memcached. `MEMCACHED_SERVER_MODEL=thread|epoll` sets how it
+handles connections. The timing settings below apply to both servers; ours has no
+`socket` time and uses the kernel's for it.
+
+By default this lane builds the local `deps/memcached` checkout through
 `eval/memcached/scripts/build-upstream.sh`, packages the resulting host-linked
 binary plus dynamic libraries into an ext4 rootfs, and boots Firecracker with
 TAP networking. `run.sh` is the one-server-VM lane driven from the host;
@@ -115,7 +120,7 @@ Outputs are written under `results/fc-memcached/<timestamp>/`:
 Use this mode for comparisons against HyperFlux two-VM local-switch results.
 It boots two independent Firecracker VMs on a private host bridge:
 
-- server VM: upstream memcached, default IP `172.31.251.2`
+- server VM: memcached, default IP `172.31.251.2`
 - loadgen VM: `memcached-driver`, default IP `172.31.251.3`
 - host bridge: `172.31.251.1/24`
 

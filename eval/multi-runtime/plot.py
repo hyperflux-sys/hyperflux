@@ -71,6 +71,17 @@ STYLE = {
     },
 }
 
+# The same systems with the memcached server of the HyperFlux guest: same color and
+# marker, but dashed and hollow.
+for _config in [config for config in CONFIG_ORDER if not config.startswith("hyperflux")]:
+    CONFIG_ORDER.append(f"{_config}-ours")
+    STYLE[f"{_config}-ours"] = {
+        **STYLE[_config],
+        "linestyle": "--",
+        "markerfacecolor": "white",
+        "label": f"{STYLE[_config]['label']}, our memcached",
+    }
+
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
@@ -111,7 +122,7 @@ def plot_latency(
     fig, axes = plt.subplots(
         nrows=len(PERCENTILES),
         ncols=2,
-        figsize=(7.0, 6.0),
+        figsize=(7.0, 7.5),
         sharex=True,
         constrained_layout=True,
     )
@@ -132,27 +143,11 @@ def plot_latency(
                     series[metric],
                     color=spec["color"],
                     marker=spec["marker"],
+                    markerfacecolor=spec.get("markerfacecolor", spec["color"]),
                     linestyle=spec["linestyle"],
                     linewidth=1.5,
                     markersize=4,
                     label=spec["label"],
-                )
-            if row_idx == 0 and not missing_subset.empty:
-                labels = [
-                    STYLE[config]["label"]
-                    for config in CONFIG_ORDER
-                    if config in set(missing_subset["config"])
-                ]
-                note = "Missing: " + ", ".join(labels)
-                ax.text(
-                    0.02,
-                    0.05,
-                    note,
-                    transform=ax.transAxes,
-                    color="#E15759",
-                    fontsize=7,
-                    ha="left",
-                    va="bottom",
                 )
             ax.set_yscale("log")
             ax.grid(True, which="major", axis="both", linestyle=":", linewidth=0.7, alpha=0.55)
@@ -163,6 +158,9 @@ def plot_latency(
                 ax.set_ylabel(f"{pct_label} RTT (us)")
             if row_idx == len(PERCENTILES) - 1:
                 ax.set_xlabel("Memcached offered load (kRPS)")
+            if row_idx < len(PERCENTILES) - 1:
+                continue
+            # One legend for each column, below its panels.
             handles, labels = ax.get_legend_handles_labels()
             missing_configs = [config for config in CONFIG_ORDER if config in set(missing_subset["config"])]
             if missing_configs:
@@ -181,12 +179,18 @@ def plot_latency(
                     )
                     labels.append(f"{spec['label']} (missing)")
             if handles:
-                ax.legend(loc="best", frameon=False, ncols=1)
+                ax.legend(
+                    loc="upper center",
+                    bbox_to_anchor=(0.5, -0.35),
+                    frameon=False,
+                    fontsize=8,
+                    handlelength=4.5,  # long enough to show dashes
+                )
 
     if not missing.empty:
-        title = "CH best-network mode is vhost-user-net; missing rows indicate local startup blocker"
+        title = "Some cases did not run; points without valid latency are omitted"
     else:
-        title = "CH best-network mode is vhost-user-net; latency-invalid overload rows omitted"
+        title = "Loads that the server did not keep up with are omitted"
     fig.suptitle(title, fontsize=9)
 
     out_dir.mkdir(parents=True, exist_ok=True)

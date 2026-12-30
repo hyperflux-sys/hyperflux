@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Direct upstream Linux memcached baseline run with the shared workload driver.
+# Bare-metal Linux memcached baseline run with the shared workload driver.
 
 set -euo pipefail
 
@@ -8,6 +8,9 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 # shellcheck source=../lib/common.sh
 # shellcheck disable=SC1091
 source "${REPO_ROOT}/bench/lib/common.sh"
+# shellcheck source=../lib/memcached-server.sh
+# shellcheck disable=SC1091
+source "${REPO_ROOT}/bench/lib/memcached-server.sh"
 
 LOG_PREFIX="[memcached-linux]"
 LAUNCHER_PID=""
@@ -35,7 +38,6 @@ OUT_ROOT="${OUT_ROOT:-${REPO_ROOT}/results/memcached-linux/$(date -u +%Y%m%dT%H%
 DRIVER_OUT="${OUT_ROOT}/driver"
 SERVER_RUN_DIR="${OUT_ROOT}/server"
 LAUNCHER_LOG="${OUT_ROOT}/launcher.log"
-BUILD_LOG="${OUT_ROOT}/build-upstream.log"
 LISTEN_ADDR="${LISTEN_ADDR:-127.0.0.1}"
 PORT="${PORT:-11211}"
 DRIVER_ADDR="${DRIVER_ADDR:-${LISTEN_ADDR}:${PORT}}"
@@ -78,7 +80,7 @@ wait_for_tcp() {
     fi
     if [[ -n "${LAUNCHER_PID}" ]] && ! kill -0 "${LAUNCHER_PID}" >/dev/null 2>&1; then
       sed 's/^/[memcached-daemon] /' "${SERVER_RUN_DIR}/memcached.log" >&2 || true
-      die "upstream memcached exited before accepting TCP connections"
+      die "memcached exited before accepting TCP connections"
     fi
     retries=$((retries - 1))
     sleep 0.05
@@ -116,17 +118,19 @@ write_run_env() {
     printf 'server_cores=%s\n' "${SERVER_CORES}"
     printf 'threads=%s\n' "${THREADS:-auto}"
     printf 'max_connections=%s\n' "${MAX_CONNECTIONS}"
+    memcached_server_run_env
   } >"${OUT_ROOT}/run.env"
 }
 
 write_run_env
 
-note "checking upstream memcached build dependencies"
-"${REPO_ROOT}/eval/memcached/scripts/install-deps.sh" --check
+if [[ "${MEMCACHED_SERVER}" == "stock" ]]; then
+  note "checking upstream memcached build dependencies"
+  "${REPO_ROOT}/eval/memcached/scripts/install-deps.sh" --check
+fi
 
-note "building upstream memcached"
-UPSTREAM_BIN="$("${REPO_ROOT}/eval/memcached/scripts/build-upstream.sh" 2>"${BUILD_LOG}")"
-[[ -x "${UPSTREAM_BIN}" ]] || die "build did not produce an executable memcached binary: ${UPSTREAM_BIN}"
+note "building ${MEMCACHED_SERVER} memcached"
+SERVER_BIN="$(memcached_server_build "${OUT_ROOT}")"
 
 note "building shared memcached driver"
 cargo build --manifest-path "${REPO_ROOT}/eval/memcached/Cargo.toml" --release >/dev/null
@@ -135,25 +139,43 @@ if tcp_open "${LISTEN_ADDR}" "${PORT}"; then
   die "TCP ${DRIVER_ADDR} is already listening; refusing to run against an unmanaged daemon"
 fi
 
-note "starting upstream daemon on ${DRIVER_ADDR} pinned to ${SERVER_CORES}"
-RUN_DIR="${SERVER_RUN_DIR}" \
-MEMCACHED_UPSTREAM_BIN="${UPSTREAM_BIN}" \
-LISTEN_ADDR="${LISTEN_ADDR}" \
-PORT="${PORT}" \
-CACHE_MB="${CACHE_MB}" \
-MAX_CONNECTIONS="${MAX_CONNECTIONS}" \
-SERVER_CORES="${SERVER_CORES}" \
-THREADS="${THREADS}" \
-  "${REPO_ROOT}/eval/memcached/scripts/launch-upstream.sh" >"${LAUNCHER_LOG}" 2>&1 &
+note "starting ${MEMCACHED_SERVER} memcached on ${DRIVER_ADDR} pinned to ${SERVER_CORES}"
+if [[ "${MEMCACHED_SERVER}" == "ours" ]]; then
+  # Without timing, as the stock server below.
+  server_cmd=(
+    taskset -c "${SERVER_CORES}" "${SERVER_BIN}"
+    --addr "${LISTEN_ADDR}"
+    --port "${PORT}"
+    --cache-mb "${CACHE_MB}"
+    --max-connections "${MAX_CONNECTIONS}"
+    --model "${MEMCACHED_SERVER_MODEL}"
+    --timing 0
+  )
+  if [[ -n "${THREADS}" ]]; then
+    server_cmd+=(--threads "${THREADS}")
+  fi
+  printf '%s\n' "${server_cmd[*]}" >"${LAUNCHER_LOG}"
+  "${server_cmd[@]}" >"${SERVER_RUN_DIR}/memcached.log" 2>&1 &
+else
+  RUN_DIR="${SERVER_RUN_DIR}" \
+  MEMCACHED_UPSTREAM_BIN="${SERVER_BIN}" \
+  LISTEN_ADDR="${LISTEN_ADDR}" \
+  PORT="${PORT}" \
+  CACHE_MB="${CACHE_MB}" \
+  MAX_CONNECTIONS="${MAX_CONNECTIONS}" \
+  SERVER_CORES="${SERVER_CORES}" \
+  THREADS="${THREADS}" \
+    "${REPO_ROOT}/eval/memcached/scripts/launch-upstream.sh" >"${LAUNCHER_LOG}" 2>&1 &
+fi
 LAUNCHER_PID=$!
 
 wait_for_tcp "${LISTEN_ADDR}" "${PORT}" 200 || {
   sed 's/^/[launcher] /' "${LAUNCHER_LOG}" >&2 || true
   sed 's/^/[memcached-daemon] /' "${SERVER_RUN_DIR}/memcached.log" >&2 || true
-  die "timed out waiting for upstream memcached at ${DRIVER_ADDR}"
+  die "timed out waiting for memcached at ${DRIVER_ADDR}"
 }
 
-note "running shared driver against upstream memcached"
+note "running shared driver against ${MEMCACHED_SERVER} memcached"
 driver_cmd=(
   "${REPO_ROOT}/eval/memcached/target/release/memcached-driver"
   --addr "${DRIVER_ADDR}" \
@@ -168,7 +190,7 @@ driver_cmd=(
   --duration "${DURATION}" \
   --warmup-ops "${WARMUP_OPS}" \
   --seed "${SEED}" \
-  --backend-label linux \
+  --backend-label "linux$(memcached_server_suffix)" \
   --out "${DRIVER_OUT}"
 )
 if [[ -n "${LOCAL_PORT_BASE}" ]]; then
