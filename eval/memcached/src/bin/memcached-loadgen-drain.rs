@@ -65,13 +65,11 @@ fn real_main() -> Result<(), String> {
         &driver_cfg,
         &records,
         Duration::from_nanos(header.elapsed_ns),
+        header.unsent_arrivals,
     )?;
-    let p99_loss_adjusted = summary
-        .p99_loss_adjusted_ns
-        .map(|value| value.to_string())
-        .unwrap_or_else(|| "inf".to_string());
+    let or_inf = |value: Option<u64>| value.map_or("inf".to_string(), |value| value.to_string());
     println!(
-        "memcached-loadgen-drain: backend={} profile={} ops={} offered_ops={} sent_ops={} goodput={:.3}% schedule_adherence={:.3}% latency_valid={} throughput={:.2}ops/s p99={}ns p99_loss_adjusted={}ns wire_p99={}ns pipeline_wait_p99={}ns server_rx_ready_to_reply_start_p99={}ns server_recv_to_reply_start_p99={}ns server_exec_p99={}ns server_timing_samples={} server_rx_ready_timing_samples={} errors={}",
+        "memcached-loadgen-drain: backend={} profile={} ops={} offered_ops={} sent_ops={} goodput={:.3}% schedule_adherence={:.3}% latency_valid={} throughput={:.2}ops/s p99={}ns p99_loss_adjusted={}ns arrivals={} unsent_arrivals={} scheduled_p99={}ns wire_p99={}ns pipeline_wait_p99={}ns server_rx_ready_to_reply_start_p99={}ns server_recv_to_reply_start_p99={}ns server_exec_p99={}ns server_timing_samples={} server_rx_ready_timing_samples={} errors={}",
         summary.backend_label,
         summary.profile.as_str(),
         summary.total_ops,
@@ -82,7 +80,10 @@ fn real_main() -> Result<(), String> {
         summary.latency_valid,
         summary.throughput_ops_s,
         summary.p99_ns,
-        p99_loss_adjusted,
+        or_inf(summary.p99_loss_adjusted_ns),
+        summary.arrivals,
+        summary.unsent_arrivals,
+        or_inf(summary.scheduled_p99_ns),
         summary.wire_p99_ns,
         summary.pipeline_wait_p99_ns,
         summary.server_rx_ready_to_reply_start_p99_ns,

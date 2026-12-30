@@ -90,6 +90,9 @@ PHASE_FIELDS = [
     "p999_us",
     "wire_p99_us",
     "server_rx_ready_to_reply_start_p99_us",
+    "unsent_arrivals",
+    "scheduled_p50_us",
+    "scheduled_p99_us",
     "result_dir",
 ]
 
@@ -112,6 +115,11 @@ SUMMARY_FIELDS = [
     "p99_us",
     "p999_us",
     "p99_loss_adjusted_us",
+    "arrivals",
+    "unsent_arrivals",
+    "scheduled_p50_us",
+    "scheduled_p99_us",
+    "scheduled_p999_us",
     "max_bucket_p99_us",
     "max_burst_p99_us",
     "be_backend",
@@ -341,6 +349,7 @@ def read_latency(path: Path) -> list[dict[str, Any]]:
                     "failed": status not in SUCCESS_STATUSES and not (row.get("op") == "get" and status == "not_found"),
                     "rtt_us": ns_to_us(row.get("rtt_ns")),
                     "wire_us": ns_to_us(row.get("wire_rtt_ns")),
+                    "scheduled_us": ns_to_us(row.get("scheduled_latency_ns")),
                     "server_rx_us": ns_to_us(
                         row.get("server_rx_ready_to_reply_start_ns")
                     ),
@@ -372,6 +381,31 @@ def aggregate(
         "wire_p99_us": fmt(percentile(wires, 0.99)),
         "server_rx_ready_to_reply_start_p99_us": fmt(percentile(server_rx, 0.99)),
         "result_dir": str(result_dir),
+    }
+
+
+def scheduled_latency(
+    records: list[dict[str, Any]], sent: int | None, unsent: int | None
+) -> dict[str, str]:
+    """Latency from the scheduled time over every request that was due in a phase.
+
+    Requests without a reply rank last: a percentile that falls on one is "inf".
+    """
+    if sent is None or unsent is None:
+        return {}
+    latencies = sorted(r["scheduled_us"] for r in records if r["scheduled_us"] is not None)
+    due = max(sent, len(latencies)) + unsent
+
+    def rank(q: float) -> str:
+        if due == 0:
+            return ""
+        index = max(math.ceil(due * q) - 1, 0)
+        return fmt(latencies[index]) if index < len(latencies) else "inf"
+
+    return {
+        "unsent_arrivals": str(unsent),
+        "scheduled_p50_us": rank(0.50),
+        "scheduled_p99_us": rank(0.99),
     }
 
 
@@ -487,6 +521,13 @@ def summary_row(
         "p99_us": fmt(ns_to_us(summary.get("p99_ns"))),
         "p999_us": fmt(ns_to_us(summary.get("p999_ns"))),
         "p99_loss_adjusted_us": fmt(ns_to_us(summary.get("p99_loss_adjusted_ns"))),
+        "arrivals": str(summary.get("arrivals", "")),
+        "unsent_arrivals": str(summary.get("unsent_arrivals", "")),
+        **{
+            f"scheduled_{q}_us": ("inf" if value is None else fmt(ns_to_us(value)))
+            for q in ("p50", "p99", "p999")
+            if (value := summary.get(f"scheduled_{q}_ns", "")) != ""
+        },
         "max_bucket_p99_us": fmt(max_bucket),
         "max_burst_p99_us": fmt(max_burst),
         "be_backend": str(be_summary.get("backend_label", "")) if be_summary else "",
@@ -544,10 +585,15 @@ def main() -> int:
             records = read_latency(latency_path) if latency_path is not None else []
             accounting_path = latency_path.parent.parent / "phase-accounting.csv" if latency_path else None
             phase_sent = {}
+            phase_unsent = {}
             lp_phases = lp_phase_progress(case_root)
             if accounting_path and accounting_path.exists():
                 with accounting_path.open() as accounting_file:
-                    phase_sent = {int(r["phase_index"]): int(r["sent_ops"]) for r in csv.DictReader(accounting_file)}
+                    for r in csv.DictReader(accounting_file):
+                        index = int(r["phase_index"])
+                        phase_sent[index] = int(r["sent_ops"])
+                        if r.get("unsent_arrivals"):
+                            phase_unsent[index] = int(r["unsent_arrivals"])
             buckets: list[list[dict[str, Any]]] = [[] for _ in range(bucket_count)]
             for record in records:
                 idx = int(record["submit_s"] // bucket_s)
@@ -604,6 +650,11 @@ def main() -> int:
                             float(phase["duration_s"]),
                             float(phase["rate_rps"]),
                             case_root,
+                        ),
+                        **scheduled_latency(
+                            phase_records,
+                            phase_sent.get(phase_index),
+                            phase_unsent.get(phase_index),
                         ),
                     }
                 )

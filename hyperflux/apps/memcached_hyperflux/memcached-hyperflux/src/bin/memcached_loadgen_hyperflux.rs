@@ -14,16 +14,16 @@ use hyperflux_fluxos::net::{Ipv4Addr, SocketAddrV4, TcpListener, TcpStream};
 use hyperflux_fluxos::sync::Mutex;
 use hyperflux_fluxos::{AttachedDirExt, open_attached_dir, serial_println, spawn_closure, time};
 use memcached_common::loadgen::{
-    DRAIN_RECORD_LEN, DrainHeader, DrainRecord, LoadgenConfig, encode_drain_header,
-    encode_drain_record, rate_for_elapsed_ns,
+    DRAIN_RECORD_LEN, DrainHeader, DrainRecord, LoadgenConfig, connection_rate_spans,
+    encode_drain_header, encode_drain_record, rate_for_elapsed_ns,
 };
 use memcached_common::protocol::{
     HEADER_LEN, ResponseHeader, ResponseTiming, Status, build_get_request, build_noop_request,
     build_set_request, response_timing_from_body,
 };
 use memcached_common::workload::{
-    Operation, OperationGenerator, OperationKind, XorShift64, default_zipf_theta, key_for_id,
-    poisson_interval_ns, value_for_key, warmup_key_count,
+    Operation, OperationGenerator, OperationKind, XorShift64, count_unsent_arrivals,
+    default_zipf_theta, key_for_id, poisson_interval_ns, value_for_key, warmup_key_count,
 };
 
 hyperflux_fluxos::entry!(main);
@@ -81,23 +81,43 @@ fn main() {
         record_slots.push(None);
     }
     let records = Arc::new(Mutex::new(record_slots));
-    let worker_failures = Arc::new(AtomicU64::new(0));
     let next_request_id = Arc::new(AtomicU64::new(1));
+    let unsent_arrivals = Arc::new(AtomicU64::new(0));
     let mut handles = Vec::new();
+    // Connecting and setting up a generator take milliseconds: do both before the
+    // clock starts.
+    let mut connections = Vec::with_capacity(cfg.connections);
+    for connection_idx in 0..cfg.connections {
+        let Some(stream) = connect_server(&cfg) else {
+            serial_println!(
+                "memcached_loadgen_hyperflux: failed to establish load connection {}/{}",
+                connection_idx + 1,
+                cfg.connections
+            );
+            return;
+        };
+        let seed = cfg
+            .seed
+            .wrapping_add((connection_idx as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        let op_gen = OperationGenerator::new(cfg.profile, cfg.keyspace, seed, default_zipf_theta());
+        connections.push((stream, op_gen));
+    }
     let started_at = time::Instant::now();
 
-    for connection_idx in 0..cfg.connections {
+    for (connection_idx, (stream, op_gen)) in connections.into_iter().enumerate() {
         let cfg_t = cfg.clone();
         let records_t = records.clone();
-        let worker_failures_t = worker_failures.clone();
         let next_request_id_t = next_request_id.clone();
+        let unsent_arrivals_t = unsent_arrivals.clone();
         match spawn_closure(Box::new(move || {
             run_connection(
                 connection_idx,
+                stream,
+                op_gen,
                 cfg_t,
                 records_t,
-                worker_failures_t,
                 next_request_id_t,
+                unsent_arrivals_t,
                 started_at,
             );
         })) {
@@ -114,14 +134,6 @@ fn main() {
     }
     let elapsed_ns = duration_ns(started_at.elapsed());
 
-    let failures = worker_failures.load(Ordering::Relaxed);
-    if failures != 0 {
-        serial_println!(
-            "memcached_loadgen_hyperflux: completed with worker_failures={}",
-            failures
-        );
-    }
-
     let guard = records.lock();
     let record_count = total_record_count(&guard);
     serial_println!(
@@ -130,7 +142,12 @@ fn main() {
         elapsed_ns,
         cfg.drain_port
     );
-    drain_records(cfg.drain_port, &guard, elapsed_ns);
+    drain_records(
+        cfg.drain_port,
+        &guard,
+        elapsed_ns,
+        unsent_arrivals.load(Ordering::Relaxed),
+    );
 }
 
 fn load_config() -> LoadgenConfig {
@@ -197,29 +214,19 @@ fn run_warmup(cfg: &LoadgenConfig) -> bool {
 
 fn run_connection(
     connection_idx: usize,
+    stream: TcpStream,
+    mut op_gen: OperationGenerator,
     cfg: Arc<LoadgenConfig>,
     records: Arc<Mutex<ConnectionRecords>>,
-    worker_failures: Arc<AtomicU64>,
     next_request_id: Arc<AtomicU64>,
+    unsent_arrivals: Arc<AtomicU64>,
     started_at: time::Instant,
 ) {
-    let Some(stream) = connect_server(&cfg) else {
-        serial_println!(
-            "memcached_loadgen_hyperflux: failed to establish load connection {}/{}",
-            connection_idx + 1,
-            cfg.connections
-        );
-        worker_failures.fetch_add(1, Ordering::Relaxed);
-        return;
-    };
-
-    let seed = cfg
-        .seed
-        .wrapping_add((connection_idx as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15));
-    let mut op_gen = OperationGenerator::new(cfg.profile, cfg.keyspace, seed, default_zipf_theta());
     let mut rng = XorShift64::new(cfg.seed ^ connection_idx as u64 ^ 0xa5a5_5a5a);
     let mut local_records = RecordChunks::with_capacity(record_chunk_capacity_hint(&cfg));
 
+    let spans = connection_rate_spans(&cfg);
+    let mut unsent = vec![0u64; spans.len()];
     let mut next_send_ns = 0u64;
     loop {
         let elapsed_ns = duration_ns(started_at.elapsed());
@@ -230,6 +237,12 @@ fn run_connection(
             .saturating_add(poisson_interval_ns(rate / cfg.connections as f64, &mut rng));
         sleep_until_elapsed(started_at, next_send_ns);
         if duration_ns(started_at.elapsed()) >= cfg.effective_duration_ns() {
+            // The request that this connection was about to send, if it was due.
+            for (span, count) in spans.iter().zip(&mut unsent) {
+                if span.measured && (span.start_ns..span.end_ns).contains(&next_send_ns) {
+                    *count += 1;
+                }
+            }
             break;
         }
 
@@ -237,9 +250,17 @@ fn run_connection(
         let op = op_gen.next(request_id);
         push_record_chunked(
             &mut local_records,
-            issue_request(&stream, &cfg, started_at, op),
+            issue_request(&stream, &cfg, started_at, next_send_ns, op),
         );
     }
+    count_unsent_arrivals(
+        &spans,
+        next_send_ns,
+        cfg.effective_duration_ns(),
+        &mut rng,
+        &mut unsent,
+    );
+    unsent_arrivals.fetch_add(unsent.iter().sum(), Ordering::Relaxed);
 
     records.lock()[connection_idx] = Some(local_records);
 }
@@ -248,6 +269,7 @@ fn issue_request(
     stream: &TcpStream,
     cfg: &LoadgenConfig,
     started_at: time::Instant,
+    scheduled_ns: u64,
     op: Operation,
 ) -> DrainRecord {
     let request = operation_request(&op, cfg.value_bytes, cfg.seed);
@@ -260,6 +282,7 @@ fn issue_request(
         );
         return error_record(
             started_at,
+            scheduled_ns,
             op,
             submit_at,
             wire_submit_at,
@@ -273,6 +296,7 @@ fn issue_request(
         );
         return error_record(
             started_at,
+            scheduled_ns,
             op,
             submit_at,
             wire_submit_at,
@@ -288,6 +312,7 @@ fn issue_request(
         );
         return error_record(
             started_at,
+            scheduled_ns,
             op,
             submit_at,
             wire_submit_at,
@@ -300,6 +325,7 @@ fn issue_request(
         request_id: op.request_id,
         op: op.kind,
         key_id: op.key_id,
+        scheduled_ns,
         submit_ns: duration_ns(submit_at.duration_since(started_at)),
         wire_submit_ns: duration_ns(wire_submit_at.duration_since(started_at)),
         complete_ns: duration_ns(complete_at.duration_since(started_at)),
@@ -318,6 +344,7 @@ fn issue_request(
 
 fn error_record(
     started_at: time::Instant,
+    scheduled_ns: u64,
     op: Operation,
     submit_at: time::Instant,
     wire_submit_at: time::Instant,
@@ -328,6 +355,7 @@ fn error_record(
         request_id: op.request_id,
         op: op.kind,
         key_id: op.key_id,
+        scheduled_ns,
         submit_ns: duration_ns(submit_at.duration_since(started_at)),
         wire_submit_ns: duration_ns(wire_submit_at.duration_since(started_at)),
         complete_ns: duration_ns(complete_at.duration_since(started_at)),
@@ -403,7 +431,7 @@ fn connect_server(cfg: &LoadgenConfig) -> Option<TcpStream> {
     }
 }
 
-fn drain_records(port: u16, records: &ConnectionRecords, elapsed_ns: u64) {
+fn drain_records(port: u16, records: &ConnectionRecords, elapsed_ns: u64, unsent_arrivals: u64) {
     let listener = match TcpListener::bind(port, DRAIN_BACKLOG) {
         Ok(listener) => listener,
         Err(e) => {
@@ -421,6 +449,7 @@ fn drain_records(port: u16, records: &ConnectionRecords, elapsed_ns: u64) {
     let header = encode_drain_header(DrainHeader {
         record_count: total_record_count(records).min(u32::MAX as usize) as u32,
         elapsed_ns,
+        unsent_arrivals,
     });
     if !send_all(&stream, &header) {
         return;

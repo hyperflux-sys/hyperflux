@@ -161,6 +161,15 @@ class FailureTests(unittest.TestCase):
         data=[dict(ok=True,rtt_us=v,wire_us=None,server_rx_us=None) for v in [1]*99+[100]]
         self.assertEqual(bursty.aggregate(data,1,100,Path('/tmp'))['p99_us'],'1')
 
+    def test_unsent_requests_rank_after_every_reply(self):
+        replies = [dict(scheduled_us=float(i)) for i in range(1, 91)]
+        complete = bursty.scheduled_latency(replies, 90, 0)
+        self.assertEqual(complete['scheduled_p99_us'], '90')
+        behind = bursty.scheduled_latency(replies, 90, 10)
+        self.assertEqual(behind['scheduled_p50_us'], '50')
+        self.assertEqual(behind['scheduled_p99_us'], 'inf')
+        self.assertEqual(bursty.scheduled_latency(replies, 90, None), {})
+
 
 class ProcessCleanupTests(unittest.TestCase):
     def test_cleanup_is_limited_to_owned_group(self):

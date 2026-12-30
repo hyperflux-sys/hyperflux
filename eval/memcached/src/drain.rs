@@ -65,6 +65,8 @@ pub fn latency_records_from_drain(records: &[DrainRecord]) -> Vec<LatencyRecord>
                 server_exec_cycles,
                 status: record.status,
                 bytes: record.bytes as usize,
+                scheduled_ns: record.scheduled_ns as u128,
+                scheduled_latency_ns: record.complete_ns.saturating_sub(record.scheduled_ns),
             }
         })
         .collect()
@@ -121,6 +123,7 @@ mod tests {
             request_id: 1,
             op: OperationKind::Get,
             key_id: 9,
+            scheduled_ns: 5,
             submit_ns: 10,
             wire_submit_ns: 12,
             complete_ns: 42,
@@ -139,16 +142,19 @@ mod tests {
         bytes.extend_from_slice(&encode_drain_header(DrainHeader {
             record_count: 1,
             elapsed_ns: 1000,
+            unsent_arrivals: 3,
         }));
         bytes.extend_from_slice(&memcached_common::loadgen::encode_drain_record(record));
 
         let (header, decoded) = read_drain_records(&mut Cursor::new(bytes)).unwrap();
         assert_eq!(header.elapsed_ns, 1000);
+        assert_eq!(header.unsent_arrivals, 3);
         assert_eq!(decoded, vec![record]);
 
         let latency = latency_records_from_drain(&decoded);
         assert_eq!(latency[0].server_recv_to_reply_start_cycles, 70);
         assert_eq!(latency[0].server_rx_ready_to_reply_start_cycles, 80);
         assert_eq!(latency[0].server_exec_cycles, 40);
+        assert_eq!(latency[0].scheduled_latency_ns, 37);
     }
 }
