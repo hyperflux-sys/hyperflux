@@ -1661,6 +1661,13 @@ impl ManagedVm {
         }
     }
 
+    /// For a test that plays the vCPU's host thread.
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn test_kflux_waiter_ready_flag(&self, vcpu_id: usize) -> Arc<AtomicBool> {
+        Arc::clone(&self.kflux_waiter_ready[vcpu_id])
+    }
+
     pub(crate) fn has_pending_cold_admission_gate(&self, vcpu_id: usize) -> bool {
         self.cold_admission_gates
             .get(vcpu_id)
