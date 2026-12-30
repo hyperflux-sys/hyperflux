@@ -1,6 +1,10 @@
-use kvm_bindings::{KVM_MP_STATE_RUNNABLE, kvm_interrupt, kvm_mp_state, kvm_regs, kvm_sregs};
+use kvm_bindings::{
+    KVM_MP_STATE_RUNNABLE, kvm_debugregs, kvm_interrupt, kvm_mp_state, kvm_regs, kvm_sregs,
+    kvm_xsave,
+};
 use kvm_ioctls::{VcpuExit, VcpuFd, VmFd};
 use std::os::fd::AsRawFd;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::regs::setup_long_mode_sregs;
@@ -384,21 +388,39 @@ impl VCpu {
 
 /// Golden vCPU state template for warm pool reset.
 /// Captures special registers (sregs) after setup_long_mode so they can be
-/// re-applied without re-running the full setup sequence.
+/// re-applied without re-running the full setup sequence, and the floating-point
+/// and debug registers, which would otherwise keep what the previous guest left in
+/// them.
 #[derive(Clone)]
 pub struct VcpuResetState {
     sregs: kvm_sregs,
+    /// x87, SSE and AVX registers.
+    xsave: Arc<kvm_xsave>,
+    /// Hardware breakpoints.
+    debug_regs: kvm_debugregs,
 }
 
 impl VcpuResetState {
-    /// Capture the current special register state from a vCPU.
-    /// Call this after setup_long_mode() to snapshot the golden state.
+    /// Capture the current register state from a vCPU. Call this after
+    /// setup_long_mode() and before the vCPU runs a guest, to snapshot the
+    /// golden state.
     pub fn capture(vcpu: &VCpu) -> Result<Self> {
-        let sregs = vcpu.get_sregs()?;
-        Ok(Self { sregs })
+        // Where XSAVE data lists the register groups it has values for.
+        const XSTATE_BV: usize = 512 / size_of::<u32>();
+        const X87_AND_SSE: u32 = 0b11;
+
+        let mut xsave = vcpu.vcpu_fd.get_xsave()?;
+        // An unused group is not listed. It then becomes unused again, but KVM
+        // keeps its old bytes, and some CPUs load MXCSR from them.
+        xsave.region[XSTATE_BV] |= X87_AND_SSE;
+        Ok(Self {
+            sregs: vcpu.get_sregs()?,
+            xsave: Arc::new(xsave),
+            debug_regs: vcpu.vcpu_fd.get_debug_regs()?,
+        })
     }
 
-    /// Apply the golden sregs and set fresh general-purpose registers
+    /// Apply the golden state and set fresh general-purpose registers
     /// with the given entry point and stack top.
     pub fn apply(&self, vcpu: &VCpu, entry_point: u64, stack_top: u64) -> Result<()> {
         // Reset MP state to RUNNABLE. A vCPU that previously executed HLT
@@ -407,6 +429,8 @@ impl VcpuResetState {
         // without executing any guest code.
         vcpu.set_mp_state(KVM_MP_STATE_RUNNABLE)?;
         vcpu.set_sregs(&self.sregs)?;
+        vcpu.vcpu_fd.set_xsave(&self.xsave)?;
+        vcpu.vcpu_fd.set_debug_regs(&self.debug_regs)?;
         vcpu.set_regs(&kvm_regs {
             rip: entry_point,
             rsp: stack_top,
@@ -435,7 +459,37 @@ pub enum VcpuRunResult {
 
 #[cfg(test)]
 mod tests {
-    use super::ForcedPreemption;
+    use super::{ForcedPreemption, VcpuResetState};
+    use crate::{Vm, VmConfig};
+    use hyperflux_common::GUEST_CODE_START;
+
+    #[test]
+    fn reset_removes_what_a_guest_left_in_registers() {
+        let vm = Vm::new(VmConfig::default()).expect("create the VM");
+        vm.setup_vcpus(GUEST_CODE_START).expect("set up vCPUs");
+        let vcpu = vm.vcpu(0).expect("a VM has a vCPU");
+        let fd = vcpu.vcpu_fd();
+        let golden = VcpuResetState::capture(vcpu).expect("capture registers");
+        let clean = (fd.get_fpu().unwrap(), fd.get_debug_regs().unwrap());
+
+        let (mut fpu, mut debug_regs) = clean;
+        fpu.fpr[0] = [0x5a; 16];
+        fpu.fcw = 0x7f;
+        fpu.xmm[15] = [0xa5; 16];
+        fpu.mxcsr = 0x9fc0;
+        fd.set_fpu(&fpu).unwrap();
+        debug_regs.db[0] = GUEST_CODE_START;
+        debug_regs.dr7 |= 1;
+        fd.set_debug_regs(&debug_regs).unwrap();
+        assert_ne!(fd.get_fpu().unwrap(), clean.0);
+        assert_ne!(fd.get_debug_regs().unwrap(), clean.1);
+
+        golden
+            .apply(vcpu, GUEST_CODE_START, 0x20_0000)
+            .expect("reset registers");
+        assert_eq!(fd.get_fpu().unwrap(), clean.0);
+        assert_eq!(fd.get_debug_regs().unwrap(), clean.1);
+    }
 
     #[test]
     fn forced_preemption_stats_separate_new_and_coalesced_requests() {
