@@ -7,6 +7,7 @@ agent needs only the address of the VM.
 
 | Program | Tools | Built on |
 | --- | --- | --- |
+| `code-search` | `search_code`, `find_files` and `read_file`, for the directories that are attached to the VM | [ripgrep's libraries](https://github.com/BurntSushi/ripgrep/tree/master/crates) |
 | `json-query` | `query_json`: runs a jq filter on JSON text | [jaq](https://github.com/01mf02/jaq) |
 
 They are ordinary Rust programs for the [FluxOS standard library](../../fluxos-std/AGENTS.md),
@@ -25,6 +26,16 @@ their tests run, without a VM:
 cd hyperflux/apps/agent-tools
 cargo test --target x86_64-unknown-linux-gnu
 PORT=8080 cargo run --target x86_64-unknown-linux-gnu --bin json-query
+```
+
+`source-files` lists the files of a directory and works on many of them at once. Tests
+use its feature `testing`.
+`code-search` should find what ripgrep finds. To compare them in a directory that has no
+other Git repositories inside, with `rg` installed:
+
+```bash
+COMPARE_WITH_RIPGREP=DIRECTORY cargo test --release --target x86_64-unknown-linux-gnu \
+  ripgrep -- --ignored
 ```
 
 ## Rules for a tool

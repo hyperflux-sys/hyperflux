@@ -12,6 +12,7 @@ mod limit;
 mod listener;
 mod mcp;
 mod output;
+mod text;
 
 use std::num::NonZeroU16;
 use std::process::ExitCode;
@@ -22,6 +23,7 @@ use serde_json::{Value, json};
 
 pub use limit::Limit;
 pub use output::Output;
+pub use text::push_line;
 
 /// Connections beyond this are closed at once. Each needs a thread with a stack of
 /// 1 MB, in a quarter of the VM's memory.
