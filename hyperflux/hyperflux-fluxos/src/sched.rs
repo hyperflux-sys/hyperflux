@@ -16,7 +16,7 @@ use hyperflux_common::{
     CONTROL_BLOCK_SIZE, CONTROL_PLANE_BASE, CONTROL_PORT, ControlCommand, ControlStatus,
     GUEST_CODE_START, METRICS_BASE, METRICS_BLOCK_SIZE, OLDEST_READY_TSC_EXT_OFFSET, PAGE_SIZE,
     RUNTIME_YIELD_ABI_VERSION, RUNTIME_YIELD_BASE, RUNTIME_YIELD_NONE, RuntimeYieldBlock,
-    VcpuControlTiming,
+    SLEEP_DEADLINE_NONE, SLEEP_DEADLINES_BASE, SleepDeadlines, VcpuControlTiming,
 };
 
 use crate::interrupts::init_interrupts;
@@ -1086,6 +1086,27 @@ impl SleepList {
         self.len.fetch_sub(1, Ordering::AcqRel);
     }
 
+    /// When the first timed wait on this list ends, in guest TSC. Leaves out
+    /// threads that a waker already made ready.
+    fn first_deadline(&self) -> Option<u64> {
+        if self.is_empty() {
+            return None;
+        }
+        self.links.with_irqs_off(|links| {
+            let mut first = None;
+            let mut current = links.head;
+            while !current.is_null() {
+                let thread = unsafe { &*current };
+                let deadline_tsc = thread.parked_deadline_tsc.load(Ordering::Acquire) as u64;
+                if thread.state() == ThreadState::Blocked && deadline_tsc != 0 {
+                    first = Some(first.map_or(deadline_tsc, |first: u64| first.min(deadline_tsc)));
+                }
+                current = thread.sleep_next;
+            }
+            first
+        })
+    }
+
     /// Makes ready and unlinks every blocked thread that `wants` accepts. The
     /// caller owns the returned threads and has to enqueue them.
     fn take_ready(&self, wants: impl Fn(&Thread) -> bool) -> TakenSleepers {
@@ -1269,6 +1290,8 @@ pub struct Scheduler {
     pinned_run_queue: CachePadded<SpinLock<RunQueue>>,
     // Threads that resume on another vCPU lock this to take themselves off.
     sleepers: CachePadded<SleepList>,
+    // Whether the host sees a deadline in this vCPU's entry of `SleepDeadlines`.
+    sleep_deadline_published: bool,
     blocked_threads: AtomicUsize,
     external_io_blocked_threads: AtomicUsize,
     next_thread_id: usize,
@@ -1324,6 +1347,7 @@ impl Scheduler {
             movable_run_queue: CachePadded::new(SampledRunQueue::new(vcpu_id)),
             pinned_run_queue: CachePadded::new(SpinLock::new(RunQueue::new())),
             sleepers: CachePadded::new(SleepList::new()),
+            sleep_deadline_published: false,
             blocked_threads: AtomicUsize::new(0),
             external_io_blocked_threads: AtomicUsize::new(0),
             next_thread_id: 0,
@@ -1857,6 +1881,7 @@ impl Scheduler {
         drop(self.movable_run_queue.lock());
         self.pinned_run_queue = CachePadded::new(SpinLock::new(RunQueue::new()));
         self.sleepers = CachePadded::new(SleepList::new());
+        self.sleep_deadline_published = false;
         self.blocked_threads.store(0, Ordering::Release);
         self.external_io_blocked_threads.store(0, Ordering::Release);
         self.boot_context = ThreadContext::new();
@@ -2536,6 +2561,7 @@ impl Scheduler {
         // workers can strand behind an explicit-wake boundary.
         self.set_parked_draining(true);
         self.refresh_metrics();
+        self.publish_sleep_deadline(self.sleepers.first_deadline());
         // This is a voluntary explicit-wake boundary, not a reclaim ack.
         if hlt_yield_notify_enabled() {
             self.write_status_fast(ControlStatus::Yield);
@@ -2566,6 +2592,7 @@ impl Scheduler {
     fn end_wait(&mut self) {
         self.set_parked_draining(false);
         self.mark_resident();
+        self.publish_sleep_deadline(None);
         // No metrics publication here. The published snapshot is a function of
         // the two run queues, and every mutation of either one publishes a
         // complete snapshot, so nothing this could write is stale: the resume
@@ -2573,6 +2600,22 @@ impl Scheduler {
         // the empty-queue case, where it publishes depth 0 and the u64::MAX
         // sentinel), or the local-handoff dispatch, which is taken only when
         // both run queues are empty and the published snapshot already says so.
+    }
+
+    /// Tells the host when to wake this vCPU for a thread that sleeps on it.
+    ///
+    /// Only this vCPU ends the timed waits of its threads, and without a core it
+    /// does not see that the time is up. So the deadline has to be there before
+    /// the status that says that this vCPU stops.
+    fn publish_sleep_deadline(&mut self, deadline_tsc: Option<u64>) {
+        if deadline_tsc.is_none() && !self.sleep_deadline_published {
+            return;
+        }
+        // SAFETY: the block is in the reserved control memory, which is always
+        // mapped, and both sides access it only with atomic operations.
+        let deadlines = unsafe { &*(SLEEP_DEADLINES_BASE as *const SleepDeadlines) };
+        deadlines.set(self.vcpu_id, deadline_tsc.unwrap_or(SLEEP_DEADLINE_NONE));
+        self.sleep_deadline_published = deadline_tsc.is_some();
     }
 
     fn runtime_transfer(&self) -> &hyperflux_common::runtime_transfer::RuntimeTransfer {
@@ -2651,6 +2694,8 @@ impl Scheduler {
         Self::share_cached_stacks();
         self.set_parked_draining(true);
         self.refresh_metrics();
+        // The pinned sleepers stay.
+        self.publish_sleep_deadline(self.sleepers.first_deadline());
         #[cfg(feature = "core-transfer-probe")]
         transfer_probe().publish_park();
         self.write_status_notify(ControlStatus::ParkAck);
@@ -5132,6 +5177,29 @@ mod sched_oldest_ready_tests {
 
         list.remove(0, woken);
         assert_eq!(list.take_ready(|_| true).collect::<Vec<_>>(), [later]);
+    }
+
+    /// The host wakes a vCPU for the first thread that still waits, in whatever
+    /// order they went to sleep.
+    #[test]
+    fn first_deadline_is_the_earliest_of_the_blocked_sleepers() {
+        let list = SleepList::new();
+        assert_eq!(list.first_deadline(), None);
+
+        let sleepers = [mk_sleeper(30), mk_sleeper(20), mk_sleeper(40)];
+        for thread in sleepers {
+            list.insert(0, thread);
+        }
+        assert_eq!(list.first_deadline(), Some(20));
+
+        // Its waker already queued this one.
+        unsafe { (*sleepers[1]).set_state(ThreadState::Ready) };
+        assert_eq!(list.first_deadline(), Some(30));
+
+        for thread in sleepers {
+            list.remove(0, thread);
+        }
+        assert_eq!(list.first_deadline(), None);
     }
 
     /// A vCPU that executes again after a wait must stop being a victim its

@@ -789,6 +789,54 @@ fn test_daemon_e2e_wakes_the_vcpu_that_has_the_pinned_thread() {
     daemon.stop();
 }
 
+/// A vCPU without a core cannot see that a timed wait is over, and no other vCPU
+/// runs its pinned threads. So the host has to wake it when the time is up.
+#[test]
+fn test_daemon_e2e_wakes_a_parked_vcpu_for_its_pinned_sleeper() {
+    init_test_tracing();
+    let probe = guest_app_path("pinned_sleep_probe");
+
+    let daemon = FluxionDaemonHandle::spawn(available_cores()[..1].to_vec());
+    let (vm, _vm_id, _vm_uuid) = create_vm(&daemon, "pinned-sleep", 1, 32);
+    let boot_resp = daemon.send_cmd(&ApiCommand::Boot {
+        vm: vm.as_str().into(),
+        elf_path: probe.to_str().unwrap().to_owned(),
+        attached_dirs: Vec::new(),
+        args: Vec::new(),
+        env: Vec::new(),
+    });
+    assert!(boot_resp.success, "Boot failed: {:?}", boot_resp.message);
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            serial_output(&daemon, &vm).contains("pinned_sleep_probe: asleep")
+        }),
+        "the guest did not start: {}",
+        serial_output(&daemon, &vm)
+    );
+
+    let resp = daemon.send_cmd(&ApiCommand::Deschedule {
+        vm: vm.as_str().into(),
+        vcpu_id: 0,
+    });
+    assert!(resp.success, "Deschedule failed: {:?}", resp.message);
+    assert!(
+        !serial_output(&daemon, &vm).contains("pinned_sleep_probe: ok"),
+        "the thread was awake before the vCPU lost its core"
+    );
+
+    let finished = wait_until(Duration::from_secs(30), || {
+        serial_output(&daemon, &vm).contains("pinned_sleep_probe: ok")
+    });
+    let metrics = daemon.send_cmd(&ApiCommand::Metrics {
+        vm: Some(vm.as_str().into()),
+    });
+    assert!(finished, "the thread never woke up: {:?}", metrics.data);
+
+    let resp = daemon.send_cmd(&ApiCommand::Destroy { vm: vm.into() });
+    assert!(resp.success, "Destroy failed: {:?}", resp.message);
+    daemon.stop();
+}
+
 // ---------------------------------------------------------------------------
 // Test 5 — Info command returns daemon state
 // ---------------------------------------------------------------------------

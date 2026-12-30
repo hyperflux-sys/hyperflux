@@ -406,6 +406,13 @@ fn test_memory_zeroed_after_release() {
     dirty_header.rx_packet_slots = 0xA1A2_A3A4;
     dirty_header.wake_interest_offset = 0xB1B2_B3B4;
     *net_header = dirty_header;
+    unsafe {
+        &*(mem_slice
+            .as_ptr()
+            .add(hyperflux_common::SLEEP_DEADLINES_BASE as usize)
+            as *const hyperflux_common::SleepDeadlines)
+    }
+    .set(0, 1);
     let lane = NetPacketLane::new(0);
     let lane_queue_offsets = [
         lane.tx_queue_offset,
@@ -472,6 +479,15 @@ fn test_memory_zeroed_after_release() {
         ..hyperflux_common::OLDEST_READY_TSC_EXT_OFFSET + 8]
         .copy_from_slice(&u64::MAX.to_le_bytes());
     assert_eq!(control_block.extension_bytes, expected_ext);
+
+    // A deadline from the previous tenant would wake the next one's vCPUs.
+    let deadlines = unsafe {
+        &*(mem_slice
+            .as_ptr()
+            .add(hyperflux_common::SLEEP_DEADLINES_BASE as usize)
+            as *const hyperflux_common::SleepDeadlines)
+    };
+    assert_eq!(deadlines.get(0), hyperflux_common::SLEEP_DEADLINE_NONE);
 
     // Metrics header must be reinitialized for the next tenant.
     let metrics_header =

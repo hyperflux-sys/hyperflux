@@ -271,14 +271,12 @@ pub struct VcpuMetrics {
 }
 
 impl VcpuMetrics {
-    /// A stopped vCPU holds a runnable thread that the guest does not list in
-    /// any run queue. Report it as long-waiting work so the VM gets a core.
-    fn count_frozen_thread(&mut self) {
+    /// An inactive vCPU can hold a thread that has to run but is in no run queue.
+    /// Report it as work that has waited for `delay_ns`, so that this vCPU gets a
+    /// core.
+    fn count_unqueued_thread(&mut self, delay_ns: u64) {
         self.runqueue_depth += 1;
-        self.inactive_queue_delay_ns = Some(
-            self.inactive_queue_pressure_ns()
-                .max(STOPPED_VCPU_QUEUE_DELAY_NS),
-        );
+        self.inactive_queue_delay_ns = Some(self.inactive_queue_pressure_ns().max(delay_ns));
     }
 
     /// Policy hint, not a substitute timing measurement. A missing timing
@@ -1232,7 +1230,19 @@ impl Orchestrator {
                 queue_delay_ns_oldest,
             };
             if state == VcpuState::Stopped {
-                vcpu.count_frozen_thread();
+                // The thread that ran when the host stopped the vCPU.
+                vcpu.count_unqueued_thread(STOPPED_VCPU_QUEUE_DELAY_NS);
+            } else if state.needs_explicit_wake() {
+                // The threads that sleep there, once the first one's time is up.
+                let overdue_ns = crate::metrics::vcpu_queue_delay_ns(
+                    control.read_sleep_deadline(i),
+                    host_now_tsc,
+                    tsc_offset,
+                    host_tsc_khz,
+                );
+                if overdue_ns > 0 {
+                    vcpu.count_unqueued_thread(overdue_ns);
+                }
             }
             vcpus.push(vcpu);
         }
@@ -2277,6 +2287,8 @@ impl Orchestrator {
 
 #[cfg(test)]
 mod tests {
+    use hyperflux_common::{ControlStatus, SLEEP_DEADLINE_NONE};
+
     use super::*;
 
     fn make_active_vcpu(id: usize, core: usize, queue_delay: u64, depth: u32) -> VcpuMetrics {
@@ -2327,7 +2339,7 @@ mod tests {
     fn a_stopped_vcpu_asks_for_a_core_and_is_woken_first() {
         let mut stopped = make_dormant_vcpu(1);
         stopped.state = VcpuState::Stopped;
-        stopped.count_frozen_thread();
+        stopped.count_unqueued_thread(STOPPED_VCPU_QUEUE_DELAY_NS);
         // The guest publishes no queued work: the thread is frozen, not queued.
         let metrics = VmMetrics::from_vcpus(1, vec![make_dormant_vcpu(0), stopped]);
 
@@ -2363,6 +2375,59 @@ mod tests {
         assert_eq!(pick(&[]), Some(2));
         assert_eq!(pick(&[2]), Some(3));
         assert_eq!(pick(&[2, 3]), Some(0));
+    }
+
+    /// No other vCPU can run a pinned thread, so the VM needs a core for the vCPU
+    /// on which it sleeps, but only once the time is up.
+    #[test]
+    fn a_vcpu_is_woken_for_the_sleeper_whose_time_is_up() {
+        const TSC_KHZ: u64 = 1_000_000;
+        #[repr(C, align(4096))]
+        #[derive(Clone)]
+        struct Page([u8; 4096]);
+        let mut memory = vec![Page([0; 4096]); 256];
+        let control = ControlPlane::new(2, memory.as_mut_ptr().cast());
+        for vcpu_id in 0..2 {
+            control.activate_on_core(vcpu_id, vcpu_id);
+            control
+                .handle_guest_status(vcpu_id, ControlStatus::Running)
+                .unwrap();
+        }
+        let orchestrator = Orchestrator::new(OrchestratorConfig::default());
+        // The offset makes the guest's clock differ from the host's.
+        let tsc_offset = 5_000;
+        let metrics = || {
+            orchestrator.read_vm_metrics(
+                1,
+                VmPriorityClass::BestEffort,
+                VmSchedulingConfig::default(),
+                &control,
+                &[tsc_offset; 2],
+                TSC_KHZ,
+                false,
+                false,
+            )
+        };
+        let guest_now = || crate::host_tsc::host_tsc_now() - tsc_offset as u64;
+
+        control.sleep_deadlines().set(1, guest_now());
+        assert!(
+            !metrics().has_stranded_work(),
+            "a running vCPU looks itself"
+        );
+
+        for vcpu_id in 0..2 {
+            control
+                .handle_guest_status(vcpu_id, ControlStatus::Yield)
+                .unwrap();
+        }
+        assert!(metrics().has_stranded_work());
+        assert_eq!(metrics().pick_dormant_vcpu(), Some(1));
+
+        control.sleep_deadlines().set(1, u64::MAX / 4);
+        assert!(!metrics().has_stranded_work(), "the time is not up yet");
+        control.sleep_deadlines().set(1, SLEEP_DEADLINE_NONE);
+        assert!(!metrics().has_stranded_work(), "nothing sleeps there");
     }
 
     #[test]
