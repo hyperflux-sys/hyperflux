@@ -3,12 +3,10 @@
 //! Services the guest's PIO-doorbell hypercall at `ATTACHED_DIR_PORT` against
 //! a bounded set of operator-attached host directories.
 //!
-//! The host never exposes host paths to the guest, never opens a file outside
-//! the attached directory, not even through a symlink, and enforces a strict path
-//! grammar + GPA-range check before any syscall runs.
-//! The wire types (`AttachedDirRequest`, `AttachedDirResponse`, `AttachedDirError`,
-//! op codes, size constants) are defined in `hyperflux_common::attached_dir` —
-//! this module does NOT redeclare them.
+//! The host never exposes host paths to the guest and never opens a file outside
+//! the attached directory, not even through a symlink. It checks every guest
+//! address before it uses it. The wire types and what each operation does are
+//! defined in `hyperflux_common::attached_dir`.
 //!
 //! ## Concurrency invariants
 //!
@@ -26,16 +24,17 @@ use std::ffi::{CStr, CString};
 use std::fs::{File, Metadata};
 use std::io;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use hyperflux_common::attached_dir::{
-    ATTACHED_DIR_ABI_VERSION, ATTACHED_DIR_BLOCK_BASE, ATTACHED_DIR_REQUEST_OFFSET,
-    ATTACHED_DIR_RESPONSE_OFFSET, AttachedDirError, AttachedDirRequest, AttachedDirResponse,
-    MAX_ATTACHED_DIRS, MAX_CHUNK_SIZE, MAX_FILE_HANDLES_PER_VM, MAX_LABEL_LEN, MAX_PATH_LEN,
-    OP_CLOSE, OP_OPEN, OP_OPEN_DIR, OP_READ,
+    ANY_DIR, ATTACHED_DIR_ABI_VERSION, ATTACHED_DIR_V1_CALL_ADDR, AttachedDirCall,
+    AttachedDirError, AttachedDirRequest, AttachedDirResponse, FileKind, MAX_ATTACHED_DIRS,
+    MAX_CHUNK_SIZE, MAX_FILE_HANDLES_PER_VM, MAX_LABEL_LEN, MIN_LIST_LEN, OP_CLOSE, OP_FSTAT,
+    OP_LIST, OP_LSTAT, OP_OPEN, OP_OPEN_DIR, OP_OPEN_LIST, OP_READ, OP_RESOLVE, OP_STAT,
 };
 use hyperflux_common::layout::{net_region_base, stack_pd_boundary};
 
@@ -74,19 +73,21 @@ pub enum AttachedDirConfigError {
 
 /// Validate a single label against the grammar.
 pub fn validate_label(label: &str) -> Result<(), AttachedDirConfigError> {
-    if label.is_empty() || label.len() > MAX_LABEL_LEN {
+    if !is_valid_label(label.as_bytes()) {
         return Err(AttachedDirConfigError::InvalidLabel(label.to_string()));
-    }
-    for b in label.bytes() {
-        match b {
-            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'-' => {}
-            _ => return Err(AttachedDirConfigError::InvalidLabel(label.to_string())),
-        }
     }
     if RESERVED_LABELS.contains(&label) {
         return Err(AttachedDirConfigError::ReservedLabel(label.to_string()));
     }
     Ok(())
+}
+
+/// The grammar of labels, for the configuration and for what a guest asks for.
+fn is_valid_label(label: &[u8]) -> bool {
+    (1..=MAX_LABEL_LEN).contains(&label.len())
+        && label
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
 }
 
 /// Validate the full attachment set: count bound, per-label grammar + reserved
@@ -120,6 +121,28 @@ struct AttachmentEntry {
     dirfd: OwnedFd, // O_PATH | O_DIRECTORY | O_CLOEXEC
 }
 
+/// What a file handle of the guest stands for.
+enum OpenFile {
+    File(File),
+    Directory(File),
+    /// The directory that holds the attached directories.
+    Root {
+        /// Whether the guest has read the entries, which it does at once.
+        listed: AtomicBool,
+    },
+}
+
+/// Where a path of the guest starts.
+enum Place<'a> {
+    /// The directory that holds the attached directories.
+    Root,
+    /// `path` is relative and not empty. It can still lead out of `dir`.
+    Inside {
+        dir: &'a AttachmentEntry,
+        path: CString,
+    },
+}
+
 /// Per-VM runtime state for the `attached_dir` subsystem.
 ///
 /// Held inside `Vm` as an `Arc` so the IoOut dispatch arm can service
@@ -130,7 +153,7 @@ struct AttachmentEntry {
 /// MADV_DONTNEED's pages).
 pub struct AttachedDirState {
     attachments: Vec<AttachmentEntry>,
-    file_handles: Mutex<Vec<Option<Arc<File>>>>,
+    file_handles: Mutex<Vec<Option<Arc<OpenFile>>>>,
     guest_mem_base: *mut u8,
     guest_mem_size: u64,
     guest_heap_end: u64,
@@ -181,212 +204,289 @@ impl AttachedDirState {
                 dirfd,
             });
         }
-        let mut slots = Vec::with_capacity(MAX_FILE_HANDLES_PER_VM);
-        for _ in 0..MAX_FILE_HANDLES_PER_VM {
-            slots.push(None);
-        }
         Ok(Arc::new(Self {
             attachments,
-            file_handles: Mutex::new(slots),
+            file_handles: Mutex::new(Vec::new()),
             guest_mem_base,
             guest_mem_size,
             guest_heap_end,
         }))
     }
 
-    /// Service one doorbell VMEXIT: read the request block at the shared GPA,
+    /// Service one doorbell VMEXIT: read the request that the doorbell points to,
     /// dispatch to the matching op handler, write back the response.
     ///
-    /// This is the single entry point invoked from the IoOut dispatch arm at
-    /// `Vm::run_vcpu` / `Vm::run`.
-    pub fn handle_doorbell(&self) {
-        let req = unsafe { self.read_request() };
-        let response = self.dispatch(&req);
-        unsafe { self.write_response(&response) };
-    }
-
-    // ── Request/response I/O (direct-GPA access into the shared block) ─────
-
-    /// SAFETY: caller must hold the per-VM guest-side mutex (enforced by the
-    /// guest transport). `guest_mem_base + ATTACHED_DIR_BLOCK_BASE` is mapped
-    /// for the lifetime of the VM. The returned value is a by-value copy.
-    unsafe fn read_request(&self) -> AttachedDirRequest {
-        unsafe {
-            let req_addr = self
-                .guest_mem_base
-                .add(ATTACHED_DIR_BLOCK_BASE as usize + ATTACHED_DIR_REQUEST_OFFSET)
-                as *const AttachedDirRequest;
-            core::ptr::read_unaligned(req_addr)
+    /// This is the single entry point invoked from the IoOut dispatch arms. A guest
+    /// that rings with an address outside its memory gets no response.
+    pub fn handle_doorbell(&self, doorbell: &[u8]) {
+        let addr = match <[u8; 4]>::try_from(doorbell) {
+            Ok(addr) => u64::from(u32::from_le_bytes(addr)),
+            Err(_) => ATTACHED_DIR_V1_CALL_ADDR,
+        };
+        if addr + size_of::<AttachedDirCall>() as u64 > self.guest_mem_size {
+            return;
         }
-    }
-
-    /// SAFETY: as per `read_request`. Overwrites the entire 2048-byte response
-    /// region including `_reserved` (zeroed by `make_response`).
-    unsafe fn write_response(&self, resp: &AttachedDirResponse) {
-        unsafe {
-            let resp_addr = self
-                .guest_mem_base
-                .add(ATTACHED_DIR_BLOCK_BASE as usize + ATTACHED_DIR_RESPONSE_OFFSET)
-                as *mut AttachedDirResponse;
-            core::ptr::write_unaligned(resp_addr, copy_response(resp));
-        }
+        // SAFETY: the call is inside guest memory, which is mapped as long as the VM
+        // lives. The guest can change it at any time, so the request is copied once
+        // and only the copy is used.
+        let call = unsafe { self.guest_mem_base.add(addr as usize) } as *mut AttachedDirCall;
+        let request = unsafe { (&raw const (*call).request).read_unaligned() };
+        let response = self
+            .dispatch(&request)
+            .unwrap_or_else(|error| AttachedDirResponse::new(error, 0));
+        unsafe { (&raw mut (*call).response).write_unaligned(response) };
     }
 
     // ── Dispatch ────────────────────────────────────────────────────────────
 
-    fn dispatch(&self, req: &AttachedDirRequest) -> AttachedDirResponse {
-        // Step 2: ABI-version check — BEFORE op-kind dispatch.
-        let abi_version =
-            unsafe { core::ptr::read_unaligned(core::ptr::addr_of!(req.abi_version)) };
-        if abi_version != ATTACHED_DIR_ABI_VERSION {
-            return make_response(AttachedDirError::InvalidArgument, 0, 0);
+    fn dispatch(&self, req: &AttachedDirRequest) -> OpResult {
+        if req.abi_version != ATTACHED_DIR_ABI_VERSION {
+            return Err(AttachedDirError::InvalidArgument);
         }
-
-        // Step 3: op-kind range check.
-        let op_kind = req.op_kind;
-        if !matches!(op_kind, OP_OPEN_DIR | OP_OPEN | OP_READ | OP_CLOSE) {
-            return make_response(AttachedDirError::InvalidOpKind, 0, 0);
-        }
-
-        // If no attachments were configured, any OP_OPEN_DIR is meaningless.
-        // (Other ops can still reach InvalidHandle / LabelNotFound naturally.)
-        if self.attachments.is_empty() && op_kind == OP_OPEN_DIR {
-            return make_response(AttachedDirError::NotConfigured, 0, 0);
-        }
-
-        match op_kind {
+        match req.op_kind {
             OP_OPEN_DIR => self.op_open_dir(req),
             OP_OPEN => self.op_open(req),
             OP_READ => self.op_read(req),
             OP_CLOSE => self.op_close(req),
-            _ => make_response(AttachedDirError::InvalidOpKind, 0, 0),
+            OP_STAT => self.op_stat(req, 0),
+            OP_LSTAT => self.op_stat(req, libc::O_NOFOLLOW),
+            OP_FSTAT => self.op_fstat(req),
+            OP_OPEN_LIST => self.op_open_list(req),
+            OP_LIST => self.op_list(req),
+            OP_RESOLVE => self.op_resolve(req),
+            _ => Err(AttachedDirError::InvalidOpKind),
         }
     }
 
     // ── Op handlers ─────────────────────────────────────────────────────────
 
-    fn op_open_dir(&self, req: &AttachedDirRequest) -> AttachedDirResponse {
-        let label_bytes = match request_path_slice(req) {
-            Ok(b) => b,
-            Err(e) => return make_response(e, 0, 0),
-        };
-        let label = match validate_label_bytes(label_bytes) {
-            Ok(s) => s,
-            Err(e) => return make_response(e, 0, 0),
-        };
-        match self.attachments.iter().position(|a| a.label == label) {
-            Some(idx) if idx <= u8::MAX as usize => {
-                make_response(AttachedDirError::Ok, idx as u64, 0)
-            }
-            Some(_) => make_response(AttachedDirError::InvalidArgument, 0, 0),
-            None => make_response(AttachedDirError::LabelNotFound, 0, 0),
+    fn op_open_dir(&self, req: &AttachedDirRequest) -> OpResult {
+        if self.attachments.is_empty() {
+            return Err(AttachedDirError::NotConfigured);
         }
+        let label = req.path()?;
+        if !is_valid_label(label) {
+            return Err(AttachedDirError::InvalidLabel);
+        }
+        let index = self
+            .index_of(label)
+            .ok_or(AttachedDirError::LabelNotFound)?;
+        Ok(success(index as u64))
     }
 
-    fn op_open(&self, req: &AttachedDirRequest) -> AttachedDirResponse {
-        let dir_handle = req.dir_handle as usize;
-        let dir = match self.attachments.get(dir_handle) {
-            Some(d) => d,
-            None => return make_response(AttachedDirError::InvalidHandle, 0, 0),
+    fn op_open(&self, req: &AttachedDirRequest) -> OpResult {
+        let Place::Inside { dir, path } = self.place(req)? else {
+            return Err(AttachedDirError::IsDirectory);
         };
-        let path_bytes = match request_path_slice(req) {
-            Ok(b) => b,
-            Err(e) => return make_response(e, 0, 0),
-        };
-        let path = match validate_path_bytes(path_bytes) {
-            Ok(s) => s,
-            Err(e) => return make_response(e, 0, 0),
-        };
-
-        // openat needs the path relative to the dirfd; strip the leading '/'.
-        // The path grammar guarantees it is there.
-        debug_assert!(path.starts_with('/'));
-        let relpath = &path[1..];
-        let cpath = match CString::new(relpath) {
-            Ok(c) => c,
-            Err(_) => return make_response(AttachedDirError::InvalidPath, 0, 0),
-        };
-
-        let (file, metadata) = match open_file_beneath(&dir.dirfd, &cpath) {
-            Ok(opened) => opened,
-            Err(e) => return make_response(e, 0, 0),
-        };
-        let file_size = metadata.len();
-
-        match self.allocate_handle(file) {
-            Ok(handle) => make_response(AttachedDirError::Ok, handle as u64, file_size),
-            Err(e) => make_response(e, 0, 0),
-        }
+        let (file, metadata) = open_file_beneath(&dir.dirfd, &path)?;
+        let mut response = describe(&metadata);
+        response.value = self.allocate_handle(OpenFile::File(file))?;
+        Ok(response)
     }
 
-    fn op_read(&self, req: &AttachedDirRequest) -> AttachedDirResponse {
-        let file_handle = req.file_handle;
-        let offset = req.offset;
-        let len = req.len;
-        let gpa = req.guest_dst_gpa;
-
-        if len > MAX_CHUNK_SIZE as u64 {
-            return make_response(AttachedDirError::InvalidArgument, 0, 0);
-        }
-        if let Err(e) = validate_gpa(gpa, len, self.guest_mem_size, self.guest_heap_end) {
-            return make_response(e, 0, 0);
-        }
-
-        let open_file = {
-            let guard = self.file_handles.lock().unwrap();
-            guard.get(file_handle as usize).cloned().flatten()
+    fn op_read(&self, req: &AttachedDirRequest) -> OpResult {
+        self.check_destination(req)?;
+        let OpenFile::File(file) = &*self.file_of(req)? else {
+            return Err(AttachedDirError::IsDirectory);
         };
-        let Some(file) = open_file else {
-            return make_response(AttachedDirError::InvalidHandle, 0, 0);
-        };
-
-        // SAFETY: `gpa..gpa+len` is inside the guest heap (verified above), and
-        // `guest_heap_end <= guest_mem_size`; therefore `guest_mem_base.add(gpa)`
-        // is a valid mutable pointer into the per-VM mapping.
+        // SAFETY: the destination is inside the guest heap (verified above), and
+        // `guest_heap_end <= guest_mem_size`; therefore this is a valid pointer into
+        // the per-VM mapping. Only the kernel writes to it.
         let read = repeat(|| unsafe {
             libc::pread(
                 file.as_raw_fd(),
-                self.guest_mem_base.add(gpa as usize) as *mut libc::c_void,
-                len as libc::size_t,
-                offset as libc::off_t,
+                self.guest_mem_base.add(req.guest_dst_gpa as usize) as *mut libc::c_void,
+                req.len as libc::size_t,
+                req.offset as libc::off_t,
             ) as libc::c_long
         });
-        match read {
-            Ok(read) => make_response(AttachedDirError::Ok, read as u64, 0),
-            Err(e) => make_response(map_io_error(e), 0, 0),
+        let read = read.map_err(map_io_error)?;
+        Ok(success(read as u64))
+    }
+
+    fn op_close(&self, req: &AttachedDirRequest) -> OpResult {
+        // Take the file out under the lock and release it. `close(2)` runs when the
+        // last reference to the file goes.
+        let file = self
+            .file_handles
+            .lock()
+            .unwrap()
+            .get_mut(req.file_handle as usize)
+            .and_then(Option::take);
+        match file {
+            Some(_) => Ok(success(0)),
+            None => Err(AttachedDirError::InvalidHandle),
         }
     }
 
-    fn op_close(&self, req: &AttachedDirRequest) -> AttachedDirResponse {
-        let file_handle = req.file_handle;
-        // Take the file out under the lock, release, then drop. `close(2)` runs
-        // inside File::Drop with the lock already released.
-        let taken = {
-            let mut guard = self.file_handles.lock().unwrap();
-            match guard.get_mut(file_handle as usize) {
-                Some(slot) => slot.take(),
-                None => return make_response(AttachedDirError::InvalidHandle, 0, 0),
+    fn op_stat(&self, req: &AttachedDirRequest, flags: libc::c_int) -> OpResult {
+        match self.place(req)? {
+            Place::Root => Ok(describe_root()),
+            Place::Inside { dir, path } => {
+                let file = open_beneath(&dir.dirfd, &path, libc::O_PATH | flags);
+                let metadata = file.and_then(|file| File::from(file).metadata());
+                Ok(describe(&metadata.map_err(map_io_error)?))
+            }
+        }
+    }
+
+    fn op_fstat(&self, req: &AttachedDirRequest) -> OpResult {
+        match &*self.file_of(req)? {
+            OpenFile::Root { .. } => Ok(describe_root()),
+            OpenFile::File(file) | OpenFile::Directory(file) => {
+                Ok(describe(&file.metadata().map_err(map_io_error)?))
+            }
+        }
+    }
+
+    fn op_open_list(&self, req: &AttachedDirRequest) -> OpResult {
+        let directory = match self.place(req)? {
+            Place::Root => OpenFile::Root {
+                listed: AtomicBool::new(false),
+            },
+            Place::Inside { dir, path } => {
+                let flags = libc::O_RDONLY | libc::O_DIRECTORY;
+                let directory = open_beneath(&dir.dirfd, &path, flags).map_err(map_io_error)?;
+                OpenFile::Directory(File::from(directory))
             }
         };
-        match taken {
-            Some(file) => {
-                drop(file);
-                make_response(AttachedDirError::Ok, 0, 0)
-            }
-            None => make_response(AttachedDirError::InvalidHandle, 0, 0),
+        let handle = self.allocate_handle(directory)?;
+        Ok(success(handle))
+    }
+
+    fn op_list(&self, req: &AttachedDirRequest) -> OpResult {
+        self.check_destination(req)?;
+        let len = req.len as usize;
+        if len < MIN_LIST_LEN {
+            return Err(AttachedDirError::BufferTooSmall);
         }
+        let entries = match &*self.file_of(req)? {
+            OpenFile::File(_) => return Err(AttachedDirError::NotDirectory),
+            OpenFile::Directory(directory) => read_entries(directory, len).map_err(map_io_error)?,
+            OpenFile::Root { listed } if listed.swap(true, Ordering::Relaxed) => Vec::new(),
+            OpenFile::Root { .. } => {
+                // Even the smallest buffer has room for all of them.
+                const _: () = assert!(MAX_ATTACHED_DIRS * (3 + MAX_LABEL_LEN) <= MIN_LIST_LEN);
+                let labels = self.attachments.iter().map(|dir| dir.label.as_bytes());
+                labels
+                    .flat_map(|label| entry(FileKind::Directory, label))
+                    .collect()
+            }
+        };
+        debug_assert!(entries.len() <= len);
+        // SAFETY: as in `op_read`. The guest can use this memory at the same time, so
+        // no reference to it is made.
+        unsafe {
+            self.guest_mem_base
+                .add(req.guest_dst_gpa as usize)
+                .copy_from_nonoverlapping(entries.as_ptr(), entries.len());
+        }
+        Ok(success(entries.len() as u64))
+    }
+
+    fn op_resolve(&self, req: &AttachedDirRequest) -> OpResult {
+        let mut resolved = b"/".to_vec();
+        if let Place::Inside { dir, path } = self.place(req)? {
+            let file = open_beneath(&dir.dirfd, &path, libc::O_PATH).map_err(map_io_error)?;
+            let inside = path_beneath(&dir.dirfd, &file)?;
+            resolved.extend(dir.label.as_bytes());
+            if !inside.as_os_str().is_empty() {
+                resolved.push(b'/');
+                resolved.extend(inside.as_os_str().as_bytes());
+            }
+        }
+        let mut response = success(0);
+        response.set_path(&resolved)?;
+        Ok(response)
+    }
+
+    // ── What a request refers to ────────────────────────────────────────────
+
+    fn index_of(&self, label: &[u8]) -> Option<usize> {
+        self.attachments
+            .iter()
+            .position(|dir| dir.label.as_bytes() == label)
+    }
+
+    fn place(&self, req: &AttachedDirRequest) -> Result<Place<'_>, AttachedDirError> {
+        fn inside<'a>(
+            dir: &'a AttachmentEntry,
+            path: &[u8],
+        ) -> Result<Place<'a>, AttachedDirError> {
+            let path = match trim_slashes(path) {
+                b"" => b".",
+                path => path,
+            };
+            let path = CString::new(path).map_err(|_| AttachedDirError::InvalidPath)?;
+            Ok(Place::Inside { dir, path })
+        }
+
+        let path = req.path()?;
+        if !path.starts_with(b"/") {
+            return Err(AttachedDirError::InvalidPath);
+        }
+        if req.dir_handle != ANY_DIR {
+            let dir = self
+                .attachments
+                .get(req.dir_handle as usize)
+                .ok_or(AttachedDirError::InvalidHandle)?;
+            return inside(dir, path);
+        }
+
+        let mut rest = path;
+        loop {
+            rest = trim_slashes(rest);
+            let end = rest.iter().position(|&b| b == b'/').unwrap_or(rest.len());
+            let (name, after) = rest.split_at(end);
+            match name {
+                b"" => return Ok(Place::Root),
+                // As in Unix, the parent of the root is the root.
+                b"." | b".." => rest = after,
+                label => {
+                    let index = self.index_of(label).ok_or(AttachedDirError::NotFound)?;
+                    return inside(&self.attachments[index], after);
+                }
+            }
+        }
+    }
+
+    fn check_destination(&self, req: &AttachedDirRequest) -> Result<(), AttachedDirError> {
+        if req.len > MAX_CHUNK_SIZE as u64 {
+            return Err(AttachedDirError::InvalidArgument);
+        }
+        validate_gpa(
+            req.guest_dst_gpa,
+            req.len,
+            self.guest_mem_size,
+            self.guest_heap_end,
+        )
     }
 
     // ── Handle-table primitives ─────────────────────────────────────
 
-    fn allocate_handle(&self, file: File) -> Result<u32, AttachedDirError> {
-        let mut guard = self.file_handles.lock().unwrap();
-        let idx = guard
-            .iter()
-            .position(|slot| slot.is_none())
-            .ok_or(AttachedDirError::HandleTableFull)?;
-        guard[idx] = Some(Arc::new(file));
-        Ok(idx as u32)
+    fn file_of(&self, req: &AttachedDirRequest) -> Result<Arc<OpenFile>, AttachedDirError> {
+        let files = self.file_handles.lock().unwrap();
+        let slot = files.get(req.file_handle as usize);
+        slot.cloned()
+            .flatten()
+            .ok_or(AttachedDirError::InvalidHandle)
+    }
+
+    fn allocate_handle(&self, file: OpenFile) -> Result<u64, AttachedDirError> {
+        let file = Some(Arc::new(file));
+        let mut files = self.file_handles.lock().unwrap();
+        let index = match files.iter().position(Option::is_none) {
+            Some(index) => {
+                files[index] = file;
+                index
+            }
+            None if files.len() < MAX_FILE_HANDLES_PER_VM => {
+                files.push(file);
+                files.len() - 1
+            }
+            None => return Err(AttachedDirError::HandleTableFull),
+        };
+        Ok(index as u64)
     }
 
     // ── Inspection helpers (for tests / debug) ─────────────────────────────
@@ -420,6 +520,12 @@ fn open_dirfd(path: &Path) -> io::Result<OwnedFd> {
     }
     // SAFETY: fd was just returned successfully; ownership transfers to OwnedFd.
     Ok(unsafe { OwnedFd::from_raw_fd(fd as RawFd) })
+}
+
+type OpResult = Result<AttachedDirResponse, AttachedDirError>;
+
+fn success(value: u64) -> AttachedDirResponse {
+    AttachedDirResponse::new(AttachedDirError::Ok, value)
 }
 
 /// Repeats a system call that a signal interrupted, or that the kernel asks to repeat.
@@ -498,101 +604,133 @@ fn open_file_beneath(dir: &OwnedFd, path: &CStr) -> Result<(File, Metadata), Att
     Ok((file, metadata))
 }
 
-fn make_response(
-    error: AttachedDirError,
-    bytes_read_or_handle: u64,
-    file_size: u64,
-) -> AttachedDirResponse {
-    AttachedDirResponse {
-        abi_version: ATTACHED_DIR_ABI_VERSION,
-        error: error as u32,
-        bytes_read_or_handle,
-        file_size,
-        _reserved: [0u8; 2024],
+fn kind_of(metadata: &Metadata) -> FileKind {
+    let file_type = metadata.file_type();
+    if file_type.is_file() {
+        FileKind::File
+    } else if file_type.is_dir() {
+        FileKind::Directory
+    } else if file_type.is_symlink() {
+        FileKind::Symlink
+    } else {
+        FileKind::Other
     }
 }
 
-/// Byte-copy a response struct. `AttachedDirResponse` is `#[repr(C, packed)]`
-/// and contains a 2024-byte array, so implicit `Copy` is not available.
-fn copy_response(src: &AttachedDirResponse) -> AttachedDirResponse {
-    AttachedDirResponse {
-        abi_version: src.abi_version,
-        error: src.error,
-        bytes_read_or_handle: src.bytes_read_or_handle,
-        file_size: src.file_size,
-        _reserved: [0u8; 2024],
+fn describe(metadata: &Metadata) -> AttachedDirResponse {
+    let modified_ns =
+        i128::from(metadata.mtime()) * 1_000_000_000 + i128::from(metadata.mtime_nsec());
+
+    let mut response = success(0);
+    response.kind = kind_of(metadata) as u8;
+    if metadata.is_file() {
+        response.file_size = metadata.len();
     }
+    response.modified_ns = u64::try_from(modified_ns).unwrap_or(0);
+    response
 }
 
-/// Extract the `path_bytes[..path_len]` slice from a request, with bound checks.
-fn request_path_slice(req: &AttachedDirRequest) -> Result<&[u8], AttachedDirError> {
-    let path_len = unsafe { core::ptr::read_unaligned(core::ptr::addr_of!(req.path_len)) } as usize;
-    if path_len == 0 {
-        return Err(AttachedDirError::InvalidPath);
-    }
-    if path_len > req.path_bytes.len() {
-        return Err(AttachedDirError::PathTooLong);
-    }
-    if path_len > MAX_PATH_LEN {
-        return Err(AttachedDirError::PathTooLong);
-    }
-    Ok(&req.path_bytes[..path_len])
+fn describe_root() -> AttachedDirResponse {
+    let mut response = success(0);
+    response.kind = FileKind::Directory as u8;
+    response
 }
 
-/// Validate the label grammar at request time (per-request form).
-fn validate_label_bytes(bytes: &[u8]) -> Result<&str, AttachedDirError> {
-    if bytes.is_empty() || bytes.len() > MAX_LABEL_LEN {
-        return Err(AttachedDirError::InvalidLabel);
-    }
-    for &b in bytes {
-        match b {
-            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'-' => {}
-            _ => return Err(AttachedDirError::InvalidLabel),
+/// An entry in the format of `OP_LIST`. No filesystem has names of 64 KB.
+fn entry(kind: FileKind, name: &[u8]) -> Vec<u8> {
+    let mut entry = vec![kind as u8];
+    entry.extend((name.len() as u16).to_le_bytes());
+    entry.extend(name);
+    entry
+}
+
+/// Reads the next entries of `directory`, at most `capacity` bytes of them.
+fn read_entries(directory: &File, capacity: usize) -> io::Result<Vec<u8>> {
+    // Offsets in `struct linux_dirent64`.
+    const RECORD_LEN: usize = 16;
+    const TYPE: usize = 18;
+    const NAME: usize = 19;
+
+    // Our format needs fewer bytes for an entry than the kernel's. So everything that
+    // the kernel returns for a buffer of this size fits.
+    let mut records = vec![0u8; capacity.min(32 * 1024)];
+    let mut entries = Vec::new();
+    // The kernel can return only `.` and `..`, which is not the end.
+    while entries.is_empty() {
+        // SAFETY: the kernel writes at most `records.len()` bytes.
+        let len = repeat(|| unsafe {
+            libc::syscall(
+                libc::SYS_getdents64,
+                directory.as_raw_fd(),
+                records.as_mut_ptr(),
+                records.len(),
+            )
+        })?;
+        if len == 0 {
+            break;
+        }
+        let mut rest = &records[..len];
+        while !rest.is_empty() {
+            let record_len = u16::from_ne_bytes([rest[RECORD_LEN], rest[RECORD_LEN + 1]]);
+            let (record, after) = rest.split_at(record_len as usize);
+            rest = after;
+            let name = CStr::from_bytes_until_nul(&record[NAME..]).map_err(io::Error::other)?;
+            if name == c"." || name == c".." {
+                continue;
+            }
+            let kind = match record[TYPE] {
+                libc::DT_REG => FileKind::File,
+                libc::DT_DIR => FileKind::Directory,
+                libc::DT_LNK => FileKind::Symlink,
+                // Some filesystems leave it to the caller to find out.
+                libc::DT_UNKNOWN => {
+                    let file = open_beneath(directory, name, libc::O_PATH | libc::O_NOFOLLOW);
+                    match file.and_then(|file| File::from(file).metadata()) {
+                        Ok(metadata) => kind_of(&metadata),
+                        // It was deleted in the meantime.
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                        // The guest cannot open it either.
+                        Err(_) => FileKind::Other,
+                    }
+                }
+                _ => FileKind::Other,
+            };
+            entries.extend(entry(kind, name.to_bytes()));
         }
     }
-    std::str::from_utf8(bytes).map_err(|_| AttachedDirError::InvalidLabel)
+    Ok(entries)
 }
 
-/// Validate the chroot-relative path grammar.
-fn validate_path_bytes(bytes: &[u8]) -> Result<&str, AttachedDirError> {
-    if bytes.is_empty() {
-        return Err(AttachedDirError::InvalidPath);
+/// Where `file` is in `dir`, without symlinks.
+fn path_beneath(dir: &OwnedFd, file: &OwnedFd) -> Result<PathBuf, AttachedDirError> {
+    let dir_path = path_of(dir).map_err(map_io_error)?;
+    let file_path = path_of(file).map_err(map_io_error)?;
+    // Not the case if someone deleted or moved the directory.
+    let inside = file_path
+        .strip_prefix(&dir_path)
+        .map_err(|_| AttachedDirError::NotFound)?;
+    // The kernel adds this if someone has just deleted the file. Else it is part of the
+    // name, and the path leads to the file.
+    let inside_bytes = inside.as_os_str().as_bytes();
+    if inside_bytes.ends_with(b" (deleted)") {
+        let path = CString::new(inside_bytes).expect("a path from the kernel");
+        open_beneath(dir, &path, libc::O_PATH).map_err(map_io_error)?;
     }
-    if bytes.len() > MAX_PATH_LEN {
-        return Err(AttachedDirError::PathTooLong);
-    }
-    if bytes[0] != b'/' {
-        return Err(AttachedDirError::InvalidPath);
-    }
-    if bytes.len() == 1 {
-        // Just "/" is the root — not a regular file, not addressable.
-        return Err(AttachedDirError::InvalidPath);
-    }
-    if bytes[bytes.len() - 1] == b'/' {
-        return Err(AttachedDirError::InvalidPath);
-    }
-    for &b in bytes {
-        match b {
-            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'.' | b'-' | b'_' | b'/' => {}
-            _ => return Err(AttachedDirError::InvalidPath),
-        }
-    }
-    // Split at '/': first segment is empty (leading '/'); reject empty
-    // segments in the tail (catches "//"), and reject "." / "..".
-    let mut iter = bytes.split(|&b| b == b'/');
-    let _leading_empty = iter.next(); // empty, from leading '/'
-    for seg in iter {
-        if seg.is_empty() {
-            return Err(AttachedDirError::InvalidPath);
-        }
-        if seg == b"." || seg == b".." {
-            return Err(AttachedDirError::InvalidPath);
-        }
-    }
-    std::str::from_utf8(bytes).map_err(|_| AttachedDirError::InvalidPath)
+    Ok(inside.to_owned())
 }
 
-/// GPA bounds check for OP_READ. Guest destination must lie entirely
+/// The absolute path of an open file on the host.
+fn path_of(file: &impl AsRawFd) -> io::Result<PathBuf> {
+    std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))
+}
+
+/// Removes the slashes at the start of a path.
+fn trim_slashes(path: &[u8]) -> &[u8] {
+    let slashes = path.iter().take_while(|&&b| b == b'/').count();
+    &path[slashes..]
+}
+
+/// GPA bounds check for OP_READ and OP_LIST. Guest destination must lie entirely
 /// inside the heap region `[stack_pd_boundary, guest_heap_end)`.
 fn validate_gpa(
     gpa: u64,
@@ -615,24 +753,20 @@ fn validate_gpa(
     Ok(())
 }
 
-/// Map `std::io::Error` → `AttachedDirError`.
-///
 /// `EMFILE` and `ENFILE` both map to `HostOutOfFds`, which covers the
 /// per-process and the system-wide limit.
 fn map_io_error(err: io::Error) -> AttachedDirError {
-    use io::ErrorKind::*;
-    match err.kind() {
-        NotFound => AttachedDirError::NotFound,
-        PermissionDenied => AttachedDirError::PermissionDenied,
-        _ => match err.raw_os_error() {
-            Some(libc::ENOTDIR) => AttachedDirError::NotFound,
-            Some(libc::ELOOP | libc::EXDEV) => AttachedDirError::SymlinkRejected,
-            Some(libc::EMFILE) | Some(libc::ENFILE) => AttachedDirError::HostOutOfFds,
-            Some(libc::EISDIR) => AttachedDirError::IsDirectory,
-            Some(libc::EIO) => AttachedDirError::HostIoError,
-            Some(libc::EINVAL) => AttachedDirError::InvalidArgument,
-            _ => AttachedDirError::HostIoError,
-        },
+    match err.raw_os_error() {
+        Some(libc::ENOENT) => AttachedDirError::NotFound,
+        Some(libc::EACCES | libc::EPERM) => AttachedDirError::PermissionDenied,
+        Some(libc::ENOTDIR) => AttachedDirError::NotDirectory,
+        Some(libc::EISDIR) => AttachedDirError::IsDirectory,
+        Some(libc::ELOOP) => AttachedDirError::SymlinkRejected,
+        Some(libc::EXDEV) => AttachedDirError::OutsideDirectory,
+        Some(libc::ENAMETOOLONG) => AttachedDirError::PathTooLong,
+        Some(libc::EMFILE | libc::ENFILE) => AttachedDirError::HostOutOfFds,
+        Some(libc::EINVAL) => AttachedDirError::InvalidArgument,
+        _ => AttachedDirError::HostIoError,
     }
 }
 
@@ -708,51 +842,6 @@ mod tests {
         assert!(validate_attached_dirs(&[]).is_ok());
     }
 
-    // ── Path grammar ───────────────────────────────────────────────
-
-    #[test]
-    fn valid_paths_pass() {
-        for good in ["/a", "/a/b", "/file.bin", "/a-1/b_2/c.d", "/x/y/z.txt"] {
-            assert!(
-                validate_path_bytes(good.as_bytes()).is_ok(),
-                "path '{good}' should pass"
-            );
-        }
-    }
-
-    #[test]
-    fn rejected_paths() {
-        let cases: &[(&[u8], &str)] = &[
-            (b"", "empty"),
-            (b"/", "just root"),
-            (b"a/b", "no leading slash"),
-            (b"/a/", "trailing slash"),
-            (b"/a//b", "double slash"),
-            (b"/../etc", "dotdot component"),
-            (b"/a/./b", "dot component"),
-            (b"/a\0b", "null byte"),
-            (b"/a b", "space"),
-            (b"/a\nb", "newline"),
-        ];
-        for (bytes, why) in cases {
-            assert!(
-                validate_path_bytes(bytes).is_err(),
-                "should reject: {}",
-                why
-            );
-        }
-    }
-
-    #[test]
-    fn path_too_long_rejected() {
-        let mut buf = vec![b'a'; MAX_PATH_LEN + 1];
-        buf[0] = b'/';
-        assert!(matches!(
-            validate_path_bytes(&buf),
-            Err(AttachedDirError::PathTooLong)
-        ));
-    }
-
     // ── GPA validation ─────────────────────────────────────────────
 
     #[test]
@@ -819,42 +908,22 @@ mod tests {
 
     #[test]
     fn errno_mapping_covers_table() {
-        assert_eq!(
-            map_io_error(io::Error::from_raw_os_error(libc::ELOOP)),
-            AttachedDirError::SymlinkRejected
-        );
-        assert_eq!(
-            map_io_error(io::Error::from_raw_os_error(libc::EXDEV)),
-            AttachedDirError::SymlinkRejected
-        );
-        assert_eq!(
-            map_io_error(io::Error::from_raw_os_error(libc::EMFILE)),
-            AttachedDirError::HostOutOfFds
-        );
-        assert_eq!(
-            map_io_error(io::Error::from_raw_os_error(libc::ENFILE)),
-            AttachedDirError::HostOutOfFds
-        );
-        assert_eq!(
-            map_io_error(io::Error::from_raw_os_error(libc::EISDIR)),
-            AttachedDirError::IsDirectory
-        );
-        assert_eq!(
-            map_io_error(io::Error::from_raw_os_error(libc::ENOTDIR)),
-            AttachedDirError::NotFound
-        );
-        assert_eq!(
-            map_io_error(io::Error::from_raw_os_error(libc::EIO)),
-            AttachedDirError::HostIoError
-        );
-        assert_eq!(
-            map_io_error(io::Error::from(io::ErrorKind::NotFound)),
-            AttachedDirError::NotFound
-        );
-        assert_eq!(
-            map_io_error(io::Error::from(io::ErrorKind::PermissionDenied)),
-            AttachedDirError::PermissionDenied
-        );
+        for (errno, error) in [
+            (libc::ENOENT, AttachedDirError::NotFound),
+            (libc::EACCES, AttachedDirError::PermissionDenied),
+            (libc::EPERM, AttachedDirError::PermissionDenied),
+            (libc::ENOTDIR, AttachedDirError::NotDirectory),
+            (libc::EISDIR, AttachedDirError::IsDirectory),
+            (libc::ELOOP, AttachedDirError::SymlinkRejected),
+            (libc::EXDEV, AttachedDirError::OutsideDirectory),
+            (libc::ENAMETOOLONG, AttachedDirError::PathTooLong),
+            (libc::EMFILE, AttachedDirError::HostOutOfFds),
+            (libc::ENFILE, AttachedDirError::HostOutOfFds),
+            (libc::EINVAL, AttachedDirError::InvalidArgument),
+            (libc::EIO, AttachedDirError::HostIoError),
+        ] {
+            assert_eq!(map_io_error(io::Error::from_raw_os_error(errno)), error);
+        }
     }
 
     // ── Smoke: AttachedDirState construction ───

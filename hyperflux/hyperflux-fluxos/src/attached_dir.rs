@@ -1,8 +1,5 @@
 //! FluxOS guest-side client for the `attached_dir` subsystem.
 //!
-//! **`no_std`:** only `core` is used. No `std` imports anywhere in this
-//! module.
-//!
 //! ## Usage
 //!
 //! ```ignore
@@ -15,143 +12,54 @@
 //! ```
 
 use core::marker::PhantomData;
-use core::mem;
-use core::ptr;
+use core::mem::MaybeUninit;
 
+use hyperflux_common::MAX_SUPPORTED_MEMORY;
 use hyperflux_common::attached_dir::{
-    ATTACHED_DIR_ABI_VERSION, ATTACHED_DIR_BLOCK_BASE, ATTACHED_DIR_PORT,
-    ATTACHED_DIR_REQUEST_OFFSET, ATTACHED_DIR_RESPONSE_OFFSET, MAX_CHUNK_SIZE, OP_CLOSE, OP_OPEN,
-    OP_OPEN_DIR, OP_READ,
+    ATTACHED_DIR_PORT, AttachedDirCall, MAX_CHUNK_SIZE, OP_CLOSE, OP_OPEN, OP_OPEN_DIR, OP_READ,
 };
-use hyperflux_common::attached_dir::{AttachedDirRequest, AttachedDirResponse};
 
 // Re-export the shared types from hyperflux_common so callers need only one
 // import path. DO NOT redeclare these types here.
 pub use hyperflux_common::attached_dir::AttachedDir;
 pub use hyperflux_common::attached_dir::AttachedDirError;
 
-use crate::sync::Mutex;
+// ── Transport ────────────────────────────────────────────────────────────────
 
-// ── Global lock ──────────────────────────────────────────────────────────────
-
-/// Guest-side serializer for the attached_dir transport.
+/// Has the host carry out `call`. An operation that returns data writes it to
+/// `buffer`, which must be on the heap; the others take an empty one.
 ///
-/// Must be held for the **entire** "write request → doorbell → read response"
-/// sequence. Never held across unrelated guest code paths or across blocking
-/// operations.
-static ATTACHED_DIR_LOCK: Mutex<()> = Mutex::new(());
-
-// ── AttachedFile ─────────────────────────────────────────────────────────────
-
-/// An open file within an attached directory.
-///
-/// - **`!Copy`**: owns the host-side file handle.
-/// - **`!Send + !Sync`**: enforced via `PhantomData<*const ()>`.
-///   Exactly one uThread may own a file at a time; cross-uThread transfer
-///   needs its own synchronization, which this API does not provide.
-/// - **`Drop`**: fires `OP_CLOSE` to release the host-side file descriptor.
-pub struct AttachedFile {
-    handle: u32,
-    pos: u64,
-    size: u64,
-    /// Makes `AttachedFile` `!Send` and `!Sync`.
-    _marker: PhantomData<*const ()>,
-}
-
-// ── Transport helpers ────────────────────────────────────────────────────────
-
-/// Pointer to the request region at GPA `0x000E_0000`.
-#[inline]
-fn request_ptr() -> *mut AttachedDirRequest {
-    (ATTACHED_DIR_BLOCK_BASE as usize + ATTACHED_DIR_REQUEST_OFFSET) as *mut AttachedDirRequest
-}
-
-/// Pointer to the response region at GPA `0x000E_0800`.
-#[inline]
-fn response_ptr() -> *const AttachedDirResponse {
-    (ATTACHED_DIR_BLOCK_BASE as usize + ATTACHED_DIR_RESPONSE_OFFSET) as *const AttachedDirResponse
-}
-
-/// Zero the request block then fill the fields used by `op_kind`.
-///
-/// Zeroing first guarantees all `_pad*` / `_reserved` bytes are zero.
-/// Field writes use `ptr::write_unaligned` + `addr_of_mut!` to handle the
-/// `repr(C, packed)` layout without UB.
-///
-/// # Safety
-/// Caller **must** hold `ATTACHED_DIR_LOCK` before calling this function,
-/// and must call [`doorbell`] immediately after.
-unsafe fn write_request_block(
-    op_kind: u8,
-    dir_handle: u8,
-    file_handle: u32,
-    offset: u64,
-    len: u64,
-    guest_dst_gpa: u64,
-    path: &[u8],
-) {
-    let base = request_ptr() as *mut u8;
-    unsafe {
-        // Zero all 2048 bytes — covers _pad1, _pad2, _pad3, and _reserved.
-        ptr::write_bytes(base, 0, mem::size_of::<AttachedDirRequest>());
-
-        let req = request_ptr();
-        ptr::write_unaligned(
-            core::ptr::addr_of_mut!((*req).abi_version),
-            ATTACHED_DIR_ABI_VERSION,
-        );
-        ptr::write_unaligned(core::ptr::addr_of_mut!((*req).op_kind), op_kind);
-        ptr::write_unaligned(core::ptr::addr_of_mut!((*req).dir_handle), dir_handle);
-        ptr::write_unaligned(core::ptr::addr_of_mut!((*req).file_handle), file_handle);
-        ptr::write_unaligned(core::ptr::addr_of_mut!((*req).offset), offset);
-        ptr::write_unaligned(core::ptr::addr_of_mut!((*req).len), len);
-        ptr::write_unaligned(core::ptr::addr_of_mut!((*req).guest_dst_gpa), guest_dst_gpa);
-        if !path.is_empty() {
-            ptr::write_unaligned(core::ptr::addr_of_mut!((*req).path_len), path.len() as u16);
-            ptr::copy_nonoverlapping(
-                path.as_ptr(),
-                core::ptr::addr_of_mut!((*req).path_bytes) as *mut u8,
-                path.len(),
-            );
-        }
-    }
-}
-
-/// Read `(error, bytes_read_or_handle, file_size)` from the response block.
-///
-/// Uses `addr_of!` + `read_unaligned` — the struct is `repr(C, packed)` so
-/// creating a reference to a field is undefined behaviour. Field offsets:
-/// `error` at byte 4, `bytes_read_or_handle` at byte 8, `file_size` at byte 16.
-///
-/// # Safety
-/// Caller must have fired the doorbell and resumed from the VMEXIT.
-unsafe fn read_response_block() -> (u32, u64, u64) {
-    let resp = response_ptr();
-    unsafe {
-        let error: u32 = ptr::read_unaligned(core::ptr::addr_of!((*resp).error));
-        let val: u64 = ptr::read_unaligned(core::ptr::addr_of!((*resp).bytes_read_or_handle));
-        let file_size: u64 = ptr::read_unaligned(core::ptr::addr_of!((*resp).file_size));
-        (error, val, file_size)
-    }
-}
-
-/// Ring the attached_dir PIO doorbell.
-///
-/// Writes byte `0` to `ATTACHED_DIR_PORT = 0x540`. The value is ignored by
-/// the host; the I/O write itself is what triggers the `VmExit::IoOut`.
-///
-/// # Safety
-/// `write_request_block` must be called and fenced before this.
-#[inline]
-unsafe fn doorbell() {
+/// Every call is on the stack of its thread, so threads need no lock, and one can move
+/// to another vCPU between any two instructions.
+fn call_host(
+    call: &mut AttachedDirCall,
+    buffer: &mut [MaybeUninit<u8>],
+) -> Result<(), AttachedDirError> {
+    // Guest memory is identity-mapped, so these are also the physical addresses.
+    call.request.guest_dst_gpa = buffer.as_mut_ptr() as u64;
+    call.request.len = buffer.len() as u64;
+    const _: () = assert!(MAX_SUPPORTED_MEMORY <= 1 << 32);
+    let address = &raw mut *call as usize as u32;
+    // SAFETY: the host reads and writes only `call`, and writes only to `buffer`.
     unsafe {
         core::arch::asm!(
-            "out dx, al",
+            "out dx, eax",
             in("dx") ATTACHED_DIR_PORT,
-            in("al") 0u8,
-            options(nomem, nostack),
+            in("eax") address,
+            options(nostack, preserves_flags),
         );
     }
+    match AttachedDirError::from_u32(call.response.error) {
+        AttachedDirError::Ok => Ok(()),
+        error => Err(error),
+    }
+}
+
+fn close(handle: u32) {
+    let mut call = AttachedDirCall::new(OP_CLOSE);
+    call.request.file_handle = handle;
+    // It fails only for a handle that is not open.
+    let _ = call_host(&mut call, &mut []);
 }
 
 // ── Entry point ──────────────────────────────────────────────────────────────
@@ -169,22 +77,14 @@ unsafe fn doorbell() {
 /// - [`AttachedDirError::NotConfigured`] — no directories are attached.
 /// - [`AttachedDirError::InvalidArgument`] — ABI version mismatch.
 pub fn open_attached_dir(label: &str) -> Result<AttachedDir, AttachedDirError> {
-    let bytes = label.as_bytes();
-    // Quick local check before the round-trip: label must fit in path_bytes.
-    if bytes.len() > 256 {
-        return Err(AttachedDirError::InvalidLabel);
-    }
-
-    let _guard = ATTACHED_DIR_LOCK.lock();
-    unsafe {
-        write_request_block(OP_OPEN_DIR, 0, 0, 0, 0, 0, bytes);
-        doorbell();
-        let (error, val, _file_size) = read_response_block();
-        if error != 0 {
-            return Err(AttachedDirError::from_u32(error));
-        }
-        Ok(AttachedDir { idx: val as u8 })
-    }
+    let mut call = AttachedDirCall::new(OP_OPEN_DIR);
+    call.request
+        .set_path(label.as_bytes())
+        .map_err(|_| AttachedDirError::InvalidLabel)?;
+    call_host(&mut call, &mut [])?;
+    Ok(AttachedDir {
+        idx: call.response.value as u8,
+    })
 }
 
 // ── AttachedDirExt trait ─────────────────────────────────────────────────────
@@ -208,80 +108,61 @@ pub trait AttachedDirExt {
 
 impl AttachedDirExt for AttachedDir {
     fn open(&self, path: &str) -> Result<AttachedFile, AttachedDirError> {
-        let bytes = path.as_bytes();
-        if bytes.len() > 256 {
-            return Err(AttachedDirError::PathTooLong);
-        }
-
-        let _guard = ATTACHED_DIR_LOCK.lock();
-        unsafe {
-            write_request_block(OP_OPEN, self.idx, 0, 0, 0, 0, bytes);
-            doorbell();
-            let (error, handle_val, file_size) = read_response_block();
-            if error != 0 {
-                return Err(AttachedDirError::from_u32(error));
-            }
-            Ok(AttachedFile {
-                handle: handle_val as u32,
-                pos: 0,
-                size: file_size,
-                _marker: PhantomData,
-            })
-        }
+        let mut call = AttachedDirCall::new(OP_OPEN);
+        call.request.dir_handle = self.idx;
+        call.request.set_path(path.as_bytes())?;
+        call_host(&mut call, &mut [])?;
+        Ok(AttachedFile {
+            handle: call.response.value as u32,
+            pos: 0,
+            size: call.response.file_size,
+            _marker: PhantomData,
+        })
     }
 }
 
-// ── AttachedFile impl ────────────────────────────────────────────────────────
+// ── AttachedFile ─────────────────────────────────────────────────────────────
+
+/// An open file within an attached directory.
+///
+/// - **`!Copy`**: owns the host-side file handle.
+/// - **`!Send + !Sync`**: enforced via `PhantomData<*const ()>`.
+///   Exactly one uThread may own a file at a time; cross-uThread transfer
+///   needs its own synchronization, which this API does not provide.
+/// - **`Drop`**: fires `OP_CLOSE` to release the host-side file descriptor.
+pub struct AttachedFile {
+    handle: u32,
+    pos: u64,
+    size: u64,
+    /// Makes `AttachedFile` `!Send` and `!Sync`.
+    _marker: PhantomData<*const ()>,
+}
 
 impl AttachedFile {
-    /// Read bytes from the file into `buf` starting at the current position.
+    /// Read bytes from the file into `buf`, which must be on the heap, starting at
+    /// the current position.
     ///
     /// Reads larger than `MAX_CHUNK_SIZE` (16 MiB) are split into sequential
     /// `OP_READ` round-trips. `self.pos` is advanced by the
     /// number of bytes actually read. Returns `Ok(0)` on EOF.
     pub fn read(&mut self, buf: &mut [u8]) -> Result<usize, AttachedDirError> {
+        // SAFETY: the layout is the same, and the host only writes bytes to it.
+        let buf = unsafe { &mut *(&raw mut *buf as *mut [MaybeUninit<u8>]) };
         let mut total = 0;
-        while total < buf.len() {
-            let chunk_len = core::cmp::min(buf.len() - total, MAX_CHUNK_SIZE);
-            let got = self.read_single_chunk(&mut buf[total..total + chunk_len])?;
+        for chunk in buf.chunks_mut(MAX_CHUNK_SIZE) {
+            let mut call = AttachedDirCall::new(OP_READ);
+            call.request.file_handle = self.handle;
+            call.request.offset = self.pos;
+            call_host(&mut call, chunk)?;
+            let got = call.response.value as usize;
             total += got;
             self.pos += got as u64;
-            if got < chunk_len {
+            if got < chunk.len() {
                 // EOF or short read — stop iterating.
                 break;
             }
         }
         Ok(total)
-    }
-
-    /// Issue a single `OP_READ` hypercall for at most `MAX_CHUNK_SIZE` bytes.
-    ///
-    /// # GPA invariant
-    /// `buf.as_mut_ptr()` is cast directly to a guest-physical address.
-    /// This is valid **only** because FluxOS runs under an identity-mapped
-    /// physical/virtual address space — every heap virtual address equals
-    /// its guest-physical address.
-    fn read_single_chunk(&mut self, buf: &mut [u8]) -> Result<usize, AttachedDirError> {
-        // Identity-mapped heap: virtual address == guest-physical address.
-        let gpa = buf.as_mut_ptr() as u64;
-        let _guard = ATTACHED_DIR_LOCK.lock();
-        unsafe {
-            write_request_block(
-                OP_READ,
-                0,
-                self.handle,
-                self.pos,
-                buf.len() as u64,
-                gpa,
-                &[],
-            );
-            doorbell();
-            let (error, bytes_read, _file_size) = read_response_block();
-            if error != 0 {
-                return Err(AttachedDirError::from_u32(error));
-            }
-            Ok(bytes_read as usize)
-        }
     }
 
     /// Seek to byte offset `pos` (guest-local; no host round-trip).
@@ -305,16 +186,7 @@ impl AttachedFile {
 
 impl Drop for AttachedFile {
     /// Release the host-side file handle via `OP_CLOSE`.
-    ///
-    /// Errors are swallowed — the handle is being released regardless and
-    /// `Drop` cannot propagate errors.
     fn drop(&mut self) {
-        let _guard = ATTACHED_DIR_LOCK.lock();
-        unsafe {
-            write_request_block(OP_CLOSE, 0, self.handle, 0, 0, 0, &[]);
-            doorbell();
-            // Intentionally discard the response.
-            let _ = read_response_block();
-        }
+        close(self.handle);
     }
 }

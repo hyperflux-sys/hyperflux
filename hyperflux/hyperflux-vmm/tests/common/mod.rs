@@ -1,3 +1,5 @@
+#[allow(dead_code)]
+pub mod attached_dir;
 pub mod guests;
 #[allow(dead_code)]
 pub mod interactive;

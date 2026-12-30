@@ -2082,7 +2082,7 @@ impl ManagedVm {
                         shutdown.store(true, Ordering::Release);
                         break;
                     } else if port == ATTACHED_DIR_PORT {
-                        attached_dir.handle_doorbell();
+                        attached_dir.handle_doorbell(&data);
                     }
                 }
                 Ok(VcpuRunResult::MmioWrite { addr, data }) => {

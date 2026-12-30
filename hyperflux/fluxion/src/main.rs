@@ -187,6 +187,28 @@ fn block_stop_signals() -> libc::sigset_t {
     }
 }
 
+/// Raise the limit of open files to the highest that the system allows. The usual
+/// limit of 1024 is there for programs that use `select`, and a few guests with hundreds
+/// of open files would use it up.
+fn raise_open_file_limit() {
+    // SAFETY: both calls only access `limit`.
+    let (result, limit) = unsafe {
+        let mut limit: libc::rlimit = std::mem::zeroed();
+        let mut result = libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit);
+        if result == 0 {
+            limit.rlim_cur = limit.rlim_max;
+            result = libc::setrlimit(libc::RLIMIT_NOFILE, &limit);
+        }
+        (result, limit.rlim_max)
+    };
+    if result == 0 {
+        info!(limit, "open files for all VMs together");
+    } else {
+        let error = std::io::Error::last_os_error();
+        warn!(%error, "cannot raise the limit of open files");
+    }
+}
+
 /// Turn the first SIGTERM or SIGINT into a `shutdown` command, so a stopped
 /// daemon tears its VMs and kFlux waiters down in order instead of dying
 /// mid-teardown. A second signal ends the process at once.
@@ -273,6 +295,7 @@ fn main() {
     let cli = Cli::parse();
 
     info!("Fluxion starting...");
+    raise_open_file_limit();
 
     // Install a no-op SIGUSR1 handler. This is needed because:
     // 1. kFlux uses SIGUSR1 to trigger VMExits during deactivation

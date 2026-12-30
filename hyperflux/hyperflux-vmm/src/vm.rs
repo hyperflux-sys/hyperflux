@@ -883,7 +883,7 @@ impl Vm {
                 } else if port == ATTACHED_DIR_PORT {
                     // `attached_dir` hypercall doorbell — service synchronously
                     // from the vCPU thread. See `attached_dir::handle_doorbell`.
-                    self.attached_dir.handle_doorbell();
+                    self.attached_dir.handle_doorbell(&data);
                 }
                 Ok(VmExit::IoOut {
                     vcpu_id,
@@ -1058,7 +1058,7 @@ impl Vm {
                                     // inline in this vCPU thread; the host-side
                                     // handle-table mutex is the only cross-vCPU
                                     // serialization point.
-                                    attached_dir.handle_doorbell();
+                                    attached_dir.handle_doorbell(&data);
                                 }
                             }
                             Ok(VcpuRunResult::MmioWrite { addr, data }) => {
