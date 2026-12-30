@@ -10,6 +10,8 @@ mod stack_pool;
 pub mod serial;
 mod context;
 pub mod fluxos;
+#[cfg(feature = "std")]
+mod futex;
 mod global_heap;
 pub mod hint;
 mod interrupts;
@@ -23,11 +25,15 @@ mod runtime_progress;
 mod sched;
 mod slab;
 mod stack_guard;
+#[cfg(feature = "std")]
+mod std_support;
 pub mod sync;
 mod tcache;
 pub mod thread;
 mod thread_alloc;
 pub mod time;
+#[cfg(feature = "std")]
+mod tls;
 mod vcpu_memory;
 mod wait_list;
 
@@ -183,6 +189,8 @@ pub fn __fluxos_entry(main_fn: fn()) -> ! {
     if bootstrap_bsp {
         unsafe {
             __fluxos_clear_bss();
+            #[cfg(feature = "std")]
+            tls::init_boot_block();
         }
         FLUXOS_BOOT_STATE.store(BOOT_STATE_INITIALIZING, Ordering::Release);
 
@@ -263,6 +271,8 @@ pub fn __fluxos_entry(main_fn: fn()) -> ! {
     }
 
     if !bootstrap_bsp {
+        #[cfg(feature = "std")]
+        tls::use_boot_block();
         metrics::init_metrics(vcpu_id as u32);
     }
     if vcpu_id == 0 {
@@ -271,7 +281,8 @@ pub fn __fluxos_entry(main_fn: fn()) -> ! {
     __fluxos_enter_scheduler(vcpu_id)
 }
 
-/// Declarative macro for ergonomic guest application entry points.
+/// Declarative macro for ergonomic guest application entry points. Programs that
+/// use the standard library have an ordinary `main` instead.
 ///
 /// ```rust,ignore
 /// hyperflux_fluxos::entry!(main);

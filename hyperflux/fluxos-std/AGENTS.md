@@ -33,6 +33,10 @@ which nothing defines. A program that can reach the operation then does not link
 the linker prints the name. Do not return an "unsupported" error without it. Files
 still do, until FluxOS has them.
 
+A thread keeps its vCPU until it waits or yields. The time limits of the threads that
+began to wait on the same vCPU, also of `sleep`, are noticed only then. So a long
+computation should call `std::thread::yield_now()` now and then.
+
 ## Change the library
 
 Files of our own go into `library/`, at the path they have in Rust's sources. Changes

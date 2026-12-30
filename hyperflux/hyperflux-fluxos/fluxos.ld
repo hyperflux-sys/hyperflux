@@ -7,6 +7,9 @@
  * FLUXOS_LAYOUT_BSS_PAD is set when the guest is built. They move code, data
  * and BSS by that many bytes, to test whether performance depends on where
  * the linker happens to place things. See AGENTS.md.
+ *
+ * The parts between @STD_BEGIN@ and @STD_END@ are only for guests that use the
+ * Rust standard library.
  */
 OUTPUT_FORMAT("elf64-x86-64")
 ENTRY(_start)
@@ -25,6 +28,30 @@ SECTIONS
     .rodata : {
         *(.rodata .rodata.*)
     }
+
+    /* @STD_BEGIN@
+     * The initial values of thread-local variables: .tdata, then as many zeros
+     * as .tbss is long, which takes no space here. FluxOS copies them for every
+     * thread; see src/tls.rs.
+     */
+    . = ALIGN(128);
+    .tdata : {
+        __fluxos_tls_start = .;
+        *(.tdata .tdata.*)
+        __fluxos_tls_data_end = .;
+    }
+    .tbss : {
+        *(.tbss .tbss.*)
+        __fluxos_tls_end = .;
+    }
+    __fluxos_tls_align = MAX(ALIGNOF(.tdata), ALIGNOF(.tbss));
+    ASSERT(__fluxos_tls_align <= 128, "a thread-local variable is aligned to more than 128 bytes")
+    /* They are on the stack of each thread. */
+    ASSERT(__fluxos_tls_end - __fluxos_tls_start <= 64K, "the thread-local variables need more than 64 KB")
+
+    .init_array : { KEEP(*(.init_array .init_array.* .ctors .ctors.*)) }
+    ASSERT(SIZEOF(.init_array) == 0, "FluxOS does not run functions registered to run before main")
+    /* @STD_END@ */
 
     /*
      * FluxOS statics that are set once and then read on hot paths, marked
@@ -52,6 +79,12 @@ SECTIONS
         . += @FLUXOS_LAYOUT_BSS_PAD@;
         *(.bss .bss.*)
         *(COMMON)
+        /* @STD_BEGIN@ */
+        /* At least max_block_size() in src/tls.rs. */
+        . = ALIGN(128);
+        . += __fluxos_tls_end - __fluxos_tls_start + 3 * 128;
+        __fluxos_boot_tls_end = .;
+        /* @STD_END@ */
     }
     __bss_end = .;
 

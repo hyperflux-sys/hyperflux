@@ -29,6 +29,12 @@ impl Instant {
         self.duration_since(earlier)
     }
 
+    /// The time since a fixed point before the program started.
+    #[cfg(feature = "std")]
+    pub(crate) fn since_zero(self) -> Duration {
+        cycles_to_duration(self.tsc)
+    }
+
     pub fn elapsed(self) -> Duration {
         Self::now().saturating_duration_since(self)
     }

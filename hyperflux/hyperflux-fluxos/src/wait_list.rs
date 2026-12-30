@@ -112,31 +112,42 @@ impl WaitList {
     }
 
     pub(crate) fn pop(&mut self) -> Option<ThreadRef> {
-        let thread = self.head;
-        if thread.is_null() {
-            return None;
-        }
-        unsafe {
-            self.head = (*thread).wait_next;
-            if self.head.is_null() {
-                self.tail = ptr::null_mut();
-            }
-            Self::mark_unlinked(thread);
-            Some(ThreadRef::from_raw(thread))
-        }
+        self.take(|_| true)
     }
 
-    /// Removes `thread` if it is still here and drops its reference.
+    /// Removes `thread` and drops its reference. Returns whether it was still here.
     ///
     /// # Safety
     /// `thread` is the current thread.
-    pub(crate) unsafe fn remove(&mut self, thread: *mut Thread) {
+    pub(crate) unsafe fn remove(&mut self, thread: *mut Thread) -> bool {
+        self.take(|waiter| waiter == thread).is_some()
+    }
+
+    #[cfg(any(feature = "std", test))]
+    pub(crate) fn pop_matching(&mut self, matches: impl Fn(&Thread) -> bool) -> Option<ThreadRef> {
+        self.take(|waiter| matches(unsafe { &*waiter }))
+    }
+
+    #[cfg(any(feature = "std", test))]
+    pub(crate) fn count(&self, matches: impl Fn(&Thread) -> bool) -> u32 {
+        let mut count = 0;
+        let mut current = self.head;
+        while !current.is_null() {
+            let waiter = unsafe { &*current };
+            count += u32::from(matches(waiter));
+            current = waiter.wait_next;
+        }
+        count
+    }
+
+    /// Takes out the oldest thread that `matches`.
+    fn take(&mut self, matches: impl Fn(*mut Thread) -> bool) -> Option<ThreadRef> {
         let mut prev: *mut Thread = ptr::null_mut();
         let mut current = self.head;
         while !current.is_null() {
             unsafe {
                 let next = (*current).wait_next;
-                if current == thread {
+                if matches(current) {
                     if prev.is_null() {
                         self.head = next;
                     } else {
@@ -146,13 +157,13 @@ impl WaitList {
                         self.tail = prev;
                     }
                     Self::mark_unlinked(current);
-                    drop(ThreadRef::from_raw(current));
-                    return;
+                    return Some(ThreadRef::from_raw(current));
                 }
                 prev = current;
                 current = next;
             }
         }
+        None
     }
 
     /// The last touch of a removed thread's links: once it sees this, the
@@ -196,17 +207,39 @@ mod tests {
         assert_eq!(refs(threads[0]), 1);
 
         // Leaving from the tail keeps the list usable for the next waiter.
-        unsafe { list.remove(threads[2]) };
+        assert!(unsafe { list.remove(threads[2]) });
         assert_eq!(refs(threads[2]), 1);
-        unsafe {
-            list.remove(threads[2]);
-            list.push(threads[0]);
-        }
+        assert!(!unsafe { list.remove(threads[2]) });
+        unsafe { list.push(threads[0]) };
         assert_eq!(refs(threads[2]), 1);
         assert_eq!(list.pop().map(|t| t.as_ptr()), Some(threads[1]));
         assert_eq!(list.pop().map(|t| t.as_ptr()), Some(threads[0]));
         assert!(list.pop().is_none());
         assert!(threads.iter().all(|&thread| refs(thread) == 1));
+    }
+
+    #[test]
+    fn only_matching_threads_are_popped_oldest_first() {
+        let mut list = WaitList::new();
+        let threads = [3, 7, 3, 7].map(|id| {
+            let thread = crate::thread::test_thread();
+            unsafe {
+                (*thread).id = id;
+                list.push(thread);
+            }
+            thread
+        });
+        let is_7 = |thread: &Thread| thread.id == 7;
+
+        assert_eq!(list.count(is_7), 2);
+        for expected in [threads[1], threads[3]] {
+            let popped = list.pop_matching(is_7).expect("a thread that matches");
+            assert_eq!(popped.as_ptr(), expected);
+            assert!(!still_waiting(expected));
+        }
+        assert!(list.pop_matching(is_7).is_none());
+        assert_eq!(list.pop().map(|t| t.as_ptr()), Some(threads[0]));
+        assert_eq!(list.pop().map(|t| t.as_ptr()), Some(threads[2]));
     }
 
     #[test]

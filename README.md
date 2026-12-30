@@ -9,7 +9,7 @@
 [![CI](https://github.com/totoroyyb/hyperflux/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/totoroyyb/hyperflux/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-e11d48)](#license)
 [![Platform: Linux x86-64 with KVM](https://img.shields.io/badge/platform-Linux%20x86--64%20%C2%B7%20KVM-57606a)](#requirements)
-[![Guests: no_std Rust](https://img.shields.io/badge/guests-no__std%20Rust-f97316)](#writing-a-guest-program)
+[![Guests: Rust](https://img.shields.io/badge/guests-Rust-f97316)](#writing-a-guest-program)
 
 [Quick start](#quick-start) ·
 [Demo](#see-it-run) ·
@@ -76,8 +76,9 @@ Fluxion can assign cores in two ways. The **kFlux** module is the fast path and
 the one the benchmarks use. The **affinity** fallback uses `sched_setaffinity`;
 it is slower but needs no kernel module.
 
-Guest programs are `no_std` Rust programs linked with FluxOS. HyperFlux does not
-run Linux binaries or container images.
+Guest programs are Rust programs linked with FluxOS. They can use Rust's standard
+library and many packages from crates.io, or be `no_std`. HyperFlux does not run Linux
+binaries or container images.
 
 ## Requirements
 
@@ -163,7 +164,9 @@ Use `hf-ctl` as before. After you stop Fluxion, remove the module with
 
 Start from an example in
 [`hyperflux/hyperflux-guest-apps/examples`](hyperflux/hyperflux-guest-apps/examples);
-its [guide](hyperflux/hyperflux-guest-apps/AGENTS.md) explains how to add one.
+its [guide](hyperflux/hyperflux-guest-apps/AGENTS.md) explains how to add one. For a
+program that uses Rust's standard library, read
+[how the library works on FluxOS](hyperflux/fluxos-std/AGENTS.md).
 [`configs/hyperflux`](configs/hyperflux) has VM configurations, including ones
 with networking.
 
@@ -200,6 +203,7 @@ kFlux: it loads a test build of the module and needs `sudo`.
 | [`hyperflux/fluxion`](hyperflux/fluxion) | Fluxion, the host daemon. It creates VMs, assigns cores and routes packets. |
 | [`hyperflux/hyperflux-vmm`](hyperflux/hyperflux-vmm) | The KVM virtual machine monitor, a library used by Fluxion. |
 | [`hyperflux/hyperflux-fluxos`](hyperflux/hyperflux-fluxos) | FluxOS, the guest runtime: threads, memory allocation and TCP/IP. |
+| [`hyperflux/fluxos-std`](hyperflux/fluxos-std) | Rust's standard library for FluxOS. |
 | [`hyperflux/kflux`](hyperflux/kflux) | kFlux, a Linux kernel module that assigns cores through shared memory. |
 | [`hyperflux/hf-ctl`](hyperflux/hf-ctl) | The command-line client for Fluxion. |
 | [`toolings/hf-cmon`](toolings/README.md#hf-cmon) | A live view, like htop, of how VMs share the cores. |

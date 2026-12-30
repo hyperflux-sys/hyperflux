@@ -53,10 +53,31 @@ fn write_linker_script() {
         );
         script = script.replace(&placeholder, &pad.to_string());
     }
+    if env::var_os("CARGO_FEATURE_STD").is_none() {
+        script = without_std_parts(&script);
+    }
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
     fs::write(out_dir.join("fluxos.ld"), script).expect("write fluxos.ld");
     println!("cargo:rustc-link-search=native={}", out_dir.display());
+}
+
+/// Leaves out the lines from each `@STD_BEGIN@` to the next `@STD_END@`.
+fn without_std_parts(script: &str) -> String {
+    let mut kept = String::new();
+    let mut skipping = false;
+    for line in script.lines() {
+        let is_start = line.trim_start().starts_with("/* @STD_BEGIN@");
+        skipping |= is_start;
+        if !skipping {
+            kept.push_str(line);
+            kept.push('\n');
+        }
+        if line.trim_start().starts_with("/* @STD_END@") {
+            skipping = false;
+        }
+    }
+    kept
 }
 
 fn layout_pad(name: &str) -> u64 {

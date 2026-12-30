@@ -1,6 +1,7 @@
 # FluxOS
 
-Guest LibOS and runtime, built for `x86_64-unknown-none`. Public app APIs live in
+Guest LibOS and runtime, built for `x86_64-unknown-none`, or for
+`x86_64-unknown-fluxos` with the feature `std`. Public app APIs live in
 `thread`, `sync`, `time`, `net`, `hint`, and `fluxos::runtime`. Keep probes and
 allocator/scheduler internals under `fluxos::experimental`. Advisory task class
 and parallelism hints remain metadata-only; do not promise enforcement.
@@ -99,6 +100,27 @@ Consume stack-clean and host-initialized-network proof flags only during early
 boot before app execution. Reentry still scrubs stacks and must not reread mutable
 BootInfo as evidence. Args/env/blob are immutable boot configuration.
 
+## The Rust standard library
+
+The feature `std` adds what [the library](../fluxos-std/AGENTS.md) asks of FluxOS:
+`src/std_support.rs` (all functions that it calls), `src/futex.rs` (waiting, for its
+locks) and `src/tls.rs` (thread-local variables). Without the feature none of it is in
+a guest, and that must stay so: put new code, fields of `Thread` and parts of
+`fluxos.ld` for it behind the feature.
+
+- The scheduler loop sets the FS base in the one place that resumes threads. Any other
+  code that resumes a thread must do it too, or the thread uses the variables of the
+  thread that ran before it.
+- FluxOS code can run where no thread does, and must not use thread-local variables.
+  All vCPUs start with the same spare block, only so that a panic there can be reported.
+  After a vCPU has run a thread, a panic outside of threads uses that thread's variables.
+- `main` returning, or `exit(0)`, ends the VM like returning from `entry!(main)` does,
+  and another status counts as a crash. Other threads run until the VM is gone.
+- All threads have stacks of one size. The library refuses to start a thread that asks
+  for more.
+
+`hyperflux-vmm/tests/fluxos_std.rs` tests it with the guests in `../fluxos-std/guests`.
+
 ## Networking and metrics
 
 Read [Packet runtime contracts](docs/packet-runtime.md) when changing TCP progress,
@@ -111,6 +133,7 @@ Guest timing probes retain raw guest TSC for later host normalization. ABI field
 ownership and version rules live in [common](../hyperflux-common/AGENTS.md).
 
 Use `just test fluxos` from the root. It runs this crate's unit tests on the host
-(`just test fluxos-unit`), then guest behavior coverage through VMM tests. Plain
+(`just test fluxos-unit`), then guest behavior coverage through VMM tests, which need
+`rustup component add rust-src` for the guests that use the standard library. Plain
 `cargo test` does not run the unit tests, because the crate sets `test = false`.
 The host workspace build invokes the guest build through the VMM build script.
