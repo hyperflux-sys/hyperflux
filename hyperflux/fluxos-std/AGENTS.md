@@ -67,6 +67,29 @@ Files of the host can change while the guest reads them, like on a network files
 Every read leaves the VM, so read in large pieces, and do not ask for metadata that
 `read_dir` has already given.
 
+## Packages with C code
+
+Many packages compile C in their build scripts. For that, name the compiler in
+`.cargo/config.toml`, and depend on `fluxos-c-library`, with `use fluxos_c_library as _;`
+next to the one for `hyperflux_fluxos`:
+
+```toml
+[env]
+CC_x86_64_unknown_fluxos = { value = "../fluxos-std/c-library/cc.sh", relative = true }
+```
+
+`c-library/cc.sh` runs the host's `cc` without the headers of the host and with the
+options that code in FluxOS needs. The most important one is `-mno-red-zone`: interrupts
+use the stack of the code that they interrupt. Never compile C for a guest without it.
+
+C code must not change the rounding mode for longer than one call from Rust
+(`_mm_setcsr`): FluxOS does not save it when a thread waits.
+
+[`c-library`](c-library/src/lib.rs) has only the functions that a program has needed so
+far, and is no way to run programs written for Linux. Output and formatting of text are
+unsupported operations as above, because packages use them for logs only. Cargo does not
+notice changes of `cc.sh` and `include/`: run `cargo clean` after one.
+
 ## Test
 
 `just test fluxos` builds the library and the guests, and runs them in VMs, also while

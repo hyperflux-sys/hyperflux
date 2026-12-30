@@ -1,0 +1,11 @@
+[workspace]
+
+[package]
+name = "fluxos-c-library"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "The functions of the C library that packages with C code need in FluxOS"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("fluxos"))'] }

@@ -282,11 +282,16 @@ fn build_std_guests(std_dir: &Path) {
     // `rustc-wrapper.sh`, which `build.sh` touches.
     for input in [
         "build.sh",
+        "c-library/Cargo.toml",
+        "c-library/cc.sh",
+        "c-library/include",
+        "c-library/src",
         "library",
         "library.patch",
         "x86_64-unknown-fluxos.json",
         "guests/.cargo/config.toml",
         "guests/Cargo.toml",
+        "guests/build.rs",
         "guests/src",
     ] {
         rerun_if_changed(std_dir.join(input));
