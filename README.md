@@ -59,6 +59,12 @@ HyperFlux cold start was 1.37 ms with one vCPU and 1.85 ms with eight.
 Four VMs share 11 cores while the load on two of them changes. Click the picture to
 watch the video, or [run the demo](demo/README.md) yourself.
 
+### Every tool of an agent in its own VM
+
+Code search, code definitions and JSON queries each run in a VM that has no core until
+an agent calls it. Then it gets up to eight, and gives them back when the answer is out.
+[Run the demo](demo/agent-tools/README.md) with your own agent.
+
 ## How it works
 
 ```mermaid

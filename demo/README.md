@@ -8,6 +8,9 @@ moves cores to where the work is, thousands of times per second.
 
 Click the picture to watch the video (76 seconds).
 
+In [another demo](agent-tools/README.md), an AI agent calls tools that each have a VM of
+their own.
+
 | VM | Class | Work |
 | --- | --- | --- |
 | `cache-a`, `cache-b` | latency-critical | memcached, 1 to 8 cores each; the client sends the requests |
