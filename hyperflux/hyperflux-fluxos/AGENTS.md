@@ -24,6 +24,9 @@ early boot derives vCPU identity from the initial stack.
 - A thread's descriptor is freed when its last `ThreadRef` goes. Anything that stores
   a thread for another vCPU to use holds one, and whoever takes the thread out drops
   it after the wake. A wait removes its own entry from every list before it returns.
+- A timed park can end before the time is up and without a wake that was meant for
+  it, for example when the vCPU loses its core. Code that promises a time looks at the
+  clock and parks again, as `time::sleep` does.
 - To look at a sibling's movable queue, read its entry in `SCAN_LINES` and its
   bit in `PARKED_DRAINING`, not the queue under its lock: idle vCPUs poll every
   sibling, and locking to look delays wakes. An entry can be stale; check again

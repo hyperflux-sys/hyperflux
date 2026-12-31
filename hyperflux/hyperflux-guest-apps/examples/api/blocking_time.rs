@@ -49,9 +49,11 @@ fn main() {
     assert!(park_timeout(Duration::from_millis(2)).timed_out());
     assert!(time::timeout(Duration::from_millis(2)).timed_out());
 
+    // An unpark ends a park, but not a sleep.
+    current().unpark_handle().unpark();
     let sleep_start = Instant::now();
     time::sleep(Duration::from_millis(3));
-    assert!(sleep_start.elapsed() >= Duration::from_millis(1));
+    assert!(sleep_start.elapsed() >= Duration::from_millis(3));
 
     let deadline_base = Instant::now();
     let deadline = deadline_base
@@ -61,15 +63,12 @@ fn main() {
         deadline.checked_sub(Duration::from_millis(1)).is_some(),
         "checked_sub should stay in range for nearby deadlines"
     );
+    current().unpark_handle().unpark();
     time::sleep_until(deadline);
-    let after_deadline = Instant::now();
     assert!(
-        after_deadline
-            .checked_duration_since(deadline_base)
-            .expect("checked_duration_since should succeed")
-            >= Duration::from_millis(1)
+        Instant::now().checked_duration_since(deadline).is_some(),
+        "sleep_until should not end before the deadline"
     );
-    assert!(after_deadline.saturating_duration_since(deadline_base) >= Duration::from_millis(1));
 
     serial_println!("api_blocking_time: success");
 }

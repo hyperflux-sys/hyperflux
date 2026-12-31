@@ -9,8 +9,8 @@ use core::time::Duration;
 
 use hyperflux_fluxos::fluxos::runtime;
 use hyperflux_fluxos::sync::{CancellationToken, mpsc};
-use hyperflux_fluxos::time;
-use hyperflux_fluxos::{serial_println, spawn, spawn_closure};
+use hyperflux_fluxos::time::{self, Instant};
+use hyperflux_fluxos::{current, serial_println, spawn, spawn_closure};
 
 hyperflux_fluxos::entry!(main);
 
@@ -46,6 +46,15 @@ fn main() {
         "sleep_cancelable should wake on token cancellation"
     );
     sleep_canceller.join();
+
+    // An unpark is no cancellation.
+    current().unpark_handle().unpark();
+    let sleep_start = Instant::now();
+    assert_eq!(
+        time::sleep_cancelable(Duration::from_millis(3), &CancellationToken::new()),
+        Ok(())
+    );
+    assert!(sleep_start.elapsed() >= Duration::from_millis(3));
 
     let join_handle = spawn(long_join_worker).expect("join worker should spawn");
     assert_eq!(
