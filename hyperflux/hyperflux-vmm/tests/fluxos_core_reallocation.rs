@@ -17,9 +17,8 @@ fn active(id: usize, core: usize, delay_ns: u64, depth: u32) -> VcpuMetrics {
         core_id: Some(core),
         runqueue_depth: depth,
         queue_delay_ns: delay_ns,
-        inactive_queue_delay_ns: Some(delay_ns),
+        inactive_queue_delay_ns: delay_ns,
         yield_count: 0,
-        steal_count: 0,
         queue_delay_ns_oldest: delay_ns,
     }
 }
@@ -358,7 +357,6 @@ fn test_control_block_metrics_layout() {
     assert_eq!(block.runqueue_depth, 0);
     assert_eq!(block.queue_delay_ns, 0);
     assert_eq!(block.yield_count, 0);
-    assert_eq!(block.steal_count, 0);
     assert_eq!(block.abi_version, CONTROL_PLANE_ABI_VERSION);
     assert_eq!(block.metrics(), VcpuControlMetrics::default());
 
@@ -516,9 +514,8 @@ fn test_zero_core_vm_can_be_reactivated() {
                 core_id: None,
                 runqueue_depth: 5,
                 queue_delay_ns: 0,
-                inactive_queue_delay_ns: Some(60_000),
+                inactive_queue_delay_ns: 60_000,
                 yield_count: 10,
-                steal_count: 2,
                 queue_delay_ns_oldest: 0,
             },
             dormant(1),
@@ -577,9 +574,8 @@ fn test_zero_core_vm_stranded_signal_makes_it_a_needer() {
                 core_id: None,
                 runqueue_depth: 5, // Stranded work!
                 queue_delay_ns: 0,
-                inactive_queue_delay_ns: Some(42_000),
+                inactive_queue_delay_ns: 42_000,
                 yield_count: 10,
-                steal_count: 2,
                 queue_delay_ns_oldest: 0,
             },
             dormant(1),

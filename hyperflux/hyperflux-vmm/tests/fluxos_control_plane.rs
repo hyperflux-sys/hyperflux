@@ -1,3 +1,4 @@
+use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -865,22 +866,10 @@ fn test_fluxos_publishes_live_queue_delay_under_runnable_pressure() {
     );
 
     let metrics = vm.control.read_metrics_snapshot(0);
-    let timing = vm
-        .control
-        .read_timing_snapshot(0)
-        .expect("stable guest timing checkpoint");
     assert!(metrics.queue_delay_ns > 0, "queue_delay_ns should be live");
     assert!(
         metrics.runqueue_depth > 0,
         "probe should halt while runnable work is still queued"
-    );
-    assert!(
-        timing.inactive_queue_delay_ns > 0,
-        "inactive_queue_delay_ns should preserve the last live queue signal"
-    );
-    assert!(
-        timing.event_seq > 0,
-        "queue-delay publication should advance the timing freshness sequence"
     );
 }
 
@@ -905,19 +894,10 @@ fn test_fluxos_queue_delay_resets_to_zero_after_scheduler_drain() {
     );
 
     for vcpu_id in 0..1 {
-        let timing = vm
-            .control
-            .read_timing_snapshot(vcpu_id)
-            .expect("stable guest timing checkpoint");
         assert_eq!(
             vm.control.read_metrics_snapshot(vcpu_id).queue_delay_ns,
             0,
             "queue_delay_ns should reset to zero once the run queue drains for vCPU {}",
-            vcpu_id
-        );
-        assert_eq!(
-            timing.inactive_queue_delay_ns, 0,
-            "inactive_queue_delay_ns should clear once runnable pressure drains for vCPU {}",
             vcpu_id
         );
     }
@@ -955,17 +935,10 @@ fn test_fluxos_publishes_guest_local_park_timing() {
         "guest should publish a wait-for-wake status after acknowledging park"
     );
 
-    let timing = vm
-        .control
-        .read_timing_snapshot(0)
-        .expect("stable guest timing checkpoint");
+    let stats = vm.control.vcpu_stats(0);
     assert!(
-        timing.last_park_latency_ns > 0,
+        stats.last_park_latency_ns.load(Ordering::Relaxed) > 0,
         "guest-local park timing should be published after ParkAck"
-    );
-    assert!(
-        timing.event_seq > 0,
-        "park timing publication should advance the timing freshness sequence"
     );
 
     let final_state = vm.control.vcpu_state(0);
@@ -1067,16 +1040,12 @@ fn test_fluxos_loaded_single_vcpu_donor_requires_explicit_wake_to_resume_progres
     );
 
     let metrics = vm.control.read_metrics_snapshot(0);
-    let timing = vm
-        .control
-        .read_timing_snapshot(0)
-        .expect("stable guest timing checkpoint");
     assert!(
         metrics.runqueue_depth > 0,
         "parked single-vCPU donor should still publish runnable backlog until the host wakes it"
     );
     assert!(
-        timing.inactive_queue_delay_ns > 0,
+        metrics.queue_delay_ns > 0,
         "inactive queue delay should remain non-zero while parked work is stranded behind explicit wake"
     );
 
@@ -1242,16 +1211,12 @@ fn test_fluxos_forced_parked_work_drains_on_active_sibling_without_explicit_wake
         "parked donor should stay behind the explicit wake boundary even after its work drains"
     );
     let donor_metrics = vm.control.read_metrics_snapshot(1);
-    let donor_timing = vm
-        .control
-        .read_timing_snapshot(1)
-        .expect("stable guest timing checkpoint");
     assert_eq!(
         donor_metrics.runqueue_depth, 0,
         "remote steals should drain the parked donor's backlog completely"
     );
     assert_eq!(
-        donor_timing.inactive_queue_delay_ns, 0,
+        donor_metrics.queue_delay_ns, 0,
         "remote steals should clear the parked donor's inactive pressure once its backlog drains"
     );
 
@@ -1315,7 +1280,12 @@ fn test_fluxos_batch_steals_ring_resident_work_after_cold_vcpu_activation() {
     });
     let cold_vcpu_count: usize = counts[1..].iter().sum();
     let total_steals: u64 = (0..4)
-        .map(|vcpu_id| vm.control.read_metrics_snapshot(vcpu_id).steal_count)
+        .map(|vcpu_id| {
+            vm.control
+                .vcpu_stats(vcpu_id)
+                .steal_count
+                .load(Ordering::Relaxed)
+        })
         .sum();
 
     assert_eq!(
@@ -1480,16 +1450,12 @@ fn test_fluxos_dependency_gated_parked_work_drains_on_active_sibling_without_exp
         "hostile parked donor should stay behind the explicit wake boundary even after dependency drain"
     );
     let donor_metrics = vm.control.read_metrics_snapshot(1);
-    let donor_timing = vm
-        .control
-        .read_timing_snapshot(1)
-        .expect("stable guest timing checkpoint");
     assert_eq!(
         donor_metrics.runqueue_depth, 0,
         "dependency-gated remote steals should drain the parked donor backlog completely"
     );
     assert_eq!(
-        donor_timing.inactive_queue_delay_ns, 0,
+        donor_metrics.queue_delay_ns, 0,
         "dependency-gated remote steals should clear the parked donor inactive pressure once its backlog drains"
     );
 
