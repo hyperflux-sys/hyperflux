@@ -1,21 +1,25 @@
 //! Serves `api_net_client` over Packet networking.
 //!
 //! Together the two guests cover the TCP calls that the other Packet guests do
-//! not use: the `try_*` variants, `tcp_connect`, `tcp_listen`, `connect_raw`
-//! and two open connections that are answered in the opposite order.
+//! not use: the `try_*` variants, those with a time limit, `tcp_connect`,
+//! `tcp_listen`, `connect_raw` and two open connections that are answered in the
+//! opposite order.
 
 #![no_std]
 #![no_main]
 
+use core::time::Duration;
+
 use hyperflux_fluxos::net::{TcpListener, TcpStream, tcp_listen};
 use hyperflux_fluxos::serial_println;
+use hyperflux_fluxos::time::Instant;
 
 hyperflux_fluxos::entry!(main);
 
 const PORT: u16 = 34008;
 
-fn recv_request(stream: &TcpStream) -> [u8; 2] {
-    let mut request = [0u8; 2];
+fn recv_request<const LEN: usize>(stream: &TcpStream) -> [u8; LEN] {
+    let mut request = [0u8; LEN];
     let mut received = 0;
     while received < request.len() {
         let n = stream
@@ -40,6 +44,16 @@ fn main() {
             .is_none(),
         "try_accept should find no connection before the client starts"
     );
+    let start = Instant::now();
+    let timeout = Duration::from_millis(100);
+    assert!(
+        listener
+            .accept_timeout(timeout)
+            .expect("accept_timeout should not fail")
+            .is_none(),
+        "accept_timeout should find no connection before the client starts"
+    );
+    assert!(start.elapsed() >= timeout);
     serial_println!("api_net_listener: listening");
 
     let mut a = listener.accept().expect("accept should succeed");
@@ -59,6 +73,15 @@ fn main() {
         Some(4)
     );
     assert_eq!(&recv_request(&a), b"A2");
+
+    let mut left = u32::from_be_bytes(recv_request(&b)) as usize;
+    let mut buf = [0u8; 4096];
+    while left > 0 {
+        let n = a.recv(&mut buf).expect("recv should succeed");
+        assert!(n > 0 && n <= left, "got {} bytes with {} left", n, left);
+        left -= n;
+    }
+    assert_eq!(a.send(b"DONE").expect("send should succeed"), 4);
 
     a.close();
     b.close();

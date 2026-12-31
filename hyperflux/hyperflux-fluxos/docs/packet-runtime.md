@@ -14,11 +14,13 @@ Guest-side TCP via the queue-group shared-memory ABI:
   - Data that the peer does not acknowledge is sent again, after 200 ms at first and then
     after twice as long each time, up to 2 minutes. After about 15 minutes the connection
     fails with `TimedOut`. These limits are those of Linux.
+  - `connect_timeout`, `send_timeout` and `recv_timeout` stop waiting earlier. A VM in which
+    all threads wait gives up its core also when some waits have a time limit.
   - Closing a connection does not wait. FluxOS keeps it until the peer has everything
     and has closed it too, for at most a minute after its last acknowledgement, or 100
     seconds without one. If the program did not receive all that arrived, or more
     arrives later, the peer gets a reset.
-- `TcpListener`: `bind(port, backlog)`, `accept`, `try_accept`, `close`, and
+- `TcpListener`: `bind(port, backlog)`, `accept`, `accept_timeout`, `try_accept`, `close`, and
   `serve(max_open, handler)`, which runs a handler for every connection on a thread of its own
 
 Networked guests use `Packet`, which runs the FluxOS TCP/IP stack over a shared-memory Ethernet device with static IPv4/MAC/effective MTU provided in `NetDeviceConfig`; blocking Packet connect/send/recv/accept park on per-socket readiness events instead of yield-looping. When the VMM sets `BOOT_INFO_FLAG_NET_REGION_HOST_INIT`, Packet init treats `NetDeviceConfig`, `NetRegionHeader.packet_buf_size`, and lane metadata as host-authoritative after ABI/header validation. The Packet TCP behavior is Caladan-parity for the benchmark path: MSS and window-scale negotiation, RFC-style acceptability/RST handling, bounded out-of-order receive drain, delayed ACKs, zero-window probes, fast retransmit, RTO retransmit, and full close-state coverage through `CLOSING`/`TIME_WAIT`. Jumbo MTUs are host-policy controlled; FluxOS sizes TX/RX shared-memory frame copies, TCP MSS, and TCP mbuf capacity from the host-published effective MTU/slot size. VMs default to disabled networking unless Packet is configured explicitly. Packet lane count is topology-derived as `min(configured_vcpus, 64)`, matching the runtime progress lane space; workload scripts and guest boot env do not select Packet lane counts.

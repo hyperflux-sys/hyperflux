@@ -3,13 +3,23 @@
 #![no_std]
 #![no_main]
 
+extern crate alloc;
+
+use alloc::vec;
+use core::time::Duration;
+
+use hyperflux_common::NetError;
 use hyperflux_fluxos::net::{Ipv4Addr, SocketAddrV4, TcpStream, tcp_connect};
 use hyperflux_fluxos::serial_println;
+use hyperflux_fluxos::time::Instant;
 
 hyperflux_fluxos::entry!(main);
 
 const SERVER: Ipv4Addr = Ipv4Addr::new(10, 77, 0, 24);
 const PORT: u16 = 34008;
+/// No VM has this address.
+const NOBODY: Ipv4Addr = Ipv4Addr::new(10, 77, 0, 99);
+const TIMEOUT: Duration = Duration::from_millis(100);
 
 fn recv_reply(stream: &TcpStream) -> [u8; 4] {
     let mut reply = [0u8; 4];
@@ -34,6 +44,19 @@ fn assert_no_data(stream: &TcpStream) {
     );
 }
 
+/// Runs `wait`, which should give up when its time is up.
+fn check_timeout<T>(wait: impl FnOnce() -> T) -> T {
+    let start = Instant::now();
+    let result = wait();
+    let waited = start.elapsed();
+    assert!(
+        waited >= TIMEOUT && waited < TIMEOUT * 10,
+        "waited for {:?}",
+        waited
+    );
+    result
+}
+
 fn main() {
     let addr = SocketAddrV4::new(SERVER, PORT);
     assert_eq!(addr.ip().octets(), [10, 77, 0, 24]);
@@ -55,6 +78,20 @@ fn main() {
     assert_eq!(&recv_reply(&a), b"A-OK");
     assert_no_data(&b);
     assert_eq!(a.send(b"A2").expect("send should succeed"), 2);
+
+    let nobody = SocketAddrV4::new(NOBODY, PORT);
+    assert_eq!(
+        check_timeout(|| TcpStream::connect_timeout(nobody, TIMEOUT)).err(),
+        Some(NetError::TimedOut)
+    );
+    let read = check_timeout(|| a.recv_timeout(&mut [0], TIMEOUT));
+    assert_eq!(read, Ok(None));
+    // The server reads this only when it knows how much came through.
+    let data = vec![b'x'; 1024 * 1024];
+    let sent = check_timeout(|| a.send_timeout(&data, TIMEOUT)).expect("send_timeout");
+    assert!(sent > 0 && sent < data.len(), "sent {} bytes", sent);
+    assert_eq!(b.send(&(sent as u32).to_be_bytes()), Ok(4));
+    assert_eq!(&recv_reply(&a), b"DONE");
 
     b.close();
     a.close();
