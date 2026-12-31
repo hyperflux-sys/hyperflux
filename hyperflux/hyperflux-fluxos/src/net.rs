@@ -2368,6 +2368,12 @@ impl PacketRuntime {
         Ok(ready)
     }
 
+    fn stream_error(&self, handle: &PacketStreamHandle) -> Option<NetError> {
+        self.shards[handle.shard_id]
+            .stack
+            .error_for_handle(&handle.conn)
+    }
+
     fn prepare_stream_wait(
         &self,
         handle: &PacketStreamHandle,
@@ -3456,55 +3462,47 @@ fn packet_listener_waiters(listener_id: u32) -> Result<Arc<PacketListenerWaiters
 }
 
 fn packet_connect(addr: SocketAddrV4) -> Result<TcpStream, NetError> {
-    let handle = with_packet_runtime(|runtime| {
+    // Dropping it closes the connection, also when connecting fails.
+    let stream = TcpStream::packet(with_packet_runtime(|runtime| {
         let stream_id = runtime.connect(addr)?;
         runtime.stream_handle(stream_id)
-    })?;
+    })?);
+    let handle = &stream.handle;
 
     loop {
-        let result = with_packet_runtime(|runtime| {
-            let ready = runtime.stream_ready_state(&handle)?;
-            if ready.connect && !ready.closed {
-                Ok(Some(()))
-            } else if ready.closed {
-                Err(NetError::ConnectionRefused)
-            } else {
-                Ok(None)
-            }
-        })?;
-        if result.is_some() {
-            return Ok(TcpStream::packet(handle));
+        if packet_connect_finished(handle)? {
+            break;
         }
-
         let _interest = PacketWakeInterestGuard::arm(NET_WAKE_INTEREST_RX | NET_WAKE_INTEREST_TX);
         if packet_softirq_progress_stream_before_block(
             PacketSoftirqReason::ExternalIoBlocked,
             handle.stream_id,
-        ) {
-            let result = with_packet_runtime(|runtime| {
-                let ready = runtime.stream_ready_state(&handle)?;
-                if ready.connect && !ready.closed {
-                    Ok(Some(()))
-                } else if ready.closed {
-                    Err(NetError::ConnectionRefused)
-                } else {
-                    Ok(None)
-                }
-            })?;
-            if result.is_some() {
-                return Ok(TcpStream::packet(handle));
-            }
+        ) && packet_connect_finished(handle)?
+        {
+            break;
         }
         match with_packet_runtime(|runtime| {
-            runtime.prepare_stream_wait(&handle, PacketStreamWaitKind::Connect)
+            runtime.prepare_stream_wait(handle, PacketStreamWaitKind::Connect)
         })? {
-            PacketPreparedWait::Ready => continue,
-            PacketPreparedWait::Closed => return Err(NetError::ConnectionRefused),
+            PacketPreparedWait::Ready | PacketPreparedWait::Closed => continue,
             PacketPreparedWait::Park(thread) => {
                 handle.waiters.connect_ready.park_registered(thread)
             }
         }
     }
+    Ok(stream)
+}
+
+/// Whether the peer has accepted the connection, or the reason why it never will.
+fn packet_connect_finished(handle: &PacketStreamHandle) -> Result<bool, NetError> {
+    with_packet_runtime(|runtime| {
+        let ready = runtime.stream_ready_state(handle)?;
+        if ready.closed {
+            let error = runtime.stream_error(handle);
+            return Err(error.unwrap_or(NetError::ConnectionReset));
+        }
+        Ok(ready.connect)
+    })
 }
 
 fn packet_stream_send(handle: &PacketStreamHandle, data: &[u8]) -> Result<usize, NetError> {
@@ -3761,10 +3759,17 @@ impl TcpStream {
         packet_stream_try_send(&self.handle, data)
     }
 
+    /// Waits for data and returns how much it stored in `buf`. 0 means that the peer
+    /// has sent everything.
+    ///
+    /// Fails with [`NetError::ConnectionReset`] if the peer resets the connection.
+    /// What arrived before that comes first.
     pub fn recv(&self, buf: &mut [u8]) -> Result<usize, NetError> {
         packet_stream_recv(&self.handle, buf)
     }
 
+    /// Like [`recv`](Self::recv), but does not wait. `None` means that there is
+    /// nothing now.
     pub fn try_recv(&self, buf: &mut [u8]) -> Result<Option<usize>, NetError> {
         packet_stream_try_recv(&self.handle, buf)
     }

@@ -2,7 +2,7 @@
 #![no_main]
 
 //! Sends more than the client's window holds to a client that never reads, and
-//! checks that the send fails once the connection is reset.
+//! checks that sending and receiving fail once the connection is reset.
 
 extern crate alloc;
 
@@ -24,5 +24,6 @@ fn main() {
     serial_println!("packet_reset_server: sending");
     assert_eq!(stream.send(&answer), Err(NetError::ConnectionReset));
     assert_eq!(stream.try_send(&answer), Err(NetError::ConnectionReset));
+    assert_eq!(stream.recv(&mut [0]), Err(NetError::ConnectionReset));
     serial_println!("packet_reset_server: success");
 }

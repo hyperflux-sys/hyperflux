@@ -729,7 +729,14 @@ struct TcpConn {
     rx_ooo_bytes: usize,
     rx_bytes: usize,
     unacked: VecDeque<TxSegment>,
+    /// Nothing more comes after what was received. This is a normal end, also if the
+    /// connection fails later.
     rx_closed: bool,
+    /// Why the connection ended, if it did not end normally.
+    error: Option<NetError>,
+    /// The program has the connection open. It may still read what has arrived,
+    /// even after the connection is removed.
+    held: bool,
     /// When to remove the connection, if `ends_at_deadline`.
     close_ready_us: u64,
     last_arp_us: u64,
@@ -765,7 +772,7 @@ impl TcpConn {
         if self.is_active() {
             Ok(())
         } else {
-            Err(NetError::ConnectionReset)
+            Err(self.error.unwrap_or(NetError::ConnectionReset))
         }
     }
 
@@ -925,6 +932,11 @@ impl FluxTcpStack {
 
     pub(crate) fn conn_handle(&self, conn_id: u32) -> Option<TcpConnHandle> {
         self.conn_ref(conn_id).map(|inner| TcpConnHandle { inner })
+    }
+
+    /// Why the connection ended, if it did not end normally.
+    pub(crate) fn error_for_handle(&self, handle: &TcpConnHandle) -> Option<NetError> {
+        handle.inner.lock().error
     }
 
     pub(crate) fn ready_state_for_handle(
@@ -1194,6 +1206,7 @@ impl FluxTcpStack {
             // A client can reset its connection while it waits here, and the
             // timer then removes it. That is no reason for `accept` to fail.
             if let Some(conn) = self.conn_handle(conn_id) {
+                conn.inner.lock().held = true;
                 return Ok(Some((conn_id, conn)));
             }
         }
@@ -1257,6 +1270,8 @@ impl FluxTcpStack {
             rx_bytes: 0,
             unacked: VecDeque::new(),
             rx_closed: false,
+            error: None,
+            held: true,
             close_ready_us: 0,
             last_arp_us: 0,
             delayed_ack_deadline_us: 0,
@@ -1628,12 +1643,12 @@ impl FluxTcpStack {
             return Ok(Some(0));
         }
         if conn.rx_bytes == 0 {
-            let result = if conn.rx_closed || !conn.is_active() {
-                Ok(Some(0))
-            } else {
-                Ok(None)
+            return match conn.error {
+                _ if conn.rx_closed => Ok(Some(0)),
+                Some(error) => Err(error),
+                None if !conn.is_active() => Ok(Some(0)),
+                None => Ok(None),
             };
-            return result;
         }
 
         let mut copied = 0usize;
@@ -1691,6 +1706,8 @@ impl FluxTcpStack {
         } else {
             self.apply_close_locked(&mut conn, now_us);
         }
+        conn.held = false;
+        self.recycle_unread(&mut conn);
         self.update_conn_timer_deadline(&mut conn);
         Some(key)
     }
@@ -2176,6 +2193,8 @@ impl FluxTcpStack {
                 rx_bytes: 0,
                 unacked: VecDeque::new(),
                 rx_closed: false,
+                error: None,
+                held: false,
                 close_ready_us: now_us.saturating_add(TCP_HANDSHAKE_TIMEOUT_US),
                 last_arp_us: 0,
                 delayed_ack_deadline_us: 0,
@@ -2245,9 +2264,7 @@ impl FluxTcpStack {
                     && seq_lte(conn.snd_una, view.tcp.ack)
                     && seq_lte(view.tcp.ack, conn.snd_nxt)
                 {
-                    conn.state = TcpState::Closed;
-                    conn.rx_closed = true;
-                    conn.close_ready_us = now_us.saturating_add(TCP_CLOSED_REAP_US);
+                    self.fail(&mut conn, NetError::ConnectionRefused, now_us);
                 }
                 finish!(true);
             }
@@ -2302,17 +2319,17 @@ impl FluxTcpStack {
         }
 
         if view.tcp.flags & TCP_RST != 0 {
-            conn.state = TcpState::Closed;
-            conn.rx_closed = true;
-            conn.close_ready_us = now_us.saturating_add(TCP_CLOSED_REAP_US);
+            // In `TimeWait`, both sides have everything. The peer has forgotten the
+            // connection, and answers a late packet with a reset.
+            if conn.state != TcpState::TimeWait {
+                self.fail(&mut conn, NetError::ConnectionReset, now_us);
+            }
             finish!(true);
         }
 
         if view.tcp.flags & TCP_SYN != 0 {
             self.queue_reset_for_view(&view);
-            conn.state = TcpState::Closed;
-            conn.rx_closed = true;
-            conn.close_ready_us = now_us.saturating_add(TCP_CLOSED_REAP_US);
+            self.fail(&mut conn, NetError::ConnectionReset, now_us);
             finish!(true);
         }
 
@@ -2751,6 +2768,17 @@ impl FluxTcpStack {
         note_ack_advertised(conn);
     }
 
+    /// Ends the connection at once. Nothing more is sent, but the program can still
+    /// read what arrived before.
+    fn fail(&self, conn: &mut TcpConn, error: NetError, now_us: u64) {
+        conn.state = TcpState::Closed;
+        conn.error = Some(error);
+        conn.delayed_ack_deadline_us = 0;
+        conn.zero_wnd_probe_deadline_us = 0;
+        conn.close_ready_us = now_us.saturating_add(TCP_CLOSED_REAP_US);
+        self.recycle_unacked(conn);
+    }
+
     fn apply_close_locked(&self, conn: &mut TcpConn, now_us: u64) {
         match conn.state {
             TcpState::SynSent | TcpState::SynReceived | TcpState::Established => {
@@ -2971,12 +2999,24 @@ impl FluxTcpStack {
     }
 
     fn recycle_conn_payloads(&self, conn: &mut TcpConn) {
-        while let Some(chunk) = conn.rxq.pop_front() {
-            self.recycle_rx_payload(chunk.data);
+        if !conn.held {
+            self.recycle_unread(conn);
         }
         while let Some(segment) = conn.rx_ooo.pop_front() {
             self.recycle_rx_payload(segment.data);
         }
+        self.recycle_unacked(conn);
+    }
+
+    /// Drops what has arrived and nobody can read any more.
+    fn recycle_unread(&self, conn: &mut TcpConn) {
+        while let Some(chunk) = conn.rxq.pop_front() {
+            self.recycle_rx_payload(chunk.data);
+        }
+        conn.rx_bytes = 0;
+    }
+
+    fn recycle_unacked(&self, conn: &mut TcpConn) {
         while let Some(segment) = conn.unacked.pop_front() {
             self.recycle_tx_payload(segment.payload);
         }
@@ -4639,6 +4679,89 @@ mod tests {
             reset
         );
         assert!(publisher.frames.is_empty());
+    }
+
+    #[test]
+    fn a_reset_is_an_error_after_the_data_before_it() {
+        let mut stack = FluxTcpStack::new(config());
+        let (_listener, conn, server_next) = establish_passive(&mut stack, 1);
+        let handle = stack.conn_handle(conn).expect("connection handle");
+        let data = tcp_test_frame(CLIENT_ISN + 1, server_next, TCP_ACK, b"half", None);
+        assert!(stack.process_frame(&data, 30));
+        let rst = tcp_test_frame(CLIENT_ISN + 5, 0, TCP_RST, &[], None);
+        assert!(stack.process_frame(&rst, 40));
+
+        // A slow reader gets the data even after the connection is removed.
+        assert!(stack.poll_timers(40 + TCP_CLOSED_REAP_US));
+        assert_eq!(conn_count(&stack), 0);
+        let mut out = [0u8; 8];
+        let mut recv = || stack.try_recv_handle(&handle, &mut out, 1_000_000);
+        assert_eq!(recv(), Ok(Some(4)));
+        assert_eq!(recv(), Err(NetError::ConnectionReset));
+        assert_eq!(recv(), Err(NetError::ConnectionReset));
+    }
+
+    #[test]
+    fn a_reset_after_the_end_is_no_error_for_receiving() {
+        let mut stack = FluxTcpStack::new(config());
+        let (_listener, conn, server_next) = establish_passive(&mut stack, 1);
+        let flags = TCP_ACK | TCP_FIN;
+        let all = tcp_test_frame(CLIENT_ISN + 1, server_next, flags, b"all", None);
+        assert!(stack.process_frame(&all, 30));
+        let rst = tcp_test_frame(CLIENT_ISN + 5, 0, TCP_RST, &[], None);
+        assert!(stack.process_frame(&rst, 40));
+
+        let mut out = [0u8; 8];
+        assert_eq!(stack.try_recv(conn, &mut out, 50), Ok(Some(3)));
+        assert_eq!(stack.try_recv(conn, &mut out, 50), Ok(Some(0)));
+        assert_eq!(
+            stack.try_send(conn, b"x", 50),
+            Err(NetError::ConnectionReset)
+        );
+    }
+
+    #[test]
+    fn closing_frees_unread_data_and_so_does_an_unaccepted_connection() {
+        let mut stack = FluxTcpStack::new(config());
+        let (_listener, conn, server_next) = establish_passive(&mut stack, 1);
+        let data = tcp_test_frame(CLIENT_ISN + 1, server_next, TCP_ACK, &[7; 1000], None);
+        assert!(stack.process_frame(&data, 30));
+        assert_eq!(stack.mbufs.lock().free_mbufs.len(), 0);
+        stack.close(conn, 40);
+        assert_eq!(stack.mbufs.lock().free_mbufs.len(), 1);
+
+        let stack = FluxTcpStack::new(config());
+        stack.listen(SERVER_PORT, 1).unwrap();
+        let syn = tcp_test_frame(CLIENT_ISN, 0, TCP_SYN, &[], Some(1460));
+        assert!(stack.process_frame(&syn, 10));
+        let syn_ack = stack.pop_pending_tx_frame_for_test().unwrap();
+        let server_next = parse_tcp_packet(&syn_ack).unwrap().tcp.seq + 1;
+        let data = tcp_test_frame(CLIENT_ISN + 1, server_next, TCP_ACK, &[7; 1000], None);
+        assert!(stack.process_frame(&data, 20));
+        let rst = tcp_test_frame(CLIENT_ISN + 1001, 0, TCP_RST, &[], None);
+        assert!(stack.process_frame(&rst, 30));
+        assert!(stack.poll_timers(30 + TCP_CLOSED_REAP_US));
+        assert_eq!(stack.mbufs.lock().free_mbufs.len(), 1);
+    }
+
+    #[test]
+    fn a_refused_connection_says_so() {
+        let stack = FluxTcpStack::new(config());
+        assert!(stack.process_frame(&arp_reply(), 5));
+        let conn = stack
+            .connect(REMOTE_IP, CLIENT_PORT, SERVER_PORT, 10)
+            .unwrap();
+        let handle = stack.conn_handle(conn).unwrap();
+        let syn = stack.pop_pending_tx_frame_for_test().expect("SYN emitted");
+        let iss = parse_tcp_packet(&syn).unwrap().tcp.seq;
+        assert_eq!(stack.error_for_handle(&handle), None);
+        let rst = tcp_test_frame(0, iss + 1, TCP_RST | TCP_ACK, &[], None);
+        assert!(stack.process_frame(&rst, 20));
+        assert!(stack.ready_state(conn).unwrap().closed);
+        assert_eq!(
+            stack.error_for_handle(&handle),
+            Some(NetError::ConnectionRefused)
+        );
     }
 
     #[test]

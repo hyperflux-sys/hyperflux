@@ -6,8 +6,9 @@ retained buffers, or voluntary idle behavior.
 
 Guest-side TCP via the queue-group shared-memory ABI:
 - `TcpStream`: `connect(SocketAddrV4)`, `connect_raw(ip, port)`, `send`, `recv`, `try_send`, `try_recv`, `close`
-  - After the peer resets the connection, `send` and `try_send` fail with
-    `ConnectionReset`. `recv` still returns 0, the same as at a normal end.
+  - After the peer resets the connection, sending and receiving fail with
+    `ConnectionReset`. What arrived before the reset can still be received. If the peer
+    had ended the connection before, receiving returns 0 as usual.
 - `TcpListener`: `bind(port, backlog)`, `accept`, `try_accept`, `close`, and
   `serve(max_open, handler)`, which runs a handler for every connection on a thread of its own
 
