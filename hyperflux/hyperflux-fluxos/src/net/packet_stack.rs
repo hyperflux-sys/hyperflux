@@ -787,14 +787,23 @@ impl TcpConn {
         !matches!(self.state, TcpState::TimeWait | TcpState::Closed)
     }
 
-    /// A closed connection never takes data again. Senders need an error here,
-    /// because `None` tells them to wait and a closed connection ends every wait.
-    fn check_not_closed(&self) -> Result<(), NetError> {
-        if self.is_active() {
-            Ok(())
-        } else {
-            Err(self.error.unwrap_or(NetError::ConnectionReset))
+    /// A connection that is closed for sending never takes data again. Senders need
+    /// an error here, because `None` tells them to wait.
+    fn check_open_for_sending(&self) -> Result<(), NetError> {
+        match self.error {
+            Some(error) => Err(error),
+            None if self.closed_for_sending() || !self.is_active() => Err(NetError::BrokenPipe),
+            None => Ok(()),
         }
+    }
+
+    /// The program has said that it sends nothing more.
+    fn closed_for_sending(&self) -> bool {
+        self.tx_close_pending
+            || matches!(
+                self.state,
+                TcpState::FinWait1 | TcpState::FinWait2 | TcpState::Closing | TcpState::LastAck
+            )
     }
 
     /// When to send the oldest data again, or 0.
@@ -1065,6 +1074,45 @@ impl FluxTcpStack {
     #[allow(dead_code)]
     pub(crate) fn close(&self, conn_id: u32, now_us: u64) -> Option<FlowKey> {
         self.close_inner(conn_id, now_us)
+    }
+
+    /// Tells the peer that nothing more is sent. Receiving goes on.
+    pub(crate) fn close_sending(&self, handle: &TcpConnHandle, now_us: u64) {
+        let mut conn = handle.inner.lock();
+        if conn.tx_exclusive {
+            conn.tx_close_pending = true;
+        } else {
+            self.send_fin_locked(&mut conn, now_us);
+        }
+        self.update_conn_timer_deadline(&mut conn);
+    }
+
+    /// Receiving no longer waits: after what has arrived, it finds the end.
+    pub(crate) fn close_receiving(&self, handle: &TcpConnHandle) {
+        handle.inner.lock().rx_closed = true;
+    }
+
+    /// Like `try_recv_handle`, but the data stays for the next call.
+    pub(crate) fn try_peek_handle(
+        &self,
+        handle: &TcpConnHandle,
+        buf: &mut [u8],
+    ) -> Result<Option<usize>, NetError> {
+        let conn = handle.inner.lock();
+        if buf.is_empty() || conn.rx_bytes == 0 {
+            return Self::received_nothing(&conn, buf);
+        }
+        let mut copied = 0;
+        for chunk in &conn.rxq {
+            let data = &chunk.data.as_slice()[chunk.offset..];
+            let take = data.len().min(buf.len() - copied);
+            buf[copied..copied + take].copy_from_slice(&data[..take]);
+            copied += take;
+            if copied == buf.len() {
+                break;
+            }
+        }
+        Ok(Some(copied))
     }
 
     pub(crate) fn close_handle(&self, handle: &TcpConnHandle, now_us: u64) -> Option<FlowKey> {
@@ -1406,7 +1454,8 @@ impl FluxTcpStack {
         let active = conn.is_active();
         ReadyState {
             rx: conn.rx_available() || conn.rx_closed || !active,
-            tx: conn.can_send() && !conn.tx_exclusive,
+            // Sending does not have to wait if it fails.
+            tx: conn.can_send() && !conn.tx_exclusive || conn.closed_for_sending(),
             connect: conn.connect_ready(),
             closed: !active,
         }
@@ -1449,7 +1498,7 @@ impl FluxTcpStack {
             return self.try_send_conn_exclusive_retained(conn, data, now_us, publisher);
         }
         let mut conn = conn.lock();
-        conn.check_not_closed()?;
+        conn.check_open_for_sending()?;
         if conn.tx_exclusive {
             self.update_conn_timer_deadline(&mut conn);
             return Ok(None);
@@ -1532,7 +1581,7 @@ impl FluxTcpStack {
     ) -> Result<Option<usize>, NetError> {
         let write_budget = {
             let mut conn = conn_ref.lock();
-            conn.check_not_closed()?;
+            conn.check_open_for_sending()?;
             if conn.tx_exclusive {
                 self.update_conn_timer_deadline(&mut conn);
                 return Ok(None);
@@ -1726,16 +1775,8 @@ impl FluxTcpStack {
         now_us: u64,
     ) -> Result<Option<usize>, NetError> {
         let mut conn = conn.lock();
-        if buf.is_empty() {
-            return Ok(Some(0));
-        }
-        if conn.rx_bytes == 0 {
-            return match conn.error {
-                _ if conn.rx_closed => Ok(Some(0)),
-                Some(error) => Err(error),
-                None if !conn.is_active() => Ok(Some(0)),
-                None => Ok(None),
-            };
+        if buf.is_empty() || conn.rx_bytes == 0 {
+            return Self::received_nothing(&conn, buf);
         }
 
         let mut copied = 0usize;
@@ -1778,6 +1819,16 @@ impl FluxTcpStack {
             self.update_conn_timer_deadline(&mut conn);
         }
         Ok(Some(copied))
+    }
+
+    /// What receiving returns if there is no data for `buf`.
+    fn received_nothing(conn: &TcpConn, buf: &[u8]) -> Result<Option<usize>, NetError> {
+        match conn.error {
+            _ if buf.is_empty() || conn.rx_closed => Ok(Some(0)),
+            Some(error) => Err(error),
+            None if !conn.is_active() => Ok(Some(0)),
+            None => Ok(None),
+        }
     }
 
     fn close_inner(&self, conn_id: u32, now_us: u64) -> Option<FlowKey> {
@@ -2927,22 +2978,24 @@ impl FluxTcpStack {
             TcpState::SynSent => self.fail(conn, NetError::ConnectionReset, now_us),
             // The peer sent something that nobody has read. As on Linux, it learns that
             // from a reset.
-            TcpState::Established | TcpState::CloseWait if unread => self.abort(conn, now_us),
-            TcpState::SynReceived | TcpState::Established => {
-                self.send_control(conn, TCP_FIN | TCP_ACK, None, now_us);
-                conn.state = TcpState::FinWait1;
+            _ if unread && conn.is_active() => self.abort(conn, now_us),
+            // The program closed the connection for sending before.
+            TcpState::FinWait2 => {
+                conn.close_ready_us = now_us.saturating_add(TCP_FIN_WAIT_US);
             }
-            TcpState::CloseWait => {
-                self.send_control(conn, TCP_FIN | TCP_ACK, None, now_us);
-                conn.state = TcpState::LastAck;
-            }
-            TcpState::FinWait1
-            | TcpState::FinWait2
-            | TcpState::Closing
-            | TcpState::LastAck
-            | TcpState::TimeWait
-            | TcpState::Closed => {}
+            _ => self.send_fin_locked(conn, now_us),
         }
+    }
+
+    /// Sends the end of the data, unless it was sent before.
+    fn send_fin_locked(&self, conn: &mut TcpConn, now_us: u64) {
+        let next = match conn.state {
+            TcpState::SynReceived | TcpState::Established => TcpState::FinWait1,
+            TcpState::CloseWait => TcpState::LastAck,
+            _ => return,
+        };
+        self.send_control(conn, TCP_FIN | TCP_ACK, None, now_us);
+        conn.state = next;
     }
 
     fn finish_tx_exclusive_locked(&self, conn: &mut TcpConn, now_us: u64) {
@@ -2950,7 +3003,11 @@ impl FluxTcpStack {
         self.cleanup_acked_tx_locked(conn);
         if conn.tx_close_pending {
             conn.tx_close_pending = false;
-            self.apply_close_locked(conn, now_us);
+            if conn.held {
+                self.send_fin_locked(conn, now_us);
+            } else {
+                self.apply_close_locked(conn, now_us);
+            }
         }
         if conn.tx_deferred_fast_retransmit {
             let ack_still_current = conn.tx_deferred_fast_retransmit_ack == conn.snd_una;
@@ -5016,6 +5073,26 @@ mod tests {
         );
     }
 
+    /// The peer answers like this when it has everything and our last ACK is lost.
+    #[test]
+    fn a_reset_after_both_ends_is_no_error() {
+        let mut stack = FluxTcpStack::new(config());
+        let (_listener, conn, server_next) = establish_passive(&mut stack, 1);
+        let handle = stack.conn_handle(conn).expect("connection handle");
+        stack.close_sending(&handle, 30);
+        let flags = TCP_ACK | TCP_FIN;
+        let all = tcp_test_frame(CLIENT_ISN + 1, server_next + 1, flags, b"all", None);
+        assert!(stack.process_frame(&all, 40));
+        assert_eq!(conn_state(&stack, conn), TcpState::TimeWait);
+        let rst = tcp_test_frame(CLIENT_ISN + 5, 0, TCP_RST, &[], None);
+        assert!(stack.process_frame(&rst, 50));
+
+        let mut out = [0u8; 8];
+        assert_eq!(stack.try_recv(conn, &mut out, 60), Ok(Some(3)));
+        assert_eq!(stack.try_recv(conn, &mut out, 60), Ok(Some(0)));
+        assert_eq!(stack.error_for_handle(&handle), None);
+    }
+
     #[test]
     fn closing_frees_unread_data_and_so_does_an_unaccepted_connection() {
         let mut stack = FluxTcpStack::new(config());
@@ -5065,6 +5142,108 @@ mod tests {
         let late = tcp_test_frame(CLIENT_ISN + 1, server_next + 1, TCP_ACK, b"x", None);
         assert!(stack.process_frame(&late, 2 * TCP_FIN_WAIT_US));
         assert_eq!(sent_flags(&stack), [TCP_RST]);
+    }
+
+    #[test]
+    fn receiving_goes_on_after_closing_for_sending() {
+        let mut stack = FluxTcpStack::new(config());
+        let (_listener, conn, server_next) = establish_passive(&mut stack, 1);
+        let handle = stack.conn_handle(conn).expect("connection handle");
+        let mut publisher = TestPublisher::default();
+        stack.close_sending(&handle, 50);
+        stack.close_sending(&handle, 50);
+        assert_eq!(sent_flags(&stack), [TCP_FIN | TCP_ACK], "one FIN");
+        assert!(stack.ready_state(conn).unwrap().tx, "no reason to wait");
+        let closed = Err(NetError::BrokenPipe);
+        assert_eq!(stack.try_send(conn, b"x", 60), closed);
+        assert_eq!(
+            stack.try_send_handle_with_publisher(&handle, b"x", 60, &mut publisher),
+            closed
+        );
+
+        // The peer may take as long as it likes for its answer.
+        let ack = tcp_test_frame(CLIENT_ISN + 1, server_next + 1, TCP_ACK, &[], None);
+        assert!(stack.process_frame(&ack, 70));
+        assert_eq!(conn_state(&stack, conn), TcpState::FinWait2);
+        assert_eq!(stack.next_timer_deadline_us(), None);
+        let flags = TCP_FIN | TCP_ACK;
+        let answer = tcp_test_frame(CLIENT_ISN + 1, server_next + 1, flags, b"late", None);
+        assert!(stack.process_frame(&answer, DAY));
+        assert_eq!(conn_state(&stack, conn), TcpState::TimeWait);
+
+        assert!(stack.poll_timers(DAY + TCP_TIME_WAIT_US));
+        assert_eq!(conn_count(&stack), 0);
+        let mut out = [0; 8];
+        let mut recv = || stack.try_recv_handle(&handle, &mut out, DAY + 10 * SECOND);
+        assert_eq!(recv(), Ok(Some(4)));
+        assert_eq!(recv(), Ok(Some(0)));
+        let again = stack.try_send_handle_with_publisher(&handle, b"x", 2 * DAY, &mut publisher);
+        assert_eq!(again, closed);
+    }
+
+    #[test]
+    fn closing_for_sending_before_closing_changes_nothing_else() {
+        let ack_fin = |stack: &FluxTcpStack, server_next: u32, data: &[u8]| {
+            let ack = tcp_test_frame(CLIENT_ISN + 1, server_next + 1, TCP_ACK, data, None);
+            assert!(stack.process_frame(&ack, 60));
+        };
+
+        let mut stack = FluxTcpStack::new(config());
+        let (_listener, conn, server_next) = establish_passive(&mut stack, 1);
+        stack.close_sending(&stack.conn_handle(conn).unwrap(), 50);
+        ack_fin(&stack, server_next, &[]);
+        stack.close(conn, 70);
+        assert_eq!(sent_flags(&stack), [TCP_FIN | TCP_ACK]);
+        assert!(stack.poll_timers(70 + TCP_FIN_WAIT_US));
+        assert_eq!(conn_count(&stack), 0, "it does not wait forever");
+
+        let mut stack = FluxTcpStack::new(config());
+        let (_listener, conn, server_next) = establish_passive(&mut stack, 1);
+        stack.close_sending(&stack.conn_handle(conn).unwrap(), 50);
+        ack_fin(&stack, server_next, b"unread");
+        stack.clear_pending_tx_for_test();
+        stack.close(conn, 70);
+        assert_eq!(sent_flags(&stack), [TCP_RST | TCP_ACK]);
+    }
+
+    #[test]
+    fn closing_for_sending_waits_for_a_send_in_another_thread() {
+        let mut stack = FluxTcpStack::new(config());
+        let (_listener, conn, server_next) = establish_passive(&mut stack, 1);
+        let handle = stack.conn_handle(conn).expect("connection handle");
+        set_conn_tx_exclusive(&stack, conn, true);
+        stack.close_sending(&handle, 50);
+        assert_eq!(sent_flags(&stack), []);
+        assert_eq!(stack.try_send(conn, b"x", 60), Err(NetError::BrokenPipe));
+
+        stack.finish_tx_exclusive_locked(&mut handle.inner.lock(), 70);
+        assert_eq!(sent_flags(&stack), [TCP_FIN | TCP_ACK]);
+        let data = tcp_test_frame(CLIENT_ISN + 1, server_next + 1, TCP_ACK, b"data", None);
+        assert!(stack.process_frame(&data, 80));
+        assert_eq!(stack.try_recv(conn, &mut [0; 8], 90), Ok(Some(4)));
+    }
+
+    #[test]
+    fn peeking_leaves_the_data() {
+        let mut stack = FluxTcpStack::new(config());
+        let (_listener, conn, server_next) = establish_passive(&mut stack, 1);
+        let handle = stack.conn_handle(conn).expect("connection handle");
+        let mut out = [0; 8];
+        assert_eq!(stack.try_peek_handle(&handle, &mut out), Ok(None));
+        for (seq, data) in [(1, b"abc"), (4, b"def")] {
+            let frame = tcp_test_frame(CLIENT_ISN + seq, server_next, TCP_ACK, data, None);
+            assert!(stack.process_frame(&frame, 30));
+        }
+
+        assert_eq!(stack.try_recv(conn, &mut [0; 1], 40), Ok(Some(1)));
+        for _ in 0..2 {
+            assert_eq!(stack.try_peek_handle(&handle, &mut out), Ok(Some(5)));
+            assert_eq!(&out[..5], b"bcdef");
+        }
+        assert_eq!(stack.try_peek_handle(&handle, &mut out[..3]), Ok(Some(3)));
+        assert_eq!(stack.try_recv(conn, &mut out, 40), Ok(Some(5)));
+        stack.close_receiving(&handle);
+        assert_eq!(stack.try_peek_handle(&handle, &mut out), Ok(Some(0)));
     }
 
     #[test]

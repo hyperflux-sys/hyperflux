@@ -1158,6 +1158,7 @@ pub enum NetError {
     InvalidArg = 7,
     ConnectionReset = 8,
     HostUnreachable = 9,
+    BrokenPipe = 10,
     Internal = 255,
 }
 
@@ -1174,6 +1175,7 @@ impl core::fmt::Display for NetError {
             Self::InvalidArg => write!(f, "invalid argument"),
             Self::ConnectionReset => write!(f, "connection reset"),
             Self::HostUnreachable => write!(f, "no machine answers at this address"),
+            Self::BrokenPipe => write!(f, "this side of the connection is closed for sending"),
             Self::Internal => write!(f, "internal error"),
         }
     }
