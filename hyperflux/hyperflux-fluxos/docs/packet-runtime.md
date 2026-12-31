@@ -14,6 +14,10 @@ Guest-side TCP via the queue-group shared-memory ABI:
   - Data that the peer does not acknowledge is sent again, after 200 ms at first and then
     after twice as long each time, up to 2 minutes. After about 15 minutes the connection
     fails with `TimedOut`. These limits are those of Linux.
+  - Closing a connection does not wait. FluxOS keeps it until the peer has everything
+    and has closed it too, for at most a minute after its last acknowledgement, or 100
+    seconds without one. If the program did not receive all that arrived, or more
+    arrives later, the peer gets a reset.
 - `TcpListener`: `bind(port, backlog)`, `accept`, `try_accept`, `close`, and
   `serve(max_open, handler)`, which runs a handler for every connection on a thread of its own
 

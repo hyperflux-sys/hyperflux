@@ -1954,19 +1954,19 @@ impl PacketShard {
             .ok_or(NetError::BadConnId)
     }
 
-    fn close_stream(&self, stream_id: u32) -> Option<Arc<PacketStreamWaiters>> {
+    fn close_stream(&self, stream_id: u32) -> Option<PacketStreamState> {
         if let Some(stream) = self.state.lock().streams.remove(&stream_id) {
             let _ = self.stack.close_handle(&stream.handle, packet_now_us());
             self.refresh_timer_deadline();
-            return Some(stream.waiters);
+            return Some(stream);
         }
         None
     }
 
     fn close_listener(&self, listener_id: u32) -> Option<Arc<PacketListenerWaiters>> {
         if let Some(listener) = self.state.lock().listeners.remove(&listener_id) {
-            let _ = self.stack.close_listener(listener_id);
-            self.refresh_timer_deadline();
+            let _ = self.stack.close_listener(listener_id, packet_now_us());
+            self.flush_tx_after_app_io();
             return Some(listener.waiters);
         }
         None
@@ -2517,18 +2517,14 @@ impl PacketRuntime {
 
     fn close_stream(&self, stream_id: u32) {
         if let Ok((shard_id, local_id)) = self.decode_handle(stream_id) {
-            let (key, waiters, signals) = {
-                let shard = &self.shards[shard_id];
-                let key = Self::stream_flow_key_from_shard(shard, local_id);
-                let waiters = shard.close_stream(local_id);
-                let signals = shard.poll_report().signals;
-                (key, waiters, signals)
-            };
-            if let Some(key) = key {
+            let shard = &self.shards[shard_id];
+            let stream = shard.close_stream(local_id);
+            let signals = shard.poll_report().signals;
+            if let Some(stream) = stream {
+                // From the handle, because the stack may have removed the connection.
+                let key = shard.stack.flow_key_for_handle(&stream.handle);
                 self.flow_shards.lock().remove(&key);
-            }
-            if let Some(waiters) = waiters {
-                waiters.signal_all();
+                stream.waiters.signal_all();
             }
             signals.fire();
             publish_packet_timer_deadline_from_shards(self.shard_count);
@@ -3780,6 +3776,10 @@ impl TcpStream {
         packet_stream_try_recv(&self.handle, buf)
     }
 
+    /// Ends the connection, as dropping it does. What was sent still arrives.
+    ///
+    /// If something arrived that was not received, or arrives later, the peer gets a
+    /// reset, as on Linux. That can make it lose the end of what was sent.
     pub fn close(self) {
         drop(self);
     }
