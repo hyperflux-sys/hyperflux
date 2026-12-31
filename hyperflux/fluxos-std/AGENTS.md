@@ -67,6 +67,18 @@ Files of the host can change while the guest reads them, like on a network files
 Every read leaves the VM, so read in large pieces, and do not ask for metadata that
 `read_dir` has already given.
 
+## AVX
+
+Programs use SSE2, and libraries that ask the CPU can use up to SSE4.2. For AVX and AVX2,
+enable the feature `avx2` of `hyperflux-fluxos`. Libraries that ask with
+`is_x86_feature_detected!` then find it, unless the CPU does not have it.
+
+Enable it only for programs that get faster from it: when the host takes a core, FluxOS
+has more registers to save, and each thread needs more memory for that. Without the
+feature, a program that uses AVX instructions anyway does not compile if they come from
+`-C target-feature` or `target-cpu`, and otherwise ends with a message that names the
+feature. There is no support for AVX-512.
+
 ## Packages with C code
 
 Many packages compile C in their build scripts. For that, name the compiler in

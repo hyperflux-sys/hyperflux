@@ -5,6 +5,7 @@ extern crate alloc;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
 pub mod attached_dir;
+mod avx;
 mod stack_pool;
 #[macro_use]
 pub mod serial;
@@ -80,9 +81,13 @@ fn signal_shutdown(code: u8) {
     }
 }
 
-/// Prints the panic message and has the host stop the whole VM.
 #[doc(hidden)]
 pub fn __fluxos_panic(info: &core::panic::PanicInfo) -> ! {
+    crash(format_args!("{info}"))
+}
+
+/// Prints the message and has the host stop the whole VM.
+fn crash(message: core::fmt::Arguments) -> ! {
     /// Well under a second, and long enough to print a message.
     const LATER_PANIC_SPINS: usize = 10_000_000;
     static PANICKED: AtomicBool = AtomicBool::new(false);
@@ -90,7 +95,7 @@ pub fn __fluxos_panic(info: &core::panic::PanicInfo) -> ! {
     // A preemption would set this thread aside and leave the VM running.
     interrupts::local_irq_disable();
     if !PANICKED.swap(true, Ordering::AcqRel) {
-        serial_println!("PANIC: {}", info);
+        serial_println!("PANIC: {}", message);
     } else {
         // Stopping the VM now would cut off the first message. Do not wait for it
         // forever: this can be a second panic from inside that message.
@@ -184,6 +189,14 @@ pub fn __fluxos_enter_scheduler(vcpu_id: usize) -> ! {
 
 #[doc(hidden)]
 pub fn __fluxos_entry(main_fn: fn()) -> ! {
+    #[cfg(feature = "avx2")]
+    avx::enable();
+    boot(main_fn)
+}
+
+// The compiler may use AVX in it, but not before it is turned on.
+#[cfg_attr(feature = "avx2", inline(never))]
+fn boot(main_fn: fn()) -> ! {
     let vcpu_id = __fluxos_get_vcpu_id_from_rsp();
     let bootstrap_bsp =
         vcpu_id == 0 && FLUXOS_BOOT_STATE.load(Ordering::Acquire) == BOOT_STATE_UNINITIALIZED;

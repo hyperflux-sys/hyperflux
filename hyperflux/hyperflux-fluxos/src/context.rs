@@ -189,11 +189,27 @@ pub unsafe extern "C" fn context_switch_to_async(
     )
 }
 
+/// Loads the registers that `save_vectors!` saved. `rax` and `rdx` are free here.
+#[cfg(not(feature = "avx2"))]
+macro_rules! restore_vectors {
+    () => {
+        "fxrstor64 [rdi + {vectors}]"
+    };
+}
+#[cfg(feature = "avx2")]
+macro_rules! restore_vectors {
+    () => {
+        "mov eax, {saved}
+         xor edx, edx
+         xrstor64 [rdi + {vectors}]"
+    };
+}
+
 #[unsafe(naked)]
 pub unsafe extern "C" fn restore_async_context(_ctx: *const AsyncThreadContext) -> ! {
     core::arch::naked_asm!(
         "cli",
-        "fxrstor64 [rdi + {fxsave}]",
+        restore_vectors!(),
         "mov rsp, [rdi + {stack_ptr}]",
         "pop r15",
         "pop r14",
@@ -212,6 +228,8 @@ pub unsafe extern "C" fn restore_async_context(_ctx: *const AsyncThreadContext) 
         "pop rax",
         "iretq",
         stack_ptr = const offset_of!(AsyncThreadContext, stack_ptr),
-        fxsave = const offset_of!(AsyncThreadContext, fxsave),
+        vectors = const offset_of!(AsyncThreadContext, vectors),
+        #[cfg(feature = "avx2")]
+        saved = const crate::avx::SAVED_REGISTERS,
     )
 }

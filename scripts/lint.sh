@@ -28,7 +28,7 @@ lint_rust() {
     cargo clippy --workspace --all-targets --features fluxion/testing -- -D warnings)
   (cd hyperflux/hyperflux-fluxos && cargo fmt --check &&
     cargo clippy --target x86_64-unknown-none -- -D warnings &&
-    cargo clippy --target x86_64-unknown-none --features std -- -D warnings)
+    cargo clippy --target x86_64-unknown-none --features std,avx2 -- -D warnings)
   (cd hyperflux/hyperflux-guest-apps && cargo fmt --all --check &&
     cargo clippy --release --bins --examples -- -D warnings)
   # Clippy for FluxOS's own target would first need its standard library.

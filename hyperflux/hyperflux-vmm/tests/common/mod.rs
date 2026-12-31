@@ -11,7 +11,7 @@ use std::sync::Once;
 
 use hyperflux_vmm::{Vm, VmConfig, VmOutput};
 
-use guests::{guest_app_path, std_guest_path};
+use guests::{avx2_guest_path, guest_app_path, std_guest_path};
 
 #[allow(dead_code)]
 static INIT: Once = Once::new();
@@ -40,6 +40,12 @@ pub fn load_guest_app_binary(name: &str) -> Vec<u8> {
 #[allow(dead_code)]
 pub fn load_std_guest_binary(name: &str) -> Vec<u8> {
     load(&std_guest_path(name))
+}
+
+/// Load the guest `avx2`, built with the feature of the same name.
+#[allow(dead_code)]
+pub fn load_avx2_guest_binary() -> Vec<u8> {
+    load(&avx2_guest_path())
 }
 
 fn load(path: &Path) -> Vec<u8> {

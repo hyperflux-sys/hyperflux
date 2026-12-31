@@ -846,11 +846,12 @@ fn test_fluxos_publishes_live_queue_delay_under_runnable_pressure() {
         "queue_delay live publication probe complete"
     );
 
+    // The probe ends the VM with an invalid instruction, while its workers still run.
     assert!(
-        matches!(
-            output.shutdown_reason,
-            ShutdownReason::Shutdown | ShutdownReason::Error(_)
-        ),
+        matches!(output.shutdown_reason, ShutdownReason::Panicked)
+            && output
+                .serial_output
+                .contains("PANIC: the program used an invalid instruction"),
         "control_metrics_probe should terminate after observing live pressure. Output: '{}', reason: {:?}",
         output.serial_output,
         output.shutdown_reason

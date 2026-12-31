@@ -138,6 +138,14 @@ feature none of it is in a guest, and that must stay so: put new code, fields of
 
 `hyperflux-vmm/tests/fluxos_std.rs` tests it with the guests in `../fluxos-std/guests`.
 
+## AVX
+
+The feature `avx2` turns AVX on for each vCPU (`src/avx.rs`) and makes a forced
+preemption save its registers. It does not need `std`. Nothing may use AVX before
+`avx::enable`. Save the registers with `xsave64`, not `xsaveopt64`, which relies on what
+this vCPU loaded last: threads move between vCPUs. Without the feature, a guest must
+contain none of this except the message for invalid instructions.
+
 ## Networking and metrics
 
 Read [Packet runtime contracts](docs/packet-runtime.md) when changing TCP progress,

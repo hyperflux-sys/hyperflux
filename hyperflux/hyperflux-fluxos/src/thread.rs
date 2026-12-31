@@ -117,28 +117,40 @@ impl Default for ThreadContext {
     }
 }
 
-#[repr(C, align(16))]
-pub(crate) struct FxSaveArea {
-    pub bytes: [u8; 512],
+/// For `fxsave64`, or for `xsave64` with the AVX registers.
+#[repr(C)]
+#[cfg_attr(not(feature = "avx2"), repr(align(16)))]
+#[cfg_attr(feature = "avx2", repr(align(64)))]
+pub(crate) struct VectorSaveArea {
+    pub bytes: [u8; Self::SIZE],
 }
 
-impl FxSaveArea {
+impl VectorSaveArea {
+    // `xsave64` adds a header of 64 bytes and the upper halves of 16 registers.
+    const SIZE: usize = if cfg!(feature = "avx2") {
+        512 + 64 + 16 * 16
+    } else {
+        512
+    };
+
     pub(crate) const fn new() -> Self {
-        Self { bytes: [0; 512] }
+        Self {
+            bytes: [0; Self::SIZE],
+        }
     }
 }
 
 #[repr(C)]
 pub(crate) struct AsyncThreadContext {
     pub stack_ptr: u64,
-    pub fxsave: FxSaveArea,
+    pub vectors: VectorSaveArea,
 }
 
 impl AsyncThreadContext {
     pub(crate) const fn new() -> Self {
         Self {
             stack_ptr: 0,
-            fxsave: FxSaveArea::new(),
+            vectors: VectorSaveArea::new(),
         }
     }
 }
