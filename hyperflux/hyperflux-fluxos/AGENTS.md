@@ -18,7 +18,9 @@ early boot derives vCPU identity from the initial stack.
   `runnable_tsc` across the two heads.
 - Only the vCPU on which a thread sleeps ends its timed wait. Before a vCPU reports
   that it parks or yields, it writes the first deadline to `SleepDeadlines`, and the
-  host wakes it then. A new way to stop a vCPU has to do the same.
+  host wakes it then. A new way to stop a vCPU has to do the same. A vCPU whose
+  threads only sleep keeps its core; one that also waits for the network gives it up,
+  unless the first sleep ends within 100 µs.
 - A thread's descriptor is freed when its last `ThreadRef` goes. Anything that stores
   a thread for another vCPU to use holds one, and whoever takes the thread out drops
   it after the wake. A wait removes its own entry from every list before it returns.

@@ -183,6 +183,10 @@ name = "packet_reset_server"
 path = "examples/packet_reset_server.rs"
 
 [[example]]
+name = "packet_sleep_server"
+path = "examples/packet_sleep_server.rs"
+
+[[example]]
 name = "packet_reset_client"
 path = "examples/packet_reset_client.rs"
 

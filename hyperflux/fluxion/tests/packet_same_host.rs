@@ -29,6 +29,7 @@ const SERVE_SERVER_IP_U32: u32 = 0x0a4d_001c;
 const SERVE_CLIENT_IP_U32: u32 = 0x0a4d_001d;
 const RESET_SERVER_IP_U32: u32 = 0x0a4d_0020;
 const RESET_CLIENT_IP_U32: u32 = 0x0a4d_0021;
+const SLEEP_SERVER_IP_U32: u32 = 0x0a4d_0024;
 const STRESS_BULK_LEN: usize = 256 * 1024;
 const STRESS_CONNECTIONS: usize = 4;
 const STRESS_PAYLOAD_FLOOR: u64 = (STRESS_BULK_LEN * STRESS_CONNECTIONS * 2) as u64;
@@ -633,6 +634,46 @@ fn packet_blocked_accept_does_not_publish_guest_queue_pressure() {
     );
 
     destroy_vm(&daemon, client_vm);
+    destroy_vm(&daemon, server_vm);
+    wait_for_vm_count(&daemon, 0, Duration::from_secs(5));
+    daemon.stop();
+}
+
+/// A VM that waits for a client needs no core until a thread that sleeps meanwhile
+/// has to run again.
+#[test]
+fn packet_vm_without_a_core_wakes_up_for_its_sleeper() {
+    let Some(daemon) = spawn_packet_daemon(1) else {
+        return;
+    };
+    let server_vm = create_packet_vm(
+        &daemon,
+        SLEEP_SERVER_IP_U32,
+        [0x02, 0x00, 0x00, 0x00, 0x77, 0x24],
+    );
+    boot_vm(&daemon, server_vm, "packet_sleep_server");
+    wait_for_serial(
+        &daemon,
+        server_vm,
+        "packet_sleep_server: asleep",
+        Duration::from_secs(20),
+    );
+    assert!(
+        wait_for_zero_active_vcpus(&daemon, server_vm, Duration::from_secs(2)),
+        "the VM kept its core: {:#?}",
+        vm_metrics(&daemon, server_vm)
+    );
+    assert!(
+        !serial_output(&daemon, server_vm).contains("packet_sleep_server: awake"),
+        "the thread was awake before the VM gave up its core"
+    );
+    wait_for_serial(
+        &daemon,
+        server_vm,
+        "packet_sleep_server: awake",
+        Duration::from_secs(20),
+    );
+
     destroy_vm(&daemon, server_vm);
     wait_for_vm_count(&daemon, 0, Duration::from_secs(5));
     daemon.stop();
