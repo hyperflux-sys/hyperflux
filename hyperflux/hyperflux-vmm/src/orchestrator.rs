@@ -11,7 +11,7 @@
 //! - Actuates via kFlux shared memory (no syscalls in the hot path)
 
 use std::cell::RefCell;
-use std::cmp::Ordering;
+use std::cmp::{Ordering, Reverse};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::str::FromStr;
@@ -180,6 +180,9 @@ pub struct OrchestratorConfig {
     /// per-core `min_hold_time` guard — `min_hold_time` tracks individual
     /// core movements while this tracks the VM-pair relationship.
     ///
+    /// It holds back extra cores. A recipient with work and no core at all only waits until
+    /// the donor VM has had the core for 1 ms.
+    ///
     /// Default `500` ms. Setting `= 0`
     /// disables pair-level cooldown entirely.
     pub cooldown_ms: u64,
@@ -247,7 +250,8 @@ impl Default for OrchestratorConfig {
     }
 }
 
-/// How long a vCPU can keep its core while work waits on another vCPU of the same VM.
+/// How long a vCPU can keep its core while work waits on another vCPU of the same VM, or a
+/// VM its core while another VM with work has none.
 /// To hand over a core takes tens of microseconds, so much shorter turns would waste
 /// a good part of it.
 const VCPU_TURN: Duration = Duration::from_millis(1);
@@ -421,6 +425,9 @@ pub struct VmMetrics {
     /// The vCPU that got a core last; see [`pick_dormant_vcpu_excluding`].
     #[serde(skip_serializing)]
     pub last_woken: usize,
+    /// When this VM got a core last, as a value of the host's TSC. 0 means never.
+    #[serde(skip_serializing)]
+    pub last_woken_at: u64,
     pub runtime_congestion: RuntimeCongestionSignal,
 }
 
@@ -510,6 +517,7 @@ impl VmMetrics {
             external_wake_pending: false,
             // The first turn is the first vCPU's.
             last_woken: num_vcpus.saturating_sub(1),
+            last_woken_at: 0,
             runtime_congestion: RuntimeCongestionSignal::default(),
         };
         metrics.refresh_app_congestion(QueueDelaySignal::OldestReadyMax);
@@ -663,6 +671,18 @@ impl VmMetrics {
     /// Such a VM gets a core even during its warm-up, which only holds back extra ones.
     fn has_work_but_no_core(&self) -> bool {
         self.active_core_count == 0 && self.has_runtime_executor_work()
+    }
+
+    /// Sorts VMs of the same priority that want a core. The lowest one is next.
+    ///
+    /// VMs without a core go first and take turns, whatever they need it for. A packet
+    /// counts as urgent from the start. By urgency, two VMs with many packets would pass a
+    /// core to each other, and one that only computes would never get it.
+    fn turn_order(&self, granted: usize) -> (bool, u64) {
+        match self.active_core_count + granted {
+            0 => (false, self.last_woken_at),
+            _ => (true, 0),
+        }
     }
 
     pub fn has_stranded_work(&self) -> bool {
@@ -1167,6 +1187,8 @@ pub(crate) struct CoreAllocation {
     vcpu_id: usize,
     core_id: usize,
     assigned_at: Instant,
+    /// When the VM got the core. A turn within the VM does not change this.
+    vm_since: Instant,
 }
 
 /// The core reallocation orchestrator.
@@ -1344,6 +1366,7 @@ impl Orchestrator {
         metrics.is_warming_up = is_warming_up;
         metrics.startup_pending = startup_pending;
         metrics.last_woken = control.last_woken();
+        metrics.last_woken_at = control.last_woken_at();
         metrics.refresh_app_congestion(self.config.queue_delay_signal);
         metrics
     }
@@ -1383,10 +1406,19 @@ impl Orchestrator {
 
     /// When the core got its current vCPU, if this was recorded.
     fn core_assigned_at(&self, core_id: usize) -> Option<Instant> {
+        self.core_allocation(core_id).map(|alloc| alloc.assigned_at)
+    }
+
+    /// Whether the VM with this core has had it for a whole turn.
+    fn vm_had_its_turn(&self, core_id: usize, now: Instant) -> bool {
+        self.core_allocation(core_id)
+            .is_none_or(|alloc| now.duration_since(alloc.vm_since) >= VCPU_TURN)
+    }
+
+    fn core_allocation(&self, core_id: usize) -> Option<&CoreAllocation> {
         self.core_allocations
             .iter()
             .find(|alloc| alloc.core_id == core_id)
-            .map(|alloc| alloc.assigned_at)
     }
 
     /// Return cumulative policy counters for Fluxion Info and telemetry.
@@ -1989,6 +2021,7 @@ impl Orchestrator {
             b.priority
                 .grant_rank()
                 .cmp(&a.priority.grant_rank())
+                .then_with(|| a.turn_order(0).cmp(&b.turn_order(0)))
                 .then_with(|| {
                     b.runtime_grant_pressure_ns(signal)
                         .cmp(&a.runtime_grant_pressure_ns(signal))
@@ -2102,7 +2135,11 @@ impl Orchestrator {
                             .get(&vm.vm_id)
                             .copied()
                             .unwrap_or(&empty_reserved);
-                        score_vm_for_core(vm, resv, core, n_cores)
+                        let granted = consumed_dormant.get(&vm.vm_id).map_or(0, HashSet::len);
+                        (
+                            score_vm_for_core(vm, resv, core, n_cores),
+                            Reverse(vm.turn_order(granted)),
+                        )
                     });
                 let Some(best_vm) = best_vm else {
                     continue;
@@ -2309,7 +2346,7 @@ impl Orchestrator {
                 let allow_multi_from_donor = lc_fast_reclaim;
                 let picked = {
                     let pair_cooldowns = self.pair_cooldowns.borrow();
-                    let mut candidates: Vec<(usize, usize, usize, u64, usize)> = Vec::new();
+                    let mut candidates: Vec<(usize, usize, usize, u64, usize, usize)> = Vec::new();
                     for donor in vm_metrics {
                         if donor.vm_id == needer.vm_id {
                             continue;
@@ -2350,10 +2387,20 @@ impl Orchestrator {
                                 continue;
                             }
                         }
+                        let Some((donor_vcpu, core_id)) = pick_donor_vcpu_for_recipient(
+                            donor,
+                            taken,
+                            allowed_by_vm,
+                            needer.vm_id,
+                        ) else {
+                            continue;
+                        };
                         let pair_key = (donor.vm_id, needer.vm_id);
                         if let Some(&cooldown_start) = pair_cooldowns.get(&pair_key) {
-                            let bypass_pair_cooldown =
-                                lc_reclaim_pressure && !donor.priority.is_lc();
+                            let has_no_core = needer.active_core_count + granted == 0;
+                            let bypass_pair_cooldown = lc_reclaim_pressure
+                                && !donor.priority.is_lc()
+                                || has_no_core && self.vm_had_its_turn(core_id, now);
                             if !bypass_pair_cooldown
                                 && now.duration_since(cooldown_start) < pair_cooldown
                             {
@@ -2367,14 +2414,6 @@ impl Orchestrator {
                                 continue;
                             }
                         }
-                        let Some((donor_vcpu, core_id)) = pick_donor_vcpu_for_recipient(
-                            donor,
-                            taken,
-                            allowed_by_vm,
-                            needer.vm_id,
-                        ) else {
-                            continue;
-                        };
                         if !self.core_meets_min_hold_time(core_id, now) {
                             policy_delta.min_hold_blocks =
                                 policy_delta.min_hold_blocks.saturating_add(1);
@@ -2385,13 +2424,17 @@ impl Orchestrator {
                             donor_vcpu,
                             core_id,
                             donor.runtime_donor_pressure_ns(signal),
+                            simulated_active,
                             simulated_donatable,
                         ));
                     }
-                    candidates.sort_by(|a, b| a.3.cmp(&b.3).then_with(|| b.4.cmp(&a.4)));
+                    // First a VM that keeps another core. One without any would take one back.
+                    candidates.sort_by_key(|&(.., pressure, active, donatable)| {
+                        (active == 1, pressure, Reverse(donatable))
+                    });
                     candidates.into_iter().next()
                 };
-                let Some((donor_vm, donor_vcpu, core_id, _, _)) = picked else {
+                let Some((donor_vm, donor_vcpu, core_id, ..)) = picked else {
                     policy_delta.no_donor_surplus_blocks =
                         policy_delta.no_donor_surplus_blocks.saturating_add(1);
                     break;
@@ -2436,6 +2479,10 @@ impl Orchestrator {
     /// Record which vCPU got a core and when. Every core has one record at most.
     pub fn record_allocation(&mut self, vm_id: usize, vcpu_id: usize, core_id: usize) {
         let now = Instant::now();
+        let vm_since = self
+            .core_allocation(core_id)
+            .filter(|a| a.vm_id == vm_id)
+            .map_or(now, |a| a.vm_since);
 
         // Remove the previous record of this core and of this vCPU. A late kFlux grant
         // can put a vCPU on another core; retaining the old record leaves the
@@ -2448,6 +2495,7 @@ impl Orchestrator {
             vcpu_id,
             core_id,
             assigned_at: now,
+            vm_since,
         });
     }
 
@@ -2676,6 +2724,38 @@ mod tests {
         assert!(metrics().inactive_runnable_pressure_ns() >= 50_000);
     }
 
+    #[test]
+    fn metrics_tell_which_vcpu_got_a_core_last_and_when() {
+        #[repr(C, align(4096))]
+        #[derive(Clone)]
+        struct Page([u8; 4096]);
+        let mut memory = vec![Page([0; 4096]); 256];
+        let control = ControlPlane::new(2, memory.as_mut_ptr().cast());
+        let orchestrator = Orchestrator::with_defaults();
+        let last_woken = || {
+            let metrics = orchestrator.read_vm_metrics(
+                1,
+                VmPriorityClass::BestEffort,
+                VmSchedulingConfig::default(),
+                &control,
+                &[0; 2],
+                1_000_000,
+                false,
+                false,
+            );
+            (metrics.last_woken, metrics.last_woken_at)
+        };
+        assert_eq!(last_woken(), (1, 0), "vCPU 0 is next");
+        let before = crate::host_tsc::host_tsc_now();
+        control.activate_on_core(0, 5);
+        let (vcpu_id, at) = last_woken();
+        assert_eq!(vcpu_id, 0);
+        assert!(at >= before);
+        control.activate_on_core(1, 6);
+        assert_eq!(last_woken().0, 1);
+        assert!(last_woken().1 > at);
+    }
+
     /// A vCPU without a core whose guest wrote a delay of `published_ns` when it
     /// queued the thread, `waited_ns` ago.
     fn vcpu_with_waiting_thread(id: usize, published_ns: u64, waited_ns: u64) -> VcpuMetrics {
@@ -2701,10 +2781,11 @@ mod tests {
 
     #[test]
     fn a_waiting_thread_of_an_lc_vm_without_cores_skips_the_pair_cooldown() {
-        let orch = Orchestrator::new(OrchestratorConfig {
+        let mut orch = Orchestrator::new(OrchestratorConfig {
             min_hold_time: Duration::ZERO,
             ..Default::default()
         });
+        orch.record_allocation(1, 0, 10);
         let donor = VmMetrics::from_vcpus(1, vec![make_active_vcpu(0, 10, 0, 0)]);
         let grants = |waited_ns| {
             let lc = VmMetrics::from_vcpus_with_priority(
@@ -3023,6 +3104,172 @@ mod tests {
                     .all(|&rounds| rounds.abs_diff(share) <= num_vcpus),
                 "{num_vcpus} vCPUs on {num_cores} cores: {rounds_with_core:?}"
             );
+        }
+    }
+
+    /// What a VM does with a core in [`share_cores`]. All of them always have work.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Load {
+        /// Threads that run until somebody takes the core.
+        Computes,
+        /// As `Computes`, and its own vCPUs change places all the time.
+        ComputesInTurns,
+        /// Packets, each of which takes only a moment. The next one comes right after.
+        Packets,
+        /// So many packets that the VM never gives its core back.
+        ManyPackets,
+    }
+
+    /// Let best-effort VMs run on `num_cores` cores for `rounds` times a quarter of a turn.
+    /// Returns for each VM how many rounds it had a core and the longest wait for one, and
+    /// how often a VM took a core from another.
+    fn share_cores(
+        loads: &[Load],
+        num_cores: usize,
+        rounds: usize,
+    ) -> (Vec<(usize, usize)>, usize) {
+        const STEP: Duration = Duration::from_micros(250);
+        let mut orch = Orchestrator::with_defaults();
+        for core_id in 0..num_cores {
+            orch.return_core_to_pool(core_id);
+        }
+        let mut cores: Vec<Option<usize>> = vec![None; loads.len()];
+        let mut last_woken_at = vec![0; loads.len()];
+        let mut waits = vec![0; loads.len()];
+        let mut results = vec![(0, 0); loads.len()];
+        let mut time = 0;
+        let mut taken = 0;
+        let mut round_start = Instant::now();
+        for _ in 0..rounds {
+            for (vm_id, load) in loads.iter().enumerate() {
+                match (load, cores[vm_id]) {
+                    (Load::Packets, Some(core_id)) => {
+                        cores[vm_id] = None;
+                        orch.return_core_to_pool(core_id);
+                    }
+                    (Load::ComputesInTurns, Some(core_id)) => {
+                        orch.record_allocation(vm_id, 0, core_id);
+                    }
+                    _ => {}
+                }
+            }
+            // The time that the test itself takes does not count.
+            let real_time = std::mem::replace(&mut round_start, Instant::now()).elapsed();
+            let pass_step = |at: &mut Instant| *at = *at + real_time - STEP;
+            for allocation in &mut orch.core_allocations {
+                pass_step(&mut allocation.assigned_at);
+                pass_step(&mut allocation.vm_since);
+            }
+            orch.pair_cooldowns
+                .borrow_mut()
+                .values_mut()
+                .for_each(pass_step);
+            for _ in 0..loads.len() {
+                let vms: Vec<_> = loads
+                    .iter()
+                    .enumerate()
+                    .map(|(vm_id, &load)| {
+                        let wakes_on_packets = matches!(load, Load::Packets | Load::ManyPackets);
+                        let vcpu = match cores[vm_id] {
+                            Some(core_id) => make_active_vcpu(0, core_id, 0, 0),
+                            None if wakes_on_packets => make_yielded_vcpu(0, 0, 0),
+                            None => make_yielded_vcpu(0, waits[vm_id] as u64 * 250_000, 1),
+                        };
+                        let mut vm = VmMetrics::from_vcpus(vm_id, vec![vcpu]);
+                        vm.external_wake_pending = wakes_on_packets && cores[vm_id].is_none();
+                        vm.last_woken_at = last_woken_at[vm_id];
+                        vm.refresh_app_congestion(QueueDelaySignal::OldestReadyMax);
+                        vm
+                    })
+                    .collect();
+                for decision in orch.plan_reallocations(&vms) {
+                    if !decision.from_pool {
+                        taken += 1;
+                        cores[decision.donor_vm] = None;
+                    }
+                    let to = decision.recipient_vm;
+                    assert_eq!(cores[to].replace(decision.core_id), None);
+                    orch.record_allocation(to, 0, decision.core_id);
+                    time += 1;
+                    last_woken_at[to] = time;
+                }
+            }
+            for (vm_id, (with_core, longest_wait)) in results.iter_mut().enumerate() {
+                if cores[vm_id].is_some() {
+                    *with_core += 1;
+                    waits[vm_id] = 0;
+                } else {
+                    waits[vm_id] += 1;
+                    *longest_wait = waits[vm_id].max(*longest_wait);
+                }
+            }
+        }
+        (results, taken)
+    }
+
+    #[test]
+    fn busy_vms_share_too_few_cores_equally() {
+        const ROUNDS: usize = 4_000;
+        for (num_vms, num_cores) in [(2, 1), (3, 1), (5, 1), (3, 2), (5, 3)] {
+            for load in [Load::Computes, Load::ComputesInTurns, Load::ManyPackets] {
+                let (results, taken) = share_cores(&vec![load; num_vms], num_cores, ROUNDS);
+                let turns = ROUNDS / 4 * num_cores;
+                // The first move from one VM to another need not wait for a whole turn.
+                let first_moves = num_vms * num_vms;
+                assert!(
+                    taken <= turns + first_moves,
+                    "{taken} moves in {turns} turns"
+                );
+                let share = ROUNDS * num_cores / num_vms;
+                for &(with_core, longest_wait) in &results {
+                    assert!(
+                        with_core.abs_diff(share) <= share / 20 && longest_wait <= 8 * num_vms,
+                        "{num_vms} VMs on {num_cores} cores, {load:?}: {results:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The VM that loses its only core would take one back, and so on.
+    #[test]
+    fn a_vm_takes_a_core_from_one_that_keeps_another() {
+        let one_core = VmMetrics::from_vcpus(1, vec![make_active_vcpu(0, 4, 0, 0)]);
+        let three_cores = (0..3).map(|id| make_active_vcpu(id, 5 + id, 50_000, 3));
+        let three_cores = VmMetrics::from_vcpus(2, three_cores.collect());
+        let no_core = VmMetrics::from_vcpus(3, vec![make_yielded_vcpu(0, 5_000, 1)]);
+        let decisions =
+            Orchestrator::with_defaults().plan_reallocations(&[one_core, three_cores, no_core]);
+        assert_eq!(decisions.len(), 1, "{decisions:?}");
+        assert_eq!(decisions[0].donor_vm, 2);
+    }
+
+    /// A packet asks for a core at once. Two VMs with many packets must not pass the core
+    /// to each other all the time.
+    #[test]
+    fn vms_with_packets_do_not_keep_the_core_from_others() {
+        use Load::{Computes, ManyPackets, Packets};
+        const ROUNDS: usize = 4_000;
+        for loads in [
+            vec![Computes, Packets],
+            vec![Computes, Packets, Packets],
+            vec![Packets, Computes, Packets],
+            vec![Computes, ManyPackets, ManyPackets],
+            vec![ManyPackets, Packets, Packets, Computes, Computes],
+        ] {
+            let (results, _) = share_cores(&loads, 1, ROUNDS);
+            for (load, &(with_core, longest_wait)) in loads.iter().zip(&results) {
+                // The others leave some of their share.
+                let share = if *load == Packets {
+                    0
+                } else {
+                    ROUNDS / loads.len()
+                };
+                assert!(
+                    with_core >= share - share / 20 && longest_wait <= 8 * loads.len(),
+                    "{loads:?}: {results:?}"
+                );
+            }
         }
     }
 
