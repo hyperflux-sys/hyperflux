@@ -13,11 +13,12 @@ use core::num::NonZeroI32;
 use core::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 use core::time::Duration;
 
-use hyperflux_common::{PAGE_SIZE, SHUTDOWN_CODE_OK, SHUTDOWN_CODE_PANIC};
+use hyperflux_common::{NetError, PAGE_SIZE, SHUTDOWN_CODE_OK, SHUTDOWN_CODE_PANIC};
 
 use crate::fluxos::runtime;
 use crate::fs;
 use crate::global_heap::HEAP_ALLOCATOR;
+use crate::net::{self, SocketAddrV4, TcpListener, TcpStream};
 use crate::thread::JoinHandle;
 use crate::time::Instant;
 
@@ -317,6 +318,172 @@ unsafe extern "C" fn fluxos_path_canonicalize(
     let path = unsafe { core::slice::from_raw_parts(path, len) };
     let buffer = unsafe { core::slice::from_raw_parts_mut(buffer, buffer_len) };
     value_or_error(fs::canonicalize(path, buffer))
+}
+
+/// The numbers are from `abi.rs`.
+const ERROR_WOULD_BLOCK: i32 = 20;
+
+fn net_error(error: NetError) -> i32 {
+    match error {
+        NetError::TooManyConns => ERROR_OUT_OF_MEMORY,
+        NetError::InvalidArg => 6,
+        NetError::Success | NetError::BadConnId | NetError::Internal => 8,
+        NetError::ConnectionRefused => 13,
+        NetError::AddrInUse => 14,
+        NetError::TimedOut => 15,
+        NetError::NetworkUnreachable => 16,
+        NetError::ConnectionReset => 17,
+        NetError::HostUnreachable => 18,
+        NetError::BrokenPipe => 19,
+    }
+}
+
+/// Like `value_or_error`. `None` means that the time was up.
+fn value_or_net_error(result: Result<Option<usize>, NetError>) -> i32 {
+    match result {
+        Ok(Some(value)) => value as i32,
+        Ok(None) => -ERROR_WOULD_BLOCK,
+        Err(error) => -net_error(error),
+    }
+}
+
+/// Stores a handle for what a call returned. It is a pointer, from `Box::into_raw`.
+unsafe fn store_handle<T>(result: Result<Option<T>, NetError>, handle: *mut *mut T) -> i32 {
+    value_or_net_error(result.map(|value| {
+        value.map(|value| {
+            unsafe { handle.write(Box::into_raw(Box::new(value))) };
+            0
+        })
+    }))
+}
+
+fn time_limit(nanoseconds: u64) -> Option<Duration> {
+    (nanoseconds != u64::MAX).then(|| Duration::from_nanos(nanoseconds))
+}
+
+#[repr(C)]
+struct SocketAddress {
+    ip: u32,
+    port: u16,
+}
+
+impl From<SocketAddrV4> for SocketAddress {
+    fn from(address: SocketAddrV4) -> Self {
+        Self {
+            ip: address.ip().into_u32(),
+            port: address.port(),
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn fluxos_ipv4_address() -> u32 {
+    net::local_ip().map_or(0, |ip| ip.into_u32())
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn fluxos_tcp_connect(
+    address: SocketAddress,
+    timeout: u64,
+    stream: *mut *mut TcpStream,
+) -> i32 {
+    let address = (address.ip, address.port);
+    let result = match time_limit(timeout) {
+        None => TcpStream::connect(address),
+        Some(timeout) => TcpStream::connect_timeout(address, timeout),
+    };
+    unsafe { store_handle(result.map(Some), stream) }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn fluxos_tcp_receive(
+    stream: &TcpStream,
+    buffer: *mut u8,
+    len: usize,
+    timeout: u64,
+    peek: bool,
+) -> i32 {
+    // It can be uninitialized, and `recv_within` only writes to it.
+    let buffer = unsafe { core::slice::from_raw_parts_mut(buffer, len) };
+    value_or_net_error(stream.recv_within(buffer, peek, time_limit(timeout)))
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn fluxos_tcp_send(
+    stream: &TcpStream,
+    data: *const u8,
+    len: usize,
+    timeout: u64,
+) -> i32 {
+    // The result has to fit. A caller sends the rest with another call.
+    let len = len.min(i32::MAX as usize);
+    let data = unsafe { core::slice::from_raw_parts(data, len) };
+    value_or_net_error(stream.send_within(data, time_limit(timeout)))
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn fluxos_tcp_shutdown(stream: &TcpStream, receiving: bool, sending: bool) {
+    if receiving {
+        stream.shutdown_recv();
+    }
+    if sending {
+        stream.shutdown_send();
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn fluxos_tcp_addresses(
+    stream: &TcpStream,
+    addresses: &mut [MaybeUninit<SocketAddress>; 2],
+) -> i32 {
+    let result = stream.local_addr().and_then(|local| {
+        addresses[0].write(local.into());
+        addresses[1].write(stream.peer_addr()?.into());
+        Ok(Some(0))
+    });
+    value_or_net_error(result)
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn fluxos_tcp_error(stream: &TcpStream) -> i32 {
+    stream.error().map_or(0, |error| -net_error(error))
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn fluxos_tcp_close(stream: *mut TcpStream) {
+    drop(unsafe { Box::from_raw(stream) });
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn fluxos_tcp_listen(port: u16, listener: *mut *mut TcpListener) -> i32 {
+    // `std` has no parameter for it. This is what `net.core.somaxconn` is on Linux, and
+    // memory is needed only for connections that are there.
+    const BACKLOG: u32 = 4096;
+    unsafe { store_handle(TcpListener::bind(port, BACKLOG).map(Some), listener) }
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn fluxos_tcp_listener_port(listener: &TcpListener) -> i32 {
+    value_or_net_error(listener.port().map(|port| Some(port.into())))
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn fluxos_tcp_accept(
+    listener: &TcpListener,
+    timeout: u64,
+    stream: *mut *mut TcpStream,
+) -> i32 {
+    let result = match time_limit(timeout) {
+        None => listener.accept().map(Some),
+        Some(Duration::ZERO) => listener.try_accept(),
+        Some(timeout) => listener.accept_timeout(timeout),
+    };
+    unsafe { store_handle(result, stream) }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn fluxos_tcp_listener_close(listener: *mut TcpListener) {
+    drop(unsafe { Box::from_raw(listener) });
 }
 
 /// Bytes that never change, or null.

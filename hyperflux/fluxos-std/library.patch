@@ -163,39 +163,25 @@
      target_os = "hermit" => {
          mod hermit;
          pub use hermit::*;
+--- a/std/src/sys/net/connection/mod.rs
++++ b/std/src/sys/net/connection/mod.rs
+@@ -29,6 +29,13 @@
+         mod uefi;
+         pub use uefi::*;
+     }
++    target_os = "fluxos" => {
++        mod fluxos;
++        #[allow(dead_code)]
++        mod unsupported;
++        pub use fluxos::*;
++        pub use unsupported::{UdpSocket, lookup_host};
++    }
+     _ => {
+         mod unsupported;
+         pub use unsupported::*;
 --- a/std/src/sys/net/connection/unsupported.rs
 +++ b/std/src/sys/net/connection/unsupported.rs
-@@ -1,18 +1,17 @@
- use crate::fmt;
- use crate::io::{self, BorrowedCursor, IoSlice, IoSliceMut};
- use crate::net::{Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, ToSocketAddrs};
--use crate::sys::unsupported;
- use crate::time::Duration;
- 
- pub struct TcpStream(!);
- 
- impl TcpStream {
-     pub fn connect<A: ToSocketAddrs>(_: A) -> io::Result<TcpStream> {
--        unsupported()
-+        Err(crate::sys::pal::unsupported_operation!(fluxos_unsupported_net_tcp_connect))
-     }
- 
-     pub fn connect_timeout(_: &SocketAddr, _: Duration) -> io::Result<TcpStream> {
--        unsupported()
-+        Err(crate::sys::pal::unsupported_operation!(fluxos_unsupported_net_tcp_connect))
-     }
- 
-     pub fn set_read_timeout(&self, _: Option<Duration>) -> io::Result<()> {
-@@ -130,7 +129,7 @@
- 
- impl TcpListener {
-     pub fn bind<A: ToSocketAddrs>(_: A) -> io::Result<TcpListener> {
--        unsupported()
-+        Err(crate::sys::pal::unsupported_operation!(fluxos_unsupported_net_tcp_bind))
-     }
- 
-     pub fn socket_addr(&self) -> io::Result<SocketAddr> {
-@@ -180,7 +179,7 @@
+@@ -180,7 +180,7 @@
  
  impl UdpSocket {
      pub fn bind<A: ToSocketAddrs>(_: A) -> io::Result<UdpSocket> {
@@ -204,14 +190,13 @@
      }
  
      pub fn peer_addr(&self) -> io::Result<SocketAddr> {
-@@ -320,5 +319,5 @@
+@@ -320,5 +320,5 @@
  }
  
  pub fn lookup_host(_host: &str, _port: u16) -> io::Result<LookupHost> {
 -    unsupported()
--}
 +    Err(crate::sys::pal::unsupported_operation!(fluxos_unsupported_net_lookup_host))
-+}
+ }
 --- a/std/src/sys/pal/mod.rs
 +++ b/std/src/sys/pal/mod.rs
 @@ -60,6 +60,10 @@

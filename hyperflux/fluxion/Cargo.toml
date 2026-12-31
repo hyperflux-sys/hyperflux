@@ -22,6 +22,9 @@ lazy-mem = ["hyperflux-vmm/lazy-mem"]
 # integration tests in tests/ and by the scenario runner in
 # `eval/scenarios/`. Never enabled in production builds.
 testing = ["dep:tempfile"]
+# Also run the tests with guests that use the Rust standard library. Building it needs
+# the sources of the library: `rustup component add rust-src`.
+std-guests = ["hyperflux-vmm/std-guests"]
 # Cooperative-only ablation. Disables forced-preempt IPI
 # scheduling in Fluxion while retaining the cooperative park path. Cascades
 # to hyperflux-vmm. See `docs/reference/cooperative-only-ablation.md` §3.

@@ -3,6 +3,7 @@
 #[path = "../../hyperflux-vmm/tests/common/guests.rs"]
 mod guests;
 
+use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -30,6 +31,10 @@ const SERVE_CLIENT_IP_U32: u32 = 0x0a4d_001d;
 const RESET_SERVER_IP_U32: u32 = 0x0a4d_0020;
 const RESET_CLIENT_IP_U32: u32 = 0x0a4d_0021;
 const SLEEP_SERVER_IP_U32: u32 = 0x0a4d_0024;
+#[cfg(feature = "std-guests")]
+const STD_SERVER_IP_U32: u32 = 0x0a4d_0028;
+#[cfg(feature = "std-guests")]
+const STD_CLIENT_IP_U32: u32 = 0x0a4d_0029;
 const STRESS_BULK_LEN: usize = 256 * 1024;
 const STRESS_CONNECTIONS: usize = 4;
 const STRESS_PAYLOAD_FLOOR: u64 = (STRESS_BULK_LEN * STRESS_CONNECTIONS * 2) as u64;
@@ -179,7 +184,16 @@ fn boot_vm_with_env(
     guest_name: &str,
     env: Vec<(String, String)>,
 ) {
-    let elf_path = guest_app_path(guest_name);
+    boot_program(daemon, vm_id, &guest_app_path(guest_name), &[], env);
+}
+
+fn boot_program(
+    daemon: &FluxionDaemonHandle,
+    vm_id: usize,
+    elf_path: &Path,
+    args: &[&str],
+    env: Vec<(String, String)>,
+) {
     let vm = vm_name_for_id(daemon, vm_id);
     send_ok(
         daemon,
@@ -187,10 +201,10 @@ fn boot_vm_with_env(
             vm: vm.into(),
             elf_path: elf_path.to_string_lossy().into_owned(),
             attached_dirs: Vec::new(),
-            args: Vec::new(),
+            args: args.iter().map(|arg| arg.to_string()).collect(),
             env,
         },
-        &format!("boot {guest_name}"),
+        &format!("boot {}", elf_path.display()),
     );
 }
 
@@ -714,6 +728,43 @@ fn packet_net_api_guest_to_guest() {
     destroy_vm(&daemon, client_vm);
     destroy_vm(&daemon, server_vm);
     wait_for_vm_count(&daemon, 0, Duration::from_secs(5));
+    daemon.stop();
+}
+
+/// Programs that use `std::net`. The guests check the results.
+#[cfg(feature = "std-guests")]
+#[test]
+fn packet_std_net_guest_to_guest() {
+    let Some(daemon) = spawn_packet_daemon(2) else {
+        return;
+    };
+    let program = guests::std_guest_path("network");
+    // One vCPU, and several that share the connections.
+    for vcpus in [1, 4] {
+        let server_vm = create_packet_vm_with_cores(
+            &daemon,
+            STD_SERVER_IP_U32,
+            [0x02, 0x00, 0x00, 0x00, 0x77, 0x28],
+            vcpus,
+        );
+        boot_program(&daemon, server_vm, &program, &["server"], Vec::new());
+        let limit = Duration::from_secs(20);
+        wait_for_serial(&daemon, server_vm, "server: listening", limit);
+        let client_vm = create_packet_vm_with_cores(
+            &daemon,
+            STD_CLIENT_IP_U32,
+            [0x02, 0x00, 0x00, 0x00, 0x77, 0x29],
+            vcpus,
+        );
+        boot_program(&daemon, client_vm, &program, &["client"], Vec::new());
+        // The server's program ends before the client has everything.
+        wait_for_serial(&daemon, client_vm, "client: all checks passed", limit);
+        wait_for_serial(&daemon, server_vm, "server: done", limit);
+        for vm in [client_vm, server_vm] {
+            destroy_vm(&daemon, vm);
+        }
+        wait_for_vm_count(&daemon, 0, Duration::from_secs(5));
+    }
     daemon.stop();
 }
 

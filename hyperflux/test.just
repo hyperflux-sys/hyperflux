@@ -6,7 +6,7 @@ set positional-arguments
 
 # Everything that needs only /dev/kvm
 all *args: fluxos-unit
-  cargo test --workspace --all-targets --features fluxion/testing,hyperflux-vmm/std-guests "$@" -- --test-threads=1
+  cargo test --workspace --all-targets --features fluxion/testing,fluxion/std-guests "$@" -- --test-threads=1
 
 # Types shared by host and guest
 common *args:

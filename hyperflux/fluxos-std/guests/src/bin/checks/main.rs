@@ -9,6 +9,7 @@ use hyperflux_fluxos::thread::THREAD_STACK_SIZE;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::io::{ErrorKind, Read, Write};
+use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Condvar, LazyLock, Mutex, Once, OnceLock, RwLock, mpsc};
 use std::thread;
@@ -47,6 +48,7 @@ fn main() {
         ("time", time),
         ("wall clock", wall_clock),
         ("running a process", running_a_process),
+        ("no network", no_network),
         ("C code", c::code),
         ("locks of C code", c::locks),
         ("random bytes", random::bytes),
@@ -429,6 +431,18 @@ fn wall_clock() {
     thread::sleep(SHORT);
     // The host's clock may be adjusted a little meanwhile.
     assert!(first.elapsed().unwrap() >= SHORT / 2);
+}
+
+/// `network.rs` checks what a VM with a network can do.
+fn no_network() {
+    let address = (Ipv4Addr::new(10, 0, 0, 1), 80);
+    for error in [
+        TcpStream::connect(address).unwrap_err(),
+        TcpListener::bind((Ipv4Addr::UNSPECIFIED, 80)).unwrap_err(),
+    ] {
+        assert_eq!(error.kind(), ErrorKind::NetworkUnreachable);
+        assert_eq!(error.to_string(), "the VM has no network (os error 16)");
+    }
 }
 
 fn running_a_process() {

@@ -23,6 +23,14 @@ pub fn decode_error_kind(code: i32) -> ErrorKind {
         abi::ERROR_NAME_TOO_LONG => ErrorKind::InvalidFilename,
         abi::ERROR_TOO_MANY_SYMLINKS => ErrorKind::FilesystemLoop,
         abi::ERROR_OUTSIDE_DIRECTORY => ErrorKind::PermissionDenied,
+        abi::ERROR_CONNECTION_REFUSED => ErrorKind::ConnectionRefused,
+        abi::ERROR_ADDRESS_IN_USE => ErrorKind::AddrInUse,
+        abi::ERROR_TIMED_OUT => ErrorKind::TimedOut,
+        abi::ERROR_NO_NETWORK => ErrorKind::NetworkUnreachable,
+        abi::ERROR_CONNECTION_RESET => ErrorKind::ConnectionReset,
+        abi::ERROR_HOST_UNREACHABLE => ErrorKind::HostUnreachable,
+        abi::ERROR_BROKEN_PIPE => ErrorKind::BrokenPipe,
+        abi::ERROR_WOULD_BLOCK => ErrorKind::WouldBlock,
         _ => ErrorKind::Uncategorized,
     }
 }
@@ -34,6 +42,8 @@ pub fn format_error(code: i32, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         abi::ERROR_OUTSIDE_DIRECTORY => {
             f.write_str("the path leads out of the directory that is attached to the VM")
         }
+        abi::ERROR_NO_NETWORK => f.write_str("the VM has no network"),
+        abi::ERROR_HOST_UNREACHABLE => f.write_str("no machine answers at this address"),
         _ => fmt::Display::fmt(&decode_error_kind(code), f),
     }
 }

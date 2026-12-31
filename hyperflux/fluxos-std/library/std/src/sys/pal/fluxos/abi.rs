@@ -20,6 +20,14 @@ pub const ERROR_TOO_MANY_OPEN_FILES: i32 = 9;
 pub const ERROR_NAME_TOO_LONG: i32 = 10;
 pub const ERROR_TOO_MANY_SYMLINKS: i32 = 11;
 pub const ERROR_OUTSIDE_DIRECTORY: i32 = 12;
+pub const ERROR_CONNECTION_REFUSED: i32 = 13;
+pub const ERROR_ADDRESS_IN_USE: i32 = 14;
+pub const ERROR_TIMED_OUT: i32 = 15;
+pub const ERROR_NO_NETWORK: i32 = 16;
+pub const ERROR_CONNECTION_RESET: i32 = 17;
+pub const ERROR_HOST_UNREACHABLE: i32 = 18;
+pub const ERROR_BROKEN_PIPE: i32 = 19;
+pub const ERROR_WOULD_BLOCK: i32 = 20;
 
 pub const KIND_FILE: u8 = 1;
 pub const KIND_DIRECTORY: u8 = 2;
@@ -27,6 +35,20 @@ pub const KIND_SYMLINK: u8 = 3;
 
 /// A buffer of this size holds any path that FluxOS returns.
 pub const MAX_PATH_LEN: usize = 2000;
+
+/// As a time limit in nanoseconds, it never ends.
+pub const NO_TIMEOUT: u64 = u64::MAX;
+
+/// The TTL of every IP packet that FluxOS sends.
+pub const IP_TTL: u32 = 64;
+
+/// The IPv4 address 10.0.0.1 is 0x0a00_0001.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SocketAddress {
+    pub ip: u32,
+    pub port: u16,
+}
 
 /// Bytes that stay valid and unchanged for as long as the VM runs. `data` is
 /// null when there are none.
@@ -131,4 +153,45 @@ unsafe extern "C" {
         buffer: *mut u8,
         buffer_len: usize,
     ) -> i32;
+
+    // Network. Several threads can use a handle at once. Calls that wait take a time
+    // limit in nanoseconds: 0 does not wait, and `NO_TIMEOUT` waits for as long as it
+    // takes. Unless noted, they fail with `ERROR_WOULD_BLOCK` when the time is up.
+
+    /// Returns the address of the VM, or 0 if it has no network.
+    pub safe fn fluxos_ipv4_address() -> u32;
+
+    /// Stores a handle, which `fluxos_tcp_close` must consume. Fails with
+    /// `ERROR_TIMED_OUT` when the time is up.
+    pub fn fluxos_tcp_connect(
+        address: SocketAddress,
+        timeout: u64,
+        stream: *mut *mut c_void,
+    ) -> i32;
+    /// Returns the number of bytes received, 0 at the end of the data. With `peek`, they
+    /// stay for the next call. The buffer can be uninitialized.
+    pub fn fluxos_tcp_receive(
+        stream: *mut c_void,
+        buffer: *mut u8,
+        len: usize,
+        timeout: u64,
+        peek: bool,
+    ) -> i32;
+    /// Returns the number of bytes sent. That is less than `len` if the time was up or the
+    /// connection ended after a part of them.
+    pub fn fluxos_tcp_send(stream: *mut c_void, data: *const u8, len: usize, timeout: u64) -> i32;
+    pub fn fluxos_tcp_shutdown(stream: *mut c_void, receiving: bool, sending: bool);
+    /// Stores the address of this end and that of the other one.
+    pub fn fluxos_tcp_addresses(stream: *mut c_void, addresses: *mut [SocketAddress; 2]) -> i32;
+    /// Returns 0, or fails with the error that ended the connection.
+    pub fn fluxos_tcp_error(stream: *mut c_void) -> i32;
+    pub fn fluxos_tcp_close(stream: *mut c_void);
+
+    /// Port 0 means any free one. Stores a handle, which `fluxos_tcp_listener_close` must
+    /// consume.
+    pub fn fluxos_tcp_listen(port: u16, listener: *mut *mut c_void) -> i32;
+    pub fn fluxos_tcp_listener_port(listener: *mut c_void) -> i32;
+    /// Stores the same kind of handle as `fluxos_tcp_connect`.
+    pub fn fluxos_tcp_accept(listener: *mut c_void, timeout: u64, stream: *mut *mut c_void) -> i32;
+    pub fn fluxos_tcp_listener_close(listener: *mut c_void);
 }
