@@ -55,6 +55,25 @@ computation should call `std::thread::yield_now()` now and then.
 Some answers are fixed: the current directory is `/`, the first argument is `program`,
 and standard input is empty.
 
+## Random numbers
+
+They come from the CPU's instruction RDRAND, for `std` and for packages that use
+`getrandom`, for example `rand` and `uuid`. Nothing in the program is needed for that:
+FluxOS defines the functions that `getrandom` calls on a system that it does not know,
+and the wrapper sets `getrandom_backend="custom"` for it, unless the program sets another.
+
+Only version 0.2 of `getrandom` also needs its feature `custom`. If it says that the
+target is not supported, add this to the program, even if only another package uses it:
+
+```toml
+getrandom = { version = "0.2", features = ["custom"] }
+```
+
+A program must not define these functions itself or use `register_custom_getrandom!`. The
+linker then reports `__getrandom_custom` or `__getrandom_v03_custom` as a duplicate or
+"multiply defined" symbol, and with link-time optimization also that it "failed to load
+bitcode". Remove the definition from the program.
+
 ## Files
 
 A directory that is attached to the VM as `LABEL` is `/LABEL`, and `/` lists all of them.

@@ -10,6 +10,12 @@ description = "Guests that test the Rust standard library on FluxOS"
 [dependencies]
 fluxos-c-library = { path = "../c-library" }
 hyperflux-fluxos = { path = "../../hyperflux-fluxos", features = ["std"] }
+# Each version has its own way to ask the system for random numbers.
+getrandom_02 = { package = "getrandom", version = "0.2", features = ["custom"] }
+getrandom_03 = { package = "getrandom", version = "0.3" }
+getrandom_04 = { package = "getrandom", version = "0.4" }
+rand = "0.10"
+uuid = { version = "1", features = ["v4"] }
 
 [features]
 avx2 = ["hyperflux-fluxos/avx2"]

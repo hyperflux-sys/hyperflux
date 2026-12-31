@@ -17,11 +17,13 @@ fail() {
 
 for_fluxos=
 probe=
+random=
 previous=
 for argument; do
     case "$previous $argument" in
     "--target x86_64-unknown-fluxos" | *" --target=x86_64-unknown-fluxos") for_fluxos=1 ;;
     "--crate-name ___") probe=1 ;; # Cargo asks for the properties of the target
+    "--cfg getrandom_backend="* | *" --cfg=getrandom_backend="*) random=1 ;;
     esac
     previous=$argument
 done
@@ -40,6 +42,8 @@ if [ -n "$for_fluxos" ]; then
 Run: export RUSTUP_TOOLCHAIN=$release" ;;
         esac
     fi
+    # The package getrandom calls FluxOS, unless the program has chosen something else.
+    [ -n "$random" ] || set -- "$@" --cfg 'getrandom_backend="custom"'
     # rustc has no such target of its own, and takes one from elsewhere only with
     # unstable options. The empty list keeps unstable features from the crates.
     export RUSTC_BOOTSTRAP=1
@@ -47,9 +51,10 @@ Run: export RUSTUP_TOOLCHAIN=$release" ;;
 fi
 
 if [ "$previous" = -vV ] && [ -f "$sysroot/id" ]; then
-    # Part of what Cargo compares to decide whether to build a crate again.
+    # Part of what Cargo compares to decide whether to build a crate again. This
+    # script is in it because it chooses options.
     "$@"
-    echo "fluxos-std: $(cat "$sysroot/id")"
+    echo "fluxos-std: $(cat "$sysroot/id") $(cksum <"$0")"
     exit
 fi
 
