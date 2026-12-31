@@ -55,6 +55,12 @@ computation should call `std::thread::yield_now()` now and then.
 Some answers are fixed: the current directory is `/`, the first argument is `program`,
 and standard input is empty.
 
+`std::thread::available_parallelism` gives the number of vCPUs of the VM. That is the
+maximum, not the number of cores that the VM has at the moment. A program that wants the
+current number uses `capacity()` and `wait_for_capacity_change()` from
+`hyperflux_fluxos::fluxos::runtime`. The package `num_cpus` from crates.io does not know
+FluxOS and always gives 1.
+
 ## Random numbers
 
 They come from the CPU's instruction RDRAND, for `std` and for packages that use
