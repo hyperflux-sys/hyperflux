@@ -668,7 +668,6 @@ name = "tool-server"
 version = "0.1.0"
 dependencies = [
  "httparse",
- "hyperflux-fluxos",
  "serde",
  "serde_json",
 ]
