@@ -1331,7 +1331,7 @@ impl FluxTcpStack {
             local_port,
             remote_ip,
             remote_port,
-            remote_mac: self.arp.lock().get(&remote_ip).copied(),
+            remote_mac: self.arp.lock().get(&self.next_hop_ip(remote_ip)).copied(),
             state: TcpState::SynSent,
             iss,
             irs: 0,
@@ -2181,7 +2181,9 @@ impl FluxTcpStack {
                 };
                 for conn in conns {
                     let mut conn = conn.lock();
-                    if conn.remote_ip == arp.sender_ip && conn.remote_mac.is_none() {
+                    if conn.remote_mac.is_none()
+                        && self.next_hop_ip(conn.remote_ip) == arp.sender_ip
+                    {
                         conn.remote_mac = Some(arp.sender_mac);
                         conn.unanswered_since_us = 0;
                         if conn.state == TcpState::SynSent && conn.snd_nxt == conn.iss {
@@ -5381,6 +5383,39 @@ mod tests {
             .expect("SYN emitted after ARP");
         let syn_view = parse_tcp_packet(&syn).expect("parse SYN");
         assert_eq!(syn_view.tcp.flags & (TCP_SYN | TCP_ACK), TCP_SYN);
+    }
+
+    #[test]
+    fn connecting_outside_the_subnet_goes_through_the_gateway() {
+        const OUTSIDE_IP: u32 = 0xc000_0201; // 192.0.2.1
+        let stack = FluxTcpStack::new(StackConfig {
+            // The machine that answers `arp_reply`.
+            gateway: REMOTE_IP,
+            ..config()
+        });
+        let expect_syn = || {
+            let frame = stack.pop_pending_tx_frame_for_test().expect("SYN sent");
+            let syn = parse_tcp_packet(&frame).expect("parse SYN");
+            assert_eq!(syn.tcp.flags & (TCP_SYN | TCP_ACK), TCP_SYN);
+            assert_eq!(syn.ip.dst, OUTSIDE_IP);
+            assert_eq!(frame[..6], REMOTE_MAC);
+        };
+
+        stack
+            .connect(OUTSIDE_IP, SERVER_PORT, CLIENT_PORT, 10)
+            .unwrap();
+        let request = stack
+            .pop_pending_tx_frame_for_test()
+            .expect("ARP request sent");
+        assert_eq!(parse_arp(&request).unwrap().target_ip, REMOTE_IP);
+        assert!(stack.process_frame(&arp_reply(), 20));
+        expect_syn();
+
+        // The gateway is known now, so the next connection does not ask again.
+        stack
+            .connect(OUTSIDE_IP, SERVER_PORT, CLIENT_PORT + 1, 30)
+            .unwrap();
+        expect_syn();
     }
 
     #[test]
