@@ -1,7 +1,7 @@
 extern crate alloc;
 
 use alloc::boxed::Box;
-use alloc::collections::{BTreeMap, VecDeque};
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -109,7 +109,6 @@ pub(crate) struct ReadyState {
 pub(crate) struct TcpProgress {
     pub(crate) conn_id: Option<u32>,
     pub(crate) listener_id: Option<u32>,
-    pub(crate) ready: ReadyState,
     pub(crate) rx_ready: bool,
     pub(crate) tx_ready: bool,
     pub(crate) connect_ready: bool,
@@ -121,7 +120,6 @@ impl TcpProgress {
     fn conn_transition(conn_id: u32, before: ReadyState, after: ReadyState) -> Self {
         Self {
             conn_id: Some(conn_id),
-            ready: after,
             rx_ready: after.rx && !before.rx,
             tx_ready: after.tx && !before.tx,
             connect_ready: after.connect && !before.connect,
@@ -141,7 +139,6 @@ impl TcpProgress {
     fn merge(&mut self, other: Self) {
         if self.conn_id.is_none() {
             self.conn_id = other.conn_id;
-            self.ready = other.ready;
         }
         if self.listener_id.is_none() {
             self.listener_id = other.listener_id;
@@ -706,6 +703,7 @@ impl PendingFrame {
 
 #[derive(Debug)]
 struct TcpConn {
+    id: u32,
     listener_id: Option<u32>,
     local_port: u16,
     remote_ip: u32,
@@ -743,6 +741,8 @@ struct TcpConn {
     tx_deferred_fast_retransmit: bool,
     tx_deferred_fast_retransmit_ack: u32,
     tx_close_pending: bool,
+    /// The deadline that `TimerQueue` holds for this connection, or 0. Only
+    /// `update_conn_timer_deadline` changes it.
     next_timer_deadline_us: u64,
 }
 
@@ -829,11 +829,12 @@ impl TcpConn {
     }
 }
 
+// Locks are taken in the order connection, then `timers`.
 pub(crate) struct FluxTcpStack {
     config: StackConfig,
     maps: SpinLock<FluxTcpMaps>,
     arp: SpinLock<BTreeMap<u32, MacAddr>>,
-    timers: SpinLock<TimerCache>,
+    timers: SpinLock<TimerQueue>,
     tx: SpinLock<TxQueue>,
     mbufs: SpinLock<MbufPool>,
 }
@@ -846,17 +847,20 @@ struct FluxTcpMaps {
     listeners_by_port: BTreeMap<u16, u32>,
     conns: BTreeMap<u32, Arc<SpinLock<TcpConn>>>,
     flows: BTreeMap<FlowKey, u32>,
-    timer_scan_conns: Vec<(u32, Arc<SpinLock<TcpConn>>)>,
-    conn_scan_refs: Vec<Arc<SpinLock<TcpConn>>>,
     next_listener_id: u32,
     next_conn_id: u32,
     next_iss: u32,
 }
 
-struct TimerCache {
-    next_deadline_us: u64,
-    dirty: bool,
-    generation: u64,
+/// The next deadline of every connection that has one, earliest first. An entry
+/// is `(next_timer_deadline_us, conn_id)` and changes together with that field,
+/// under the lock of the connection. A canceled deadline leaves at once, so it
+/// never wakes an idle VM.
+#[derive(Default)]
+struct TimerQueue {
+    deadlines: BTreeSet<(u64, u32)>,
+    /// Kept between polls for its memory.
+    due: Vec<u32>,
 }
 
 struct TxQueue {
@@ -874,7 +878,7 @@ impl FluxTcpStack {
             config,
             maps: SpinLock::new(FluxTcpMaps::new(config)),
             arp: SpinLock::new(BTreeMap::new()),
-            timers: SpinLock::new(TimerCache::new()),
+            timers: SpinLock::new(TimerQueue::default()),
             tx: SpinLock::new(TxQueue::new()),
             mbufs: SpinLock::new(MbufPool::new()),
         }
@@ -888,6 +892,7 @@ impl FluxTcpStack {
         self.close_listener_inner(listener_id)
     }
 
+    #[cfg(test)]
     pub(crate) fn listener_has_accepted(&self, listener_id: u32) -> bool {
         self.listener_has_accepted_inner(listener_id)
     }
@@ -1042,7 +1047,7 @@ impl FluxTcpStack {
     }
 
     pub(crate) fn next_timer_deadline_us(&self) -> Option<u64> {
-        self.cached_next_timer_deadline_us()
+        self.next_timer_deadline_us_inner()
     }
 
     pub(crate) fn classify_arp_route(
@@ -1074,8 +1079,6 @@ impl FluxTcpMaps {
             listeners_by_port: BTreeMap::new(),
             conns: BTreeMap::new(),
             flows: BTreeMap::new(),
-            timer_scan_conns: Vec::new(),
-            conn_scan_refs: Vec::new(),
             next_listener_id: 1,
             next_conn_id: 1,
         }
@@ -1097,16 +1100,6 @@ impl FluxTcpMaps {
         let iss = self.next_iss;
         self.next_iss = self.next_iss.wrapping_add(0x0001_0001);
         iss
-    }
-}
-
-impl TimerCache {
-    fn new() -> Self {
-        Self {
-            next_deadline_us: 0,
-            dirty: false,
-            generation: 0,
-        }
     }
 }
 
@@ -1179,6 +1172,7 @@ impl FluxTcpStack {
         Ok(())
     }
 
+    #[cfg(test)]
     fn listener_has_accepted_inner(&self, listener_id: u32) -> bool {
         self.listener_ref(listener_id)
             .is_some_and(|listener| !listener.lock().accepted.is_empty())
@@ -1236,6 +1230,7 @@ impl FluxTcpStack {
             (maps.alloc_conn_id(), maps.alloc_iss())
         };
         let conn = TcpConn {
+            id: conn_id,
             listener_id: None,
             local_port,
             remote_ip,
@@ -1712,6 +1707,7 @@ impl FluxTcpStack {
         self.maps.lock().flows.get(key).copied()
     }
 
+    /// Call it before unlocking a connection whose timers may have changed.
     fn update_conn_timer_deadline(&self, conn: &mut TcpConn) {
         let old_deadline = conn.next_timer_deadline_us;
         let new_deadline = conn_next_timer_deadline_us(conn);
@@ -1721,82 +1717,17 @@ impl FluxTcpStack {
         conn.next_timer_deadline_us = new_deadline;
 
         let mut timers = self.timers.lock();
-        timers.generation = timers.generation.wrapping_add(1);
-        if !timers.dirty
-            && old_deadline != 0
-            && old_deadline == timers.next_deadline_us
-            && (new_deadline == 0 || new_deadline > old_deadline)
-        {
-            timers.dirty = true;
+        if old_deadline != 0 {
+            timers.deadlines.remove(&(old_deadline, conn.id));
         }
-        if new_deadline != 0
-            && (timers.next_deadline_us == 0 || new_deadline < timers.next_deadline_us)
-        {
-            timers.next_deadline_us = new_deadline;
+        if new_deadline != 0 {
+            timers.deadlines.insert((new_deadline, conn.id));
         }
     }
 
-    fn timer_cache_generation(&self) -> u64 {
-        self.timers.lock().generation
-    }
-
-    fn finish_timer_scan(&self, scan_generation: u64, next_deadline_us: u64) {
-        let mut timers = self.timers.lock();
-        if timers.generation == scan_generation {
-            timers.next_deadline_us = next_deadline_us;
-            timers.dirty = false;
-        } else {
-            timers.dirty = true;
-            if next_deadline_us != 0
-                && (timers.next_deadline_us == 0 || next_deadline_us < timers.next_deadline_us)
-            {
-                timers.next_deadline_us = next_deadline_us;
-            }
-        }
-        timers.generation = timers.generation.wrapping_add(1);
-    }
-
-    fn cached_next_timer_deadline_us(&self) -> Option<u64> {
-        let (deadline, dirty, generation) = {
-            let timers = self.timers.lock();
-            (timers.next_deadline_us, timers.dirty, timers.generation)
-        };
-        if !dirty {
-            return (deadline != 0).then_some(deadline);
-        }
-        self.rebuild_timer_cache(generation)
-    }
-
-    fn rebuild_timer_cache(&self, scan_generation: u64) -> Option<u64> {
-        let conns = {
-            let mut maps = self.maps.lock();
-            let mut conns = core::mem::take(&mut maps.conn_scan_refs);
-            conns.clear();
-            conns.extend(maps.conns.values().cloned());
-            conns
-        };
-
-        let mut min_deadline = 0;
-        for conn in &conns {
-            let mut conn = conn.lock();
-            let deadline = conn_next_timer_deadline_us(&conn);
-            conn.next_timer_deadline_us = deadline;
-            min_deadline = min_nonzero_deadline(min_deadline, deadline);
-        }
-
-        let mut maps = self.maps.lock();
-        maps.conn_scan_refs.clear();
-        maps.conn_scan_refs.extend(conns);
-        drop(maps);
-
-        self.finish_timer_scan(scan_generation, min_deadline);
+    fn next_timer_deadline_us_inner(&self) -> Option<u64> {
         let timers = self.timers.lock();
-        let deadline = if timers.dirty {
-            min_nonzero_deadline(min_deadline, timers.next_deadline_us)
-        } else {
-            timers.next_deadline_us
-        };
-        (deadline != 0).then_some(deadline)
+        timers.deadlines.first().map(|&(deadline, _)| deadline)
     }
 
     #[allow(dead_code)]
@@ -1843,28 +1774,34 @@ impl FluxTcpStack {
     }
 
     fn poll_timers_inner(&self, now_us: u64) -> bool {
-        let Some(deadline) = self.cached_next_timer_deadline_us() else {
-            return false;
+        // Take the due connections first. One whose deadline is still due after
+        // its turn waits for the next poll and cannot keep this loop running.
+        let mut due = {
+            let mut timers = self.timers.lock();
+            if timers
+                .deadlines
+                .first()
+                .is_none_or(|&(deadline, _)| deadline > now_us)
+            {
+                return false;
+            }
+            let mut due = core::mem::take(&mut timers.due);
+            due.extend(
+                timers
+                    .deadlines
+                    .iter()
+                    .take_while(|&&(deadline, _)| deadline <= now_us)
+                    .map(|&(_, conn_id)| conn_id),
+            );
+            due
         };
-        if deadline > now_us {
-            return false;
-        }
 
         let mut made_progress = false;
-        let scan_generation = self.timer_cache_generation();
-        let mut next_deadline_us = 0;
-        let scan = {
-            let mut maps = self.maps.lock();
-            let mut scan = core::mem::take(&mut maps.timer_scan_conns);
-            scan.clear();
-            scan.extend(
-                maps.conns
-                    .iter()
-                    .map(|(conn_id, conn)| (*conn_id, Arc::clone(conn))),
-            );
-            scan
-        };
-        for (conn_id, conn_ref) in &scan {
+        for &conn_id in &due {
+            // Another vCPU can have removed the connection since.
+            let Some(conn_ref) = self.conn_ref(conn_id) else {
+                continue;
+            };
             let mut conn = conn_ref.lock();
             if conn.remote_mac.is_none() {
                 if now_us.saturating_sub(conn.last_arp_us) >= ARP_RETRY_US {
@@ -1873,9 +1810,7 @@ impl FluxTcpStack {
                     conn.last_arp_us = now_us;
                     made_progress = true;
                 }
-                let deadline = conn_next_timer_deadline_us(&conn);
-                conn.next_timer_deadline_us = deadline;
-                next_deadline_us = min_nonzero_deadline(next_deadline_us, deadline);
+                self.update_conn_timer_deadline(&mut conn);
                 continue;
             }
 
@@ -1954,23 +1889,24 @@ impl FluxTcpStack {
                 }
                 let key = conn.flow_key();
                 self.recycle_conn_payloads(&mut conn);
+                // The application can still hold the connection and use it, so
+                // leave no timer that a later update would queue again.
+                conn.close_ready_us = 0;
+                conn.delayed_ack_deadline_us = 0;
+                conn.zero_wnd_probe_deadline_us = 0;
+                self.update_conn_timer_deadline(&mut conn);
                 drop(conn);
                 let mut maps = self.maps.lock();
                 maps.flows.remove(&key);
-                maps.conns.remove(conn_id);
+                maps.conns.remove(&conn_id);
                 made_progress = true;
                 continue;
             }
 
-            let deadline = conn_next_timer_deadline_us(&conn);
-            conn.next_timer_deadline_us = deadline;
-            next_deadline_us = min_nonzero_deadline(next_deadline_us, deadline);
+            self.update_conn_timer_deadline(&mut conn);
         }
-        let mut maps = self.maps.lock();
-        maps.timer_scan_conns.clear();
-        maps.timer_scan_conns.extend(scan);
-        drop(maps);
-        self.finish_timer_scan(scan_generation, next_deadline_us);
+        due.clear();
+        self.timers.lock().due = due;
         made_progress
     }
 
@@ -2079,7 +2015,7 @@ impl FluxTcpStack {
 
     #[cfg(test)]
     fn next_timer_delay_us_inner(&self, now_us: u64) -> Option<u64> {
-        self.cached_next_timer_deadline_us()
+        self.next_timer_deadline_us_inner()
             .map(|deadline| deadline.saturating_sub(now_us))
     }
 
@@ -2213,6 +2149,7 @@ impl FluxTcpStack {
             let conn_id = maps.alloc_conn_id();
             let iss = maps.alloc_iss();
             let conn = TcpConn {
+                id: conn_id,
                 listener_id: Some(listener_id),
                 local_port: view.tcp.dst_port,
                 remote_ip: view.ip.src,
@@ -3157,11 +3094,12 @@ fn min_nonzero_deadline(current: u64, candidate: u64) -> u64 {
 }
 
 fn conn_next_timer_deadline_us(conn: &TcpConn) -> u64 {
-    let mut next = 0;
+    // Nothing can be sent before the address is known, so `poll_timers` only
+    // asks for it again. Another deadline here would stay due.
     if conn.remote_mac.is_none() {
-        next = min_nonzero_deadline(next, conn.last_arp_us.saturating_add(ARP_RETRY_US));
+        return conn.last_arp_us.saturating_add(ARP_RETRY_US);
     }
-    next = min_nonzero_deadline(next, conn.delayed_ack_deadline_us);
+    let mut next = conn.delayed_ack_deadline_us;
     next = min_nonzero_deadline(next, conn.zero_wnd_probe_deadline_us);
     if !conn.tx_exclusive {
         for segment in conn.unacked.iter() {
@@ -4722,6 +4660,178 @@ mod tests {
         assert!(stack.poll_timers(70 + TCP_TIME_WAIT_US));
         assert_eq!(conn_count(&stack), 0);
         assert_eq!(stack.next_timer_delay_us(70 + TCP_TIME_WAIT_US), None);
+    }
+
+    fn from_client_port(mut frame: Vec<u8>, port: u16) -> Vec<u8> {
+        let tcp = ETH_HEADER_LEN + IPV4_HEADER_LEN;
+        write_u16(&mut frame[tcp..tcp + 2], port);
+        write_u16(&mut frame[tcp + 16..tcp + 18], 0);
+        let sum = tcp_checksum(REMOTE_IP, LOCAL_IP, &frame[tcp..]);
+        write_u16(&mut frame[tcp + 16..tcp + 18], sum);
+        frame
+    }
+
+    fn assert_timer_queue_matches_a_full_scan(stack: &FluxTcpStack) {
+        let maps = stack.maps.lock();
+        let expected = maps
+            .conns
+            .iter()
+            .map(|(&id, conn)| (conn_next_timer_deadline_us(&conn.lock()), id))
+            .filter(|&(deadline, _)| deadline != 0)
+            .collect::<BTreeSet<_>>();
+        assert_eq!(stack.timers.lock().deadlines, expected);
+    }
+
+    #[test]
+    fn canceling_the_earliest_timer_uncovers_the_next_one() {
+        let stack = FluxTcpStack::new(config());
+        stack.listen(SERVER_PORT, 2).unwrap();
+        let connect = |port| {
+            let syn = tcp_test_frame(CLIENT_ISN, 0, TCP_SYN, &[], Some(1460));
+            assert!(stack.process_frame(&from_client_port(syn, port), 10));
+            let syn_ack = stack.pop_pending_tx_frame_for_test().expect("SYN/ACK");
+            let next = parse_tcp_packet(&syn_ack).unwrap().tcp.seq + 1;
+            let ack = tcp_test_frame(CLIENT_ISN + 1, next, TCP_ACK, &[], None);
+            assert!(stack.process_frame(&from_client_port(ack, port), 20));
+            next
+        };
+        let first = connect(CLIENT_PORT);
+        let second = connect(CLIENT_PORT + 1);
+        assert_eq!(stack.next_timer_deadline_us(), None);
+
+        let request = |port, next, seq, now_us| {
+            let data = tcp_test_frame(seq, next, TCP_ACK | TCP_PSH, b"x", None);
+            assert!(stack.process_frame(&from_client_port(data, port), now_us));
+        };
+        request(CLIENT_PORT, first, CLIENT_ISN + 1, 100);
+        request(CLIENT_PORT + 1, second, CLIENT_ISN + 1, 200);
+        assert_eq!(stack.next_timer_deadline_us(), Some(100 + TCP_ACK_DELAY_US));
+
+        // The second segment is acknowledged at once, which cancels the timer.
+        request(CLIENT_PORT, first, CLIENT_ISN + 2, 300);
+        assert_eq!(stack.next_timer_deadline_us(), Some(200 + TCP_ACK_DELAY_US));
+        stack.clear_pending_tx_for_test();
+        assert!(!stack.poll_timers(200 + TCP_ACK_DELAY_US - 1));
+        assert!(stack.poll_timers(200 + TCP_ACK_DELAY_US));
+        assert!(stack.pop_pending_tx_frame_for_test().is_some());
+        assert_eq!(stack.next_timer_deadline_us(), None);
+    }
+
+    #[test]
+    fn a_removed_connection_leaves_no_timer_while_a_handle_remains() {
+        let mut stack = FluxTcpStack::new(config());
+        let (_listener, conn, _server_next) = establish_passive(&mut stack, 1);
+        let handle = stack.conn_handle(conn).expect("connection handle");
+        let rst = tcp_test_frame(CLIENT_ISN + 1, 0, TCP_RST, &[], None);
+        assert!(stack.process_frame(&rst, 50));
+        assert!(stack.poll_timers(50 + TCP_CLOSED_REAP_US));
+        assert_eq!(conn_count(&stack), 0);
+        assert_eq!(stack.next_timer_deadline_us(), None);
+
+        stack.close_handle(&handle, 60 + TCP_CLOSED_REAP_US);
+        assert_eq!(stack.next_timer_deadline_us(), None);
+    }
+
+    #[test]
+    fn closing_an_unresolved_connect_leaves_no_overdue_timer() {
+        let stack = FluxTcpStack::new(config());
+        let conn = stack
+            .connect(REMOTE_IP, SERVER_PORT, CLIENT_PORT, 10)
+            .unwrap();
+        stack.close(conn, 20);
+        let mut now_us = 20;
+        for _ in 0..5 {
+            now_us += TCP_RETRANSMIT_US;
+            stack.poll_timers(now_us);
+            assert!(stack.next_timer_deadline_us().unwrap() > now_us);
+        }
+    }
+
+    #[test]
+    fn the_timer_queue_matches_a_full_scan_after_any_sequence() {
+        for seed in 1..=20u64 {
+            let mut state = seed;
+            let mut random = |bound: u64| {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                (state >> 33) % bound
+            };
+            let stack = FluxTcpStack::new(config());
+            let listener = stack.listen(SERVER_PORT, 32).unwrap();
+            let mut handles: Vec<TcpConnHandle> = Vec::new();
+            let mut now_us = 10;
+            let mut removed = 0;
+            for _ in 0..3_000 {
+                let port = CLIENT_PORT + random(16) as u16;
+                let conn_id = stack.conn_id_for_flow(&FlowKey {
+                    local_port: SERVER_PORT,
+                    remote_ip: REMOTE_IP,
+                    remote_port: port,
+                });
+                // What the client would send next on this connection.
+                let (seq, ack) = conn_id.map_or((CLIENT_ISN, 0), |id| {
+                    let conn = stack.conn_ref(id).unwrap();
+                    let conn = conn.lock();
+                    (conn.rcv_nxt, conn.snd_nxt)
+                });
+                let receive = |flags, payload: &[u8], window| {
+                    let frame =
+                        tcp_test_frame_with_options(seq, ack, flags, payload, None, None, window);
+                    stack.process_frame(&from_client_port(frame, port), now_us);
+                };
+                let handle = (!handles.is_empty())
+                    .then(|| handles[random(handles.len() as u64) as usize].clone());
+                match random(12) {
+                    0 | 1 if conn_id.is_none() => receive(TCP_SYN, &[], u16::MAX),
+                    0..=2 => receive(TCP_ACK, &[], u16::MAX),
+                    3 | 4 => receive(TCP_ACK | TCP_PSH, b"request", u16::MAX),
+                    5 => receive(TCP_ACK, &[], 0),
+                    6 if random(4) == 0 => receive(TCP_ACK | TCP_FIN, &[], u16::MAX),
+                    6 if random(4) == 0 => receive(TCP_RST, &[], 0),
+                    7 => {
+                        if let Some((_, handle)) = stack.try_accept(listener).unwrap() {
+                            handles.push(handle);
+                        }
+                    }
+                    8 => {
+                        if let Some(handle) = handle {
+                            let mut publisher = TestPublisher::default();
+                            let _ = stack.try_send_handle_with_publisher(
+                                &handle,
+                                b"response",
+                                now_us,
+                                &mut publisher,
+                            );
+                        }
+                    }
+                    9 => {
+                        if let Some(handle) = handle {
+                            let _ = stack.try_recv_handle(&handle, &mut [0; 16], now_us);
+                        }
+                    }
+                    10 if random(4) == 0 => {
+                        if let Some(handle) = handle {
+                            stack.close_handle(&handle, now_us);
+                        }
+                    }
+                    _ => {
+                        now_us += random(100_000);
+                        let before = conn_count(&stack);
+                        stack.poll_timers(now_us);
+                        removed += before - conn_count(&stack);
+                        assert!(
+                            stack
+                                .next_timer_deadline_us()
+                                .is_none_or(|due| due > now_us)
+                        );
+                    }
+                }
+                stack.clear_pending_tx_for_test();
+                assert_timer_queue_matches_a_full_scan(&stack);
+            }
+            assert!(removed > 0, "seed {seed} removed no connection");
+        }
     }
 
     #[test]
