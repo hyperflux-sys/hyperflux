@@ -125,9 +125,10 @@ C code must not change the rounding mode for longer than one call from Rust
 (`_mm_setcsr`): FluxOS does not save it when a thread waits.
 
 [`c-library`](c-library/src/lib.rs) has only the functions that a program has needed so
-far, and is no way to run programs written for Linux. Output and formatting of text are
-unsupported operations as above, because packages use them for logs only. Cargo does not
-notice changes of `cc.sh` and `include/`: run `cargo clean` after one.
+far, and is no way to run programs written for Linux. C code can use locks and
+thread-local values of POSIX threads, but cannot start threads. Output and formatting of
+text are unsupported operations as above, because packages use them for logs only. Cargo
+does not notice changes of `cc.sh` and `include/`: run `cargo clean` after one.
 
 ## Test
 
