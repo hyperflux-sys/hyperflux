@@ -67,6 +67,10 @@ fn main() {
     let b = TcpStream::connect_raw(SERVER.into_u32(), PORT).expect("connect_raw should succeed");
     assert_ne!(a.conn_id(), b.conn_id());
     assert_no_data(&a);
+    assert_eq!(a.peer_addr(), Ok(addr));
+    let local = a.local_addr().expect("local address");
+    assert_eq!(local.ip(), Ipv4Addr::new(10, 77, 0, 25));
+    assert_ne!(a.local_addr(), b.local_addr());
 
     assert_eq!(a.try_send(b"A1").expect("try_send should succeed"), Some(2));
     assert_eq!(b.send(b"B1").expect("send should succeed"), 2);
@@ -98,8 +102,16 @@ fn main() {
     assert_eq!(a.send(b"xy").expect("send should succeed"), 2);
     // Both wait again, now for the end of the connection.
     assert_eq!(&recv_reply(&b), b"WAIT");
+    a.close();
+
+    // After the end of the requests, the answer still arrives.
+    assert_eq!(b.send(b"B3"), Ok(2));
+    b.shutdown_send();
+    assert_eq!(b.send(b"B4"), Err(NetError::BrokenPipe));
+    assert_eq!(b.peek(&mut [0; 4]).map(|n| n > 0), Ok(true));
+    assert_eq!(&recv_reply(&b), b"ALL!");
+    assert_eq!(b.recv(&mut [0; 4]), Ok(0));
 
     b.close();
-    a.close();
     serial_println!("api_net_client: success");
 }

@@ -15,7 +15,7 @@ use alloc::sync::Arc;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use core::time::Duration;
 
-use hyperflux_fluxos::net::{TcpListener, TcpStream, tcp_listen};
+use hyperflux_fluxos::net::{Ipv4Addr, SocketAddrV4, TcpListener, TcpStream, tcp_listen};
 use hyperflux_fluxos::serial_println;
 use hyperflux_fluxos::spawn_closure;
 use hyperflux_fluxos::time::{Instant, sleep};
@@ -72,6 +72,13 @@ fn main() {
             .is_none(),
         "try_accept should find no connection before the client starts"
     );
+    assert_eq!(listener.port(), Ok(PORT));
+    // FluxOS picks a port for each of these.
+    let any = [(); 2].map(|()| TcpListener::bind(0, 1).expect("bind to any port"));
+    let ports = any.each_ref().map(|listener| listener.port().unwrap());
+    assert!(ports[0] != 0 && ports[1] != 0 && ports[0] != ports[1]);
+    drop(any);
+
     let start = Instant::now();
     let timeout = Duration::from_millis(100);
     assert!(
@@ -86,6 +93,12 @@ fn main() {
 
     let mut a = listener.accept().expect("accept should succeed");
     let mut b = listener.accept().expect("accept should succeed");
+    for stream in [&a, &b] {
+        let local = stream.local_addr().expect("local address");
+        assert_eq!(local, SocketAddrV4::new(Ipv4Addr::new(10, 77, 0, 24), PORT));
+        let peer = stream.peer_addr().expect("peer address");
+        assert_eq!(peer.ip(), Ipv4Addr::new(10, 77, 0, 25));
+    }
     assert_ne!(a.conn_id(), b.conn_id());
     match (&recv_request(&a), &recv_request(&b)) {
         (b"A1", b"B1") => {}
@@ -114,6 +127,10 @@ fn main() {
     let a = Arc::new(a);
     assert_eq!(recv_on_two_threads(&a, &b), [1, 1]);
     assert_eq!(recv_on_two_threads(&a, &b), [0, 0], "the client has closed");
+
+    assert_eq!(&recv_request(&b), b"B3");
+    assert_eq!(b.recv(&mut [0]), Ok(0), "the client sends nothing more");
+    assert_eq!(b.send(b"ALL!"), Ok(4));
 
     drop(a);
     b.close();

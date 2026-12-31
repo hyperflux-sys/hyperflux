@@ -641,6 +641,9 @@ const PACKET_SHARD_INGRESS_CAP: usize = 512;
 const PACKET_RX_DISPATCH_BUDGET: usize = 256;
 const PACKET_HANDLE_LOCAL_BITS: u32 = 24;
 
+/// From here on, FluxOS picks ports itself.
+const EPHEMERAL_PORT_FIRST: u16 = 49152;
+
 const fn packet_per_shard_listen_backlog(backlog: usize, shard_count: usize) -> usize {
     let shard_count = if shard_count == 0 { 1 } else { shard_count };
     let capped = if backlog == 0 {
@@ -1625,6 +1628,13 @@ enum PacketStreamWaitKind {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PacketRecvMode {
+    Take,
+    /// The data stays for the next call.
+    Peek,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PacketPreparedWait {
     Ready,
     Closed,
@@ -1683,7 +1693,7 @@ impl PacketShard {
             state: SpinLock::new(PacketShardState {
                 streams: BTreeMap::new(),
                 listeners: BTreeMap::new(),
-                next_ephemeral_port: 49152u16.saturating_add(shard_id as u16),
+                next_ephemeral_port: EPHEMERAL_PORT_FIRST.saturating_add(shard_id as u16),
             }),
         }
     }
@@ -1914,7 +1924,7 @@ impl PacketShard {
         let port = state.next_ephemeral_port;
         let next = state.next_ephemeral_port as usize + self.shard_count;
         state.next_ephemeral_port = if next > 65535 {
-            49152u16.saturating_add(self.shard_id as u16)
+            EPHEMERAL_PORT_FIRST.saturating_add(self.shard_id as u16)
         } else {
             next as u16
         };
@@ -1939,7 +1949,7 @@ impl PacketShard {
         remote_port: u16,
         desired_shard: usize,
     ) -> u16 {
-        let max_attempts = (u16::MAX as usize).saturating_sub(49152) + 1;
+        let max_attempts = usize::from(u16::MAX - EPHEMERAL_PORT_FIRST) + 1;
         for _ in 0..max_attempts {
             let port = self.alloc_ephemeral_port();
             if tcp_reply_lane_for_packet_service_hash(
@@ -2017,6 +2027,7 @@ impl PacketShard {
 }
 
 struct PacketListenerGroup {
+    port: u16,
     local_ids: Vec<(usize, u32)>,
     waiters: Arc<PacketListenerWaiters>,
     next_accept_shard: usize,
@@ -2303,7 +2314,18 @@ impl PacketRuntime {
         shard.stack.flow_key(local_id)
     }
 
+    /// Port 0 means any free port.
     fn listen(&self, port: u16, backlog: usize) -> Result<u32, NetError> {
+        if port != 0 {
+            return self.listen_on(port, backlog);
+        }
+        (EPHEMERAL_PORT_FIRST..=u16::MAX)
+            .map(|port| self.listen_on(port, backlog))
+            .find(|result| *result != Err(NetError::AddrInUse))
+            .unwrap_or(Err(NetError::AddrInUse))
+    }
+
+    fn listen_on(&self, port: u16, backlog: usize) -> Result<u32, NetError> {
         let listener_id = {
             let mut table = self.listeners.lock();
             let listener_id = table.next_listener_id;
@@ -2334,6 +2356,7 @@ impl PacketRuntime {
         self.listeners.lock().listeners.insert(
             listener_id,
             PacketListenerGroup {
+                port,
                 local_ids,
                 waiters,
                 next_accept_shard: 0,
@@ -2518,15 +2541,21 @@ impl PacketRuntime {
         &self,
         handle: &PacketStreamHandle,
         buf: &mut [u8],
+        mode: PacketRecvMode,
     ) -> Result<Option<usize>, NetError> {
         let (result, signals, schedule_worker) = {
             let shard = &self.shards[handle.shard_id];
+            let recv = |buf: &mut [u8]| match mode {
+                PacketRecvMode::Take => {
+                    shard
+                        .stack
+                        .try_recv_handle(&handle.conn, buf, packet_now_us())
+                }
+                PacketRecvMode::Peek => shard.stack.try_peek_handle(&handle.conn, buf),
+            };
             let mut signals = PacketDeferredSignals::default();
             let mut schedule_worker = false;
-            let mut recv_result =
-                shard
-                    .stack
-                    .try_recv_handle(&handle.conn, buf, packet_now_us())?;
+            let mut recv_result = recv(buf)?;
             // In worker mode, miss-side polling belongs to the Packet softirq
             // worker. Let the application park so the worker can run at the
             // runqueue head instead of racing it on the same shard lock.
@@ -2535,17 +2564,14 @@ impl PacketRuntime {
                     schedule_worker = true;
                 } else {
                     signals.extend(shard.poll_report().signals);
-                    recv_result =
-                        shard
-                            .stack
-                            .try_recv_handle(&handle.conn, buf, packet_now_us())?;
+                    recv_result = recv(buf)?;
                 }
             }
             if let Some(read) = recv_result {
                 if read > 0 {
                     profile_inc!(try_recv_bytes, read as u64);
                 }
-                if read > 0 {
+                if read > 0 && mode == PacketRecvMode::Take {
                     // Reads can enqueue a window-update ACK, but they should
                     // not run full shard progress. The connection path owns
                     // ACK/window updates; softirqs own broader RX, timer, and
@@ -2571,6 +2597,35 @@ impl PacketRuntime {
         }
         publish_packet_timer_deadline_from_shards(self.shard_count);
         Ok(result)
+    }
+
+    fn shutdown_send(&self, handle: &PacketStreamHandle) {
+        let shard = &self.shards[handle.shard_id];
+        shard.stack.close_sending(&handle.conn, packet_now_us());
+        shard.flush_tx_after_app_io();
+        handle.waiters.tx_ready.signal_all();
+        publish_packet_timer_deadline_from_shards(self.shard_count);
+    }
+
+    fn shutdown_recv(&self, handle: &PacketStreamHandle) {
+        let shard = &self.shards[handle.shard_id];
+        shard.stack.close_receiving(&handle.conn);
+        handle.waiters.rx_ready.signal_all();
+    }
+
+    fn flow_key(&self, handle: &PacketStreamHandle) -> PacketFlowKey {
+        self.shards[handle.shard_id]
+            .stack
+            .flow_key_for_handle(&handle.conn)
+    }
+
+    fn listener_port(&self, listener_id: u32) -> Result<u16, NetError> {
+        self.listeners
+            .lock()
+            .listeners
+            .get(&listener_id)
+            .map(|group| group.port)
+            .ok_or(NetError::BadConnId)
     }
 
     fn close_stream(&self, stream_id: u32) {
@@ -3632,13 +3687,14 @@ fn packet_stream_try_send(
 fn packet_stream_recv(
     handle: &PacketStreamHandle,
     buf: &mut [u8],
+    mode: PacketRecvMode,
     deadline: Option<Instant>,
 ) -> Result<Option<usize>, NetError> {
     if buf.is_empty() {
         return Ok(Some(0));
     }
     loop {
-        match packet_stream_try_recv(handle, buf)? {
+        match packet_stream_try_recv(handle, buf, mode)? {
             Some(read) => {
                 return Ok(Some(read));
             }
@@ -3647,7 +3703,7 @@ fn packet_stream_recv(
                 if packet_softirq_progress_stream_before_block(
                     PacketSoftirqReason::ExternalIoBlocked,
                     handle.stream_id,
-                ) && let Some(read) = packet_stream_try_recv(handle, buf)?
+                ) && let Some(read) = packet_stream_try_recv(handle, buf, mode)?
                 {
                     return Ok(Some(read));
                 }
@@ -3671,12 +3727,13 @@ fn packet_stream_recv(
 fn packet_stream_try_recv(
     handle: &PacketStreamHandle,
     buf: &mut [u8],
+    mode: PacketRecvMode,
 ) -> Result<Option<usize>, NetError> {
     if buf.is_empty() {
         return Ok(Some(0));
     }
     profile_inc!(try_recv_calls);
-    with_packet_runtime(|runtime| runtime.try_recv(handle, buf))
+    with_packet_runtime(|runtime| runtime.try_recv(handle, buf, mode))
 }
 
 fn packet_stream_take_rx_ready_tsc(handle: &PacketStreamHandle) -> Option<u64> {
@@ -3868,7 +3925,7 @@ impl TcpStream {
     /// Fails with [`NetError::ConnectionReset`] if the peer resets the connection.
     /// What arrived before that comes first.
     pub fn recv(&self, buf: &mut [u8]) -> Result<usize, NetError> {
-        let read = packet_stream_recv(&self.handle, buf, None)?;
+        let read = packet_stream_recv(&self.handle, buf, PacketRecvMode::Take, None)?;
         Ok(read.expect("without a deadline, it waits until there is something"))
     }
 
@@ -3879,13 +3936,70 @@ impl TcpStream {
         buf: &mut [u8],
         timeout: Duration,
     ) -> Result<Option<usize>, NetError> {
-        packet_stream_recv(&self.handle, buf, deadline_after(timeout))
+        packet_stream_recv(
+            &self.handle,
+            buf,
+            PacketRecvMode::Take,
+            deadline_after(timeout),
+        )
+    }
+
+    /// Like [`recv`](Self::recv), but the data stays for the next call.
+    pub fn peek(&self, buf: &mut [u8]) -> Result<usize, NetError> {
+        let read = packet_stream_recv(&self.handle, buf, PacketRecvMode::Peek, None)?;
+        Ok(read.expect("without a deadline, it waits until there is something"))
+    }
+
+    /// Like [`try_recv`](Self::try_recv), but the data stays for the next call.
+    pub fn try_peek(&self, buf: &mut [u8]) -> Result<Option<usize>, NetError> {
+        packet_stream_try_recv(&self.handle, buf, PacketRecvMode::Peek)
+    }
+
+    /// Tells the peer that nothing more is sent. Receiving goes on.
+    ///
+    /// Sending fails with [`NetError::BrokenPipe`] from now on, also in other threads
+    /// that wait to send. What was sent before still arrives.
+    pub fn shutdown_send(&self) {
+        let _ = with_packet_runtime(|runtime| {
+            runtime.shutdown_send(&self.handle);
+            Ok(())
+        });
+    }
+
+    /// Stops waiting for data, also in other threads. Receiving returns what has
+    /// arrived and then 0. The peer does not learn of it.
+    pub fn shutdown_recv(&self) {
+        let _ = with_packet_runtime(|runtime| {
+            runtime.shutdown_recv(&self.handle);
+            Ok(())
+        });
+    }
+
+    /// The address of this end of the connection.
+    pub fn local_addr(&self) -> Result<SocketAddrV4, NetError> {
+        with_packet_runtime(|runtime| {
+            let port = runtime.flow_key(&self.handle).local_port;
+            Ok((runtime.config.ipv4, port).into())
+        })
+    }
+
+    /// The address of the other end.
+    pub fn peer_addr(&self) -> Result<SocketAddrV4, NetError> {
+        with_packet_runtime(|runtime| {
+            let key = runtime.flow_key(&self.handle);
+            Ok((key.remote_ip, key.remote_port).into())
+        })
+    }
+
+    /// Why the connection ended, unless it is open or was closed normally.
+    pub fn error(&self) -> Option<NetError> {
+        packet_runtime().ok()?.stream_error(&self.handle)
     }
 
     /// Like [`recv`](Self::recv), but does not wait. `None` means that there is
     /// nothing now.
     pub fn try_recv(&self, buf: &mut [u8]) -> Result<Option<usize>, NetError> {
-        packet_stream_try_recv(&self.handle, buf)
+        packet_stream_try_recv(&self.handle, buf, PacketRecvMode::Take)
     }
 
     /// Ends the connection, as dropping it does. What was sent still arrives.
@@ -3916,8 +4030,13 @@ pub struct TcpListener {
 }
 
 impl TcpListener {
+    /// Port 0 means any free port; [`port`](Self::port) tells which.
     pub fn bind(port: u16, backlog: u32) -> Result<Self, NetError> {
         packet_listener_bind(port, backlog)
+    }
+
+    pub fn port(&self) -> Result<u16, NetError> {
+        with_packet_runtime(|runtime| runtime.listener_port(self.listener_id))
     }
 
     pub fn accept(&self) -> Result<TcpStream, NetError> {
