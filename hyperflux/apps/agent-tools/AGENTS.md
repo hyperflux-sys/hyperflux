@@ -62,8 +62,8 @@ parser does not expand macros, so it misses some definitions that macros hide.
   at a useful length and says that something is missing.
 - An error should tell the model what to do differently.
 
-A client that vanishes without closing its connection keeps one of the 48 until the VM
-ends, because FluxOS has no timeout for receiving.
+At most 48 connections are open at the same time. One that is not used for two minutes is
+closed, so agents have to be ready to make a new one.
 
 There is no authentication and no encryption: anyone who can reach the VM can call its
 tools. Use them on a network where that is acceptable.

@@ -4,12 +4,16 @@ use std::io;
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
 use std::thread;
+use std::time::Duration;
 
 /// Runs `handle` for every connection, each on a thread of its own. Returns only when
 /// no more connections can be accepted.
+///
+/// Reading and writing fail when the client does nothing for `patience`.
 pub fn serve(
     listener: &TcpListener,
     max_connections: usize,
+    patience: Duration,
     handle: impl Fn(&mut TcpStream) -> io::Result<()> + Send + Sync + 'static,
 ) -> io::Error {
     // Each open connection holds one more reference.
@@ -24,9 +28,12 @@ pub fn serve(
         let open = Arc::strong_count(&handle) - 1;
         let result = if open < max_connections {
             let handle = Arc::clone(&handle);
-            // An error of `handle` means that the connection is gone, which ends this
-            // thread.
-            let thread = thread::Builder::new().spawn(move || handle(&mut stream));
+            // An error means that the connection is gone, which ends this thread.
+            let thread = thread::Builder::new().spawn(move || {
+                stream.set_read_timeout(Some(patience))?;
+                stream.set_write_timeout(Some(patience))?;
+                handle(&mut stream)
+            });
             thread.map(drop)
         } else {
             Err(io::Error::other("that is the limit"))
@@ -49,11 +56,12 @@ mod tests {
     /// Serves in the background, for as long as the tests run.
     fn start(
         max_connections: usize,
+        patience: Duration,
         handle: impl Fn(&mut TcpStream) -> io::Result<()> + Send + Sync + 'static,
     ) -> SocketAddr {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let address = listener.local_addr().unwrap();
-        thread::spawn(move || serve(&listener, max_connections, handle));
+        thread::spawn(move || serve(&listener, max_connections, patience, handle));
         address
     }
 
@@ -73,7 +81,7 @@ mod tests {
 
     #[test]
     fn closes_connections_beyond_the_limit() {
-        let address = start(2, echo);
+        let address = start(2, Duration::from_secs(60), echo);
         let connect = || TcpStream::connect(address).unwrap();
         let mut open = [connect(), connect()];
         assert!(open.iter_mut().all(is_served));
@@ -83,5 +91,26 @@ mod tests {
         drop(open);
         // The threads of the closed connections need a moment to end.
         while !is_served(&mut connect()) {}
+    }
+
+    #[test]
+    fn clients_that_do_nothing_make_room_for_others() {
+        let address = start(1, Duration::from_millis(50), echo);
+        let mut idle = TcpStream::connect(address).unwrap();
+        assert!(is_served(&mut idle));
+        assert_eq!(idle.read(&mut [0]).unwrap(), 0);
+
+        // This one does not read what the server sends.
+        let address = start(1, Duration::from_millis(50), |stream| {
+            loop {
+                stream.write_all(&[0; 1 << 16])?;
+            }
+        });
+        let _unread = TcpStream::connect(address).unwrap();
+        while TcpStream::connect(address)
+            .unwrap()
+            .read_exact(&mut [0])
+            .is_err()
+        {}
     }
 }

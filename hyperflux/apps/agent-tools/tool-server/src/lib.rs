@@ -18,6 +18,7 @@ use std::net::{Ipv4Addr, TcpListener};
 use std::num::NonZeroU16;
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -29,6 +30,11 @@ pub use text::push_line;
 /// Connections beyond this are closed at once. Each needs a thread with a stack of
 /// 1 MB, in a quarter of the VM's memory.
 const MAX_CONNECTIONS: usize = 48;
+
+/// A connection is closed when its client neither sends nor receives for this long, so
+/// that clients that vanished do not use up `MAX_CONNECTIONS`. An agent that calls again
+/// later makes a new one.
+const PATIENCE: Duration = Duration::from_secs(120);
 
 /// Of all connections together. Others wait, so that the memory is enough for those
 /// that run.
@@ -105,7 +111,7 @@ pub fn serve(name: &'static str, tools: Vec<Tool>) -> ExitCode {
     let error = match TcpListener::bind((address, port)) {
         Ok(listener) => {
             println!("listening on port {port}");
-            listener::serve(&listener, MAX_CONNECTIONS, move |stream| {
+            listener::serve(&listener, MAX_CONNECTIONS, PATIENCE, move |stream| {
                 http::serve_connection(stream, |request| server.answer(request))
             })
         }
