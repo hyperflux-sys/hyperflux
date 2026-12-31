@@ -16,6 +16,7 @@ fn active(id: usize, core: usize, delay_ns: u64, depth: u32) -> VcpuMetrics {
         state: VcpuState::Active(core),
         core_id: Some(core),
         runqueue_depth: depth,
+        pinned_depth: 0,
         queue_delay_ns: delay_ns,
         inactive_queue_delay_ns: delay_ns,
         yield_count: 0,
@@ -513,6 +514,7 @@ fn test_zero_core_vm_can_be_reactivated() {
                 state: VcpuState::Parked,
                 core_id: None,
                 runqueue_depth: 5,
+                pinned_depth: 0,
                 queue_delay_ns: 0,
                 inactive_queue_delay_ns: 60_000,
                 yield_count: 10,
@@ -573,6 +575,7 @@ fn test_zero_core_vm_stranded_signal_makes_it_a_needer() {
                 state: VcpuState::Parked,
                 core_id: None,
                 runqueue_depth: 5, // Stranded work!
+                pinned_depth: 0,
                 queue_delay_ns: 0,
                 inactive_queue_delay_ns: 42_000,
                 yield_count: 10,

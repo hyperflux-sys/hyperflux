@@ -789,6 +789,80 @@ fn test_daemon_e2e_wakes_the_vcpu_that_has_the_pinned_thread() {
     daemon.stop();
 }
 
+/// A latency-critical VM takes one of two cores from another VM. One vCPU of that VM
+/// runs a pinned thread and has an empty queue, the other one has movable threads. The
+/// pinned thread has to go on: nothing else can run it.
+#[test]
+fn test_daemon_e2e_takes_the_core_that_runs_no_pinned_thread() {
+    init_test_tracing();
+    let cores = available_cores();
+    if cores.len() < 2 {
+        eprintln!("SKIP: need at least 2 VM-safe cores for the pinned run test");
+        return;
+    }
+    let daemon = FluxionDaemonHandle::spawn(cores[..2].to_vec());
+    let boot = |vm: &str, probe: &str| {
+        let resp = daemon.send_cmd(&ApiCommand::Boot {
+            vm: vm.into(),
+            elf_path: guest_app_path(probe).to_str().unwrap().to_owned(),
+            attached_dirs: Vec::new(),
+            args: Vec::new(),
+            env: Vec::new(),
+        });
+        assert!(resp.success, "Boot failed: {:?}", resp.message);
+    };
+    let (donor, _vm_id, _vm_uuid) = create_vm(&daemon, "pinned-run", 2, 32);
+    boot(&donor, "pinned_run_probe");
+    let beats = || {
+        serial_output(&daemon, &donor)
+            .matches("pinned_run_probe: beat")
+            .count()
+    };
+    assert!(
+        wait_until(Duration::from_secs(10), || beats() > 0),
+        "the guest did not start: {}",
+        serial_output(&daemon, &donor)
+    );
+
+    let resp = daemon.send_cmd(&ApiCommand::Create {
+        name: Some("taker".to_string()),
+        uuid: None,
+        labels: Default::default(),
+        max_cores: 1,
+        memory_mb: 32,
+        priority: hyperflux_vmm::orchestrator::VmPriorityClass::LatencyCritical,
+        guaranteed_cores: 0,
+        spinning_vcpus: 0,
+        allowed_cores: None,
+        net: None,
+    });
+    assert!(resp.success, "Create failed: {:?}", resp.message);
+    boot("taker", "adversarial_donor_compute");
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            !serial_output(&daemon, "taker").is_empty()
+        }),
+        "the latency-critical VM got no core"
+    );
+
+    let before = beats();
+    let goes_on = wait_until(Duration::from_secs(10), || beats() > before + 3);
+    let metrics = daemon.send_cmd(&ApiCommand::Metrics {
+        vm: Some(donor.as_str().into()),
+    });
+    assert!(
+        goes_on,
+        "the pinned thread stands still: {:?}",
+        metrics.data
+    );
+
+    for vm in [donor.as_str(), "taker"] {
+        let resp = daemon.send_cmd(&ApiCommand::Destroy { vm: vm.into() });
+        assert!(resp.success, "Destroy failed: {:?}", resp.message);
+    }
+    daemon.stop();
+}
+
 /// A vCPU without a core cannot see that a timed wait is over, and no other vCPU
 /// runs its pinned threads. So the host has to wake it when the time is up.
 #[test]

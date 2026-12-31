@@ -225,7 +225,7 @@ pub const fn packet_vcpu_owns_logical_lane(
 /// It covers [`VcpuControlBlock`] and [`VcpuStats`]. Bump it when a field changes its
 /// place, owner, unit or meaning, or when reserved bytes get a meaning. The host writes
 /// it, and every vCPU checks it before it uses either block.
-pub const CONTROL_PLANE_ABI_VERSION: u32 = 5;
+pub const CONTROL_PLANE_ABI_VERSION: u32 = 6;
 
 /// Fixed base address of the per-vCPU statistics, right after the runtime-yield block.
 pub const VCPU_STATS_BASE: u64 = RUNTIME_YIELD_BASE + RUNTIME_YIELD_BLOCK_SIZE as u64;
@@ -258,12 +258,14 @@ pub const CLOCK_PORT: u16 = 0x530;
 ///
 /// The fields are guest-owned and host-readable:
 /// - `runqueue_depth`: runnable uThread count
+/// - `pinned_depth`: uThreads that only this vCPU can run, also a running one
 /// - `queue_delay_ns`: active runnable queueing delay in nanoseconds
 /// - `yield_count`: cumulative voluntary yields
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct VcpuControlMetrics {
     pub runqueue_depth: u32,
+    pub pinned_depth: u32,
     pub queue_delay_ns: u64,
     pub yield_count: u64,
 }
@@ -1002,8 +1004,11 @@ pub struct VcpuControlBlock {
     /// [`CONTROL_PLANE_ABI_VERSION`] of the host. Keep it at this offset, so that a
     /// guest with another layout still finds it.
     pub abi_version: u32,
+    /// Number of threads that only this vCPU can run: the pinned ones in its queues, and
+    /// the one that runs, if it is pinned. The guest writes it.
+    pub pinned_depth: u32,
     /// Zero until a new field takes some of it.
-    pub reserved: [u8; 28],
+    pub reserved: [u8; 24],
 }
 
 const _: () = assert!(core::mem::size_of::<VcpuControlBlock>() == CONTROL_BLOCK_SIZE);
@@ -1023,7 +1028,8 @@ impl VcpuControlBlock {
             // Zero would look like a thread that waits since the guest started.
             oldest_ready_tsc: u64::MAX,
             abi_version: CONTROL_PLANE_ABI_VERSION,
-            reserved: [0; 28],
+            pinned_depth: 0,
+            reserved: [0; 24],
         }
     }
 
@@ -1068,6 +1074,7 @@ impl VcpuControlBlock {
     pub fn metrics(&self) -> VcpuControlMetrics {
         VcpuControlMetrics {
             runqueue_depth: self.runqueue_depth,
+            pinned_depth: self.pinned_depth,
             queue_delay_ns: self.queue_delay_ns,
             yield_count: self.yield_count,
         }

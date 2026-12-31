@@ -67,6 +67,7 @@ fn control_block_metrics() -> hyperflux_common::VcpuControlMetrics {
     unsafe {
         hyperflux_common::VcpuControlMetrics {
             runqueue_depth: ptr::read_volatile(ptr::addr_of!((*block).runqueue_depth)),
+            pinned_depth: ptr::read_volatile(ptr::addr_of!((*block).pinned_depth)),
             queue_delay_ns: ptr::read_volatile(ptr::addr_of!((*block).queue_delay_ns)),
             yield_count: ptr::read_volatile(ptr::addr_of!((*block).yield_count)),
         }
