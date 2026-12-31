@@ -16,6 +16,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod c;
 mod files;
+mod random;
 
 // `running_a_process` checks what a program sees that accepts this.
 hyperflux_fluxos::accept_unsupported!(fluxos_unsupported_process_spawn);
@@ -47,6 +48,8 @@ fn main() {
         ("wall clock", wall_clock),
         ("running a process", running_a_process),
         ("C code", c::code),
+        ("random bytes", random::bytes),
+        ("packages with random numbers", random::packages),
         ("reading files", files::reading),
         ("seeking in files", files::seeking),
         ("metadata of files", files::metadata),

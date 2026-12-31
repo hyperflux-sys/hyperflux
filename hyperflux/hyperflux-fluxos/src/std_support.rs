@@ -9,6 +9,7 @@ use alloc::boxed::Box;
 use core::alloc::{GlobalAlloc, Layout};
 use core::ffi::c_void;
 use core::mem::MaybeUninit;
+use core::num::NonZeroI32;
 use core::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 use core::time::Duration;
 
@@ -175,10 +176,31 @@ extern "C" fn fluxos_system_time() -> u64 {
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn fluxos_random(data: *mut u8, len: usize) {
-    let data = unsafe { core::slice::from_raw_parts_mut(data, len) };
+    // `getrandom` passes memory that nothing has written yet.
+    let data = unsafe { core::slice::from_raw_parts_mut(data.cast::<MaybeUninit<u8>>(), len) };
     for chunk in data.chunks_mut(size_of::<u64>()) {
-        chunk.copy_from_slice(&random_u64().to_ne_bytes()[..chunk.len()]);
+        chunk.write_copy_of_slice(&random_u64().to_ne_bytes()[..chunk.len()]);
     }
+}
+
+/// What the package `getrandom` calls, from version 0.3 on, on a system that it does
+/// not know. `rustc-wrapper.sh` tells it to.
+///
+/// It declares the result as `Result<(), getrandom::Error>`. That type cannot be named
+/// here, and is not the same type in 0.3 and 0.4, which both call this function. In
+/// both it is a struct with a `NonZeroI32` as its only field, so the compiler returns
+/// it in the same way as the type below.
+#[unsafe(no_mangle)]
+unsafe fn __getrandom_v03_custom(data: *mut u8, len: usize) -> Result<(), NonZeroI32> {
+    unsafe { fluxos_random(data, len) };
+    Ok(())
+}
+
+/// The same for `getrandom` 0.2 with its feature `custom`. 0 means success.
+#[unsafe(no_mangle)]
+unsafe fn __getrandom_custom(data: *mut u8, len: usize) -> u32 {
+    unsafe { fluxos_random(data, len) };
+    0
 }
 
 /// A number from the CPU's random number generator.
