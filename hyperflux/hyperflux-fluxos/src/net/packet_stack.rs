@@ -650,6 +650,25 @@ pub(crate) enum TxFrameEmit {
     Invalid,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SendOutcome {
+    Sent(usize),
+    /// `ReadyState::tx` is false. The sender can wait for the connection.
+    ConnectionNotReady,
+    /// The connection could send, but its lane was full or in use. The sender
+    /// has to wait for the lane.
+    LaneRefused,
+}
+
+impl SendOutcome {
+    pub(crate) fn sent(self) -> Option<usize> {
+        match self {
+            Self::Sent(bytes) => Some(bytes),
+            Self::ConnectionNotReady | Self::LaneRefused => None,
+        }
+    }
+}
+
 pub(crate) trait TxFramePublisher {
     fn supports_prepared_retained_frame(&self) -> bool {
         false
@@ -1053,7 +1072,7 @@ impl FluxTcpStack {
         data: &[u8],
         now_us: u64,
         publisher: &mut dyn TxFramePublisher,
-    ) -> Result<Option<usize>, NetError> {
+    ) -> Result<SendOutcome, NetError> {
         self.try_send_conn_with_publisher(&handle.inner, data, now_us, Some(publisher))
     }
 
@@ -1203,7 +1222,7 @@ impl FluxTcpStack {
     }
 
     #[cfg(test)]
-    fn pop_pending_tx_frame_for_test(&self) -> Option<Vec<u8>> {
+    pub(super) fn pop_pending_tx_frame_for_test(&self) -> Option<Vec<u8>> {
         self.pop_pending_tx_frame_for_test_inner()
     }
 
@@ -1485,6 +1504,7 @@ impl FluxTcpStack {
         now_us: u64,
     ) -> Result<Option<usize>, NetError> {
         self.try_send_conn_with_publisher(conn, data, now_us, None)
+            .map(SendOutcome::sent)
     }
 
     fn try_send_conn_with_publisher(
@@ -1493,9 +1513,9 @@ impl FluxTcpStack {
         data: &[u8],
         now_us: u64,
         mut publisher: Option<&mut dyn TxFramePublisher>,
-    ) -> Result<Option<usize>, NetError> {
+    ) -> Result<SendOutcome, NetError> {
         if data.is_empty() {
-            return Ok(Some(0));
+            return Ok(SendOutcome::Sent(0));
         }
         if let Some(publisher) = publisher.as_deref_mut()
             && publisher.supports_prepared_retained_frame()
@@ -1506,7 +1526,7 @@ impl FluxTcpStack {
         conn.check_open_for_sending()?;
         if conn.tx_exclusive {
             self.update_conn_timer_deadline(&mut conn);
-            return Ok(None);
+            return Ok(SendOutcome::ConnectionNotReady);
         }
         if !conn.can_send() {
             if conn.remote_mac.is_some()
@@ -1517,7 +1537,7 @@ impl FluxTcpStack {
                 conn.zero_wnd_probe_deadline_us = now_us.saturating_add(TCP_ZERO_WINDOW_PROBE_US);
             }
             self.update_conn_timer_deadline(&mut conn);
-            return Ok(None);
+            return Ok(SendOutcome::ConnectionNotReady);
         }
         let inflight = conn.tx_inflight_bytes();
         let window_room = conn.remote_window.saturating_sub(inflight);
@@ -1536,7 +1556,7 @@ impl FluxTcpStack {
                 conn.zero_wnd_probe_deadline_us = now_us.saturating_add(TCP_ZERO_WINDOW_PROBE_US);
             }
             self.update_conn_timer_deadline(&mut conn);
-            return Ok(None);
+            return Ok(SendOutcome::ConnectionNotReady);
         }
 
         let mut written = 0usize;
@@ -1574,7 +1594,10 @@ impl FluxTcpStack {
         }
         crate::net::profile_packet_try_send_publish_shape(retained_frames, queued_frames);
         self.update_conn_timer_deadline(&mut conn);
-        Ok((written != 0).then_some(written))
+        Ok(match written {
+            0 => SendOutcome::LaneRefused,
+            _ => SendOutcome::Sent(written),
+        })
     }
 
     fn try_send_conn_exclusive_retained(
@@ -1583,13 +1606,13 @@ impl FluxTcpStack {
         data: &[u8],
         now_us: u64,
         publisher: &mut dyn TxFramePublisher,
-    ) -> Result<Option<usize>, NetError> {
+    ) -> Result<SendOutcome, NetError> {
         let write_budget = {
             let mut conn = conn_ref.lock();
             conn.check_open_for_sending()?;
             if conn.tx_exclusive {
                 self.update_conn_timer_deadline(&mut conn);
-                return Ok(None);
+                return Ok(SendOutcome::ConnectionNotReady);
             }
             if !conn.can_send() {
                 if conn.remote_mac.is_some()
@@ -1601,7 +1624,7 @@ impl FluxTcpStack {
                         now_us.saturating_add(TCP_ZERO_WINDOW_PROBE_US);
                 }
                 self.update_conn_timer_deadline(&mut conn);
-                return Ok(None);
+                return Ok(SendOutcome::ConnectionNotReady);
             }
             let inflight = conn.tx_inflight_bytes();
             let window_room = conn.remote_window.saturating_sub(inflight);
@@ -1621,7 +1644,7 @@ impl FluxTcpStack {
                         now_us.saturating_add(TCP_ZERO_WINDOW_PROBE_US);
                 }
                 self.update_conn_timer_deadline(&mut conn);
-                return Ok(None);
+                return Ok(SendOutcome::ConnectionNotReady);
             }
             conn.tx_exclusive = true;
             write_budget
@@ -1713,12 +1736,14 @@ impl FluxTcpStack {
             }
         }
         crate::net::profile_packet_try_send_publish_shape(retained_frames, 0);
-        {
-            let mut conn = conn_ref.lock();
-            self.finish_tx_exclusive_locked(&mut conn, now_us);
-            self.update_conn_timer_deadline(&mut conn);
-        }
-        Ok((written != 0).then_some(written))
+        let mut conn = conn_ref.lock();
+        self.finish_tx_exclusive_locked(&mut conn, now_us);
+        self.update_conn_timer_deadline(&mut conn);
+        Ok(match written {
+            0 if Self::ready_state_for_conn(&conn).tx => SendOutcome::LaneRefused,
+            0 => SendOutcome::ConnectionNotReady,
+            _ => SendOutcome::Sent(written),
+        })
     }
 
     fn snapshot_tx_exclusive_segment(
@@ -4908,7 +4933,9 @@ mod tests {
         let timed_out = Err(NetError::TimedOut);
         assert_eq!(stack.try_recv_handle(&handle, &mut [0], DAY), timed_out);
         let mut publisher = PreparedTestPublisher::default();
-        let sending = stack.try_send_handle_with_publisher(&handle, b"x", DAY, &mut publisher);
+        let sending = stack
+            .try_send_handle_with_publisher(&handle, b"x", DAY, &mut publisher)
+            .map(SendOutcome::sent);
         assert_eq!(sending, timed_out);
     }
 
@@ -5014,7 +5041,9 @@ mod tests {
         assert!(stack.process_frame(&full, 50));
         assert_eq!(stack.try_send(conn, b"x", 60), Ok(None));
         assert_eq!(
-            stack.try_send_handle_with_publisher(&handle, b"x", 60, &mut publisher),
+            stack
+                .try_send_handle_with_publisher(&handle, b"x", 60, &mut publisher)
+                .map(SendOutcome::sent),
             Ok(None)
         );
         assert!(!stack.ready_state(conn).unwrap().closed);
@@ -5025,7 +5054,9 @@ mod tests {
         let reset = Err(NetError::ConnectionReset);
         assert_eq!(stack.try_send(conn, b"x", 80), reset);
         assert_eq!(
-            stack.try_send_handle_with_publisher(&handle, b"x", 80, &mut publisher),
+            stack
+                .try_send_handle_with_publisher(&handle, b"x", 80, &mut publisher)
+                .map(SendOutcome::sent),
             reset
         );
 
@@ -5033,7 +5064,9 @@ mod tests {
         set_conn_tx_exclusive(&stack, conn, true);
         assert_eq!(stack.try_send(conn, b"x", 90), reset);
         assert_eq!(
-            stack.try_send_handle_with_publisher(&handle, b"x", 90, &mut publisher),
+            stack
+                .try_send_handle_with_publisher(&handle, b"x", 90, &mut publisher)
+                .map(SendOutcome::sent),
             reset
         );
         assert!(publisher.frames.is_empty());
@@ -5162,7 +5195,9 @@ mod tests {
         let closed = Err(NetError::BrokenPipe);
         assert_eq!(stack.try_send(conn, b"x", 60), closed);
         assert_eq!(
-            stack.try_send_handle_with_publisher(&handle, b"x", 60, &mut publisher),
+            stack
+                .try_send_handle_with_publisher(&handle, b"x", 60, &mut publisher)
+                .map(SendOutcome::sent),
             closed
         );
 
@@ -5182,7 +5217,9 @@ mod tests {
         let mut recv = || stack.try_recv_handle(&handle, &mut out, DAY + 10 * SECOND);
         assert_eq!(recv(), Ok(Some(4)));
         assert_eq!(recv(), Ok(Some(0)));
-        let again = stack.try_send_handle_with_publisher(&handle, b"x", 2 * DAY, &mut publisher);
+        let again = stack
+            .try_send_handle_with_publisher(&handle, b"x", 2 * DAY, &mut publisher)
+            .map(SendOutcome::sent);
         assert_eq!(again, closed);
     }
 
@@ -5731,6 +5768,7 @@ mod tests {
         let written = stack
             .try_send_handle_with_publisher(&handle, &payload, 50, &mut publisher)
             .unwrap()
+            .sent()
             .unwrap();
         assert_eq!(written, payload.len());
         assert_eq!(conn_tx_inflight_bytes(&stack, conn), payload.len());

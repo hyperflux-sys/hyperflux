@@ -1230,7 +1230,7 @@ pub struct Scheduler {
     park_request_observed_tsc: u64,
     resident_accounted: bool,
     runtime_yield_generation: u64,
-    tsc_khz: u64,
+    pub(crate) tsc_khz: u64,
     // The last `STACK_REQUESTS` value this vCPU answered. A vCPU that waits
     // for stacks reads it.
     answered_stack_request: AtomicUsize,

@@ -37,4 +37,6 @@ When Fluxion's default-off Packet runtime-yield checkpoint diagnostic is enabled
 
 Each lane keeps the next TCP deadline of every connection in one sorted queue (`TimerQueue`). Code that changes a timer of a connection calls `update_conn_timer_deadline` before it unlocks the connection. A canceled deadline leaves the queue at once: a stale one would wake an idle VM for nothing. Do not add work per open connection to packet, timer or application paths. Timers never make a connection ready, so nothing looks for waiters after them. Code outside packet processing that makes a connection ready has to signal it itself.
 
+When FluxOS tells a sender to try again later, whatever removes the obstacle has to signal it. There are two kinds of obstacles. If the connection is not ready (`ReadyState::tx`), it signals when it becomes ready. If the lane is full, has no free payload slot or is in use, the connection itself still counts as ready, so `TxSpaceWaiters` remembers it. Every use of the lane ends with `settle_tx_lane`, which signals these connections once there is room. As long as there are any, the VM asks the host to report free ring space. A signal wakes one thread, and a thread that got its part wakes the next (`PacketWaitEvent::pass_on`).
+
 See [common ABI guidance](../../hyperflux-common/AGENTS.md) for the queue-group ABI details.

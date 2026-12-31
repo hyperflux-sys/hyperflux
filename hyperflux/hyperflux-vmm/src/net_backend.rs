@@ -634,6 +634,10 @@ impl NetBackend {
             return None;
         }
 
+        // The caller has just freed ring space or a slot. The guest registers
+        // its interest and then looks at them again, so one of the two sees the
+        // other only if neither CPU reorders the store and the load.
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
         for _ in 0..3 {
             let generation_before =
                 unsafe { ptr::read_volatile(&(*self.wake_interest_ptr()).generation) };
