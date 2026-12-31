@@ -44,8 +44,16 @@ const TCP_MAX_RX_QUEUED: usize = 256 * 1024;
 const TCP_MAX_TX_INFLIGHT: usize = TCP_RECV_WINDOW;
 const TCP_TX_EXCLUSIVE_PREPARE_BATCH: usize = 32;
 const TCP_ACK_DELAY_US: u64 = 10_000;
+/// The first interval. Every further one is twice as long, up to `TCP_RETRY_MAX_US`.
 const TCP_ZERO_WINDOW_PROBE_US: u64 = 300_000;
+/// The first interval, like `TCP_ZERO_WINDOW_PROBE_US`.
 const TCP_RETRANSMIT_US: u64 = 200_000;
+const TCP_RETRY_MAX_US: u64 = 120_000_000;
+/// How long to send the same data again to a peer that does not answer, as on Linux
+/// with its default of 15 retries.
+const TCP_RETRY_TIMEOUT_US: u64 = 924_600_000;
+/// How long to try to connect to a machine that does not answer, as on Linux.
+const TCP_CONNECT_TIMEOUT_US: u64 = 127_000_000;
 const TCP_TIME_WAIT_US: u64 = 2_000_000;
 const TCP_CLOSED_REAP_US: u64 = 250_000;
 /// How long a client has to finish its handshake, about as long as on Linux.
@@ -73,6 +81,8 @@ const TCP_MBUF_FREE_CAP: usize = 512;
 const TCP_RX_PACKETBUF_PAYLOAD_ENABLED: bool = NET_PACKET_RX_DECOUPLED_BUFFER_RELEASE;
 const TCP_RX_PACKETBUF_RETAINED_LANE_LIMIT: usize = (NET_PACKET_LANE_RING_LEN as usize) / 2;
 const ARP_RETRY_US: u64 = 200_000;
+/// How long to ask for the hardware address of a machine, as on Linux.
+const ARP_TIMEOUT_US: u64 = 3_000_000;
 
 // Every received segment updates its lane's counter, so each lane gets its own cache lines.
 static TCP_RX_PACKETBUF_RETAINED_BY_LANE: [CachePadded<AtomicUsize>;
@@ -743,6 +753,13 @@ struct TcpConn {
     delayed_ack_deadline_us: u64,
     delayed_ack_count: u8,
     zero_wnd_probe_deadline_us: u64,
+    /// Zero-window probes since the peer last took data.
+    probes: u8,
+    /// How often the oldest data was sent again since the peer last took data.
+    retries: u8,
+    /// Since when the peer owes an answer to something that was sent again, or 0.
+    /// The connection fails when that takes too long.
+    unanswered_since_us: u64,
     dup_ack_count: u8,
     tx_exclusive: bool,
     tx_deferred_fast_retransmit: bool,
@@ -773,6 +790,35 @@ impl TcpConn {
             Ok(())
         } else {
             Err(self.error.unwrap_or(NetError::ConnectionReset))
+        }
+    }
+
+    /// When to send the oldest data again, or 0.
+    fn retransmit_deadline_us(&self) -> u64 {
+        match self.unacked.front() {
+            Some(segment) if !self.tx_exclusive => segment
+                .last_sent_us
+                .saturating_add(retry_interval_us(TCP_RETRANSMIT_US, self.retries)),
+            _ => 0,
+        }
+    }
+
+    /// When to stop waiting for an answer, and the error for the program.
+    fn answer_deadline(&self) -> Option<(u64, NetError)> {
+        let (timeout, error) = if self.remote_mac.is_none() {
+            (ARP_TIMEOUT_US, NetError::HostUnreachable)
+        } else if self.state == TcpState::SynSent {
+            (TCP_CONNECT_TIMEOUT_US, NetError::TimedOut)
+        } else {
+            (TCP_RETRY_TIMEOUT_US, NetError::TimedOut)
+        };
+        (self.unanswered_since_us != 0)
+            .then(|| (self.unanswered_since_us.saturating_add(timeout), error))
+    }
+
+    fn expect_answer(&mut self, now_us: u64) {
+        if self.unanswered_since_us == 0 {
+            self.unanswered_since_us = now_us.max(1);
         }
     }
 
@@ -1041,8 +1087,19 @@ impl FluxTcpStack {
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn poll_timers(&self, now_us: u64) -> bool {
-        self.poll_timers_inner(now_us)
+        self.poll_timers_progress(now_us, |_| {})
+    }
+
+    /// Calls `signal` for every connection that ends because its peer does not
+    /// answer. Timers make no connection ready in any other way.
+    pub(crate) fn poll_timers_progress(
+        &self,
+        now_us: u64,
+        signal: impl FnMut(TcpProgress),
+    ) -> bool {
+        self.poll_timers_inner(now_us, signal)
     }
 
     pub(crate) fn flush_tx(&self, publisher: &mut dyn TxFramePublisher) -> bool {
@@ -1277,6 +1334,9 @@ impl FluxTcpStack {
             delayed_ack_deadline_us: 0,
             delayed_ack_count: 0,
             zero_wnd_probe_deadline_us: 0,
+            probes: 0,
+            retries: 0,
+            unanswered_since_us: 0,
             dup_ack_count: 0,
             tx_exclusive: false,
             tx_deferred_fast_retransmit: false,
@@ -1298,6 +1358,7 @@ impl FluxTcpStack {
         } else {
             self.send_arp_request(remote_ip);
             conn.last_arp_us = now_us;
+            conn.expect_answer(now_us);
         }
         self.update_conn_timer_deadline(&mut conn);
         Ok(conn_id)
@@ -1790,7 +1851,7 @@ impl FluxTcpStack {
         }
     }
 
-    fn poll_timers_inner(&self, now_us: u64) -> bool {
+    fn poll_timers_inner(&self, now_us: u64, mut signal: impl FnMut(TcpProgress)) -> bool {
         // Take the due connections first. One whose deadline is still due after
         // its turn waits for the next poll and cannot keep this loop running.
         let mut due = {
@@ -1820,7 +1881,20 @@ impl FluxTcpStack {
                 continue;
             };
             let mut conn = conn_ref.lock();
-            if conn.remote_mac.is_none() {
+            if let Some((deadline, error)) = conn.answer_deadline()
+                && now_us >= deadline
+                && conn.is_active()
+            {
+                let before = Self::ready_state_for_conn(&conn);
+                self.fail(&mut conn, error, now_us);
+                let after = Self::ready_state_for_conn(&conn);
+                self.update_conn_timer_deadline(&mut conn);
+                drop(conn);
+                signal(TcpProgress::conn_transition(conn_id, before, after));
+                made_progress = true;
+                continue;
+            }
+            if conn.remote_mac.is_none() && conn.is_active() {
                 if now_us.saturating_sub(conn.last_arp_us) >= ARP_RETRY_US {
                     let remote_ip = conn.remote_ip;
                     self.send_arp_request(remote_ip);
@@ -1854,18 +1928,27 @@ impl FluxTcpStack {
                     crate::net::TcpAckProfileReason::ZeroWindowProbe,
                 );
                 note_ack_advertised(&mut conn);
-                conn.zero_wnd_probe_deadline_us = now_us.saturating_add(TCP_ZERO_WINDOW_PROBE_US);
+                conn.expect_answer(now_us);
+                conn.probes = conn.probes.saturating_add(1);
+                conn.zero_wnd_probe_deadline_us =
+                    now_us.saturating_add(retry_interval_us(TCP_ZERO_WINDOW_PROBE_US, conn.probes));
                 made_progress = true;
             }
 
-            if !conn.tx_exclusive {
+            let retransmit_deadline = conn.retransmit_deadline_us();
+            if retransmit_deadline != 0 && now_us >= retransmit_deadline {
+                conn.expect_answer(now_us);
+                conn.retries = conn.retries.saturating_add(1);
+                // After the first time, one segment is enough to find out whether the
+                // peer is back. When it answers, the others are sent again at once.
+                let count = if conn.retries == 1 { usize::MAX } else { 1 };
                 let mut retransmit = Vec::new();
                 let snd_una = conn.snd_una;
                 let local_port = conn.local_port;
                 let remote_port = conn.remote_port;
                 let ack = conn.rcv_nxt;
                 let state = conn.state;
-                for segment in conn.unacked.iter_mut() {
+                for segment in conn.unacked.iter_mut().take(count) {
                     if now_us.saturating_sub(segment.last_sent_us) >= TCP_RETRANSMIT_US {
                         segment.last_sent_us = now_us;
                         if let Some(item) = self.retransmit_payload(segment, snd_una) {
@@ -2075,6 +2158,7 @@ impl FluxTcpStack {
                     let mut conn = conn.lock();
                     if conn.remote_ip == arp.sender_ip && conn.remote_mac.is_none() {
                         conn.remote_mac = Some(arp.sender_mac);
+                        conn.unanswered_since_us = 0;
                         if conn.state == TcpState::SynSent && conn.snd_nxt == conn.iss {
                             self.send_control(&mut conn, TCP_SYN, None, now_us);
                         }
@@ -2200,6 +2284,9 @@ impl FluxTcpStack {
                 delayed_ack_deadline_us: 0,
                 delayed_ack_count: 0,
                 zero_wnd_probe_deadline_us: 0,
+                probes: 0,
+                retries: 0,
+                unanswered_since_us: 0,
                 dup_ack_count: 0,
                 tx_exclusive: false,
                 tx_deferred_fast_retransmit: false,
@@ -2832,12 +2919,25 @@ impl FluxTcpStack {
         let ack_same = ack == conn.snd_una;
         let window_updated = conn.update_remote_window(seq, ack, window);
         if !ack_same {
+            conn.probes = 0;
+            conn.retries = 0;
+            conn.unanswered_since_us = 0;
             conn.snd_una = ack;
             conn.dup_ack_count = 0;
             if !conn.tx_exclusive {
                 self.cleanup_acked_tx_locked(conn);
             }
             return;
+        }
+        if conn.remote_window <= conn.tx_inflight_bytes() {
+            // The peer is there. It has no room now, for as long as it likes.
+            conn.unanswered_since_us = 0;
+        } else {
+            conn.zero_wnd_probe_deadline_us = 0;
+            conn.probes = 0;
+            if conn.unacked.is_empty() {
+                conn.unanswered_since_us = 0;
+            }
         }
 
         if !conn.unacked.is_empty() && payload_len == 0 && !window_updated {
@@ -3133,20 +3233,24 @@ fn min_nonzero_deadline(current: u64, candidate: u64) -> u64 {
     }
 }
 
+/// How long to wait after something was sent again `retries` times.
+fn retry_interval_us(first: u64, retries: u8) -> u64 {
+    (first << retries.min(16)).min(TCP_RETRY_MAX_US)
+}
+
 fn conn_next_timer_deadline_us(conn: &TcpConn) -> u64 {
+    let give_up = conn.answer_deadline().map_or(0, |(deadline, _)| deadline);
     // Nothing can be sent before the address is known, so `poll_timers` only
     // asks for it again. Another deadline here would stay due.
-    if conn.remote_mac.is_none() {
-        return conn.last_arp_us.saturating_add(ARP_RETRY_US);
+    if conn.remote_mac.is_none() && conn.is_active() {
+        return min_nonzero_deadline(give_up, conn.last_arp_us.saturating_add(ARP_RETRY_US));
     }
     let mut next = conn.delayed_ack_deadline_us;
-    next = min_nonzero_deadline(next, conn.zero_wnd_probe_deadline_us);
-    if !conn.tx_exclusive {
-        for segment in conn.unacked.iter() {
-            next =
-                min_nonzero_deadline(next, segment.last_sent_us.saturating_add(TCP_RETRANSMIT_US));
-        }
+    if conn.is_active() {
+        next = min_nonzero_deadline(next, give_up);
     }
+    next = min_nonzero_deadline(next, conn.zero_wnd_probe_deadline_us);
+    next = min_nonzero_deadline(next, conn.retransmit_deadline_us());
     if conn.ends_at_deadline() && conn.close_ready_us != 0 {
         next = min_nonzero_deadline(next, conn.close_ready_us);
     }
@@ -4641,6 +4745,138 @@ mod tests {
         let view = parse_tcp_packet(&probe).expect("parse probe");
         assert_eq!(view.tcp.seq, server_next.wrapping_sub(1));
         assert_eq!(view.payload_len, 0);
+    }
+
+    /// Runs the timers until none is left, or until `end_us`. Returns when each frame
+    /// was sent.
+    fn run_timers(stack: &FluxTcpStack, end_us: u64) -> Vec<u64> {
+        let mut sent = Vec::new();
+        while let Some(now_us) = stack.next_timer_deadline_us()
+            && now_us <= end_us
+        {
+            assert!(stack.poll_timers(now_us), "a timer at {now_us} did nothing");
+            while stack.pop_pending_tx_frame_for_test().is_some() {
+                sent.push(now_us);
+            }
+        }
+        sent
+    }
+
+    const SECOND: u64 = 1_000_000;
+    const DAY: u64 = 86_400 * SECOND;
+
+    #[test]
+    fn a_peer_that_vanished_costs_few_retries_and_then_an_error() {
+        let mut stack = FluxTcpStack::new(config());
+        let (_listener, conn, _) = establish_passive(&mut stack, 1);
+        let handle = stack.conn_handle(conn).unwrap();
+        assert_eq!(stack.try_send(conn, &[1; 4000], 50), Ok(Some(4000)));
+        stack.clear_pending_tx_for_test();
+
+        let sent = run_timers(&stack, DAY);
+        // Everything once, then only the oldest segment.
+        assert_eq!(sent[..3], [50 + TCP_RETRANSMIT_US; 3]);
+        assert_eq!(sent.len(), 3 + 15, "{sent:?}");
+        let intervals: Vec<u64> = sent[2..].windows(2).map(|two| two[1] - two[0]).collect();
+        assert_eq!(intervals[..3], [400_000, 800_000, 1_600_000]);
+        assert_eq!(*intervals.last().unwrap(), TCP_RETRY_MAX_US);
+
+        assert_eq!(conn_count(&stack), 0);
+        assert_eq!(stack.next_timer_deadline_us(), None);
+        let timed_out = Err(NetError::TimedOut);
+        assert_eq!(stack.try_recv_handle(&handle, &mut [0], DAY), timed_out);
+        let mut publisher = PreparedTestPublisher::default();
+        let sending = stack.try_send_handle_with_publisher(&handle, b"x", DAY, &mut publisher);
+        assert_eq!(sending, timed_out);
+    }
+
+    #[test]
+    fn a_peer_that_comes_back_gets_everything_at_once() {
+        let mut stack = FluxTcpStack::new(config());
+        let (_listener, conn, server_next) = establish_passive(&mut stack, 1);
+        assert_eq!(stack.try_send(conn, &[1; 4000], 50), Ok(Some(4000)));
+        run_timers(&stack, 100 * SECOND);
+
+        let ack = tcp_test_frame(CLIENT_ISN + 1, server_next + 1460, TCP_ACK, &[], None);
+        assert!(stack.process_frame(&ack, 100 * SECOND));
+        assert!(stack.poll_timers(100 * SECOND));
+        let mut sizes = Vec::new();
+        while let Some(frame) = stack.pop_pending_tx_frame_for_test() {
+            sizes.push(parse_tcp_packet(&frame).unwrap().payload_len);
+        }
+        assert_eq!(sizes, [1460, 1080]);
+
+        let ack = tcp_test_frame(CLIENT_ISN + 1, server_next + 4000, TCP_ACK, &[], None);
+        assert!(stack.process_frame(&ack, 101 * SECOND));
+        assert_eq!(run_timers(&stack, DAY), []);
+        assert!(stack.ready_state(conn).unwrap().tx);
+    }
+
+    #[test]
+    fn a_peer_without_room_keeps_the_connection_while_it_answers() {
+        let mut stack = FluxTcpStack::new(config());
+        let (_listener, conn, server_next) = establish_passive(&mut stack, 1);
+        let full =
+            tcp_test_frame_with_options(CLIENT_ISN + 2, server_next, TCP_ACK, &[], None, None, 0);
+        assert!(stack.process_frame(&full, 60));
+        assert_eq!(stack.try_send(conn, b"x", 70), Ok(None));
+        let mut probes = 0;
+        while let Some(now_us) = stack.next_timer_deadline_us()
+            && now_us < DAY
+        {
+            assert!(stack.poll_timers(now_us));
+            while stack.pop_pending_tx_frame_for_test().is_some() {
+                probes += 1;
+                assert!(stack.process_frame(&full, now_us + 1));
+            }
+        }
+        assert!((700..750).contains(&probes), "{probes} probes in a day");
+        assert!(!stack.ready_state(conn).unwrap().closed);
+
+        // It does not answer any more.
+        run_timers(&stack, 2 * DAY);
+        assert_eq!(conn_count(&stack), 0);
+    }
+
+    #[test]
+    fn a_window_that_opens_ends_the_probes() {
+        let mut stack = FluxTcpStack::new(config());
+        let (_listener, conn, server_next) = establish_passive(&mut stack, 1);
+        let update = |window| {
+            let seq = CLIENT_ISN + 2;
+            tcp_test_frame_with_options(seq, server_next, TCP_ACK, &[], None, None, window)
+        };
+        assert!(stack.process_frame(&update(0), 60));
+        assert_eq!(stack.try_send(conn, b"x", 70), Ok(None));
+        assert!(stack.process_frame(&update(1000), 80));
+        assert_eq!(run_timers(&stack, DAY), []);
+        assert!(stack.ready_state(conn).unwrap().tx);
+    }
+
+    #[test]
+    fn connecting_to_a_machine_that_does_not_answer_fails() {
+        // Nobody has the address.
+        let stack = FluxTcpStack::new(config());
+        let conn = stack.connect(REMOTE_IP, 80, CLIENT_PORT, 10).unwrap();
+        let handle = stack.conn_handle(conn).unwrap();
+        stack.poll_timers(10 + ARP_TIMEOUT_US - 1);
+        assert_eq!(stack.error_for_handle(&handle), None);
+        stack.poll_timers(10 + ARP_TIMEOUT_US);
+        let error = stack.error_for_handle(&handle);
+        assert_eq!(error, Some(NetError::HostUnreachable));
+        run_timers(&stack, DAY);
+        assert_eq!(conn_count(&stack), 0);
+
+        // The machine is there, but drops the packets.
+        let stack = FluxTcpStack::new(config());
+        assert!(stack.process_frame(&arp_reply(), 5));
+        let conn = stack.connect(REMOTE_IP, 80, CLIENT_PORT, 10).unwrap();
+        let handle = stack.conn_handle(conn).unwrap();
+        let sent = run_timers(&stack, DAY);
+        assert_eq!(sent.len(), 1 + 9, "{sent:?}");
+        assert!(sent[9] < TCP_CONNECT_TIMEOUT_US);
+        assert_eq!(stack.error_for_handle(&handle), Some(NetError::TimedOut));
+        assert_eq!(conn_count(&stack), 0);
     }
 
     #[test]
