@@ -383,6 +383,9 @@ pub struct VmMetrics {
     /// This is internal policy state, not control-plane or telemetry ABI.
     #[serde(skip_serializing)]
     pub external_wake_pending: bool,
+    /// The vCPU that got a core last; see [`pick_dormant_vcpu_excluding`].
+    #[serde(skip_serializing)]
+    pub last_woken: usize,
     pub runtime_congestion: RuntimeCongestionSignal,
 }
 
@@ -470,6 +473,8 @@ impl VmMetrics {
             is_warming_up: false,
             startup_pending: false,
             external_wake_pending: false,
+            // The first turn is the first vCPU's.
+            last_woken: num_vcpus.saturating_sub(1),
             runtime_congestion: RuntimeCongestionSignal::default(),
         };
         metrics.refresh_app_congestion(QueueDelaySignal::OldestReadyMax);
@@ -901,9 +906,10 @@ fn wants_more_effective(
 ///
 /// Some threads can only run on one vCPU, so the order matters. A stopped vCPU
 /// goes first: no other one can finish the thread frozen on it. Next are those
-/// with queued threads, because some of these may be pinned. If another vCPU got
-/// the core, it would find nothing to run and yield, and the next pass would
-/// wake it again.
+/// with queued threads, because some of these may be pinned. They take turns, from
+/// the one after `last_woken` on: threads of two vCPUs can wake each other all the
+/// time, and a third vCPU would hardly ever get the core. An empty vCPU goes last. It
+/// would find nothing to run and yield, and the next pass would wake it again.
 ///
 /// Skips vCPUs that have already been allocated pool cores earlier in the
 /// current tick (tracked in `excluded`). Used by the Phase 2 loop so a
@@ -916,7 +922,14 @@ fn pick_dormant_vcpu_excluding(vm: &VmMetrics, excluded: &HashSet<usize>) -> Opt
         .iter()
         .filter(|v| v.state == VcpuState::Dormant || v.state.needs_explicit_wake())
         .filter(|v| !excluded.contains(&v.vcpu_id))
-        .min_by_key(|v| (v.state != VcpuState::Stopped, v.runqueue_depth == 0))
+        .min_by_key(|v| {
+            let turn = if v.runqueue_depth > 0 {
+                (v.vcpu_id + vm.num_vcpus - vm.last_woken - 1) % vm.num_vcpus
+            } else {
+                0
+            };
+            (v.state != VcpuState::Stopped, v.runqueue_depth == 0, turn)
+        })
         .map(|v| v.vcpu_id)
 }
 
@@ -1254,6 +1267,7 @@ impl Orchestrator {
         );
         metrics.is_warming_up = is_warming_up;
         metrics.startup_pending = startup_pending;
+        metrics.last_woken = control.last_woken();
         metrics.refresh_app_congestion(self.config.queue_delay_signal);
         metrics
     }
@@ -2551,6 +2565,34 @@ mod tests {
             ..metrics
         };
         assert!(metrics.can_donate(1_000, QueueDelaySignal::OldestReadyMax)); // 2 active, floor 1
+    }
+
+    #[test]
+    fn vcpus_with_queued_threads_take_turns() {
+        let mut metrics = VmMetrics::from_vcpus(
+            1,
+            vec![
+                make_yielded_vcpu(0, 50_000, 3),
+                make_yielded_vcpu(1, 0, 0),
+                make_yielded_vcpu(2, 10_000, 1),
+                make_yielded_vcpu(3, 20_000, 1),
+            ],
+        );
+        let mut turns = Vec::new();
+        for _ in 0..5 {
+            metrics.last_woken = metrics.pick_dormant_vcpu().unwrap();
+            turns.push(metrics.last_woken);
+        }
+        assert_eq!(turns, [0, 2, 3, 0, 2]);
+
+        // Several cores at once go to different vCPUs, the one with no work last.
+        let mut excluded = HashSet::new();
+        let mut granted = Vec::new();
+        while let Some(vcpu_id) = pick_dormant_vcpu_excluding(&metrics, &excluded) {
+            excluded.insert(vcpu_id);
+            granted.push(vcpu_id);
+        }
+        assert_eq!(granted, [3, 0, 2, 1]);
     }
 
     #[cfg(feature = "harvest-mechanism-donation")]

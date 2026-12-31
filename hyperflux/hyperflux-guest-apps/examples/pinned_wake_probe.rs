@@ -5,6 +5,10 @@
 //! coordinator computes until the worker has run, so each of them needs a core.
 //! Then the test leaves the VM one core, and the host has to give it to the vCPU
 //! that has the ready thread.
+//!
+//! With a third vCPU, a thread pinned to that one gets ready later, while the other two
+//! still take turns. One of them is ready whenever the core is free, so the host has to
+//! let the third one have a turn as well.
 
 #![no_std]
 #![no_main]
@@ -17,6 +21,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
 
 use hyperflux_fluxos::fluxos::experimental::current_vcpu_id;
+use hyperflux_fluxos::fluxos::runtime::configured_vcpus;
 use hyperflux_fluxos::sync::Semaphore;
 use hyperflux_fluxos::time::{Instant, sleep};
 use hyperflux_fluxos::{hint, serial_println, spawn_closure, spawn_pinned_closure, yield_now};
@@ -29,12 +34,17 @@ const PAUSE: Duration = Duration::from_millis(100);
 /// Long enough for the test to take one of the cores away meanwhile.
 const DURATION: Duration = Duration::from_secs(1);
 
+/// How long the third thread can wait. The host has to choose it next or soon after.
+const MAX_TURNS: usize = 100;
+
 struct Turns {
     /// Whether the vCPU has its pinned thread.
-    taken: [AtomicBool; 2],
+    taken: Box<[AtomicBool]>,
     worker_ran: AtomicBool,
+    third_ran: AtomicBool,
     coordinator: Semaphore,
     worker: Semaphore,
+    third: Semaphore,
     done: Semaphore,
 }
 
@@ -59,7 +69,18 @@ fn take_turns(turns: &Turns) {
             turns.worker.release();
             turns.coordinator.acquire();
         }
+        turns.third.release();
+        let mut waited = 0;
+        while turns.taken.len() > 2 && !turns.third_ran.load(Ordering::Acquire) {
+            turns.worker.release();
+            turns.coordinator.acquire();
+            waited += 1;
+            assert!(waited < MAX_TURNS, "the third thread has no turn");
+        }
         turns.done.release();
+    } else if vcpu == 2 {
+        turns.third.acquire();
+        turns.third_ran.store(true, Ordering::Release);
     } else {
         loop {
             turns.worker.acquire();
@@ -71,15 +92,19 @@ fn take_turns(turns: &Turns) {
 
 fn main() {
     let turns = Arc::new(Turns {
-        taken: [AtomicBool::new(false), AtomicBool::new(false)],
+        taken: (0..configured_vcpus())
+            .map(|_| AtomicBool::new(false))
+            .collect(),
         worker_ran: AtomicBool::new(false),
+        third_ran: AtomicBool::new(false),
         coordinator: Semaphore::new(0),
         worker: Semaphore::new(0),
+        third: Semaphore::new(0),
         done: Semaphore::new(0),
     });
 
     // Each of these threads leaves a pinned one on the vCPU that it happens to
-    // run on. While this thread is busy, that can be the other vCPU.
+    // run on. While this thread is busy, that can be another vCPU.
     while !turns
         .taken
         .iter()

@@ -742,17 +742,28 @@ fn test_daemon_e2e_wake_cmd_activates_dormant_vcpu() {
 /// to the vCPU whose thread is ready: no other vCPU can run that thread.
 #[test]
 fn test_daemon_e2e_wakes_the_vcpu_that_has_the_pinned_thread() {
+    pinned_threads_share_one_core(2);
+}
+
+/// Two of the threads wake each other, so one of them is always ready. The thread on
+/// the third vCPU must get the core in between.
+#[test]
+fn test_daemon_e2e_lets_every_vcpu_with_a_pinned_thread_have_a_turn() {
+    pinned_threads_share_one_core(3);
+}
+
+fn pinned_threads_share_one_core(num_vcpus: usize) {
     init_test_tracing();
     let probe = guest_app_path("pinned_wake_probe");
 
     let cores = available_cores();
-    if cores.len() < 2 {
-        eprintln!("SKIP: need at least 2 VM-safe cores for the pinned wake test");
+    if cores.len() < num_vcpus {
+        eprintln!("SKIP: need at least {num_vcpus} VM-safe cores for the pinned wake test");
         return;
     }
     let only_core = cores[0];
-    let daemon = FluxionDaemonHandle::spawn(cores[..2].to_vec());
-    let (vm, _vm_id, _vm_uuid) = create_vm(&daemon, "pinned-wake", 2, 32);
+    let daemon = FluxionDaemonHandle::spawn(cores[..num_vcpus].to_vec());
+    let (vm, _vm_id, _vm_uuid) = create_vm(&daemon, "pinned-wake", num_vcpus, 32);
     let boot_resp = daemon.send_cmd(&ApiCommand::Boot {
         vm: vm.as_str().into(),
         elf_path: probe.to_str().unwrap().to_owned(),
@@ -762,7 +773,7 @@ fn test_daemon_e2e_wakes_the_vcpu_that_has_the_pinned_thread() {
     });
     assert!(boot_resp.success, "Boot failed: {:?}", boot_resp.message);
 
-    // The guest needs both cores until each vCPU has its thread.
+    // The guest needs all cores until each vCPU has its thread.
     assert!(
         wait_until(Duration::from_secs(10), || {
             serial_output(&daemon, &vm).contains("pinned_wake_probe: ready")
@@ -782,7 +793,12 @@ fn test_daemon_e2e_wakes_the_vcpu_that_has_the_pinned_thread() {
     let metrics = daemon.send_cmd(&ApiCommand::Metrics {
         vm: Some(vm.as_str().into()),
     });
-    assert!(finished, "a pinned thread never ran: {:?}", metrics.data);
+    assert!(
+        finished,
+        "a pinned thread did not run: {}\n{:?}",
+        serial_output(&daemon, &vm),
+        metrics.data
+    );
 
     let resp = daemon.send_cmd(&ApiCommand::Destroy { vm: vm.into() });
     assert!(resp.success, "Destroy failed: {:?}", resp.message);
