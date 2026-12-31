@@ -3188,14 +3188,14 @@ impl Dataplane {
             self.close_runtime_lane(pos, vcpu, "vm_destroyed");
         }
         self.unregister_vm_network(vm_id);
-        let mut vm = self.vms.remove(pos);
+        self.stop_vm(pos);
+        let vm = self.vms.remove(pos);
         self.monitor.vm_destroyed(vm_id);
         let vm_uuid = vm.uuid;
         let vm_name = vm.name.clone();
         self.orchestrator.release_reserved_cores(&vm.reserved_cores);
-        vm.wait_shutdown();
 
-        // Its threads are gone. Freeing it takes too long for this thread.
+        // Freeing it takes too long for this thread.
         self.warm_pool.retire(vm);
 
         info!(vm_id, vm_uuid = %vm_uuid, vm_name = %vm_name, "VM destroyed");
@@ -4960,15 +4960,16 @@ impl Dataplane {
         }
     }
 
-    /// The VM keeps its cores until its last vCPU thread has exited.
+    /// Each vCPU keeps its core until its thread has ended or sleeps on the host.
     fn stop_remaining_vcpus(&mut self, vm_id: VmId) {
         // Commands naming this VM's threads must retire before they exit.
         self.stop_handoff_donors(Some(vm_id));
         let in_handoff = self.pending_grants.iter().any(|grant| {
             grant.vm_id == vm_id || grant.handoff.is_some_and(|h| h.donor.vm_id == vm_id)
         });
-        if !in_handoff && let Some(vm) = self.vms.iter_mut().find(|vm| vm.id == vm_id) {
-            vm.nudge_shutdown();
+        if !in_handoff && let Some(vm_idx) = self.vms.iter().position(|vm| vm.id == vm_id) {
+            self.detach_sleeping_vcpus(vm_idx);
+            self.vms[vm_idx].nudge_shutdown();
         }
     }
 
@@ -6596,14 +6597,41 @@ impl Dataplane {
             return false;
         }
         self.drain_runtime_transfers();
-        let mut drained = Vec::new();
-        std::mem::swap(&mut drained, &mut self.vms);
-
-        for mut vm in drained {
-            vm.wait_shutdown();
+        while !self.vms.is_empty() {
+            self.stop_vm(0);
+            let vm = self.vms.remove(0);
             self.warm_pool.retire(vm);
         }
         true
+    }
+
+    /// Stop a VM and wait until it needs none of its cores any more.
+    ///
+    /// This takes only as long as its vCPU threads need to leave the guest or the work that
+    /// they do on the host. It does not wait for a system call that a thread sleeps in: no
+    /// other VM would get a core or a packet meanwhile. Such a thread loses its core, and
+    /// [`WarmPool::retire`] waits for its end.
+    fn stop_vm(&mut self, vm_idx: usize) {
+        self.vms[vm_idx].request_shutdown();
+        while !self.vms[vm_idx].has_left_its_cores() {
+            self.detach_sleeping_vcpus(vm_idx);
+            self.vms[vm_idx].nudge_shutdown();
+            self.forward_packets();
+        }
+        self.vms[vm_idx].mark_stopped();
+    }
+
+    /// Take the cores of all vCPUs whose threads sleep on the host.
+    fn detach_sleeping_vcpus(&mut self, vm_idx: usize) {
+        for vcpu_id in 0..self.vms[vm_idx].control.num_vcpus() {
+            let control = &self.vms[vm_idx].control;
+            if control.sleeps_on_host(vcpu_id)
+                && let Some(core_id) = control.core_assignment(vcpu_id)
+                && self.detach_during_host_wait(vm_idx, vcpu_id, core_id)
+            {
+                self.vacate_after_host_wait(core_id);
+            }
+        }
     }
 
     /// Actuate a pool-activation decision.
@@ -7034,16 +7062,24 @@ impl Dataplane {
             self.forward_packets();
         }
         self.count_forced_stop(&release);
-        // A thread that parks on its core tells kFlux so. A detached one goes to sleep on
-        // another core. The command of a pending grant has the same effect.
-        if release.detached
-            && !self.core_has_pending_grant(core_id)
+        if release.detached {
+            self.vacate_after_host_wait(core_id);
+        }
+        true
+    }
+
+    /// Tell kFlux that a core is free.
+    ///
+    /// A thread that parks on its core does so itself. A detached one goes to sleep on
+    /// another core.
+    fn vacate_after_host_wait(&self, core_id: usize) {
+        // The command of a pending grant has the same effect.
+        if !self.core_has_pending_grant(core_id)
             && let Some(kflux) = self.kflux.as_ref()
             && let Err(error) = kflux.stage_vacate(core_id)
         {
             warn!(core_id, %error, "could not tell kFlux that a core is free");
         }
-        true
     }
 
     /// Wait until a vCPU that has left its core can be woken. The guest says that it has

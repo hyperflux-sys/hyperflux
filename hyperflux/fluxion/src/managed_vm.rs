@@ -286,6 +286,7 @@ struct TestGateState {
     enabled: bool,
     entered: usize,
     release: bool,
+    gave_up: bool,
 }
 
 /// Before a vCPU's thread waits in kFlux for a wake.
@@ -306,6 +307,7 @@ impl TestGate {
                 enabled: false,
                 entered: 0,
                 release: true,
+                gave_up: false,
             }),
             changed: std::sync::Condvar::new(),
         }
@@ -315,7 +317,8 @@ impl TestGate {
         self.state.lock().expect("test gate mutex poisoned")
     }
 
-    /// Called by a vCPU's thread.
+    /// Called by a vCPU's thread. It gives up after a while, so that a test in which something
+    /// waits for this thread by mistake fails instead of hanging.
     fn pass(&self) {
         let mut state = self.lock();
         if !state.enabled {
@@ -323,18 +326,28 @@ impl TestGate {
         }
         state.entered += 1;
         self.changed.notify_all();
-        while !state.release {
-            state = self.changed.wait(state).expect("test gate mutex poisoned");
-        }
+        let (mut state, _) = self
+            .changed
+            .wait_timeout_while(state, Duration::from_secs(20), |state| !state.release)
+            .expect("test gate mutex poisoned");
+        state.gave_up |= !state.release;
     }
 
     fn configure(&self, enabled: bool) {
-        *self.lock() = TestGateState {
-            enabled,
-            entered: 0,
-            release: !enabled,
-        };
+        let last = std::mem::replace(
+            &mut *self.lock(),
+            TestGateState {
+                enabled,
+                entered: 0,
+                release: !enabled,
+                gave_up: false,
+            },
+        );
         self.changed.notify_all();
+        assert!(
+            !last.gave_up || std::thread::panicking(),
+            "a thread waited too long for the test to open the gate"
+        );
     }
 
     fn wait_for_entry(&self, timeout: Duration) -> bool {
@@ -374,6 +387,7 @@ fn shutdown_snapshot_interval_loops() -> u32 {
 struct PreemptibleCall<'a> {
     vcpu_id: usize,
     control: &'a ControlPlane,
+    shutdown: &'a AtomicBool,
     forced_preemption: &'a ForcedPreemption,
     wait_for_wake: &'a mut dyn FnMut(u64) -> bool,
 }
@@ -386,9 +400,16 @@ impl PreemptibleCall<'_> {
             self.forced_preemption,
             self.wait_for_wake,
         ) {
-            Some(false) => Err(io::Error::other("the VM shuts down")),
-            Some(true) | None => Ok(()),
+            Some(false) => Err(shuts_down()),
+            Some(true) | None => self.go_on(),
         }
+    }
+
+    fn go_on(&self) -> io::Result<()> {
+        if self.shutdown.load(Ordering::Acquire) {
+            return Err(shuts_down());
+        }
+        Ok(())
     }
 }
 
@@ -399,7 +420,7 @@ impl HostCall for PreemptibleCall<'_> {
             HOST_WAIT_GATE.pass();
             system_call();
         });
-        if has_core { Ok(()) } else { self.pause() }
+        if has_core { self.go_on() } else { self.pause() }
     }
 
     fn step(&mut self) -> io::Result<()> {
@@ -408,8 +429,16 @@ impl HostCall for PreemptibleCall<'_> {
         let must_leave = self.forced_preemption.take_stop(self.vcpu_id)
             || self.forced_preemption.is_pending(self.vcpu_id)
                 && matches!(self.control.vcpu_state(self.vcpu_id), VcpuState::Parking(_));
-        if must_leave { self.pause() } else { Ok(()) }
+        if must_leave {
+            self.pause()
+        } else {
+            self.go_on()
+        }
     }
+}
+
+fn shuts_down() -> io::Error {
+    io::Error::other("the VM shuts down")
 }
 
 /// Stop a vCPU and wait until it has a core again. Its own thread calls this, outside the
@@ -512,7 +541,9 @@ pub struct ManagedVm {
     /// Per-vCPU admission gates for cold affinity boots. These keep cold vCPU
     /// threads parked until the scheduler assigns their first physical core.
     cold_admission_gates: Vec<ColdAdmissionGate>,
+    shutdown_started_at: Option<Instant>,
     last_shutdown_nudge: Option<Instant>,
+    shutdown_nudges: u32,
     /// Host wall-clock instant at which this VM most recently transitioned to
     /// `VmStatus::Running`. Used by the orchestrator's needer-warmup grace
     /// filter to suppress boot-transient harvests.
@@ -869,7 +900,9 @@ impl ManagedVm {
             #[cfg(any(test, feature = "testing"))]
             shutdown_nudge_suppressions: AtomicU32::new(0),
             cold_admission_gates: Vec::new(),
+            shutdown_started_at: None,
             last_shutdown_nudge: None,
+            shutdown_nudges: 0,
             running_since: None,
             // Empty bitmap by default; the dataplane overwrites this at
             // attach time via `Orchestrator::acquire_reserved_cores`. Pre-sized to `RESERVED_CORES_CAPACITY` so the attach
@@ -976,7 +1009,9 @@ impl ManagedVm {
             #[cfg(any(test, feature = "testing"))]
             shutdown_nudge_suppressions: AtomicU32::new(0),
             cold_admission_gates: Vec::new(),
+            shutdown_started_at: None,
             last_shutdown_nudge: None,
+            shutdown_nudges: 0,
             running_since: None,
             // Attach-time reservation is orchestrator-driven;
             // warm reattaches start with an empty set just like cold ones.
@@ -1409,8 +1444,6 @@ impl ManagedVm {
                         return;
                     }
 
-                    // Cold path: park_signal is always false (never parks).
-                    let park_signal = Arc::new(AtomicBool::new(false));
                     Self::vcpu_thread_main(
                         vm_id,
                         &mut vcpu,
@@ -1428,7 +1461,6 @@ impl ManagedVm {
                         packet_same_core_resume_enabled,
                         packet_same_core_resume_tx,
                         kflux_waiter_ready,
-                        park_signal,
                     );
                 },
             ));
@@ -2030,7 +2062,6 @@ impl ManagedVm {
         packet_same_core_resume_enabled: bool,
         packet_same_core_resume_tx: Option<mpsc::Sender<PacketSameCoreResumeEvent>>,
         kflux_waiter_ready: Arc<AtomicBool>,
-        park_signal: Arc<AtomicBool>,
     ) {
         let vcpu_id = vcpu.id();
         let mut packet_resume_cache = PacketYieldResumeProgressCache::default();
@@ -2060,9 +2091,6 @@ impl ManagedVm {
             PRE_KVM_RUN_GATE.pass();
 
             if shutdown.load(Ordering::Acquire) {
-                break;
-            }
-            if park_signal.load(Ordering::Acquire) {
                 break;
             }
             if forced_preemption.take_stop(vcpu_id)
@@ -2162,6 +2190,7 @@ impl ManagedVm {
                         let mut call = PreemptibleCall {
                             vcpu_id,
                             control: &control,
+                            shutdown: &shutdown,
                             forced_preemption: &forced_preemption,
                             wait_for_wake: &mut wait_for_wake,
                         };
@@ -2597,16 +2626,6 @@ impl ManagedVm {
             || (self.status == VmStatus::Faulted && !self.vcpu_handles.is_empty())
     }
 
-    fn signal_vcpu_threads(&self) {
-        for &tid in &self.vcpu_tids {
-            if tid > 0 {
-                unsafe {
-                    libc::syscall(libc::SYS_tgkill, libc::getpid(), tid, libc::SIGUSR1);
-                }
-            }
-        }
-    }
-
     fn signal_vcpu_thread(&self, vcpu_id: usize) {
         let Some(&tid) = self.vcpu_tids.get(vcpu_id) else {
             return;
@@ -2630,15 +2649,15 @@ impl ManagedVm {
             return;
         }
 
-        let Some(kflux) = self.kflux.as_ref() else {
-            self.signal_vcpu_threads();
-            return;
-        };
-
         for (vcpu_id, &tid) in self.vcpu_tids.iter().enumerate() {
-            if tid <= 0 {
+            // The ID of a thread that is gone can belong to one of another VM by now.
+            if tid <= 0 || self.vcpu_thread_has_ended(vcpu_id) {
                 continue;
             }
+            let Some(kflux) = self.kflux.as_ref() else {
+                self.signal_vcpu_thread(vcpu_id);
+                continue;
+            };
 
             match kflux.is_parked_tid(tid) {
                 Ok(true) => {
@@ -2816,6 +2835,17 @@ impl ManagedVm {
             .all(|thread| thread.is_parked())
     }
 
+    /// Whether the thread is gone, or is one of a warm shell and does nothing any more.
+    fn vcpu_thread_has_ended(&self, vcpu_id: usize) -> bool {
+        match self.persistent_threads.get(vcpu_id) {
+            Some(thread) => thread.is_parked(),
+            None => self
+                .vcpu_handles
+                .get(vcpu_id)
+                .is_none_or(std::thread::JoinHandle::is_finished),
+        }
+    }
+
     pub fn try_reap_vcpu_threads(&mut self) -> bool {
         if self.warm_origin && !self.persistent_threads.is_empty() {
             return self.persistent_threads_all_parked();
@@ -2834,9 +2864,8 @@ impl ManagedVm {
 
     /// Ask the vCPU threads that are left to exit, without waiting for them.
     ///
-    /// A guest that stops its VM ends only the thread it did so on. The others
-    /// run guest code or wait for a core. Call this until they are gone: a
-    /// signal that lands just before `KVM_RUN` does not interrupt it.
+    /// Call this until they are gone: a signal that lands just before `KVM_RUN` does not
+    /// interrupt it.
     pub(crate) fn nudge_shutdown(&mut self) {
         if self
             .last_shutdown_nudge
@@ -2844,9 +2873,17 @@ impl ManagedVm {
         {
             return;
         }
+        let started_at = *self.shutdown_started_at.get_or_insert_with(Instant::now);
         self.last_shutdown_nudge = Some(Instant::now());
+        self.shutdown_nudges = self.shutdown_nudges.wrapping_add(1);
         self.request_shutdown();
         self.nudge_vcpu_threads_for_shutdown();
+        if self
+            .shutdown_nudges
+            .is_multiple_of(shutdown_snapshot_interval_loops())
+        {
+            self.log_shutdown_wait_snapshot(self.shutdown_nudges, started_at);
+        }
     }
 
     /// Start fault shutdown without blocking the dataplane thread on joins.
@@ -2865,67 +2902,34 @@ impl ManagedVm {
         self.running_since = None;
     }
 
-    /// Wait for all vCPU threads to exit and clean up.
-    pub fn wait_shutdown(&mut self) {
-        // Warm-origin VMs: park persistent threads instead of joining them.
-        // Threads survive across VM lifecycles — they park on condvar and
-        // get woken again by the next boot_warm call.
-        if self.warm_origin && !self.persistent_threads.is_empty() {
-            // Signal park on each persistent thread to exit KVM_RUN.
-            for thread in &self.persistent_threads {
-                thread.park();
-            }
-            // Also set shutdown to break any explicit-wake waits.
-            self.shutdown.store(true, Ordering::Release);
+    /// Whether this VM, which shuts down, needs no core any more.
+    ///
+    /// Its vCPU threads have ended, except those in a system call that lost their core
+    /// during it. These can only end after that call, which can take any time. The VM must
+    /// stay in memory until [`Self::try_reap_vcpu_threads`] succeeds.
+    pub(crate) fn has_left_its_cores(&self) -> bool {
+        let num_threads = self.vcpu_handles.len().max(self.persistent_threads.len());
+        (0..num_threads).all(|vcpu_id| {
+            self.vcpu_thread_has_ended(vcpu_id)
+                || self.control.vcpu_state(vcpu_id) == VcpuState::Detached
+        })
+    }
 
-            // A signal can land after the owner checks these flags but before its
-            // next KVM_RUN. Retry until every persistent thread reports quiescence.
-            let shutdown_started_at = Instant::now();
-            let snapshot_interval_loops = shutdown_snapshot_interval_loops();
-            let mut wait_loops = 0u32;
-            while !self
-                .persistent_threads
-                .iter()
-                .all(|thread| thread.is_parked())
-            {
-                self.nudge_vcpu_threads_for_shutdown();
-                wait_loops += 1;
-                if wait_loops.is_multiple_of(snapshot_interval_loops) {
-                    self.log_shutdown_wait_snapshot(wait_loops, shutdown_started_at);
-                }
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            }
-
-            self.set_status(VmStatus::Stopped);
-            // Warm-pool reuse path: clearing here means the next boot_internal
-            // will re-stamp running_since, so the grace window restarts per
-            // VM lifecycle rather than carrying over from the prior tenant.
-            self.running_since = None;
-            info!(vm_id = self.id, "VM stopped (warm — threads parked)");
-            return;
-        }
-
-        self.request_shutdown();
-        let shutdown_started_at = Instant::now();
-        let snapshot_interval_loops = shutdown_snapshot_interval_loops();
-        let mut wait_loops = 0u32;
-        while !self
-            .vcpu_handles
-            .iter()
-            .all(std::thread::JoinHandle::is_finished)
-        {
-            self.nudge_vcpu_threads_for_shutdown();
-            wait_loops += 1;
-            if wait_loops.is_multiple_of(snapshot_interval_loops) {
-                self.log_shutdown_wait_snapshot(wait_loops, shutdown_started_at);
-            }
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-
-        self.join_vcpu_threads();
+    /// Record that the VM has stopped.
+    pub(crate) fn mark_stopped(&mut self) {
         self.set_status(VmStatus::Stopped);
-        // Maintain the "Some iff Running" invariant on the cold shutdown path.
+        // Some only while the VM runs. A VM that starts again gets a new warm-up.
         self.running_since = None;
+    }
+
+    /// Stop the VM and wait until all its vCPU threads have ended.
+    pub fn wait_shutdown(&mut self) {
+        self.request_shutdown();
+        while !self.try_reap_vcpu_threads() {
+            self.nudge_shutdown();
+            std::thread::sleep(SHUTDOWN_NUDGE_INTERVAL);
+        }
+        self.mark_stopped();
         info!(vm_id = self.id, "VM stopped");
     }
 
@@ -3120,7 +3124,10 @@ impl ManagedVm {
 
 impl Drop for ManagedVm {
     fn drop(&mut self) {
-        if matches!(self.status, VmStatus::Running | VmStatus::Faulted) {
+        // Its threads use the memory of the VM.
+        if matches!(self.status, VmStatus::Running | VmStatus::Faulted)
+            || !self.try_reap_vcpu_threads()
+        {
             self.wait_shutdown();
         }
     }
@@ -3377,7 +3384,7 @@ mod tests {
         let control = &fixture.control;
         let forced_preemption = ForcedPreemption::new(1);
         let pauses = std::cell::Cell::new(0);
-        let shuts_down = std::cell::Cell::new(false);
+        let shutdown = AtomicBool::new(false);
         let run_on = |core| {
             control.publish_wake_on_core(0, core).expect("wake");
             control
@@ -3391,7 +3398,7 @@ mod tests {
             assert_eq!(control.vcpu_state(0), VcpuState::Stopped);
             assert_eq!(control.wake_completion_seq(0), observed_seq);
             pauses.set(pauses.get() + 1);
-            if shuts_down.get() {
+            if shutdown.load(Ordering::Acquire) {
                 return false;
             }
             run_on(4);
@@ -3400,6 +3407,7 @@ mod tests {
         let mut call = PreemptibleCall {
             vcpu_id: 0,
             control,
+            shutdown: &shutdown,
             forced_preemption: &forced_preemption,
             wait_for_wake: &mut wait_for_wake,
         };
@@ -3431,7 +3439,10 @@ mod tests {
         assert_eq!(pauses.get(), 3);
         assert_eq!(control.vcpu_state(0), VcpuState::Active(4));
 
-        shuts_down.set(true);
+        shutdown.store(true, Ordering::Release);
+        assert!(call.step().is_err(), "a VM that ends does not finish it");
+        assert!(call.wait(&mut || ()).is_err());
+        assert_eq!(pauses.get(), 3);
         assert!(call.wait(&mut lose_core).is_err());
         assert_eq!(control.vcpu_state(0), VcpuState::Stopped);
     }

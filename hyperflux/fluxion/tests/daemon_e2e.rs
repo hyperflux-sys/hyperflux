@@ -1013,6 +1013,58 @@ fn test_daemon_e2e_takes_a_core_during_a_wait_on_the_host() {
     daemon.stop();
 }
 
+/// A disk that does not answer must not keep Fluxion from anything else. The VM is gone at
+/// once for everyone but the disk, and another one runs on its core.
+#[cfg(not(feature = "cooperative-only"))]
+#[test]
+fn test_daemon_e2e_destroys_a_vm_during_a_wait_on_the_host() {
+    init_test_tracing();
+    let daemon = FluxionDaemonHandle::spawn(available_cores()[..1].to_vec());
+    let recycling = || {
+        let info = daemon.send_cmd(&ApiCommand::Info).data.expect("info data");
+        info["recycling_vms"].as_u64().expect("a count")
+    };
+    for _ in 0..3 {
+        // The second one has the same name, and maybe the same shell.
+        let (reader, _files) = boot_reader(&daemon, 1);
+        assert!(wait_until(Duration::from_secs(10), || recycling() == 0));
+        ManagedVm::test_configure_host_wait_gate(true);
+        assert!(ManagedVm::test_wait_for_host_wait_gate_entry(
+            Duration::from_secs(5)
+        ));
+        let resp = daemon.send_cmd(&ApiCommand::Destroy { vm: reader.into() });
+        assert!(resp.success, "Destroy failed: {:?}", resp.message);
+        assert_eq!(recycling(), 1, "its thread still waits");
+
+        let (next, _vm_id, _vm_uuid) = create_vm(&daemon, "next", 1, 32);
+        let resp = daemon.send_cmd(&ApiCommand::Boot {
+            vm: next.as_str().into(),
+            elf_path: guest_app_path("adversarial_donor_compute")
+                .to_str()
+                .unwrap()
+                .to_owned(),
+            attached_dirs: Vec::new(),
+            args: Vec::new(),
+            env: Vec::new(),
+        });
+        assert!(resp.success, "Boot failed: {:?}", resp.message);
+        let runs = wait_until(Duration::from_secs(10), || {
+            !serial_output(&daemon, &next).is_empty()
+        });
+        assert!(runs, "the next VM got no core");
+        assert_eq!(recycling(), 1);
+
+        ManagedVm::test_configure_host_wait_gate(false);
+        assert!(
+            wait_until(Duration::from_secs(10), || recycling() == 0),
+            "the VM is still in memory after the wait"
+        );
+        let resp = daemon.send_cmd(&ApiCommand::Destroy { vm: next.into() });
+        assert!(resp.success, "Destroy failed: {:?}", resp.message);
+    }
+    daemon.stop();
+}
+
 /// A vCPU without a core cannot see that a timed wait is over, and no other vCPU
 /// runs its pinned threads. So the host has to wake it when the time is up.
 #[test]

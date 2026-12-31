@@ -137,8 +137,6 @@ pub struct PersistentVcpuThread {
     pub kflux_waiter_ready: Arc<AtomicBool>,
     /// Per-thread condvar for selective wake (not a shared barrier).
     pub wake_condvar: Arc<(Mutex<()>, Condvar)>,
-    /// Shared park signal — set by destroy to make thread exit KVM_RUN loop.
-    pub park_signal: Arc<AtomicBool>,
     /// Shutdown signal — set by pool Drop to exit thread entirely.
     pub shutdown: Arc<AtomicBool>,
     /// Thread handle (joined only at pool destruction, not per VM destroy).
@@ -164,7 +162,6 @@ impl PersistentVcpuThread {
             wake_generation: Arc::new(AtomicU64::new(0)),
             kflux_waiter_ready: Arc::new(AtomicBool::new(false)),
             wake_condvar: Arc::new((Mutex::new(()), Condvar::new())),
-            park_signal: Arc::new(AtomicBool::new(false)),
             shutdown: Arc::new(AtomicBool::new(false)),
             handle: None,
             shared_state: Arc::new(Mutex::new(None)),
@@ -227,11 +224,6 @@ impl PersistentVcpuThread {
         let (lock, cvar) = &*self.wake_condvar;
         let _guard = lock.lock().unwrap();
         cvar.notify_one();
-    }
-
-    /// Signal this thread to exit KVM_RUN and return to park state.
-    pub fn park(&self) {
-        self.park_signal.store(true, Ordering::Release);
     }
 
     /// Signal this thread to exit its loop entirely (pool shutdown).
@@ -323,7 +315,7 @@ impl Drop for PersistentVcpuThread {
 /// 1. Reads shared state populated by `boot_warm`
 /// 2. Resets vCPU registers to golden state
 /// 3. Reports TID via channel
-/// 4. Calls `vcpu_thread_main` (runs KVM_RUN until park_signal or shutdown)
+/// 4. Calls `vcpu_thread_main` (runs KVM_RUN until the VM shuts down)
 /// 5. Clears wake_flag and loops back to park
 #[allow(clippy::too_many_arguments)]
 fn persistent_vcpu_loop(
@@ -334,7 +326,6 @@ fn persistent_vcpu_loop(
     wake_generation: Arc<AtomicU64>,
     kflux_waiter_ready: Arc<AtomicBool>,
     wake_condvar: Arc<(Mutex<()>, Condvar)>,
-    park_signal: Arc<AtomicBool>,
     thread_shutdown: Arc<AtomicBool>,
     shared_state: SharedStateHolder,
     warmup_reset: Arc<Mutex<Option<(VcpuResetState, u64, u64)>>>,
@@ -381,7 +372,7 @@ fn persistent_vcpu_loop(
 
         let warmup = warmup_reset.lock().unwrap().take();
         if !core_granted && warmup.is_none() {
-            // Spurious EINTR (e.g., SIGUSR1 from ManagedVm::signal_vcpu_threads
+            // Spurious EINTR (e.g., SIGUSR1 from ManagedVm::nudge_shutdown
             // during normal VM shutdown). Not a pool-level shutdown — retry park
             // immediately. Do NOT report a wake, which would run stale
             // vcpu_thread_main.
@@ -455,11 +446,9 @@ fn persistent_vcpu_loop(
                     continue;
                 }
 
-                park_signal.store(false, Ordering::Release);
-
                 let _ = state.ready_tx.send(vcpu.id());
 
-                // RUN: enter KVM_RUN loop. Returns when park_signal or shutdown is set.
+                // RUN: enter KVM_RUN loop. Returns when the VM shuts down.
                 ManagedVm::vcpu_thread_main(
                     state.vm_id,
                     &mut vcpu,
@@ -477,7 +466,6 @@ fn persistent_vcpu_loop(
                     state.packet_same_core_resume_enabled,
                     state.packet_same_core_resume_tx,
                     state.kflux_waiter_ready,
-                    park_signal.clone(),
                 );
             }
             None => {
@@ -674,6 +662,9 @@ impl WarmPoolConfig {
     }
 }
 
+/// How often to look whether the last system call of a destroyed VM is over.
+const SYSTEM_CALL_POLL_INTERVAL: Duration = Duration::from_millis(10);
+
 /// Work for the recycler thread.
 enum RecycleJob {
     /// Take the shell out of a stopped VM, free the rest, recycle the shell.
@@ -699,8 +690,8 @@ unsafe impl Send for OwnedShell {}
 /// A stopped VM on its way to the recycler thread.
 struct OwnedVm(Box<ManagedVm>);
 
-// SAFETY: as for `OwnedShell`. `WarmPool::retire` takes only stopped VMs, whose
-// vCPU threads have exited or parked.
+// SAFETY: as for `OwnedShell`. `WarmPool::retire` takes only stopped VMs. A vCPU thread
+// that is left can run at the same time, as it does while the dataplane has the VM.
 unsafe impl Send for OwnedVm {}
 
 /// Thread that cleans up after destroyed VMs.
@@ -709,6 +700,10 @@ unsafe impl Send for OwnedVm {}
 /// and freeing a KVM VM takes tens of milliseconds. The dataplane thread
 /// schedules every VM and forwards their packets, so it only hands stopped VMs
 /// over and takes finished shells back.
+///
+/// A vCPU thread of such a VM can still be in a system call, for example because a disk
+/// does not answer. No other thread can end that call. The VM stays here until the call
+/// is over, while the recycler goes on with other work.
 struct Recycler {
     jobs: Option<mpsc::Sender<RecycleJob>>,
     /// One result per `Retire` or `Recycle` job; `None` if no shell is left.
@@ -732,18 +727,53 @@ impl Recycler {
                 {
                     warn!(%error, core, "cannot place warm pool recycler");
                 }
-                for job in job_rx {
+                let retire = |mut vm: Box<ManagedVm>| {
+                    let shell = vm.take_warm_shell().map(|(mut shell, served_size)| {
+                        shell.warm_watermark = served_size;
+                        shell
+                    });
+                    drop(vm);
+                    let shell = shell.and_then(|shell| {
+                        recycle_shell(shell, host_tsc_khz, housekeeping_core, &thread_stop)
+                    });
+                    let _ = done_tx.send(shell.map(OwnedShell));
+                };
+                let mut in_system_call: Vec<Box<ManagedVm>> = Vec::new();
+                loop {
+                    let job = if in_system_call.is_empty() {
+                        job_rx.recv().map_err(mpsc::RecvTimeoutError::from)
+                    } else {
+                        job_rx.recv_timeout(SYSTEM_CALL_POLL_INTERVAL)
+                    };
+                    for mut vm in std::mem::take(&mut in_system_call) {
+                        if vm.try_reap_vcpu_threads() {
+                            info!(
+                                vm_id = vm.id,
+                                "the last system call of a destroyed VM is over"
+                            );
+                            retire(vm);
+                        } else {
+                            vm.nudge_shutdown();
+                            in_system_call.push(vm);
+                        }
+                    }
+                    let job = match job {
+                        Ok(job) => job,
+                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    };
                     match job {
                         RecycleJob::Retire(OwnedVm(mut vm)) => {
-                            let shell = vm.take_warm_shell().map(|(mut shell, served_size)| {
-                                shell.warm_watermark = served_size;
-                                shell
-                            });
-                            drop(vm);
-                            let shell = shell.and_then(|shell| {
-                                recycle_shell(shell, host_tsc_khz, housekeeping_core, &thread_stop)
-                            });
-                            let _ = done_tx.send(shell.map(OwnedShell));
+                            if vm.try_reap_vcpu_threads() {
+                                retire(vm);
+                            } else {
+                                warn!(
+                                    vm_id = vm.id,
+                                    "a destroyed VM is still in a system call; its memory stays in \
+                                     use until that is over"
+                                );
+                                in_system_call.push(vm);
+                            }
                         }
                         RecycleJob::Recycle(OwnedShell(shell)) => {
                             let shell =
@@ -756,6 +786,12 @@ impl Recycler {
                             let _ = release.recv();
                         }
                     }
+                }
+                // Fluxion ends and does not wait for these. In a process that lives on, their
+                // memory is free when the calls are over.
+                if !in_system_call.is_empty() {
+                    let left: Vec<_> = in_system_call.into_iter().map(OwnedVm).collect();
+                    std::thread::spawn(move || drop(left));
                 }
             })
             .expect("failed to spawn warm pool recycler thread");
@@ -943,7 +979,6 @@ impl WarmPool {
             let wake_generation = thread.wake_generation.clone();
             let kflux_waiter_ready = thread.kflux_waiter_ready.clone();
             let wake_condvar = thread.wake_condvar.clone();
-            let park_signal = thread.park_signal.clone();
             let thread_shutdown = thread.shutdown.clone();
             let shared_state = thread.shared_state.clone();
             let warmup_reset = thread.warmup_reset.clone();
@@ -963,7 +998,6 @@ impl WarmPool {
                         wake_generation,
                         kflux_waiter_ready,
                         wake_condvar,
-                        park_signal,
                         thread_shutdown,
                         shared_state,
                         warmup_reset,
@@ -1062,10 +1096,11 @@ impl WarmPool {
         None
     }
 
-    /// Clean up a VM whose vCPU threads have exited or parked.
+    /// Clean up a VM that has stopped and needs no core any more.
     ///
-    /// The recycler thread frees the VM. If it came from the pool, its shell
-    /// becomes available again once it is scrubbed and re-warmed.
+    /// The recycler thread frees the VM, once no vCPU thread is left in a system call. If
+    /// the VM came from the pool, its shell becomes available again once it is scrubbed and
+    /// re-warmed.
     pub fn retire(&mut self, vm: ManagedVm) {
         assert_eq!(vm.status, VmStatus::Stopped, "only a stopped VM can retire");
         if self
