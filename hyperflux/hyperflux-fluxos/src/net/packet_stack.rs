@@ -892,19 +892,24 @@ impl TcpConn {
         (self.receive_room() >> self.rcv_wscale).min(u16::MAX as usize) as u16
     }
 
+    /// Call this before `snd_una` moves to `ack`. Returns whether the window is news.
+    ///
+    /// The window counts from `ack`. An ACK for new data therefore always brings a
+    /// window that must be used, also when it comes with data that the peer sends
+    /// again and that has a lower `seq` than what arrived before.
     fn update_remote_window(&mut self, seq: u32, ack: u32, window: u16) -> bool {
         let scaled = (window as usize) << self.snd_wscale;
-        let newer_seq = seq_after(seq, self.snd_wl1);
-        if newer_seq || (seq == self.snd_wl1 && !seq_after(self.snd_wl2, ack)) {
-            let changed = self.remote_window != scaled || self.snd_wl2 != ack;
-            if newer_seq || ack != self.snd_una || self.remote_window <= scaled {
-                self.remote_window = scaled;
-                self.snd_wl1 = seq;
-                self.snd_wl2 = ack;
-            }
-            return changed;
+        let newer = seq_after(ack, self.snd_una)
+            || seq_after(seq, self.snd_wl1)
+            || (seq == self.snd_wl1 && scaled >= self.remote_window);
+        if !newer {
+            return false;
         }
-        false
+        let changed = self.remote_window != scaled || self.snd_wl2 != ack;
+        self.remote_window = scaled;
+        self.snd_wl1 = seq;
+        self.snd_wl2 = ack;
+        changed
     }
 }
 
@@ -5663,6 +5668,25 @@ mod tests {
             &first[view.payload_offset..view.payload_offset + view.payload_len],
             &payload[..view.payload_len]
         );
+    }
+
+    #[test]
+    fn data_that_is_sent_again_brings_a_smaller_window() {
+        let mut stack = FluxTcpStack::new(config());
+        let (_listener, conn, server_next) = establish_passive(&mut stack, 1);
+        assert_eq!(stack.try_send(conn, &[1; 2000], 50), Ok(Some(2000)));
+        let from_peer = |seq, ack, window| {
+            tcp_test_frame_with_options(seq, ack, TCP_ACK, &[2; 100], None, None, window)
+        };
+
+        // The first of two segments is lost, and comes after the second.
+        let second = from_peer(CLIENT_ISN + 101, server_next, 4000);
+        assert!(stack.process_frame(&second, 60));
+        let first = from_peer(CLIENT_ISN + 1, server_next + 2000, 500);
+        assert!(stack.process_frame(&first, 70));
+
+        assert_eq!(conn_remote_window(&stack, conn), 500);
+        assert_eq!(stack.try_send(conn, &[1; 2000], 80), Ok(Some(500)));
     }
 
     #[test]
