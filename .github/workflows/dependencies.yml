@@ -31,7 +31,7 @@ jobs:
     name: Dependencies
     if: >-
       vars.CI_FAST_ONLY != 'true' &&
-      (vars.CI_ON_DEMAND != 'true' || github.event_name == 'schedule' || github.run_attempt > 1)
+      (github.event_name != 'pull_request' || vars.CI_ON_DEMAND != 'true' || github.run_attempt > 1)
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:

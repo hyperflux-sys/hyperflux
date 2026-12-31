@@ -20,12 +20,12 @@ env:
 # A repository can set two variables to `true`, for example a private copy with
 # limited minutes:
 #   CI_FAST_ONLY  run only the lints and the fast tests
-#   CI_ON_DEMAND  skip the jobs of a pull request or push until someone re-runs
+#   CI_ON_DEMAND  skip the jobs of a pull request until someone re-runs
 #                 them, on the page of a check or with `gh run rerun`
 jobs:
   changes:
     name: Changes
-    if: vars.CI_ON_DEMAND != 'true' || github.run_attempt > 1
+    if: github.event_name != 'pull_request' || vars.CI_ON_DEMAND != 'true' || github.run_attempt > 1
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
