@@ -42,12 +42,18 @@ also enter scheduler-owned wake handling.
   that holds the core, and waits for as long as that VM is busy.
 - Install the SIGUSR1 handler before spawning vCPU threads. For kFlux forced
   preemption, capture the donor's processed generation and TID before publishing
-  a recipient. Signal that exact owner and never retarget after `ESTALE`.
+  a recipient. Signal that exact owner and never retarget after `ESTALE`. If the
+  donor still has the core by its state then, signal the donor's own thread: it slept
+  in the host, so kFlux started the recipient, and now both share the core.
   Affinity fallback uses TID signals.
 - A handoff is pending until it completes: `actuate()` stages the recipient
   and returns, and `poll_pending_grants()` keeps asking the donor for the
   core, then stops its vCPU after `PARK_DEADLINE`. Never hand the core back to the
   donor. A command that must report the outcome polls with `wait_for_handoffs()`.
+- A donor that sleeps in the host leaves at once: `drive_release()` neither asks its
+  guest nor interrupts it. Its thread moves to the control core, where it only finds
+  out that it has no core and sleeps again, so do not unpin it. kFlux does not see it
+  leave, so a release without a recipient calls `stage_vacate()`.
 - `guaranteed_cores` reserves a floor; `max_cores` is VM width; `spinning_vcpus`
   controls guest voluntary idle yield. `allowed_cores` constrains physical placement.
   Live core-set updates reassign reservations before committing and re-home

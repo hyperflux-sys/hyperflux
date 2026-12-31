@@ -10,7 +10,7 @@ use hyperflux_common::{
 };
 use hyperflux_vmm::control::{ControlPlane, TransitionError};
 use hyperflux_vmm::vcpu::VcpuRunResult;
-use hyperflux_vmm::{AttachedDirState, ForcedPreemption, VcpuState, Vm, VmConfig};
+use hyperflux_vmm::{AttachedDirState, ForcedPreemption, OnFixedCore, VcpuState, Vm, VmConfig};
 
 static SIGUSR1_INIT: Once = Once::new();
 const TEST_PROBE_PORT: u16 = 0x511;
@@ -72,7 +72,9 @@ pub struct InteractiveVm {
 impl InteractiveVm {
     fn forced_preempt_delivery_is_coherent(control: &ControlPlane, vcpu_id: usize) -> bool {
         match control.vcpu_state(vcpu_id) {
-            VcpuState::Parking(_) => control.check_command(vcpu_id) == ControlCommand::ParkRequest,
+            VcpuState::Parking(_) | VcpuState::Detached => {
+                control.check_command(vcpu_id) == ControlCommand::ParkRequest
+            }
             VcpuState::Active(_) => {
                 control.check_command(vcpu_id) == ControlCommand::None
                     && control.check_status(vcpu_id) == ControlStatus::Running
@@ -262,7 +264,7 @@ impl InteractiveVm {
                                     if port == 0x3f8 {
                                         serial_output.lock().unwrap().extend_from_slice(&data);
                                     } else if port == ATTACHED_DIR_PORT {
-                                        attached_dir.handle_doorbell(&data);
+                                        attached_dir.handle_doorbell(&data, &mut OnFixedCore);
                                     } else if port == TEST_PROBE_PORT && data.len() >= 2 {
                                         let value = u16::from_le_bytes([data[0], data[1]]);
                                         if let Some(kind) =

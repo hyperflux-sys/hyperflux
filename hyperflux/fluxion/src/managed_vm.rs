@@ -5,6 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io;
 use std::path::Path;
 #[cfg(any(test, feature = "testing"))]
 use std::sync::atomic::AtomicU32;
@@ -38,7 +39,7 @@ use hyperflux_vmm::orchestrator::{VmPriorityClass, VmSchedulingConfig};
 use hyperflux_vmm::vcpu::VcpuRunResult;
 use hyperflux_vmm::vcpu::{ForcedPreemptionStats, VcpuResetState};
 use hyperflux_vmm::vm::{Vm, VmConfig};
-use hyperflux_vmm::{AttachedDirState, ForcedPreemption, control::TransitionError};
+use hyperflux_vmm::{AttachedDirState, ForcedPreemption, HostCall, control::TransitionError};
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
@@ -273,40 +274,81 @@ fn record_explicit_wake_outcome(
     }
 }
 
+/// Holds vCPU threads at one place in their loop until a test lets them go on.
 #[cfg(any(test, feature = "testing"))]
-#[derive(Debug, Default)]
-struct PreParkGateState {
+struct TestGate {
+    state: std::sync::Mutex<TestGateState>,
+    changed: std::sync::Condvar,
+}
+
+#[cfg(any(test, feature = "testing"))]
+struct TestGateState {
     enabled: bool,
     entered: usize,
     release: bool,
 }
 
+/// Before a vCPU's thread waits in kFlux for a wake.
 #[cfg(any(test, feature = "testing"))]
-fn pre_park_gate() -> &'static (std::sync::Mutex<PreParkGateState>, std::sync::Condvar) {
-    static PRE_PARK_GATE: std::sync::OnceLock<(
-        std::sync::Mutex<PreParkGateState>,
-        std::sync::Condvar,
-    )> = std::sync::OnceLock::new();
-    PRE_PARK_GATE.get_or_init(|| {
-        (
-            std::sync::Mutex::new(PreParkGateState::default()),
-            std::sync::Condvar::new(),
-        )
-    })
-}
+static PRE_PARK_GATE: TestGate = TestGate::new();
+/// Before a vCPU's thread looks at what the host asked of it and enters the guest.
+#[cfg(any(test, feature = "testing"))]
+static PRE_KVM_RUN_GATE: TestGate = TestGate::new();
+/// In a wait on the host, like one for the disk.
+#[cfg(any(test, feature = "testing"))]
+static HOST_WAIT_GATE: TestGate = TestGate::new();
 
 #[cfg(any(test, feature = "testing"))]
-fn pre_kvm_run_gate() -> &'static (std::sync::Mutex<PreParkGateState>, std::sync::Condvar) {
-    static PRE_KVM_RUN_GATE: std::sync::OnceLock<(
-        std::sync::Mutex<PreParkGateState>,
-        std::sync::Condvar,
-    )> = std::sync::OnceLock::new();
-    PRE_KVM_RUN_GATE.get_or_init(|| {
-        (
-            std::sync::Mutex::new(PreParkGateState::default()),
-            std::sync::Condvar::new(),
-        )
-    })
+impl TestGate {
+    const fn new() -> Self {
+        Self {
+            state: std::sync::Mutex::new(TestGateState {
+                enabled: false,
+                entered: 0,
+                release: true,
+            }),
+            changed: std::sync::Condvar::new(),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, TestGateState> {
+        self.state.lock().expect("test gate mutex poisoned")
+    }
+
+    /// Called by a vCPU's thread.
+    fn pass(&self) {
+        let mut state = self.lock();
+        if !state.enabled {
+            return;
+        }
+        state.entered += 1;
+        self.changed.notify_all();
+        while !state.release {
+            state = self.changed.wait(state).expect("test gate mutex poisoned");
+        }
+    }
+
+    fn configure(&self, enabled: bool) {
+        *self.lock() = TestGateState {
+            enabled,
+            entered: 0,
+            release: !enabled,
+        };
+        self.changed.notify_all();
+    }
+
+    fn wait_for_entry(&self, timeout: Duration) -> bool {
+        let (state, _) = self
+            .changed
+            .wait_timeout_while(self.lock(), timeout, |state| state.entered == 0)
+            .expect("test gate mutex poisoned");
+        state.entered != 0
+    }
+
+    fn release(&self) {
+        self.lock().release = true;
+        self.changed.notify_all();
+    }
 }
 
 #[cfg(any(test, feature = "testing"))]
@@ -328,36 +370,66 @@ fn shutdown_snapshot_interval_loops() -> u32 {
     1000
 }
 
-#[cfg(any(test, feature = "testing"))]
-fn maybe_wait_on_pre_park_gate() {
-    let (lock, cvar) = pre_park_gate();
-    let mut state = lock.lock().expect("pre-park gate mutex poisoned");
-    if !state.enabled {
-        return;
-    }
+/// Work that the host does for a guest, on a core that it can take away meanwhile.
+struct PreemptibleCall<'a> {
+    vcpu_id: usize,
+    control: &'a ControlPlane,
+    forced_preemption: &'a ForcedPreemption,
+    wait_for_wake: &'a mut dyn FnMut(u64) -> bool,
+}
 
-    state.entered += 1;
-    cvar.notify_all();
-    while !state.release {
-        state = cvar.wait(state).expect("pre-park gate wait mutex poisoned");
+impl PreemptibleCall<'_> {
+    fn pause(&mut self) -> io::Result<()> {
+        match stop_until_woken(
+            self.vcpu_id,
+            self.control,
+            self.forced_preemption,
+            self.wait_for_wake,
+        ) {
+            Some(false) => Err(io::Error::other("the VM shuts down")),
+            Some(true) | None => Ok(()),
+        }
     }
 }
 
-#[cfg(any(test, feature = "testing"))]
-fn maybe_wait_on_pre_kvm_run_gate() {
-    let (lock, cvar) = pre_kvm_run_gate();
-    let mut state = lock.lock().expect("pre-KVM_RUN gate mutex poisoned");
-    if !state.enabled {
-        return;
+impl HostCall for PreemptibleCall<'_> {
+    fn wait(&mut self, system_call: &mut dyn FnMut()) -> io::Result<()> {
+        let has_core = self.control.host_wait(self.vcpu_id, || {
+            #[cfg(any(test, feature = "testing"))]
+            HOST_WAIT_GATE.pass();
+            system_call();
+        });
+        if has_core { Ok(()) } else { self.pause() }
     }
 
-    state.entered += 1;
-    cvar.notify_all();
-    while !state.release {
-        state = cvar
-            .wait(state)
-            .expect("pre-KVM_RUN gate wait mutex poisoned");
+    fn step(&mut self) -> io::Result<()> {
+        // The guest cannot park before the call is done. So this does not wait until the
+        // host asks for a stop.
+        let must_leave = self.forced_preemption.take_stop(self.vcpu_id)
+            || self.forced_preemption.is_pending(self.vcpu_id)
+                && matches!(self.control.vcpu_state(self.vcpu_id), VcpuState::Parking(_));
+        if must_leave { self.pause() } else { Ok(()) }
     }
+}
+
+/// Stop a vCPU and wait until it has a core again. Its own thread calls this, outside the
+/// guest.
+///
+/// Returns whether it has a core: it does not if the VM shuts down. Returns `None` without
+/// waiting if the vCPU has left its core by itself.
+fn stop_until_woken(
+    vcpu_id: usize,
+    control: &ControlPlane,
+    forced_preemption: &ForcedPreemption,
+    wait_for_wake: &mut dyn FnMut(u64) -> bool,
+) -> Option<bool> {
+    // No wake is possible before the stop.
+    let observed_seq = control.wake_completion_seq(vcpu_id);
+    if !control.stop_vcpu(vcpu_id) {
+        return None;
+    }
+    forced_preemption.clear(vcpu_id);
+    Some(wait_for_wake(observed_seq))
 }
 
 /// A VM managed by the Fluxion dataplane.
@@ -1985,7 +2057,7 @@ impl ManagedVm {
             // Test-only deterministic seam for requests delivered after a VM
             // exit but before the owner thread re-enters KVM_RUN.
             #[cfg(any(test, feature = "testing"))]
-            maybe_wait_on_pre_kvm_run_gate();
+            PRE_KVM_RUN_GATE.pass();
 
             if shutdown.load(Ordering::Acquire) {
                 break;
@@ -1993,14 +2065,12 @@ impl ManagedVm {
             if park_signal.load(Ordering::Acquire) {
                 break;
             }
-            if forced_preemption.take_stop(vcpu_id) {
-                let observed_seq = control.wake_completion_seq(vcpu_id);
-                if control.stop_vcpu(vcpu_id) {
-                    forced_preemption.clear(vcpu_id);
-                    vcpu.request_interrupt_window(false);
-                    wait_for_wake(observed_seq);
-                    continue;
-                }
+            if forced_preemption.take_stop(vcpu_id)
+                && stop_until_woken(vcpu_id, &control, &forced_preemption, &mut wait_for_wake)
+                    .is_some()
+            {
+                vcpu.request_interrupt_window(false);
+                continue;
             }
             if forced_preemption.is_pending(vcpu_id) {
                 forced_preemption.record_pending_observation(vcpu_id);
@@ -2089,7 +2159,17 @@ impl ManagedVm {
                         shutdown.store(true, Ordering::Release);
                         break;
                     } else if port == ATTACHED_DIR_PORT {
-                        attached_dir.handle_doorbell(&data);
+                        let mut call = PreemptibleCall {
+                            vcpu_id,
+                            control: &control,
+                            forced_preemption: &forced_preemption,
+                            wait_for_wake: &mut wait_for_wake,
+                        };
+                        attached_dir.handle_doorbell(&data, &mut call);
+                        // A request to preempt the guest ends if the call paused.
+                        if !forced_preemption.is_pending(vcpu_id) {
+                            vcpu.request_interrupt_window(false);
+                        }
                     }
                 }
                 Ok(VcpuRunResult::MmioWrite { addr, data }) => {
@@ -2247,7 +2327,8 @@ impl ManagedVm {
             | VcpuState::Activating(_)
             | VcpuState::Parked
             | VcpuState::Yielded
-            | VcpuState::Stopped => false,
+            | VcpuState::Stopped
+            | VcpuState::Detached => false,
         }
     }
 
@@ -2330,7 +2411,7 @@ impl ManagedVm {
                 }
 
                 #[cfg(any(test, feature = "testing"))]
-                maybe_wait_on_pre_park_gate();
+                PRE_PARK_GATE.pass();
 
                 if shutdown.load(Ordering::Acquire) {
                     #[cfg(any(test, feature = "testing"))]
@@ -2936,87 +3017,62 @@ impl ManagedVm {
     #[cfg(any(test, feature = "testing"))]
     #[doc(hidden)]
     pub fn test_configure_pre_park_gate(enabled: bool) {
-        let (lock, cvar) = pre_park_gate();
-        let mut state = lock.lock().expect("pre-park gate mutex poisoned");
-        state.enabled = enabled;
-        state.entered = 0;
-        state.release = !enabled;
-        cvar.notify_all();
+        PRE_PARK_GATE.configure(enabled);
     }
 
     #[cfg(any(test, feature = "testing"))]
     #[doc(hidden)]
     pub fn test_wait_for_pre_park_gate_entry(timeout: Duration) -> bool {
-        let deadline = Instant::now() + timeout;
-        let (lock, cvar) = pre_park_gate();
-        let mut state = lock.lock().expect("pre-park gate mutex poisoned");
-        while state.entered == 0 {
-            let now = Instant::now();
-            if now >= deadline {
-                return false;
-            }
-            let wait_for = deadline.saturating_duration_since(now);
-            let (guard, wait_result) = cvar
-                .wait_timeout(state, wait_for)
-                .expect("pre-park gate wait mutex poisoned");
-            state = guard;
-            if wait_result.timed_out() && state.entered == 0 {
-                return false;
-            }
-        }
-        true
+        PRE_PARK_GATE.wait_for_entry(timeout)
     }
 
     #[cfg(any(test, feature = "testing"))]
     #[doc(hidden)]
     pub fn test_release_pre_park_gate() {
-        let (lock, cvar) = pre_park_gate();
-        let mut state = lock.lock().expect("pre-park gate mutex poisoned");
-        state.release = true;
-        cvar.notify_all();
+        PRE_PARK_GATE.release();
     }
 
     #[cfg(any(test, feature = "testing"))]
     #[doc(hidden)]
     pub fn test_configure_pre_kvm_run_gate(enabled: bool) {
-        let (lock, cvar) = pre_kvm_run_gate();
-        let mut state = lock.lock().expect("pre-KVM_RUN gate mutex poisoned");
-        state.enabled = enabled;
-        state.entered = 0;
-        state.release = !enabled;
-        cvar.notify_all();
+        PRE_KVM_RUN_GATE.configure(enabled);
     }
 
     #[cfg(any(test, feature = "testing"))]
     #[doc(hidden)]
     pub fn test_wait_for_pre_kvm_run_gate_entry(timeout: Duration) -> bool {
-        let deadline = Instant::now() + timeout;
-        let (lock, cvar) = pre_kvm_run_gate();
-        let mut state = lock.lock().expect("pre-KVM_RUN gate mutex poisoned");
-        while state.entered == 0 {
-            let now = Instant::now();
-            if now >= deadline {
-                return false;
-            }
-            let wait_for = deadline.saturating_duration_since(now);
-            let (guard, wait_result) = cvar
-                .wait_timeout(state, wait_for)
-                .expect("pre-KVM_RUN gate wait mutex poisoned");
-            state = guard;
-            if wait_result.timed_out() && state.entered == 0 {
-                return false;
-            }
-        }
-        true
+        PRE_KVM_RUN_GATE.wait_for_entry(timeout)
     }
 
     #[cfg(any(test, feature = "testing"))]
     #[doc(hidden)]
     pub fn test_release_pre_kvm_run_gate() {
-        let (lock, cvar) = pre_kvm_run_gate();
-        let mut state = lock.lock().expect("pre-KVM_RUN gate mutex poisoned");
-        state.release = true;
-        cvar.notify_all();
+        PRE_KVM_RUN_GATE.release();
+    }
+
+    /// What a vCPU's thread does before it enters the guest.
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn test_take_stop(&self, vcpu_id: usize) -> bool {
+        self.forced_preemption.take_stop(vcpu_id)
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn test_configure_host_wait_gate(enabled: bool) {
+        HOST_WAIT_GATE.configure(enabled);
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn test_wait_for_host_wait_gate_entry(timeout: Duration) -> bool {
+        HOST_WAIT_GATE.wait_for_entry(timeout)
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn test_release_host_wait_gate() {
+        HOST_WAIT_GATE.release();
     }
 
     #[cfg(any(test, feature = "testing"))]
@@ -3313,6 +3369,71 @@ mod tests {
             !ManagedVm::forced_preempt_delivery_is_coherent(&fixture.control, 0),
             "explicit wake boundaries are not forced-preempt injection points"
         );
+    }
+
+    #[test]
+    fn a_host_call_goes_on_only_with_a_core() {
+        let fixture = test_control_plane();
+        let control = &fixture.control;
+        let forced_preemption = ForcedPreemption::new(1);
+        let pauses = std::cell::Cell::new(0);
+        let shuts_down = std::cell::Cell::new(false);
+        let run_on = |core| {
+            control.publish_wake_on_core(0, core).expect("wake");
+            control
+                .handle_guest_status(0, ControlStatus::Running)
+                .expect("guest runs");
+        };
+        run_on(3);
+
+        // The dataplane gives the vCPU a core while the call pauses.
+        let mut wait_for_wake = |observed_seq| {
+            assert_eq!(control.vcpu_state(0), VcpuState::Stopped);
+            assert_eq!(control.wake_completion_seq(0), observed_seq);
+            pauses.set(pauses.get() + 1);
+            if shuts_down.get() {
+                return false;
+            }
+            run_on(4);
+            true
+        };
+        let mut call = PreemptibleCall {
+            vcpu_id: 0,
+            control,
+            forced_preemption: &forced_preemption,
+            wait_for_wake: &mut wait_for_wake,
+        };
+        let long_wait = Duration::from_millis(1);
+
+        call.wait(&mut || std::thread::sleep(long_wait)).unwrap();
+        call.step().unwrap();
+        forced_preemption.request(0);
+        call.step().unwrap();
+        assert_eq!(pauses.get(), 0, "the core did not have to go");
+
+        control.try_request_park(0).expect("request park");
+        call.step().unwrap();
+        assert_eq!(pauses.get(), 1);
+        assert!(!forced_preemption.is_pending(0));
+        assert_eq!(control.vcpu_state(0), VcpuState::Active(4));
+
+        forced_preemption.request_stop(0);
+        call.step().unwrap();
+        assert_eq!(pauses.get(), 2);
+        call.step().unwrap();
+        assert_eq!(pauses.get(), 2, "a request counts once");
+
+        let mut lose_core = || {
+            std::thread::sleep(long_wait);
+            assert!(control.detach_during_host_wait(0, 4));
+        };
+        call.wait(&mut lose_core).unwrap();
+        assert_eq!(pauses.get(), 3);
+        assert_eq!(control.vcpu_state(0), VcpuState::Active(4));
+
+        shuts_down.set(true);
+        assert!(call.wait(&mut lose_core).is_err());
+        assert_eq!(control.vcpu_state(0), VcpuState::Stopped);
     }
 
     #[test]

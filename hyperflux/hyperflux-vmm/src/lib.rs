@@ -1,6 +1,7 @@
 pub mod attached_dir;
 pub mod control;
 pub mod core_usage;
+pub mod host_call;
 pub mod host_tsc;
 pub mod kflux;
 pub mod kvm;
@@ -17,6 +18,7 @@ pub use attached_dir::{
     AttachedDirConfigError, AttachedDirSpec, AttachedDirState, validate_attached_dirs,
 };
 pub use control::{ControlPlane, DEFAULT_PARK_ACK_TIMEOUT, VcpuState};
+pub use host_call::{HostCall, OnFixedCore};
 pub use host_tsc::{HostTscCalibrationError, HostTscKHz, HostTscSource, calibrated_host_tsc_khz};
 pub use hyperflux_common::telemetry::HarvestMechanism;
 pub use kflux::{KfluxHandle, KfluxShmCore};

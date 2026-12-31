@@ -12,14 +12,16 @@
 //! No real VM boot. All tests use a `Vec<u8>` as fake "guest memory".
 
 use std::fs;
-use std::path::PathBuf;
+use std::io;
+use std::os::fd::AsRawFd;
+use std::path::{Path, PathBuf};
 
 use hyperflux_common::attached_dir::{
     ANY_DIR, ATTACHED_DIR_ABI_VERSION, ATTACHED_DIR_V1_CALL_ADDR, AttachedDirError,
     AttachedDirRequest, FileKind, MAX_FILE_HANDLES_PER_VM, MIN_LIST_LEN, OP_FSTAT, OP_LIST,
     OP_LSTAT, OP_OPEN, OP_OPEN_DIR, OP_OPEN_LIST, OP_RESOLVE, OP_STAT,
 };
-use hyperflux_vmm::AttachedDirSpec;
+use hyperflux_vmm::{AttachedDirSpec, HostCall, OnFixedCore};
 
 mod common;
 use common::attached_dir::{
@@ -702,7 +704,7 @@ fn test_guest_of_abi_version_1_gets_an_error() {
         request.write(1); // abi_version
         request.add(4).write(OP_OPEN_DIR);
     }
-    h.state.handle_doorbell(&[0]);
+    h.state.handle_doorbell(&[0], &mut OnFixedCore);
     let error = h.guest_slice(ATTACHED_DIR_V1_CALL_ADDR + 2048 + 4, 4);
     assert_eq!(
         error,
@@ -714,7 +716,138 @@ fn test_guest_of_abi_version_1_gets_an_error() {
 fn test_call_outside_guest_memory_is_ignored() {
     let h = Harness::new(&[]);
     for addr in [MEM_SIZE as u32 - 4095, MEM_SIZE as u32, u32::MAX] {
-        h.state.handle_doorbell(&addr.to_le_bytes());
+        h.state
+            .handle_doorbell(&addr.to_le_bytes(), &mut OnFixedCore);
+    }
+}
+
+// ── Calls that lose their core ───────────────────────────────────────────────
+
+/// Counts how often the vCPU could lose its core, and checks that nothing is copied to the
+/// guest during a wait.
+struct Interruptions {
+    destination: *const [u8],
+    waits: usize,
+    steps: usize,
+    /// After this many waits and steps, the VM shuts down.
+    until_shutdown: usize,
+}
+
+impl Interruptions {
+    fn new(h: &Harness, len: usize) -> Self {
+        Self {
+            destination: h.guest_slice(heap_start(), len),
+            waits: 0,
+            steps: 0,
+            until_shutdown: usize::MAX,
+        }
+    }
+
+    fn check_shutdown(&self) -> io::Result<()> {
+        let count = self.waits + self.steps;
+        if count <= self.until_shutdown {
+            return Ok(());
+        }
+        assert_eq!(count, self.until_shutdown + 1, "the call has to end");
+        Err(io::Error::other("the VM shuts down"))
+    }
+}
+
+impl HostCall for Interruptions {
+    fn wait(&mut self, system_call: &mut dyn FnMut()) -> io::Result<()> {
+        // SAFETY: the memory lives as long as the harness, and only the call writes to it.
+        let copied = || unsafe { &*self.destination }.to_vec();
+        let before = copied();
+        system_call();
+        assert!(copied() == before, "a copy needs a core of the VM");
+        self.waits += 1;
+        self.check_shutdown()
+    }
+
+    fn step(&mut self) -> io::Result<()> {
+        self.steps += 1;
+        self.check_shutdown()
+    }
+}
+
+/// A file whose data the host has to read from the disk.
+fn write_cold_file(path: &Path, content: &[u8]) {
+    fs::write(path, content).unwrap();
+    let file = fs::File::open(path).unwrap();
+    file.sync_all().unwrap();
+    // SAFETY: the call uses no memory.
+    unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+}
+
+#[test]
+fn test_a_long_read_gives_the_core_up_only_between_copies() {
+    let d = TempDir::new("long-read");
+    let content: Vec<u8> = (0..1_000_003u32).flat_map(u32::to_le_bytes).collect();
+    write_cold_file(&d.path().join("f.bin"), &content);
+    let mut h = harness_with_dir(&d);
+    let file = h.issue_path(OP_OPEN, "/data/f.bin").value as u32;
+
+    for offset in [0, 4097] {
+        let len = content.len() + 1;
+        let mut call = Interruptions::new(&h, len);
+        let request = req_read(file, offset, len as u64, heap_start());
+        let read = Resp::from(h.call_with(request, &mut call));
+        let expected = &content[offset as usize..];
+        assert_eq!(read.error, AttachedDirError::Ok);
+        assert_eq!(read.value as usize, expected.len(), "it ends with the file");
+        assert!(h.guest_slice(heap_start(), expected.len()) == expected);
+        assert!(call.steps > 1, "{} steps", call.steps);
+        assert!(offset != 0 || call.waits > 0, "the file was in memory");
+    }
+}
+
+/// The kernel cannot put the content of such a file into a pipe.
+#[test]
+fn test_reads_a_file_that_is_not_in_the_page_cache() {
+    let directory = Path::new("/sys/kernel/security");
+    let Ok(content) = fs::read(directory.join("lsm")) else {
+        eprintln!("SKIP: this machine has no {}", directory.display());
+        return;
+    };
+    let mut h = Harness::new(&[AttachedDirSpec {
+        label: "data".into(),
+        host_path: directory.into(),
+    }]);
+    let file = h.issue_path(OP_OPEN, "/data/lsm").value as u32;
+    let read = h.issue(req_read(file, 0, 4096, heap_start()));
+    assert_eq!(read.error, AttachedDirError::Ok);
+    assert_eq!(h.guest_slice(heap_start(), read.value as usize), content);
+}
+
+#[test]
+fn test_a_call_ends_when_the_vm_shuts_down() {
+    let d = TempDir::new("shutdown");
+    write_cold_file(&d.path().join("f.bin"), &[7; 300 * 1024]);
+    let mut h = harness_with_dir(&d);
+    let file = h.issue_path(OP_OPEN, "/data/f.bin").value as u32;
+    let directory = h.issue_path(OP_OPEN_LIST, "/data").value as u32;
+
+    let mut list = AttachedDirRequest::new(OP_LIST);
+    list.file_handle = directory;
+    list.guest_dst_gpa = heap_start();
+    list.len = MIN_LIST_LEN as u64;
+    for request in [
+        req_path(OP_STAT, ANY_DIR, "/data/f.bin"),
+        req_path(OP_RESOLVE, ANY_DIR, "/data/f.bin"),
+        req_path(OP_OPEN, ANY_DIR, "/data/f.bin"),
+        req_read(file, 0, 300 * 1024, heap_start()),
+        list,
+        req_close(file),
+    ] {
+        for until_shutdown in 0.. {
+            let mut call = Interruptions::new(&h, 300 * 1024);
+            call.until_shutdown = until_shutdown;
+            let response = Resp::from(h.call_with(request.clone(), &mut call));
+            if call.waits + call.steps <= until_shutdown {
+                break;
+            }
+            assert_eq!(response.error, AttachedDirError::HostIoError);
+        }
     }
 }
 

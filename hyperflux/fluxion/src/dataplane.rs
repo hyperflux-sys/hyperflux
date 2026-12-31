@@ -525,6 +525,10 @@ struct CoreRelease {
     last_interrupt: Option<std::time::Instant>,
     /// Stop the vCPU now instead of giving its guest time to park.
     stop_now: bool,
+    /// The host has asked the vCPU's thread to stop, because the guest did not park.
+    stop_requested: bool,
+    /// The core left while the vCPU's thread slept on the host.
+    detached: bool,
 }
 
 impl CoreRelease {
@@ -537,6 +541,8 @@ impl CoreRelease {
             started: std::time::Instant::now(),
             last_interrupt: None,
             stop_now: false,
+            stop_requested: false,
+            detached: false,
         }
     }
 }
@@ -784,6 +790,9 @@ pub struct Dataplane {
     pub policy_stage_packet_passes: u64,
     /// vCPUs the host took out of the guest because they did not park in time.
     pub forced_vcpu_stops: u64,
+    /// Cores the host took from a vCPU whose thread slept on the host, for example
+    /// until a disk answered.
+    pub host_wait_core_releases: u64,
     /// Slow-pass policy ticks that skipped the elastic allocator because every
     /// schedulable VM was already at fixed full capacity.
     pub fixed_capacity_policy_skips: u64,
@@ -853,6 +862,7 @@ fn vcpu_state_profile_label(state: VcpuState) -> &'static str {
         VcpuState::Parked => "parked",
         VcpuState::Yielded => "yielded",
         VcpuState::Stopped => "stopped",
+        VcpuState::Detached => "detached",
     }
 }
 
@@ -1182,6 +1192,7 @@ impl Dataplane {
             },
             policy_stage_packet_passes: 0,
             forced_vcpu_stops: 0,
+            host_wait_core_releases: 0,
             fixed_capacity_policy_skips: 0,
             policy_plan_executions: 0,
             policy_plan_decisions: 0,
@@ -1331,7 +1342,7 @@ impl Dataplane {
                         activating += 1;
                     }
                     VcpuState::Parking(_) => parking += 1,
-                    VcpuState::Parked | VcpuState::Stopped => parked += 1,
+                    VcpuState::Parked | VcpuState::Stopped | VcpuState::Detached => parked += 1,
                     VcpuState::Yielded => yielded += 1,
                     VcpuState::Dormant => dormant += 1,
                 }
@@ -2660,6 +2671,13 @@ impl Dataplane {
         let parked_count = parked.len();
         let mut rehomed = 0usize;
         for vcpu_id in parked {
+            if self.vms[vm_idx].control.vcpu_state(vcpu_id) == VcpuState::Detached {
+                warnings.push(format!(
+                    "VM {vm_id} vCPU {vcpu_id} left its disallowed core while it waits on the \
+                     host; it gets an allowed core afterwards"
+                ));
+                continue;
+            }
             let Some(core_id) = self.find_free_core_for_vm(vm_idx) else {
                 warnings.push(format!(
                     "VM {vm_id} vCPU {vcpu_id} was parked because no free allowed core is \
@@ -4705,6 +4723,7 @@ impl Dataplane {
                 "policy_timing": self.policy_timing,
                 "policy_stage_packet_passes": self.policy_stage_packet_passes,
                 "forced_vcpu_stops": self.forced_vcpu_stops,
+                "host_wait_core_releases": self.host_wait_core_releases,
                 "fixed_capacity_policy_skips": self.fixed_capacity_policy_skips,
                 "policy_plan_executions": self.policy_plan_executions,
                 "policy_plan_decisions": self.policy_plan_decisions,
@@ -4814,7 +4833,13 @@ impl Dataplane {
         }
 
         let release_ok = if self.kflux.is_some() {
-            self.wait_for_kflux_core_released(core_id, hyperflux_vmm::DEFAULT_PARK_ACK_TIMEOUT)
+            // If the vCPU left during a wait on the host, kFlux notices on the core itself
+            // that it is free. That can take a few milliseconds while another program
+            // runs there.
+            self.wait_for_kflux_core_released(core_id, HANDOFF_COMMAND_TIMEOUT)
+        } else if self.vms[vm_idx].control.vcpu_state(vcpu_id) == VcpuState::Detached {
+            // Its thread is on the control core already.
+            true
         } else {
             self.unpin_vcpu_from_vm_pool(vm_idx, vcpu_id)
         };
@@ -6430,7 +6455,13 @@ impl Dataplane {
 
             let Some(inactive_vcpu) = self.preferred_or_next_inactive_vcpu(vm_idx, preferred_vcpu)
             else {
-                self.remove_pending_network_wake_key(vm_id, lane);
+                // A detached vCPU can take the packets when its wait is over.
+                let vm = &self.vms[vm_idx];
+                if (0..vm.config.num_vcpus)
+                    .all(|vcpu_id| vm.control.vcpu_state(vcpu_id) != VcpuState::Detached)
+                {
+                    self.remove_pending_network_wake_key(vm_id, lane);
+                }
                 continue;
             };
 
@@ -6895,6 +6926,18 @@ impl Dataplane {
             return true;
         }
 
+        // A `cooperative-only` build measures the system without the power to
+        // preempt or stop a guest. It only does so for a VM that goes away.
+        let may_interrupt = cfg!(not(feature = "cooperative-only")) || release.stop_now;
+        // There is no guest to ask while the thread sleeps on the host.
+        if may_interrupt
+            && self.vms[vm_idx].control.sleeps_on_host(vcpu_id)
+            && self.detach_during_host_wait(vm_idx, vcpu_id, core_id)
+        {
+            release.detached = true;
+            return true;
+        }
+
         // Also covers a vCPU that left and then resumed on the same core. The
         // request waits while the guest has not taken its last wake yet.
         let asked_now = matches!(
@@ -6912,30 +6955,56 @@ impl Dataplane {
             let _ = self.vms[vm_idx].control.confirm_park(vcpu_id);
         }
 
-        // A `cooperative-only` build measures the system without the power to
-        // preempt or stop a guest. It only does so for a VM that goes away.
-        let may_interrupt = cfg!(not(feature = "cooperative-only")) || release.stop_now;
         let repeat_due = release
             .last_interrupt
             .is_none_or(|at| at.elapsed() >= STOP_INTERRUPT_INTERVAL);
         if may_interrupt && on_core(self) && (asked_now || repeat_due) {
             if release.stop_now || self.release_is_late(release) {
                 self.vms[vm_idx].request_stop(vcpu_id);
+                release.stop_requested = true;
             } else {
                 self.vms[vm_idx].queue_forced_preempt(vcpu_id);
             }
             release.last_interrupt = Some(std::time::Instant::now());
-            self.interrupt_vcpu_on_core_exact(vm_idx, vcpu_id, core_id, release.owner);
+            let interrupt =
+                self.interrupt_vcpu_on_core_exact(vm_idx, vcpu_id, core_id, release.owner);
+            // kFlux can start the recipient as soon as the donor's thread sleeps on the
+            // host. If that thread wakes up before the host has taken its core, the two
+            // share the core until it leaves the guest, so signal the thread itself. The
+            // recipient gets no signal.
+            if interrupt == CoreOwnerInterrupt::StaleOwner && on_core(self) {
+                self.interrupt_vcpu(vm_idx, vcpu_id);
+            }
         }
 
         !on_core(self)
     }
 
+    /// Take the core of a vCPU whose thread sleeps on the host. Fails if it has just
+    /// woken up.
+    ///
+    /// Its next steps in the kernel must not disturb the new owner of the core, so the
+    /// thread moves to the control core. There it only finds out that it has no core any
+    /// more, and sleeps until the VM gives it one. The rest of its work waits until then.
+    fn detach_during_host_wait(&mut self, vm_idx: usize, vcpu_id: usize, core_id: usize) -> bool {
+        let vm = &self.vms[vm_idx];
+        if !vm.control.detach_during_host_wait(vcpu_id, core_id) {
+            return false;
+        }
+        if let Some(&tid) = vm.vcpu_tids.get(vcpu_id) {
+            self.set_tid_affinity_to_core(tid, self.ctrl_core);
+        }
+        self.host_wait_core_releases = self.host_wait_core_releases.saturating_add(1);
+        true
+    }
+
     /// Call once when a vCPU has left its core after a request.
     fn count_forced_stop(&mut self, release: &CoreRelease) {
-        let stopped = self.vms.iter().any(|vm| {
-            vm.id == release.vm_id && vm.control.vcpu_state(release.vcpu_id) == VcpuState::Stopped
-        });
+        let stopped = release.stop_requested
+            && self.vms.iter().any(|vm| {
+                vm.id == release.vm_id
+                    && vm.control.vcpu_state(release.vcpu_id) == VcpuState::Stopped
+            });
         if stopped {
             self.forced_vcpu_stops = self.forced_vcpu_stops.saturating_add(1);
             warn!(
@@ -6965,6 +7034,15 @@ impl Dataplane {
             self.forward_packets();
         }
         self.count_forced_stop(&release);
+        // A thread that parks on its core tells kFlux so. A detached one goes to sleep on
+        // another core. The command of a pending grant has the same effect.
+        if release.detached
+            && !self.core_has_pending_grant(core_id)
+            && let Some(kflux) = self.kflux.as_ref()
+            && let Err(error) = kflux.stage_vacate(core_id)
+        {
+            warn!(core_id, %error, "could not tell kFlux that a core is free");
+        }
         true
     }
 
@@ -8855,7 +8933,9 @@ impl Dataplane {
         let Some(handoff) = pending.handoff else {
             return;
         };
-        if let Some(donor_idx) = self.vms.iter().position(|vm| vm.id == handoff.donor.vm_id)
+        // A detached donor is on the control core and stays there.
+        if !handoff.donor.detached
+            && let Some(donor_idx) = self.vms.iter().position(|vm| vm.id == handoff.donor.vm_id)
             && !self.unpin_vcpu_from_vm_pool(donor_idx, handoff.donor.vcpu_id)
         {
             // Its thread sleeps, and the next wake pins it again.

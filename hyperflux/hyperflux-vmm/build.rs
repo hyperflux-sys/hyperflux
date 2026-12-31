@@ -43,6 +43,7 @@ const GUEST_APPS_EXAMPLES: &[&str] = &[
     "pinned_run_probe",
     "pinned_sleep_probe",
     "pinned_wake_probe",
+    "host_call_probe",
     "percpu_test",
     "closure_spawn",
     "notify_coordination",

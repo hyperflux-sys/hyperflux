@@ -10,7 +10,7 @@ use hyperflux_common::attached_dir::{
     OP_OPEN_DIR, OP_READ,
 };
 use hyperflux_common::layout::{net_region_base, stack_pd_boundary};
-use hyperflux_vmm::{AttachedDirSpec, AttachedDirState};
+use hyperflux_vmm::{AttachedDirSpec, AttachedDirState, HostCall, OnFixedCore};
 
 /// Fake guest memory.
 pub const MEM_SIZE: u64 = 0x2000_0000;
@@ -99,11 +99,19 @@ impl Harness {
 
     /// Puts `req` into fake guest memory, fires the doorbell, and returns the response.
     pub fn call(&mut self, req: AttachedDirRequest) -> AttachedDirResponse {
+        self.call_with(req, &mut OnFixedCore)
+    }
+
+    pub fn call_with(
+        &mut self,
+        req: AttachedDirRequest,
+        host_call: &mut dyn HostCall,
+    ) -> AttachedDirResponse {
         let call = self.scratch[CALL_ADDR..].as_mut_ptr() as *mut AttachedDirCall;
         // SAFETY: the call is inside `scratch`.
         unsafe { (&raw mut (*call).request).write_unaligned(req) };
         self.state
-            .handle_doorbell(&(CALL_ADDR as u32).to_le_bytes());
+            .handle_doorbell(&(CALL_ADDR as u32).to_le_bytes(), host_call);
         unsafe { (&raw const (*call).response).read_unaligned() }
     }
 

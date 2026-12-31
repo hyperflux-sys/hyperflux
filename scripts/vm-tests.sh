@@ -25,6 +25,7 @@ if ((cpus < 4)); then
     std_checks_pass_on_4_vcpus
     std_checks_pass_while_the_host_takes_cores
     test_actuate_live_affinity_transfer
+    test_core_leaves_during_a_host_wait
     test_daemon_e2e_create_list_info_destroy_affinity
     test_daemon_e2e_info_reflects_state
     test_daemon_e2e_wakes_a_parked_vcpu_for_its_pinned_sleeper

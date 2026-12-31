@@ -125,7 +125,7 @@ Periodic host-side VM allocation residency sample emitted by Fluxion's dataplane
 | `active_core_ids` | array[integer] | Physical core ids assigned to active vCPUs. |
 | `dormant_vcpu_count` | integer | vCPUs not currently assigned a core. |
 | `yielded_vcpu_count` | integer | vCPUs waiting after voluntary yield. |
-| `parked_vcpu_count` | integer | vCPUs parked after host reclaim acknowledgement. |
+| `parked_vcpu_count` | integer | vCPUs without a core because the host took it. |
 | `parking_vcpu_count` | integer | vCPUs in the in-flight parking transition. |
 | `total_runqueue_depth` | integer | Sum of guest-published runqueue depth across vCPUs. |
 | `avg_queue_delay_ns` | integer | Queue-delay signal averaged over active vCPUs. |

@@ -4,9 +4,10 @@ mod guests;
 
 use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::collections::HashMap;
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, Once};
 use std::time::{Duration, Instant};
@@ -107,6 +108,25 @@ impl Drop for PreKvmRunGateGuard {
     fn drop(&mut self) {
         ManagedVm::test_release_pre_kvm_run_gate();
         ManagedVm::test_configure_pre_kvm_run_gate(false);
+    }
+}
+
+/// Holds every wait on the host until it is dropped.
+#[cfg(not(feature = "cooperative-only"))]
+struct HostWaitGateGuard;
+
+#[cfg(not(feature = "cooperative-only"))]
+impl HostWaitGateGuard {
+    fn enable() -> Self {
+        ManagedVm::test_configure_host_wait_gate(true);
+        Self
+    }
+}
+
+#[cfg(not(feature = "cooperative-only"))]
+impl Drop for HostWaitGateGuard {
+    fn drop(&mut self) {
+        ManagedVm::test_configure_host_wait_gate(false);
     }
 }
 
@@ -432,6 +452,7 @@ fn test_dataplane_with_optional_kflux(
         fast_pass_timing: FastPassTimingStats::default(),
         policy_stage_packet_passes: 0,
         forced_vcpu_stops: 0,
+        host_wait_core_releases: 0,
         fixed_capacity_policy_skips: 0,
         policy_plan_executions: 0,
         policy_plan_decisions: 0,
@@ -3145,6 +3166,266 @@ fn check_host_stops_a_guest_that_never_parks(
     );
 }
 
+/// A VM whose guest reads a file all the time, on `cores[0]`. The file is `data` in the
+/// directory.
+fn dataplane_with_reading_vm(
+    cores: &[usize],
+    num_vcpus: usize,
+    kflux: Option<Arc<KfluxHandle>>,
+) -> (Dataplane, tempfile::TempDir) {
+    // Large enough that taking the core often meets the thread in the middle of a read.
+    let dir = tempfile::tempdir().expect("make a directory");
+    let data: Vec<u8> = (0..1 << 20).map(|i| (i % 251) as u8).collect();
+    std::fs::write(dir.path().join("data"), data).expect("write the file");
+    let config = VmConfig {
+        num_vcpus,
+        memory_size: 0x20_00000,
+        attached_dirs: vec![hyperflux_vmm::AttachedDirSpec {
+            label: "files".to_owned(),
+            host_path: dir.path().to_owned(),
+        }],
+        ..VmConfig::default()
+    };
+    let vm = boot_zero_core_vm(
+        0,
+        config,
+        VmPriorityClass::BestEffort,
+        &guest_app_path("host_call_probe"),
+        kflux.clone(),
+    );
+    let mut dataplane = test_dataplane_with_optional_kflux(cores.to_vec(), vec![vm], kflux);
+    dataplane.ctrl_core = VCpu::get_current_affinity().expect("read current affinity")[0];
+    admit_initial_vcpus(&mut dataplane, 0, &[(0, cores[0])]);
+    expect_progress(&mut dataplane, "host_call_probe: read");
+    (dataplane, dir)
+}
+
+/// Expects the first VM to print `line` several more times.
+fn expect_progress(dataplane: &mut Dataplane, line: &str) {
+    let count = |dataplane: &Dataplane| serial_text(&dataplane.vms[0]).matches(line).count();
+    let before = count(dataplane);
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            dataplane.test_poll_pending_grants();
+            count(dataplane) >= before + 3
+        }),
+        "'{line}' came {before} times and then no more: states={:?} serial='{}'",
+        vcpu_states(&dataplane.vms[0]),
+        serial_text(&dataplane.vms[0])
+    );
+}
+
+fn vcpu_states(vm: &ManagedVm) -> Vec<VcpuState> {
+    (0..vm.control.num_vcpus())
+        .map(|vcpu_id| vm.control.vcpu_state(vcpu_id))
+        .collect()
+}
+
+fn wake_when_possible(dataplane: &mut Dataplane, vcpu_id: usize, core_id: usize) {
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            dataplane.test_poll_pending_grants();
+            dataplane.rebuild_free_core_pool();
+            dataplane.free_core_scratch.contains(core_id)
+                && dataplane.wake_vcpu(0, vcpu_id, core_id)
+        }),
+        "could not wake vCPU {vcpu_id} on core {core_id}: states={:?} slot={:?}",
+        vcpu_states(&dataplane.vms[0]),
+        dataplane
+            .kflux
+            .as_ref()
+            .map(|kflux| kflux.snapshot(core_id))
+    );
+}
+
+/// Gives the core of a vCPU to another VM while its thread waits on the host.
+#[cfg(not(feature = "cooperative-only"))]
+fn check_core_leaves_during_a_host_wait(cores: Vec<usize>, kflux: Option<Arc<KfluxHandle>>) {
+    let (mut dataplane, _files) = dataplane_with_reading_vm(&cores, 2, kflux.clone());
+    // On a busy machine the guest can need longer to park than it gets normally.
+    dataplane.test_hooks.park_wait_timeout = Some(Duration::from_secs(10));
+    dataplane.vms.push(boot_zero_core_vm(
+        1,
+        VmConfig {
+            num_vcpus: 1,
+            memory_size: 0x20_00000,
+            ..VmConfig::default()
+        },
+        VmPriorityClass::LatencyCritical,
+        &guest_app_path("parking_recovery_probe"),
+        kflux,
+    ));
+
+    let wait = HostWaitGateGuard::enable();
+    assert!(ManagedVm::test_wait_for_host_wait_gate_entry(
+        Duration::from_secs(5)
+    ));
+    // Nothing happens until the recipient thread waits in kFlux, so retry.
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            dataplane.test_actuate_and_wait(&ReallocationDecision::harvest(0, 0, 1, 0, cores[0]));
+            dataplane.vms[0].control.vcpu_state(0) == VcpuState::Detached
+        }),
+        "the vCPU kept its core: states={:?}",
+        vcpu_states(&dataplane.vms[0])
+    );
+    assert_eq!(dataplane.host_wait_core_releases, 1);
+    assert_eq!(
+        get_thread_affinity(dataplane.vms[0].vcpu_tids[0]),
+        [dataplane.ctrl_core]
+    );
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            dataplane.test_poll_pending_grants();
+            serial_text(&dataplane.vms[1]).contains("parking_recovery_probe: recovered")
+        }),
+        "the other VM did not run on the core: '{}'",
+        serial_text(&dataplane.vms[1])
+    );
+
+    // The thread behind the one that waits can go on, on the other vCPU.
+    let metrics = dataplane.orchestrator.read_vm_metrics(
+        dataplane.vms[0].id,
+        dataplane.vms[0].priority,
+        dataplane.vms[0].scheduling(),
+        &dataplane.vms[0].control,
+        dataplane.vms[0].vm.tsc_offsets(),
+        dataplane.host_tsc_khz.get(),
+        false,
+        false,
+    );
+    assert!(metrics.has_stranded_work(), "{metrics:?}");
+    assert_eq!(metrics.pick_dormant_vcpu(), Some(1));
+    wake_when_possible(&mut dataplane, 1, cores[1]);
+    expect_progress(&mut dataplane, "host_call_probe: computed");
+    assert_eq!(dataplane.vms[0].control.vcpu_state(0), VcpuState::Detached);
+
+    // The end of the wait is no reason to run: the vCPU has no core.
+    drop(wait);
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            dataplane.vms[0].control.vcpu_state(0) == VcpuState::Stopped
+        }),
+        "the thread did not notice that it lost its core: states={:?}",
+        vcpu_states(&dataplane.vms[0])
+    );
+    let reads = |dataplane: &Dataplane| {
+        serial_text(&dataplane.vms[0])
+            .matches("host_call_probe: read")
+            .count()
+    };
+    let before = reads(&dataplane);
+    expect_progress(&mut dataplane, "host_call_probe: computed");
+    assert_eq!(reads(&dataplane), before);
+    assert_eq!(dataplane.vms[0].control.vcpu_state(0), VcpuState::Stopped);
+    assert_eq!(dataplane.forced_vcpu_stops, 0);
+
+    // With a core it goes on where it was.
+    wake_when_possible(&mut dataplane, 0, cores[0]);
+    expect_progress(&mut dataplane, "host_call_probe: read");
+    expect_progress(&mut dataplane, "host_call_probe: computed");
+}
+
+/// Takes the core of a vCPU again and again, in the middle of a file read or not, and
+/// gives it back.
+fn check_reads_survive_core_losses(cores: Vec<usize>, kflux: Option<Arc<KfluxHandle>>) {
+    let (mut dataplane, files) = dataplane_with_reading_vm(&cores, 1, kflux);
+    let file = std::fs::File::open(files.path().join("data")).expect("open the file");
+    file.sync_all().expect("write the file to the disk");
+    for round in 0..500 {
+        if round % 2 == 0 {
+            // The next read has to wait for the disk.
+            // SAFETY: the call uses no memory.
+            unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+        }
+        let taken = dataplane.cmd_deschedule(0, 0);
+        assert!(taken.success, "round {round}: {taken:?}");
+        wake_when_possible(&mut dataplane, 0, cores[0]);
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                dataplane.test_poll_pending_grants();
+                matches!(dataplane.vms[0].control.vcpu_state(0), VcpuState::Active(_))
+            }),
+            "round {round}: states={:?}",
+            vcpu_states(&dataplane.vms[0])
+        );
+        // Meet the guest at another point each time.
+        let runs_for = Duration::from_micros(200 + 7 * (round % 100));
+        let woken = Instant::now();
+        while woken.elapsed() < runs_for {
+            std::hint::spin_loop();
+        }
+    }
+    expect_progress(&mut dataplane, "host_call_probe: read");
+    expect_progress(&mut dataplane, "host_call_probe: computed");
+    eprintln!(
+        "the core left {} times during a wait, and the host stopped the vCPU {} times",
+        dataplane.host_wait_core_releases, dataplane.forced_vcpu_stops
+    );
+}
+
+/// Takes a core for good and destroys the VM, both during the same wait on the host.
+#[cfg(not(feature = "cooperative-only"))]
+fn check_vm_goes_away_during_a_host_wait(cores: Vec<usize>, kflux: Option<Arc<KfluxHandle>>) {
+    let (mut dataplane, _files) = dataplane_with_reading_vm(&cores, 1, kflux);
+    let wait = HostWaitGateGuard::enable();
+    assert!(ManagedVm::test_wait_for_host_wait_gate_entry(
+        Duration::from_secs(5)
+    ));
+    let taken = dataplane.cmd_deschedule(0, 0);
+    assert!(taken.success, "{taken:?}");
+    assert_eq!(dataplane.vms[0].control.vcpu_state(0), VcpuState::Detached);
+    // Nobody else needs the core, so only the host can say that it is free.
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            dataplane.rebuild_free_core_pool();
+            dataplane.free_core_scratch.contains(cores[0])
+        }),
+        "the core did not become free"
+    );
+
+    let end_of_wait = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(50));
+        drop(wait);
+    });
+    let destroyed = dataplane.cmd_destroy(0);
+    assert!(destroyed.success, "{destroyed:?}");
+    end_of_wait.join().expect("end the wait");
+}
+
+#[cfg(not(feature = "cooperative-only"))]
+#[test]
+fn test_core_leaves_during_a_host_wait() {
+    install_sigusr1_handler();
+    check_core_leaves_during_a_host_wait(available_vm_cores(2), None);
+}
+
+#[test]
+fn test_reads_survive_core_losses() {
+    install_sigusr1_handler();
+    check_reads_survive_core_losses(available_vm_cores(1), None);
+}
+
+#[cfg(not(feature = "cooperative-only"))]
+#[test]
+fn test_vm_goes_away_during_a_host_wait() {
+    install_sigusr1_handler();
+    check_vm_goes_away_during_a_host_wait(available_vm_cores(1), None);
+}
+
+#[cfg(not(feature = "cooperative-only"))]
+#[test]
+fn test_live_kflux_cores_leave_during_host_waits() {
+    install_sigusr1_handler();
+    let Some(context) = live_kflux_context(2) else {
+        return;
+    };
+    let kflux = || Some(context.kflux.clone());
+    check_core_leaves_during_a_host_wait(context.cores.clone(), kflux());
+    check_reads_survive_core_losses(context.cores[..1].to_vec(), kflux());
+    check_vm_goes_away_during_a_host_wait(context.cores[..1].to_vec(), kflux());
+}
+
 /// Lets a guest stop its own VM while its other vCPUs run or wait, and expects
 /// every core back.
 fn check_vm_that_stops_itself_gives_back_its_cores(
@@ -4209,12 +4490,157 @@ fn test_kflux_handoff_stays_pending_until_the_donor_leaves() {
 
     assert!(dataplane.pending_grants.is_empty());
     assert_eq!(dataplane.vms[0].control.vcpu_state(0), VcpuState::Stopped);
-    assert_eq!(dataplane.forced_vcpu_stops, 1);
+    // That build never asks a guest to stop.
+    let asked_to_stop = cfg!(not(feature = "cooperative-only"));
+    assert_eq!(dataplane.forced_vcpu_stops, u64::from(asked_to_stop));
     assert_eq!(dataplane.vms[1].control.vcpu_state(0), VcpuState::Active(1));
     assert_eq!(
         *kflux_activations.lock().unwrap(),
         vec![(202, 1)],
         "nothing is undone, so the donor never gets its core back"
+    );
+}
+
+/// A sleeping thread in the place of a vCPU's thread. It counts the signals it gets.
+#[cfg(not(feature = "cooperative-only"))]
+struct SignalCounter {
+    tid: i32,
+    signals: Arc<AtomicUsize>,
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(not(feature = "cooperative-only"))]
+impl SignalCounter {
+    fn start() -> Self {
+        install_sigusr1_handler();
+        let signals = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (send_tid, tid) = mpsc::channel();
+        let (count, ended) = (Arc::clone(&signals), Arc::clone(&stop));
+        let thread = std::thread::spawn(move || {
+            // SAFETY: takes no arguments.
+            let tid = unsafe { libc::syscall(libc::SYS_gettid) } as i32;
+            send_tid.send(tid).expect("send the thread id");
+            while !ended.load(Ordering::Acquire) {
+                let time = libc::timespec {
+                    tv_sec: 0,
+                    tv_nsec: 100_000_000,
+                };
+                // SAFETY: only reads `time`.
+                if unsafe { libc::nanosleep(&time, std::ptr::null_mut()) } == -1 {
+                    count.fetch_add(1, Ordering::AcqRel);
+                }
+            }
+        });
+        Self {
+            tid: tid.recv().expect("receive the thread id"),
+            signals,
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    fn count(&self) -> usize {
+        self.signals.load(Ordering::Acquire)
+    }
+}
+
+#[cfg(not(feature = "cooperative-only"))]
+impl Drop for SignalCounter {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// The donor's thread sleeps on the host, so nothing waits for the donor, and nothing
+/// disturbs its wait. Afterwards it is ready for any core.
+#[cfg(not(feature = "cooperative-only"))]
+#[test]
+fn test_handoff_does_not_wait_for_a_host_wait() {
+    let donor_thread = SignalCounter::start();
+    let donor = test_vm(0, donor_thread.tid);
+    let recipient = test_vm(1, 202);
+    donor
+        .vm
+        .control
+        .publish_wake_on_core(0, 1)
+        .expect("activate donor");
+    publish_test_running(&donor.vm, 0);
+    let control = Arc::clone(&donor.vm.control);
+    let mut dataplane = test_dataplane(vec![1, 2], vec![donor.vm, recipient.vm]);
+    dataplane.ctrl_core = 3;
+    dataplane.test_hooks.force_kflux = true;
+    dataplane.test_hooks.kflux_activate = Some(Arc::new(|_, _| true));
+    let moved = Arc::new(Mutex::new(Vec::new()));
+    let observed_moves = Arc::clone(&moved);
+    dataplane.test_hooks.core_affinity = Some(Arc::new(move |tid, core| {
+        observed_moves.lock().unwrap().push((tid, core));
+        true
+    }));
+    let interrupted = Arc::new(Mutex::new(Vec::new()));
+    let observed_interrupts = Arc::clone(&interrupted);
+    dataplane.test_hooks.kflux_owner_interrupt = Some(Arc::new(move |_, tid, _| {
+        observed_interrupts.lock().unwrap().push(tid);
+        Ok(())
+    }));
+
+    let has_core = control.host_wait(0, || {
+        std::thread::sleep(Duration::from_millis(1));
+        dataplane.actuate(&successful_transfer_decision());
+        assert_eq!(control.vcpu_state(0), VcpuState::Detached);
+        dataplane.test_poll_pending_grants();
+        assert_eq!(dataplane.vms[1].control.vcpu_state(0), VcpuState::Active(1));
+        assert!(dataplane.pending_grants.is_empty());
+        assert_eq!(*moved.lock().unwrap(), [(donor_thread.tid, 3)]);
+        assert_eq!(*interrupted.lock().unwrap(), [202], "only the wake nudge");
+
+        // A wait may take longer than a guest that ignores the host.
+        std::thread::sleep(Duration::from_millis(12));
+        dataplane.test_poll_pending_grants();
+    });
+    assert!(!has_core);
+    assert_eq!(control.vcpu_state(0), VcpuState::Detached);
+    assert_eq!(control.check_command(0), ControlCommand::None);
+    assert!(!dataplane.vms[0].test_take_stop(0));
+    assert_eq!(donor_thread.count(), 0, "a signal could cut the wait short");
+
+    assert!(control.stop_vcpu(0));
+    dataplane.test_poll_pending_grants();
+    assert_eq!(dataplane.host_wait_core_releases, 1);
+    assert_eq!(dataplane.forced_vcpu_stops, 0);
+    assert_eq!(control.publish_wake_on_core(0, 2), Ok(VcpuState::Stopped));
+}
+
+/// The recipient gets the core when the donor's thread sleeps. If that thread then
+/// wakes up, kFlux finds another owner there, and the donor must still leave.
+#[cfg(not(feature = "cooperative-only"))]
+#[test]
+fn test_kflux_handoff_interrupts_a_donor_that_shares_the_core() {
+    let donor_thread = SignalCounter::start();
+    let donor = test_vm(0, donor_thread.tid);
+    let recipient = test_vm(1, 202);
+    donor
+        .vm
+        .control
+        .publish_wake_on_core(0, 1)
+        .expect("activate donor");
+    publish_test_running(&donor.vm, 0);
+    let mut dataplane = test_dataplane(vec![1, 2], vec![donor.vm, recipient.vm]);
+    dataplane.test_hooks.force_kflux = true;
+    dataplane.test_hooks.kflux_activate = Some(Arc::new(|_, _| true));
+    dataplane.test_hooks.kflux_owner_interrupt = Some(Arc::new(|_, _, _| Err(libc::ESTALE)));
+
+    dataplane.actuate(&successful_transfer_decision());
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            dataplane.test_poll_pending_grants();
+            donor_thread.count() > 0
+        }),
+        "nobody interrupted the donor"
     );
 }
 
@@ -5080,7 +5506,7 @@ fn test_legacy_shutdown_retires_unconsumed_activation_before_teardown() {
     let control = fixture.vm.control.clone();
     let mut dataplane = test_dataplane(vec![3], vec![fixture.vm]);
     let consumed = Arc::new(AtomicBool::new(false));
-    let query_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let query_count = Arc::new(AtomicUsize::new(0));
     let consumed_for_query = consumed.clone();
     let queries = query_count.clone();
     dataplane.test_hooks.kflux_grant_state = Some(Arc::new(move |command| {
@@ -6003,6 +6429,7 @@ fn test_wake_stranded_vms_prioritizes_latency_critical_vm_for_free_core() {
                     inactive_queue_delay_ns: 55_000,
                     yield_count: 0,
                     queue_delay_ns_oldest: 0,
+                    sleeps_on_host: false,
                 },
                 VcpuMetrics {
                     vcpu_id: 1,
@@ -6026,6 +6453,7 @@ fn test_wake_stranded_vms_prioritizes_latency_critical_vm_for_free_core() {
                     inactive_queue_delay_ns: 15_000,
                     yield_count: 0,
                     queue_delay_ns_oldest: 0,
+                    sleeps_on_host: false,
                 },
                 VcpuMetrics {
                     vcpu_id: 1,
@@ -6064,6 +6492,7 @@ fn test_wake_stranded_vms_can_wake_a_parked_vcpu_without_dormant_sibling() {
             inactive_queue_delay_ns: 40_000,
             yield_count: 0,
             queue_delay_ns_oldest: 0,
+            sleeps_on_host: false,
         }],
     )];
 
@@ -6102,6 +6531,7 @@ fn test_scheduler_owned_admission_prioritizes_lc_pressure_over_be_stranded_wake(
                 inactive_queue_delay_ns: 0,
                 yield_count: 0,
                 queue_delay_ns_oldest: 0,
+                sleeps_on_host: false,
             },
             VcpuMetrics {
                 vcpu_id: 1,
@@ -6113,6 +6543,7 @@ fn test_scheduler_owned_admission_prioritizes_lc_pressure_over_be_stranded_wake(
                 inactive_queue_delay_ns: 50_000,
                 yield_count: 1,
                 queue_delay_ns_oldest: 0,
+                sleeps_on_host: false,
             },
         ],
     );
@@ -6129,6 +6560,7 @@ fn test_scheduler_owned_admission_prioritizes_lc_pressure_over_be_stranded_wake(
             inactive_queue_delay_ns: 100_000,
             yield_count: 1,
             queue_delay_ns_oldest: 0,
+            sleeps_on_host: false,
         }],
     );
 
@@ -6165,6 +6597,7 @@ fn test_scheduler_owned_admission_still_wakes_be_when_no_lc_pressure() {
             inactive_queue_delay_ns: 100_000,
             yield_count: 1,
             queue_delay_ns_oldest: 0,
+            sleeps_on_host: false,
         }],
     );
 
@@ -6175,6 +6608,29 @@ fn test_scheduler_owned_admission_still_wakes_be_when_no_lc_pressure() {
 
     dataplane.test_actuate_and_wait(&decisions[0]);
     assert_eq!(dataplane.vms[0].control.vcpu_state(0), VcpuState::Active(7));
+}
+
+/// Packets arrive while the only vCPU waits on the host without a core.
+#[test]
+fn test_network_wake_waits_for_the_end_of_a_host_wait() {
+    let vm = test_vm_with_vcpus(0, 101, 1);
+    let control = Arc::clone(&vm.vm.control);
+    control.publish_wake_on_core(0, 8).expect("activate");
+    let mut dataplane = test_dataplane(vec![7], vec![vm.vm]);
+    dataplane.test_hooks.core_affinity = Some(Arc::new(|_, _| true));
+    dataplane.rebuild_free_core_pool();
+
+    let has_core = control.host_wait(0, || {
+        assert!(control.detach_during_host_wait(0, 8));
+        dataplane.pending_network_wakes.insert((0, None), Some(0));
+        dataplane.process_network_wake_events();
+        assert_eq!(control.vcpu_state(0), VcpuState::Detached);
+    });
+    assert!(!has_core);
+    assert!(control.stop_vcpu(0));
+    dataplane.process_network_wake_events();
+    assert_eq!(control.vcpu_state(0), VcpuState::Active(7));
+    assert!(dataplane.pending_network_wakes.is_empty());
 }
 
 #[test]
@@ -6215,6 +6671,7 @@ fn test_pending_network_wake_waits_for_scheduler_owned_admission() {
                 inactive_queue_delay_ns: 0,
                 yield_count: 0,
                 queue_delay_ns_oldest: 0,
+                sleeps_on_host: false,
             },
             VcpuMetrics {
                 vcpu_id: 1,
@@ -6226,6 +6683,7 @@ fn test_pending_network_wake_waits_for_scheduler_owned_admission() {
                 inactive_queue_delay_ns: 50_000,
                 yield_count: 1,
                 queue_delay_ns_oldest: 0,
+                sleeps_on_host: false,
             },
         ],
     );
@@ -6242,6 +6700,7 @@ fn test_pending_network_wake_waits_for_scheduler_owned_admission() {
             inactive_queue_delay_ns: 0,
             yield_count: 0,
             queue_delay_ns_oldest: 0,
+            sleeps_on_host: false,
         }],
     );
     be_metrics.external_wake_pending = true;
@@ -6312,6 +6771,7 @@ fn test_packet_fast_rewake_reuses_recent_yield_core() {
             inactive_queue_delay_ns: 0,
             yield_count: 1,
             queue_delay_ns_oldest: 0,
+            sleeps_on_host: false,
         }],
     );
     metric.set_runtime_congestion(congestion);
@@ -6578,6 +7038,7 @@ fn test_packet_fast_rewake_accepts_tx_waiter_with_active_lease() {
             inactive_queue_delay_ns: 0,
             yield_count: 1,
             queue_delay_ns_oldest: 0,
+            sleeps_on_host: false,
         }],
     );
     metric.set_runtime_congestion(congestion);
@@ -6691,6 +7152,7 @@ fn test_packet_rewake_waits_while_a_sibling_vcpu_runs() {
         inactive_queue_delay_ns: 0,
         yield_count: 1,
         queue_delay_ns_oldest: 0,
+        sleeps_on_host: false,
     };
     let mut metric = VmMetrics::from_vcpus_with_priority_and_scheduling(
         1,
@@ -6930,6 +7392,7 @@ fn test_active_packet_rx_without_app_runqueue_does_not_request_app_timeshare_pre
                 inactive_queue_delay_ns: 0,
                 yield_count: 0,
                 queue_delay_ns_oldest: 0,
+                sleeps_on_host: false,
             },
             VcpuMetrics {
                 vcpu_id: 1,
@@ -6941,6 +7404,7 @@ fn test_active_packet_rx_without_app_runqueue_does_not_request_app_timeshare_pre
                 inactive_queue_delay_ns: 0,
                 yield_count: 0,
                 queue_delay_ns_oldest: 0,
+                sleeps_on_host: false,
             },
         ],
     );
@@ -6995,6 +7459,7 @@ fn test_packet_vm_app_runqueue_requests_timeshare_preempt() {
                 inactive_queue_delay_ns: 0,
                 yield_count: 0,
                 queue_delay_ns_oldest: 0,
+                sleeps_on_host: false,
             },
             VcpuMetrics {
                 vcpu_id: 1,
@@ -7006,6 +7471,7 @@ fn test_packet_vm_app_runqueue_requests_timeshare_preempt() {
                 inactive_queue_delay_ns: 0,
                 yield_count: 0,
                 queue_delay_ns_oldest: 0,
+                sleeps_on_host: false,
             },
         ],
     );
@@ -7141,6 +7607,7 @@ fn test_packet_parked_executor_busy_wakes_exact_lane_without_residency_lease() {
                 inactive_queue_delay_ns: 0,
                 yield_count: 0,
                 queue_delay_ns_oldest: 0,
+                sleeps_on_host: false,
             },
             VcpuMetrics {
                 vcpu_id: 1,
@@ -7152,6 +7619,7 @@ fn test_packet_parked_executor_busy_wakes_exact_lane_without_residency_lease() {
                 inactive_queue_delay_ns: 0,
                 yield_count: 1,
                 queue_delay_ns_oldest: 0,
+                sleeps_on_host: false,
             },
         ],
     );
@@ -7220,6 +7688,7 @@ fn test_packet_parked_executor_busy_wake_skips_a_stale_pool_entry_for_an_occupie
         inactive_queue_delay_ns: 0,
         yield_count: vcpu_id as u64,
         queue_delay_ns_oldest: 0,
+        sleeps_on_host: false,
     };
     let mut metric = VmMetrics::from_vcpus_with_priority_and_scheduling(
         1,
@@ -7414,6 +7883,7 @@ fn test_plan_reallocation_rescues_zero_core_parked_vm_without_free_core() {
             inactive_queue_delay_ns: 0,
             yield_count: 0,
             queue_delay_ns_oldest: 100,
+            sleeps_on_host: false,
         }],
     );
     let recipient_metrics = VmMetrics::from_vcpus_with_priority(
@@ -7429,6 +7899,7 @@ fn test_plan_reallocation_rescues_zero_core_parked_vm_without_free_core() {
             inactive_queue_delay_ns: 50_000,
             yield_count: 0,
             queue_delay_ns_oldest: 0,
+            sleeps_on_host: false,
         }],
     );
 
@@ -7962,6 +8433,7 @@ fn test_wake_stranded_vms_does_not_emit_harvest_event() {
                 inactive_queue_delay_ns: 15_000,
                 yield_count: 0,
                 queue_delay_ns_oldest: 0,
+                sleeps_on_host: false,
             },
             VcpuMetrics {
                 vcpu_id: 1,
@@ -8025,6 +8497,7 @@ fn test_zero_core_pool_admission_does_not_emit_harvest_event() {
             inactive_queue_delay_ns: 15_000,
             yield_count: 1,
             queue_delay_ns_oldest: 0,
+            sleeps_on_host: false,
         }],
     );
 

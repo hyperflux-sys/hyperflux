@@ -33,6 +33,7 @@ fn active(vcpu_id: usize, core_id: usize, queue_delay_ns: u64, depth: u32) -> Vc
         inactive_queue_delay_ns: queue_delay_ns,
         yield_count: 0,
         queue_delay_ns_oldest: queue_delay_ns,
+        sleeps_on_host: false,
     }
 }
 
@@ -47,6 +48,7 @@ fn dormant(vcpu_id: usize) -> VcpuMetrics {
         inactive_queue_delay_ns: 0,
         yield_count: 0,
         queue_delay_ns_oldest: 0,
+        sleeps_on_host: false,
     }
 }
 
