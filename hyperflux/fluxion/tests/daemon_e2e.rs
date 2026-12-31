@@ -742,17 +742,24 @@ fn test_daemon_e2e_wake_cmd_activates_dormant_vcpu() {
 /// to the vCPU whose thread is ready: no other vCPU can run that thread.
 #[test]
 fn test_daemon_e2e_wakes_the_vcpu_that_has_the_pinned_thread() {
-    pinned_threads_share_one_core(2);
+    pinned_threads_share_one_core(2, &[]);
 }
 
 /// Two of the threads wake each other, so one of them is always ready. The thread on
 /// the third vCPU must get the core in between.
 #[test]
 fn test_daemon_e2e_lets_every_vcpu_with_a_pinned_thread_have_a_turn() {
-    pinned_threads_share_one_core(3);
+    pinned_threads_share_one_core(3, &[]);
 }
 
-fn pinned_threads_share_one_core(num_vcpus: usize) {
+/// The thread that has the core computes until the thread on the other vCPU has run.
+#[cfg(not(feature = "cooperative-only"))]
+#[test]
+fn test_daemon_e2e_a_busy_thread_does_not_keep_the_only_core() {
+    pinned_threads_share_one_core(2, &["busy"]);
+}
+
+fn pinned_threads_share_one_core(num_vcpus: usize, args: &[&str]) {
     init_test_tracing();
     let probe = guest_app_path("pinned_wake_probe");
 
@@ -768,7 +775,7 @@ fn pinned_threads_share_one_core(num_vcpus: usize) {
         vm: vm.as_str().into(),
         elf_path: probe.to_str().unwrap().to_owned(),
         attached_dirs: Vec::new(),
-        args: Vec::new(),
+        args: args.iter().map(ToString::to_string).collect(),
         env: Vec::new(),
     });
     assert!(boot_resp.success, "Boot failed: {:?}", boot_resp.message);

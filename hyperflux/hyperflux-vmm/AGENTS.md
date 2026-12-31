@@ -79,7 +79,10 @@ collection. Host startup markers and warm provenance own startup timing;
   hysteresis, and reservation rollback. Respect recipient placement constraints
   on both free-pool and donor grants. Take a core from the vCPU with the fewest pinned
   threads: running siblings take over its movable ones, but nothing else can run these.
-  A core that a VM gets goes to its vCPUs with waiting threads in turn.
+  A core that a VM gets goes to its vCPUs with waiting threads in turn. If the VM gets
+  no more cores, work that has waited for a turn (1 ms) takes the core of the sibling
+  that has had one the longest. Every vCPU with work must run after a bounded time,
+  whatever the threads of the others do.
   An LC VM under ordinary pressure gets one
   grant per pass and none while a granted vCPU is still `Activating`: the delay
   it was granted for stays visible until that vCPU runs. Delay at the
