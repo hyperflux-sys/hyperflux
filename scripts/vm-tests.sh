@@ -46,5 +46,5 @@ fi
 args=()
 for name in "${skip[@]}"; do args+=(--skip "${name}"); done
 cargo test --locked --workspace --all-targets --no-fail-fast \
-  --features fluxion/testing,hyperflux-vmm/std-guests -- \
+  --features fluxion/testing,fluxion/std-guests -- \
   --test-threads=1 "${args[@]}"

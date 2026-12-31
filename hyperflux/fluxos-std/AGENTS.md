@@ -92,6 +92,25 @@ Files of the host can change while the guest reads them, like on a network files
 Every read leaves the VM, so read in large pieces, and do not ask for metadata that
 `read_dir` has already given.
 
+## Network
+
+`TcpStream` and `TcpListener` work as on Linux in a VM that has a network, with the
+limits and errors that [FluxOS](../hyperflux-fluxos/docs/packet-runtime.md) describes. A
+VM without one gets `ErrorKind::NetworkUnreachable`. The differences:
+
+- A program cannot connect to its own VM, neither as 127.0.0.1 nor by its address.
+  Listen on 0.0.0.0.
+- There is no IPv6 (`ErrorKind::Unsupported`), and `UdpSocket` and names of machines are
+  unsupported operations as above. An address in text, such as `"10.0.0.2:80"`, needs no
+  lookup, but the linker cannot know that. If all addresses of the program are numbers,
+  accept `fluxos_unsupported_net_lookup_host`.
+- FluxOS sends everything at once, as if `set_nodelay(true)` was always on. Options for
+  TTL, linger and keepalive are unsupported operations.
+- When the program ends, the VM still delivers what was sent on closed connections, until
+  it is destroyed. It does not close connections that are still open then.
+
+Each thread that waits for the network needs its stack, but no core.
+
 ## AVX
 
 Programs use SSE2, and libraries that ask the CPU can use up to SSE4.2. For AVX and AVX2,
@@ -135,6 +154,9 @@ does not notice changes of `cc.sh` and `include/`: run `cargo clean` after one.
 `just test fluxos` builds the library and the guests, and runs them in VMs, also while
 the host takes cores from them (`hyperflux-vmm/tests/fluxos_std.rs`). It needs the
 sources of the library: `rustup component add rust-src`.
+
+`std::net` needs two VMs in Fluxion (`fluxion/tests/packet_same_host.rs`). `just test`
+includes that, and `just test fluxion --features fluxion/std-guests std_net` runs it alone.
 
 ## Change the library
 

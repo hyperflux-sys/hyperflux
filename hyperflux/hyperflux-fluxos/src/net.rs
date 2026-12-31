@@ -3618,17 +3618,14 @@ fn packet_connect_finished(handle: &PacketStreamHandle) -> Result<bool, NetError
     })
 }
 
-/// Returns how much it sent. That is less than all of `data` only if the deadline
-/// has passed.
+/// Adds to `sent` what it sends, also if it fails later. That is less than all of `data`
+/// only then, or if the deadline has passed.
 fn packet_stream_send(
     handle: &PacketStreamHandle,
     data: &[u8],
     deadline: Option<Instant>,
-) -> Result<usize, NetError> {
-    if data.is_empty() {
-        return Ok(0);
-    }
-    let mut sent = 0;
+    sent: &mut usize,
+) -> Result<(), NetError> {
     let mut remaining = data;
     while !remaining.is_empty() {
         // The stack accepts application bytes into bounded MSS-sized packet
@@ -3637,7 +3634,7 @@ fn packet_stream_send(
         loop {
             match packet_stream_try_send(handle, remaining)? {
                 Some(written) => {
-                    sent += written;
+                    *sent += written;
                     remaining = &remaining[written..];
                     break;
                 }
@@ -3649,12 +3646,12 @@ fn packet_stream_send(
                         handle.stream_id,
                     ) && let Some(written) = packet_stream_try_send(handle, remaining)?
                     {
-                        sent += written;
+                        *sent += written;
                         remaining = &remaining[written..];
                         break;
                     }
                     if has_passed(deadline) {
-                        return Ok(sent);
+                        return Ok(());
                     }
                     profile_inc!(send_waits);
                     match with_packet_runtime(|runtime| {
@@ -3669,7 +3666,7 @@ fn packet_stream_send(
             }
         }
     }
-    Ok(sent)
+    Ok(())
 }
 
 fn packet_stream_try_send(
@@ -3904,13 +3901,17 @@ impl TcpStream {
     /// connection, and with [`NetError::TimedOut`] if it does not answer for about
     /// 15 minutes. Some of `data` may have been sent by then.
     pub fn send(&self, data: &[u8]) -> Result<usize, NetError> {
-        packet_stream_send(&self.handle, data, None)
+        let mut sent = 0;
+        packet_stream_send(&self.handle, data, None, &mut sent)?;
+        Ok(sent)
     }
 
     /// Like [`send`](Self::send), but stops after `timeout`. Returns how much of `data`
     /// it sent by then, which can be 0.
     pub fn send_timeout(&self, data: &[u8], timeout: Duration) -> Result<usize, NetError> {
-        packet_stream_send(&self.handle, data, deadline_after(timeout))
+        let mut sent = 0;
+        packet_stream_send(&self.handle, data, deadline_after(timeout), &mut sent)?;
+        Ok(sent)
     }
 
     /// Sends as much of `data` as fits now. `None` means to try again later;
@@ -3953,6 +3954,45 @@ impl TcpStream {
     /// Like [`try_recv`](Self::try_recv), but the data stays for the next call.
     pub fn try_peek(&self, buf: &mut [u8]) -> Result<Option<usize>, NetError> {
         packet_stream_try_recv(&self.handle, buf, PacketRecvMode::Peek)
+    }
+
+    /// Like [`recv_timeout`](Self::recv_timeout). `None` waits for as long as it takes.
+    #[cfg(feature = "std")]
+    pub(crate) fn recv_within(
+        &self,
+        buf: &mut [u8],
+        peek: bool,
+        timeout: Option<Duration>,
+    ) -> Result<Option<usize>, NetError> {
+        let mode = if peek {
+            PacketRecvMode::Peek
+        } else {
+            PacketRecvMode::Take
+        };
+        match timeout {
+            Some(Duration::ZERO) => packet_stream_try_recv(&self.handle, buf, mode),
+            _ => packet_stream_recv(&self.handle, buf, mode, timeout.and_then(deadline_after)),
+        }
+    }
+
+    /// Like [`send_timeout`](Self::send_timeout), but returns `None` if it sent nothing
+    /// in time, and fails only if it sent nothing.
+    #[cfg(feature = "std")]
+    pub(crate) fn send_within(
+        &self,
+        data: &[u8],
+        timeout: Option<Duration>,
+    ) -> Result<Option<usize>, NetError> {
+        if data.is_empty() || timeout == Some(Duration::ZERO) {
+            return packet_stream_try_send(&self.handle, data);
+        }
+        let mut sent = 0;
+        let deadline = timeout.and_then(deadline_after);
+        let result = packet_stream_send(&self.handle, data, deadline, &mut sent);
+        if sent == 0 {
+            result?;
+        }
+        Ok((sent != 0).then_some(sent))
     }
 
     /// Tells the peer that nothing more is sent. Receiving goes on.
@@ -4106,6 +4146,14 @@ impl Drop for TcpListener {
     fn drop(&mut self) {
         packet_listener_close(self.listener_id);
     }
+}
+
+/// The address of the VM, if it has a network.
+#[cfg(feature = "std")]
+pub(crate) fn local_ip() -> Option<Ipv4Addr> {
+    packet_runtime()
+        .ok()
+        .map(|runtime| runtime.config.ipv4.into())
 }
 
 pub fn tcp_connect(addr: impl Into<SocketAddrV4>) -> Result<TcpStream, NetError> {
