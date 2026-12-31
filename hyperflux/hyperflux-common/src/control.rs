@@ -810,6 +810,10 @@ impl Default for RuntimeProgressLaneBlock {
 
 /// What a vCPU runs, and when it has to look at its other threads.
 ///
+/// The host interrupts the thread that runs once it has used up its time slice and other
+/// work waits: threads in the run queues, which [`VcpuControlBlock`] counts, or a thread
+/// whose sleep is over.
+///
 /// The guest publishes `scheduler_generation` whenever it changes runtime
 /// execution generation, and publishes `current_run_start_tsc` when the current
 /// generation represents a running uThread. The host requests a time-share yield

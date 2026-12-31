@@ -111,6 +111,11 @@ pub enum ApiCommand {
         guaranteed_cores: usize,
         #[serde(default)]
         spinning_vcpus: usize,
+        /// How long a thread may run while other threads of the VM wait for its vCPU, in
+        /// microseconds. 0 means that the host never interrupts it for them. The default
+        /// depends on `priority`.
+        #[serde(default)]
+        time_slice_us: Option<u64>,
         /// Optional Linux-style physical core set this VM may use.
         #[serde(default)]
         allowed_cores: Option<String>,

@@ -48,6 +48,8 @@ pub struct VmSpec {
     #[serde(default)]
     pub spinning_vcpus: usize,
     #[serde(default)]
+    pub time_slice_us: Option<u64>,
+    #[serde(default)]
     pub allowed_cores: Option<String>,
     #[serde(default)]
     pub attached_dirs: Vec<AttachedDirSpec>,
@@ -288,6 +290,7 @@ pub fn merge_cli_overrides(
     priority: Option<&str>,
     guaranteed_cores: Option<usize>,
     spinning_vcpus: Option<usize>,
+    time_slice_us: Option<u64>,
     allowed_cores: Option<String>,
     attached_dirs: Option<Vec<AttachedDirSpec>>,
     net: Option<NetSpec>,
@@ -322,6 +325,9 @@ pub fn merge_cli_overrides(
     if let Some(spin) = spinning_vcpus {
         spec.spinning_vcpus = spin;
     }
+    if time_slice_us.is_some() {
+        spec.time_slice_us = time_slice_us;
+    }
     if let Some(cores) = allowed_cores {
         spec.allowed_cores = Some(cores);
     }
@@ -348,6 +354,7 @@ env = [["MODE", "bench"]]
 priority = "latency-critical"
 guaranteed_cores = 1
 spinning_vcpus = 2
+time_slice_us = 0
 allowed_cores = "1-4,7"
 "#;
         let specs = parse_config(toml).expect("parse single VM");
@@ -362,6 +369,7 @@ allowed_cores = "1-4,7"
         assert_eq!(specs[0].priority, "latency_critical");
         assert_eq!(specs[0].guaranteed_cores, 1);
         assert_eq!(specs[0].spinning_vcpus, 2);
+        assert_eq!(specs[0].time_slice_us, Some(0));
         assert_eq!(specs[0].allowed_cores.as_deref(), Some("1-4,7"));
         assert!(specs[0].attached_dirs.is_empty());
         assert!(specs[0].net.is_none());
@@ -407,6 +415,7 @@ elf = "app_b"
         assert_eq!(specs[1].priority, "best_effort"); // default
         assert_eq!(specs[1].guaranteed_cores, 0); // default
         assert_eq!(specs[1].spinning_vcpus, 0); // default
+        assert_eq!(specs[1].time_slice_us, None);
         assert_eq!(specs[1].allowed_cores, None);
         assert!(specs[1].attached_dirs.is_empty());
     }
@@ -482,6 +491,7 @@ elf = "b"
             priority: "best-effort".to_string(),
             guaranteed_cores: 0,
             spinning_vcpus: 0,
+            time_slice_us: None,
             allowed_cores: None,
             attached_dirs: Vec::new(),
             net: None,
@@ -503,6 +513,7 @@ elf = "b"
             Some("latency-critical"),
             Some(1),
             Some(2),
+            Some(500),
             Some("2,3".to_string()),
             Some(attached_dirs.clone()),
             None,
@@ -519,6 +530,7 @@ elf = "b"
         assert_eq!(spec.priority, "latency-critical"); // merge_cli_overrides passes through raw value
         assert_eq!(spec.guaranteed_cores, 1);
         assert_eq!(spec.spinning_vcpus, 2);
+        assert_eq!(spec.time_slice_us, Some(500));
         assert_eq!(spec.allowed_cores.as_deref(), Some("2,3"));
         assert_eq!(spec.attached_dirs, attached_dirs);
         assert!(spec.net.is_none());

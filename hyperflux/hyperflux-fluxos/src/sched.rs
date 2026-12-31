@@ -64,8 +64,6 @@ static TEST_PROBE_PORT: AtomicU16 = AtomicU16::new(0);
 #[unsafe(link_section = ".data.fluxos_read_mostly")]
 static HLT_YIELD_NOTIFY: AtomicU8 = AtomicU8::new(HLT_YIELD_NOTIFY_UNINIT);
 #[unsafe(link_section = ".data.fluxos_read_mostly")]
-static RUNTIME_YIELD_GEN: AtomicU8 = AtomicU8::new(HLT_YIELD_NOTIFY_UNINIT);
-#[unsafe(link_section = ".data.fluxos_read_mostly")]
 static LOCAL_HANDOFF_QUEUE: AtomicU8 = AtomicU8::new(HLT_YIELD_NOTIFY_UNINIT);
 /// Counts the times a vCPU ran out of stacks. Each vCPU compares it with the
 /// value it last answered whenever it enters its scheduler.
@@ -308,27 +306,6 @@ fn hlt_yield_notify_enabled() -> bool {
     let yield_notify = crate::fluxos::runtime::internal_env_var("HYPERFLUX_YIELD_NOTIFY");
     let enabled = hlt_yield_notify_enabled_from_env(explicit_hlt, yield_notify);
     HLT_YIELD_NOTIFY.store(
-        if enabled {
-            HLT_YIELD_NOTIFY_ENABLED
-        } else {
-            HLT_YIELD_NOTIFY_DISABLED
-        },
-        Ordering::Release,
-    );
-    enabled
-}
-
-fn runtime_yield_generation_enabled() -> bool {
-    match RUNTIME_YIELD_GEN.load(Ordering::Acquire) {
-        HLT_YIELD_NOTIFY_ENABLED => return true,
-        HLT_YIELD_NOTIFY_DISABLED => return false,
-        _ => {}
-    }
-
-    let enabled = crate::fluxos::runtime::internal_env_var("HYPERFLUX_RUNTIME_YIELD_GEN")
-        .map(env_bool_enabled)
-        .unwrap_or(true);
-    RUNTIME_YIELD_GEN.store(
         if enabled {
             HLT_YIELD_NOTIFY_ENABLED
         } else {
@@ -1888,18 +1865,12 @@ impl Scheduler {
     }
 
     fn publish_runtime_yield_idle_generation(&self) {
-        if !runtime_yield_generation_enabled() {
-            return;
-        }
         if let Some(block) = Self::runtime_yield_block() {
             block.publish_scheduler_generation(self.vcpu_id, self.runtime_yield_generation);
         }
     }
 
     fn advance_runtime_yield_generation(&mut self) {
-        if !runtime_yield_generation_enabled() {
-            return;
-        }
         let mut next = self.runtime_yield_generation.wrapping_add(1);
         if next == 0 || next == RUNTIME_YIELD_NONE {
             next = 1;
@@ -1908,9 +1879,6 @@ impl Scheduler {
     }
 
     fn publish_runtime_yield_running_generation(&self, run_start_tsc: u64) {
-        if !runtime_yield_generation_enabled() {
-            return;
-        }
         if let Some(block) = Self::runtime_yield_block() {
             block.publish_running_generation(
                 self.vcpu_id,
@@ -1921,9 +1889,6 @@ impl Scheduler {
     }
 
     fn runtime_yield_requested_for_current_generation(&self) -> bool {
-        if !runtime_yield_generation_enabled() {
-            return false;
-        }
         Self::runtime_yield_block().is_some_and(|block| {
             block.yield_requested_for_generation(self.vcpu_id, self.runtime_yield_generation)
         })

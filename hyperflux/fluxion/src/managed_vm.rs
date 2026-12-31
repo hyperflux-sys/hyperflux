@@ -134,6 +134,8 @@ pub struct VmInfo {
     pub priority: VmPriorityClass,
     pub guaranteed_cores: usize,
     pub spinning_vcpus: usize,
+    /// 0 if the VM has no time slices.
+    pub time_slice_us: u64,
     pub max_cores: usize,
     pub effective_max_cores: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -568,6 +570,14 @@ pub struct ManagedVm {
     /// core pool. `Some(bits)` caps all future
     /// active placement to the set bits.
     pub(crate) allowed_cores: Option<FixedBitSet>,
+    /// How long a thread may run while other threads of this VM wait for the vCPU. With
+    /// `None`, the host never interrupts it for them.
+    pub time_slice: Option<Duration>,
+    /// For each vCPU, the host TSC before which its thread cannot have used up its slice.
+    ///
+    /// Until then, the host does not read the vCPU's `RuntimeYieldLane`. The guest writes
+    /// that cache line on every context switch, and each read by the host slows it down.
+    pub time_slice_checks: Vec<u64>,
 }
 
 impl ManagedVm {
@@ -909,6 +919,8 @@ impl ManagedVm {
             // path can `insert` without a grow.
             reserved_cores: FixedBitSet::with_capacity(RESERVED_CORES_CAPACITY),
             allowed_cores: None,
+            time_slice: Some(priority.default_time_slice()),
+            time_slice_checks: vec![0; hyperflux_common::MAX_SUPPORTED_VCPUS],
         })
     }
 
@@ -1017,6 +1029,8 @@ impl ManagedVm {
             // warm reattaches start with an empty set just like cold ones.
             reserved_cores: FixedBitSet::with_capacity(RESERVED_CORES_CAPACITY),
             allowed_cores: None,
+            time_slice: Some(priority.default_time_slice()),
+            time_slice_checks: vec![0; hyperflux_common::MAX_SUPPORTED_VCPUS],
         })
     }
 
@@ -2954,6 +2968,7 @@ impl ManagedVm {
             priority: self.priority,
             guaranteed_cores: self.scheduling.guaranteed_cores,
             spinning_vcpus: self.config.spinning_vcpus,
+            time_slice_us: self.time_slice.map_or(0, |slice| slice.as_micros() as u64),
             max_cores: self.config.num_vcpus,
             effective_max_cores: self.effective_max_cores(),
             allowed_cores: self.allowed_core_list(),

@@ -396,12 +396,7 @@ fn test_dataplane_with_optional_kflux(
         packet_residency_hold: Duration::from_micros(500),
         packet_lane_leases: Default::default(),
         packet_core_leases: Default::default(),
-        runtime_timeshare_work_since_tsc: HashMap::new(),
-        runtime_timeshare_preempt_last_tsc: HashMap::new(),
-        runtime_timeshare_preempt_pending: HashMap::new(),
-        runtime_timeshare_preempt_enabled: false,
-        runtime_timeshare_preempt_quantum_us: 100,
-        runtime_timeshare_yield_generation_enabled: true,
+        time_slice_interrupts_pending: HashMap::new(),
         runtime_timer_due_observations: 0,
         runtime_timer_wake_enqueues: 0,
         runtime_timer_invalid_snapshots: 0,
@@ -7387,28 +7382,80 @@ fn test_packet_tx_waiter_behind_queued_frames_only_protects_cores() {
     assert!(!signal.has_executor_work);
 }
 
-#[test]
-fn test_active_packet_rx_without_app_runqueue_does_not_request_app_timeshare_preempt() {
-    let packet = test_packet_vm_with_vcpus(1, 202, 2);
-    for (vcpu_id, core_id) in [(0, 7), (1, 8)] {
-        packet.vm.control.activate_on_core(vcpu_id, core_id);
+/// A VM whose first `running` of two vCPUs run threads that began at guest time 0, and
+/// its memory.
+fn dataplane_with_running_threads(running: usize) -> (Dataplane, AlignedMemory) {
+    let mut packet = test_packet_vm_with_vcpus(1, 202, 2);
+    for vcpu_id in 0..running {
+        packet.vm.control.activate_on_core(vcpu_id, 7 + vcpu_id);
+        publish_guest_status(&mut packet, vcpu_id, ControlStatus::Running);
         packet
             .vm
             .control
             .handle_guest_status(vcpu_id, ControlStatus::Running)
-            .expect("active lane should report running");
+            .expect("the vCPU runs");
+        publish_runtime_yield_running(&mut packet, vcpu_id, 11 + vcpu_id as u64, 0);
     }
-    let mut dataplane = test_dataplane(vec![7, 8], vec![packet.vm]);
-    dataplane.runtime_timeshare_preempt_enabled = true;
+    let dataplane = test_dataplane(vec![7, 8], vec![packet.vm]);
+    (dataplane, packet._memory)
+}
 
-    let signal = dataplane.test_congestion_from_packet_snapshot(
+/// The metrics of that VM, with the given numbers of queued threads per vCPU: all, and
+/// those that are pinned.
+fn metrics_with_queued_threads(dataplane: &Dataplane, queued: [(u32, u32); 2]) -> VmMetrics {
+    let vcpus = queued
+        .into_iter()
+        .enumerate()
+        .map(|(vcpu_id, (runqueue_depth, pinned_depth))| {
+            let state = dataplane.vms[0].control.vcpu_state(vcpu_id);
+            VcpuMetrics {
+                vcpu_id,
+                state,
+                core_id: matches!(state, VcpuState::Active(_)).then_some(7 + vcpu_id),
+                runqueue_depth,
+                pinned_depth,
+                queue_delay_ns: 0,
+                inactive_queue_delay_ns: 0,
+                yield_count: 0,
+                queue_delay_ns_oldest: 0,
+                sleeps_on_host: false,
+            }
+        })
+        .collect();
+    VmMetrics::from_vcpus(1, vcpus)
+}
+
+/// Which vCPUs the host has asked to switch threads.
+fn asked_to_switch(dataplane: &Dataplane) -> Vec<usize> {
+    (0..2)
+        .filter(|&vcpu_id| {
+            let lane = dataplane.vms[0]
+                .control
+                .read_runtime_yield_lane_snapshot(vcpu_id)
+                .expect("lane");
+            lane.yield_request_generation == lane.scheduler_generation
+        })
+        .collect()
+}
+
+/// The host time at which the clock of a vCPU shows `ms`.
+fn host_tsc_at(dataplane: &Dataplane, vcpu_id: usize, ms: u64) -> u64 {
+    let guest_tsc = dataplane.host_tsc_khz.get() * ms;
+    guest_tsc.wrapping_add_signed(dataplane.vms[0].vm.tsc_offsets()[vcpu_id])
+}
+
+/// Received packets are no reason: the guest looks at them by itself.
+#[test]
+fn threads_are_not_interrupted_while_nothing_waits() {
+    let (mut dataplane, _memory) = dataplane_with_running_threads(2);
+    let mut metric = metrics_with_queued_threads(&dataplane, [(0, 0); 2]);
+    let packets = dataplane.test_congestion_from_packet_snapshot(
         0,
         PacketQueuePressureSnapshot {
             lane_count: 2,
             rx_occupancy: 2,
             rx_busy_lanes: 2,
             rx_busy_lane_mask: 0b11,
-            rx_progress_lane_mask: 0,
             rx_oldest_busy_since_tsc: Some(1),
             ..PacketQueuePressureSnapshot::default()
         },
@@ -7416,160 +7463,96 @@ fn test_active_packet_rx_without_app_runqueue_does_not_request_app_timeshare_pre
         0,
         1_000_000,
     );
-
-    assert!(signal.has_executor_work);
-    assert_ne!(signal.source_mask & RUNTIME_CONGESTION_SOURCE_PACKET_RX, 0);
-    assert_eq!(
-        dataplane
-            .runtime_congestion_stats
-            .packet_parked_executor_busy_lane_active_suppressed,
-        1
-    );
-    let mut metric = VmMetrics::from_vcpus_with_priority_and_scheduling(
-        1,
-        VmPriorityClass::LatencyCritical,
-        VmSchedulingConfig {
-            guaranteed_cores: 2,
-        },
-        2,
-        vec![
-            VcpuMetrics {
-                vcpu_id: 0,
-                state: VcpuState::Active(7),
-                core_id: Some(7),
-                runqueue_depth: 0,
-                pinned_depth: 0,
-                queue_delay_ns: 0,
-                inactive_queue_delay_ns: 0,
-                yield_count: 0,
-                queue_delay_ns_oldest: 0,
-                sleeps_on_host: false,
-            },
-            VcpuMetrics {
-                vcpu_id: 1,
-                state: VcpuState::Active(8),
-                core_id: Some(8),
-                runqueue_depth: 0,
-                pinned_depth: 0,
-                queue_delay_ns: 0,
-                inactive_queue_delay_ns: 0,
-                yield_count: 0,
-                queue_delay_ns_oldest: 0,
-                sleeps_on_host: false,
-            },
-        ],
-    );
-    metric.set_runtime_congestion(signal);
-    dataplane.test_request_app_timeshare_preempts(0, &metric, 1_000_000);
-
-    assert_eq!(
-        dataplane
-            .runtime_congestion_stats
-            .runtime_timeshare_preempt_candidates,
-        0
-    );
-    assert_eq!(
-        dataplane
-            .runtime_congestion_stats
-            .runtime_timeshare_preempt_sent,
-        0
-    );
+    assert!(packets.has_executor_work);
+    metric.set_runtime_congestion(packets);
+    let now = host_tsc_at(&dataplane, 0, 1_000);
+    dataplane.interrupt_for_waiting_work(0, &metric, now);
+    assert!(asked_to_switch(&dataplane).is_empty());
 }
 
 #[test]
-fn test_packet_vm_app_runqueue_requests_timeshare_preempt() {
-    let mut packet = test_packet_vm_with_vcpus(1, 202, 2);
-    for (vcpu_id, core_id, generation) in [(0, 7, 11), (1, 8, 13)] {
-        packet.vm.control.activate_on_core(vcpu_id, core_id);
-        publish_guest_status(&mut packet, vcpu_id, ControlStatus::Running);
-        packet
-            .vm
-            .control
-            .handle_guest_status(vcpu_id, ControlStatus::Running)
-            .expect("active lane should report running");
-        publish_runtime_yield_running(&mut packet, vcpu_id, generation, 0);
-    }
-    let mut dataplane = test_dataplane(vec![7, 8], vec![packet.vm]);
-    dataplane.runtime_timeshare_preempt_enabled = true;
+fn a_thread_is_interrupted_after_its_time_slice() {
+    let (mut dataplane, _memory) = dataplane_with_running_threads(2);
+    let metric = metrics_with_queued_threads(&dataplane, [(1, 0), (0, 0)]);
+    let (at_4_ms, at_6_ms) = (host_tsc_at(&dataplane, 0, 4), host_tsc_at(&dataplane, 0, 6));
+    dataplane.vms[0].time_slice = Some(Duration::from_millis(5));
+    dataplane.interrupt_for_waiting_work(0, &metric, at_4_ms);
+    assert!(asked_to_switch(&dataplane).is_empty());
 
-    let metric = VmMetrics::from_vcpus_with_priority_and_scheduling(
-        1,
-        VmPriorityClass::LatencyCritical,
-        VmSchedulingConfig {
-            guaranteed_cores: 2,
-        },
-        2,
-        vec![
-            VcpuMetrics {
-                vcpu_id: 0,
-                state: VcpuState::Active(7),
-                core_id: Some(7),
-                runqueue_depth: 1,
-                pinned_depth: 0,
-                queue_delay_ns: 0,
-                inactive_queue_delay_ns: 0,
-                yield_count: 0,
-                queue_delay_ns_oldest: 0,
-                sleeps_on_host: false,
-            },
-            VcpuMetrics {
-                vcpu_id: 1,
-                state: VcpuState::Active(8),
-                core_id: Some(8),
-                runqueue_depth: 1,
-                pinned_depth: 0,
-                queue_delay_ns: 0,
-                inactive_queue_delay_ns: 0,
-                yield_count: 0,
-                queue_delay_ns_oldest: 0,
-                sleeps_on_host: false,
-            },
-        ],
-    );
+    dataplane.vms[0].time_slice = None;
+    dataplane.interrupt_for_waiting_work(0, &metric, at_6_ms);
+    assert!(asked_to_switch(&dataplane).is_empty());
 
-    dataplane.test_request_app_timeshare_preempts(0, &metric, 1_000_000);
+    dataplane.vms[0].time_slice = Some(Duration::from_millis(5));
+    let mut in_host_call = metric.clone();
+    in_host_call.vcpus[0].sleeps_on_host = true;
+    dataplane.interrupt_for_waiting_work(0, &in_host_call, at_6_ms);
+    assert!(asked_to_switch(&dataplane).is_empty());
 
+    dataplane.interrupt_for_waiting_work(0, &metric, at_6_ms);
+    assert_eq!(asked_to_switch(&dataplane), [0]);
+
+    // The guest has not switched yet, so another interrupt would be of no use.
+    let sent = dataplane.runtime_congestion_stats.time_slice_interrupts;
+    dataplane.interrupt_for_waiting_work(0, &metric, at_6_ms + 1);
     assert_eq!(
-        dataplane
-            .runtime_congestion_stats
-            .runtime_timeshare_preempt_candidates,
-        2
-    );
-    assert_eq!(
-        dataplane
-            .runtime_congestion_stats
-            .runtime_timeshare_preempt_requests,
-        2
-    );
-    // A `cooperative-only` build still asks the guest to yield, but sends no
-    // interrupt.
-    let sent = if cfg!(feature = "cooperative-only") {
-        0
-    } else {
-        2
-    };
-    assert_eq!(
-        dataplane
-            .runtime_congestion_stats
-            .runtime_timeshare_preempt_sent,
+        dataplane.runtime_congestion_stats.time_slice_interrupts,
         sent
     );
-    assert_eq!(
-        dataplane.vms[0]
-            .control
-            .read_runtime_yield_lane_snapshot(0)
-            .expect("runtime-yield lane 0")
-            .yield_request_generation,
-        11
-    );
-    assert_eq!(
-        dataplane.vms[0]
-            .control
-            .read_runtime_yield_lane_snapshot(1)
-            .expect("runtime-yield lane 1")
-            .yield_request_generation,
-        13
-    );
+    // A `cooperative-only` build asks the guest too, but sends no interrupt.
+    assert_eq!(sent, u64::from(!cfg!(feature = "cooperative-only")));
+}
+
+#[test]
+fn a_thread_is_interrupted_for_one_whose_sleep_is_over() {
+    let (mut dataplane, _memory) = dataplane_with_running_threads(2);
+    let metric = metrics_with_queued_threads(&dataplane, [(0, 0); 2]);
+    dataplane.vms[0]
+        .control
+        .publish_sleep_deadline(1, 500 * dataplane.host_tsc_khz.get());
+
+    let before = host_tsc_at(&dataplane, 1, 499);
+    dataplane.interrupt_for_waiting_work(0, &metric, before);
+    assert!(asked_to_switch(&dataplane).is_empty());
+    let after = host_tsc_at(&dataplane, 1, 501);
+    dataplane.interrupt_for_waiting_work(0, &metric, after);
+    assert_eq!(asked_to_switch(&dataplane), [1]);
+}
+
+/// Any running vCPU can take over a movable thread, so one interrupt is enough.
+#[test]
+fn a_thread_is_interrupted_for_movable_work_without_a_core() {
+    let (mut dataplane, _memory) = dataplane_with_running_threads(1);
+    let now = host_tsc_at(&dataplane, 0, 1_000);
+    let pinned = metrics_with_queued_threads(&dataplane, [(0, 0), (1, 1)]);
+    dataplane.interrupt_for_waiting_work(0, &pinned, now);
+    assert!(asked_to_switch(&dataplane).is_empty());
+
+    let movable = metrics_with_queued_threads(&dataplane, [(0, 0), (2, 1)]);
+    dataplane.interrupt_for_waiting_work(0, &movable, now);
+    assert_eq!(asked_to_switch(&dataplane), [0]);
+}
+
+#[test]
+fn test_cmd_create_sets_the_time_slice() {
+    let slice_of = |priority, time_slice_us: Option<u64>| {
+        let mut dataplane = test_dataplane(vec![1, 2], Vec::new());
+        let create = serde_json::json!({
+            "cmd": "create", "name": "app", "max_cores": 1, "memory_mb": 8,
+            "priority": priority, "time_slice_us": time_slice_us,
+        });
+        let response = dataplane.handle_command(serde_json::from_value(create).expect("command"));
+        if !response.success {
+            return Err(response.message.unwrap_or_default());
+        }
+        let vms = dataplane.cmd_list().data.expect("list");
+        Ok(vms[0]["time_slice_us"].as_u64().expect("time_slice_us"))
+    };
+    assert_eq!(slice_of("latency_critical", None), Ok(100));
+    assert_eq!(slice_of("best_effort", None), Ok(1_000));
+    assert_eq!(slice_of("best_effort", Some(250)), Ok(250));
+    assert_eq!(slice_of("best_effort", Some(0)), Ok(0));
+    assert!(slice_of("best_effort", Some(1)).is_err());
 }
 
 #[test]

@@ -1848,6 +1848,7 @@ fn create_packet_vm_inproc_with_resources(
         priority,
         guaranteed_cores,
         spinning_vcpus,
+        time_slice_us: None,
         allowed_cores: None,
         net: Some(packet_vm_net_config(ip, mac, mtu, jumbo_frame)),
     });
@@ -2138,6 +2139,7 @@ fn create_packet_vm_socket_with_guarantee(
             priority: VmPriorityClass::BestEffort,
             guaranteed_cores,
             spinning_vcpus: 0,
+            time_slice_us: None,
             allowed_cores: None,
             net: Some(packet_vm_net_config_from_env(ip, mac)?),
         },
@@ -3824,22 +3826,17 @@ fn runtime_congestion_delta(before: &Value, after: &Value) -> Value {
         "observations",
         "packet_rx_observations",
         "packet_tx_backpressure_observations",
-        "runtime_timeshare_preempt_candidates",
-        "runtime_timeshare_preempt_not_ready",
-        "runtime_timeshare_preempt_requests",
-        "runtime_timeshare_preempt_sent",
-        "runtime_timeshare_preempt_rate_limited",
-        "runtime_timeshare_preempt_outstanding",
-        "runtime_timeshare_preempt_completions",
-        "runtime_timeshare_preempt_completion_sum_ns",
-        "runtime_timeshare_preempt_completion_max_ns",
+        "time_slice_interrupts",
+        "time_slice_interrupt_completions",
+        "time_slice_interrupt_completion_sum_ns",
+        "time_slice_interrupt_completion_max_ns",
         "fast_rewake_eligible",
         "fast_rewake_taken",
         "fast_rewake_missed_no_recent_yield",
         "fast_rewake_missed_core_busy",
         "packet_parked_executor_busy_lane_active_suppressed",
     ];
-    let absolute_keys = ["runtime_timeshare_preempt_completion_max_ns"];
+    let absolute_keys = ["time_slice_interrupt_completion_max_ns"];
     let mut map = serde_json::Map::new();
     for key in keys {
         let value = if absolute_keys.contains(&key) {
@@ -4473,15 +4470,10 @@ const REPEAT_RUNTIME_CONGESTION_KEYS: &[&str] = &[
     "observations",
     "packet_rx_observations",
     "packet_tx_backpressure_observations",
-    "runtime_timeshare_preempt_candidates",
-    "runtime_timeshare_preempt_not_ready",
-    "runtime_timeshare_preempt_requests",
-    "runtime_timeshare_preempt_sent",
-    "runtime_timeshare_preempt_rate_limited",
-    "runtime_timeshare_preempt_outstanding",
-    "runtime_timeshare_preempt_completions",
-    "runtime_timeshare_preempt_completion_sum_ns",
-    "runtime_timeshare_preempt_completion_max_ns",
+    "time_slice_interrupts",
+    "time_slice_interrupt_completions",
+    "time_slice_interrupt_completion_sum_ns",
+    "time_slice_interrupt_completion_max_ns",
     "fast_rewake_eligible",
     "fast_rewake_taken",
     "fast_rewake_missed_no_recent_yield",
@@ -6863,8 +6855,8 @@ mod tests {
                 "eth_rx_missed": 2
             },
             "runtime_congestion": {
-                "runtime_timeshare_preempt_sent": 20,
-                "runtime_timeshare_preempt_completion_max_ns": 700
+                "time_slice_interrupts": 20,
+                "time_slice_interrupt_completion_max_ns": 700
             }
         });
         let after = json!({
@@ -6880,8 +6872,8 @@ mod tests {
                 "eth_rx_missed": 5
             },
             "runtime_congestion": {
-                "runtime_timeshare_preempt_sent": 27,
-                "runtime_timeshare_preempt_completion_max_ns": 900
+                "time_slice_interrupts": 27,
+                "time_slice_interrupt_completion_max_ns": 900
             }
         });
 
@@ -6897,11 +6889,11 @@ mod tests {
         assert_eq!(delta["dpdk"]["eth_rx_packets"].as_u64(), Some(100));
         assert_eq!(delta["dpdk"]["eth_rx_missed"].as_u64(), Some(3));
         assert_eq!(
-            delta["runtime_congestion"]["runtime_timeshare_preempt_sent"].as_u64(),
+            delta["runtime_congestion"]["time_slice_interrupts"].as_u64(),
             Some(7)
         );
         assert_eq!(
-            delta["runtime_congestion"]["runtime_timeshare_preempt_completion_max_ns"].as_u64(),
+            delta["runtime_congestion"]["time_slice_interrupt_completion_max_ns"].as_u64(),
             Some(900)
         );
     }

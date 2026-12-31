@@ -91,6 +91,7 @@ fn create_packet_vm(
         priority: VmPriorityClass::BestEffort,
         guaranteed_cores: 0,
         spinning_vcpus: 0,
+        time_slice_us: None,
         allowed_cores: None,
         net: Some(VmNetConfig::packet(ip, NETMASK_U32, 0, mac)),
     });

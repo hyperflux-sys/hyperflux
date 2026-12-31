@@ -463,6 +463,10 @@ enum Command {
         /// Voluntary-yield spin floor for guest vCPU threads.
         #[arg(long, default_value_t = 0)]
         spinning_vcpus: usize,
+        /// Microseconds a thread may run while other threads of the VM wait for its vCPU
+        /// (0: no limit). Default: 100 for latency_critical, 1000 for best_effort.
+        #[arg(long)]
+        time_slice_us: Option<u64>,
         /// Linux-style physical core set this VM may use, e.g. "1-4,7,9".
         #[arg(long)]
         allowed_cores: Option<String>,
@@ -624,6 +628,10 @@ enum Command {
         /// Voluntary-yield spin floor (overrides config).
         #[arg(long)]
         spinning_vcpus: Option<usize>,
+        /// Microseconds a thread may run while other threads of the VM wait for its vCPU,
+        /// or 0 for no limit (overrides config).
+        #[arg(long)]
+        time_slice_us: Option<u64>,
         /// Linux-style physical core set this VM may use (overrides config).
         #[arg(long)]
         allowed_cores: Option<String>,
@@ -667,6 +675,7 @@ fn main() {
             priority,
             guaranteed_cores,
             spinning_vcpus,
+            time_slice_us,
             allowed_cores,
             net_mode,
             net_ipv4,
@@ -699,6 +708,7 @@ fn main() {
                 "priority": priority,
                 "guaranteed_cores": guaranteed_cores,
                 "spinning_vcpus": spinning_vcpus,
+                "time_slice_us": time_slice_us,
                 "allowed_cores": allowed_cores,
                 "net": net,
             })
@@ -782,6 +792,7 @@ fn main() {
         priority,
         guaranteed_cores,
         spinning_vcpus,
+        time_slice_us,
         allowed_cores,
         attached_dirs,
         net_mode,
@@ -812,6 +823,7 @@ fn main() {
             priority.as_ref(),
             *guaranteed_cores,
             *spinning_vcpus,
+            *time_slice_us,
             allowed_cores.clone(),
             attached_dirs,
             run_net_overrides_from_cli(
@@ -983,6 +995,7 @@ fn handle_run(
     priority: Option<&PriorityArg>,
     guaranteed_cores: Option<usize>,
     spinning_vcpus: Option<usize>,
+    time_slice_us: Option<u64>,
     allowed_cores: Option<String>,
     attached_dirs: Option<&[config::AttachedDirSpec]>,
     net_overrides: Option<RunNetOverrides>,
@@ -997,6 +1010,7 @@ fn handle_run(
         || priority.is_some()
         || guaranteed_cores.is_some()
         || spinning_vcpus.is_some()
+        || time_slice_us.is_some()
         || allowed_cores.is_some()
         || attached_dirs.is_some()
         || net_overrides.is_some();
@@ -1031,6 +1045,7 @@ fn handle_run(
                 priority.map(|p| p.to_string()).as_deref(),
                 guaranteed_cores,
                 spinning_vcpus,
+                time_slice_us,
                 allowed_cores.clone(),
                 attached_dirs.map(|dirs| dirs.to_vec()),
                 None,
@@ -1088,6 +1103,7 @@ fn handle_run(
             priority: pri,
             guaranteed_cores: guaranteed_cores.unwrap_or(0),
             spinning_vcpus: spinning_vcpus.unwrap_or(0),
+            time_slice_us,
             allowed_cores,
             attached_dirs: attached_dirs.map(|dirs| dirs.to_vec()).unwrap_or_default(),
             net: net_spec_from_run_overrides(net_overrides.as_ref()),
@@ -1111,6 +1127,7 @@ fn handle_run(
             "priority": spec.priority,
             "guaranteed_cores": spec.guaranteed_cores,
             "spinning_vcpus": spec.spinning_vcpus,
+            "time_slice_us": spec.time_slice_us,
             "allowed_cores": spec.allowed_cores.as_ref(),
             "net": build_config_net_json(spec.net.as_ref()),
         });
@@ -1282,6 +1299,8 @@ mod tests {
             "1",
             "--spinning-vcpus",
             "2",
+            "--time-slice-us",
+            "500",
             "--allowed-cores",
             "1-4,7",
         ])
@@ -1292,12 +1311,14 @@ mod tests {
                 max_cores,
                 guaranteed_cores,
                 spinning_vcpus,
+                time_slice_us,
                 allowed_cores,
                 ..
             } => {
                 assert_eq!(max_cores, 4);
                 assert_eq!(guaranteed_cores, 1);
                 assert_eq!(spinning_vcpus, 2);
+                assert_eq!(time_slice_us, Some(500));
                 assert_eq!(allowed_cores.as_deref(), Some("1-4,7"));
             }
             _ => panic!("expected create command"),
@@ -1548,6 +1569,7 @@ mod tests {
             priority: "best_effort".to_string(),
             guaranteed_cores: 0,
             spinning_vcpus: 0,
+            time_slice_us: None,
             allowed_cores: None,
             attached_dirs: Vec::new(),
             net: Some(config::NetSpec {
