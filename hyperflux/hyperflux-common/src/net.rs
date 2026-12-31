@@ -1156,6 +1156,7 @@ pub enum NetError {
     NetworkUnreachable = 5,
     TooManyConns = 6,
     InvalidArg = 7,
+    ConnectionReset = 8,
     Internal = 255,
 }
 
@@ -1170,6 +1171,7 @@ impl core::fmt::Display for NetError {
             Self::NetworkUnreachable => write!(f, "network unreachable"),
             Self::TooManyConns => write!(f, "too many open connections"),
             Self::InvalidArg => write!(f, "invalid argument"),
+            Self::ConnectionReset => write!(f, "connection reset"),
             Self::Internal => write!(f, "internal error"),
         }
     }

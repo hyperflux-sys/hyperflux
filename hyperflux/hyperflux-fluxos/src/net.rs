@@ -2522,14 +2522,14 @@ impl PacketRuntime {
                     data,
                     packet_now_us(),
                     &mut publisher,
-                )?;
+                );
                 drop(publisher);
                 written
             };
             // In worker mode, miss-side polling belongs to the Packet softirq
             // worker. Let the application park so the worker can run at the
             // runqueue head instead of racing it on the same shard lock.
-            if written.is_none() {
+            if matches!(written, Ok(None)) {
                 if packet_softirq_workers_enabled() {
                     schedule_worker = true;
                 } else {
@@ -2541,35 +2541,45 @@ impl PacketRuntime {
                             data,
                             packet_now_us(),
                             &mut publisher,
-                        )?
+                        )
                     };
                 }
             }
-            if let Some(written) = written {
-                if written > 0 {
-                    profile_inc!(try_send_bytes, written as u64);
+            match written {
+                Ok(Some(written)) => {
+                    if written > 0 {
+                        profile_inc!(try_send_bytes, written as u64);
+                    }
+                    // Transmit from the connection path and leave network/timer
+                    // progress to softirqs. Avoid the full Packet poll here; it
+                    // scans RX, timers, and readiness for the whole shard on every
+                    // HTTP response.
+                    shard.flush_tx_after_app_io();
+                    shard.refresh_stream_ready_for_handle(handle.local_id, &handle.conn)?;
+                    (
+                        Ok((written > 0).then_some(written)),
+                        signals,
+                        schedule_worker,
+                    )
                 }
-                // Transmit from the connection path and leave network/timer
-                // progress to softirqs. Avoid the full Packet poll here; it
-                // scans RX, timers, and readiness for the whole shard on every
-                // HTTP response.
-                shard.flush_tx_after_app_io();
-                shard.refresh_stream_ready_for_handle(handle.local_id, &handle.conn)?;
-                ((written > 0).then_some(written), signals, schedule_worker)
-            } else {
-                profile_inc!(try_send_would_block);
-                (None, signals, schedule_worker)
+                Ok(None) => {
+                    profile_inc!(try_send_would_block);
+                    (Ok(None), signals, schedule_worker)
+                }
+                // The poll above may have collected signals for other
+                // connections, so they have to fire in this case too.
+                Err(error) => (Err(error), signals, schedule_worker),
             }
         };
         signals.fire();
-        if result.is_some() {
+        if matches!(result, Ok(Some(_))) {
             packet_softirq_checkpoint_runtime_yield_after_app_progress(handle.shard_id);
         }
         if schedule_worker {
             packet_softirq_schedule_target_lane_after_app_miss(handle.shard_id);
         }
         publish_packet_timer_deadline_from_shards(self.shard_count);
-        Ok(result)
+        result
     }
 
     fn try_recv(
@@ -3866,10 +3876,16 @@ impl TcpStream {
         Self::connect((ip, port))
     }
 
+    /// Sends all of `data`, and waits while the peer has no room for more.
+    ///
+    /// Fails with [`NetError::ConnectionReset`] if the peer resets the
+    /// connection. Some of `data` may have been sent by then.
     pub fn send(&self, data: &[u8]) -> Result<usize, NetError> {
         packet_stream_send(&self.handle, data)
     }
 
+    /// Sends as much of `data` as fits now. `None` means to try again later;
+    /// after a reset it fails like [`send`](Self::send).
     pub fn try_send(&self, data: &[u8]) -> Result<Option<usize>, NetError> {
         packet_stream_try_send(&self.handle, data)
     }

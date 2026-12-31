@@ -759,6 +759,16 @@ impl TcpConn {
         !matches!(self.state, TcpState::TimeWait | TcpState::Closed)
     }
 
+    /// A closed connection never takes data again. Senders need an error here,
+    /// because `None` tells them to wait and a closed connection ends every wait.
+    fn check_not_closed(&self) -> Result<(), NetError> {
+        if self.is_active() {
+            Ok(())
+        } else {
+            Err(NetError::ConnectionReset)
+        }
+    }
+
     fn ends_at_deadline(&self) -> bool {
         matches!(
             self.state,
@@ -1342,6 +1352,7 @@ impl FluxTcpStack {
             return self.try_send_conn_exclusive_retained(conn, data, now_us, publisher);
         }
         let mut conn = conn.lock();
+        conn.check_not_closed()?;
         if conn.tx_exclusive {
             self.update_conn_timer_deadline(&mut conn);
             return Ok(None);
@@ -1424,6 +1435,7 @@ impl FluxTcpStack {
     ) -> Result<Option<usize>, NetError> {
         let write_budget = {
             let mut conn = conn_ref.lock();
+            conn.check_not_closed()?;
             if conn.tx_exclusive {
                 self.update_conn_timer_deadline(&mut conn);
                 return Ok(None);
@@ -4651,6 +4663,44 @@ mod tests {
         let view = parse_tcp_packet(&probe).expect("parse probe");
         assert_eq!(view.tcp.seq, server_next.wrapping_sub(1));
         assert_eq!(view.payload_len, 0);
+    }
+
+    #[test]
+    fn sending_fails_after_the_client_resets() {
+        let mut stack = FluxTcpStack::new(config());
+        let (_listener, conn, server_next) = establish_passive(&mut stack, 1);
+        let handle = stack.conn_handle(conn).expect("connection handle");
+        let mut publisher = PreparedTestPublisher::default();
+
+        // The client's window is full, so the sender has to wait.
+        let full =
+            tcp_test_frame_with_options(CLIENT_ISN + 2, server_next, TCP_ACK, &[], None, None, 0);
+        assert!(stack.process_frame(&full, 50));
+        assert_eq!(stack.try_send(conn, b"x", 60), Ok(None));
+        assert_eq!(
+            stack.try_send_handle_with_publisher(&handle, b"x", 60, &mut publisher),
+            Ok(None)
+        );
+        assert!(!stack.ready_state(conn).unwrap().closed);
+
+        let rst = tcp_test_frame(CLIENT_ISN + 1, 0, TCP_RST, &[], None);
+        assert!(stack.process_frame(&rst, 70));
+        assert!(stack.ready_state(conn).unwrap().closed);
+        let reset = Err(NetError::ConnectionReset);
+        assert_eq!(stack.try_send(conn, b"x", 80), reset);
+        assert_eq!(
+            stack.try_send_handle_with_publisher(&handle, b"x", 80, &mut publisher),
+            reset
+        );
+
+        // Another thread may be in the middle of a send.
+        set_conn_tx_exclusive(&stack, conn, true);
+        assert_eq!(stack.try_send(conn, b"x", 90), reset);
+        assert_eq!(
+            stack.try_send_handle_with_publisher(&handle, b"x", 90, &mut publisher),
+            reset
+        );
+        assert!(publisher.frames.is_empty());
     }
 
     #[test]

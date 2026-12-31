@@ -27,6 +27,8 @@ const NET_API_SERVER_IP_U32: u32 = 0x0a4d_0018;
 const NET_API_CLIENT_IP_U32: u32 = 0x0a4d_0019;
 const SERVE_SERVER_IP_U32: u32 = 0x0a4d_001c;
 const SERVE_CLIENT_IP_U32: u32 = 0x0a4d_001d;
+const RESET_SERVER_IP_U32: u32 = 0x0a4d_0020;
+const RESET_CLIENT_IP_U32: u32 = 0x0a4d_0021;
 const STRESS_BULK_LEN: usize = 256 * 1024;
 const STRESS_CONNECTIONS: usize = 4;
 const STRESS_PAYLOAD_FLOOR: u64 = (STRESS_BULK_LEN * STRESS_CONNECTIONS * 2) as u64;
@@ -713,6 +715,59 @@ fn packet_serve_goes_on_after_refusing_connections() {
     }
 
     destroy_vm(&daemon, client_vm);
+    destroy_vm(&daemon, server_vm);
+    wait_for_vm_count(&daemon, 0, Duration::from_secs(5));
+    daemon.stop();
+}
+
+/// A VM that takes over the address of a vanished client does not know its
+/// connection, so it answers the server's next packet with a reset.
+#[test]
+fn packet_blocked_send_fails_when_the_connection_is_reset() {
+    let Some(daemon) = spawn_packet_daemon(2) else {
+        return;
+    };
+
+    let server_vm = create_packet_vm(
+        &daemon,
+        RESET_SERVER_IP_U32,
+        [0x02, 0x00, 0x00, 0x00, 0x77, 0x20],
+    );
+    boot_vm(&daemon, server_vm, "packet_reset_server");
+    wait_for_serial(
+        &daemon,
+        server_vm,
+        "packet_reset_server: listening",
+        Duration::from_secs(20),
+    );
+
+    let client_mac = [0x02, 0x00, 0x00, 0x00, 0x77, 0x21];
+    let client_vm = create_packet_vm(&daemon, RESET_CLIENT_IP_U32, client_mac);
+    boot_vm(&daemon, client_vm, "packet_reset_client");
+    wait_for_serial(
+        &daemon,
+        server_vm,
+        "packet_reset_server: sending",
+        Duration::from_secs(20),
+    );
+    // The client's window fills up, and the server has nothing to do but wait.
+    assert!(
+        wait_for_zero_active_vcpus(&daemon, server_vm, Duration::from_secs(20)),
+        "the server never waited for the client"
+    );
+    destroy_vm(&daemon, client_vm);
+    wait_for_vm_count(&daemon, 1, Duration::from_secs(5));
+
+    let replacement_vm = create_packet_vm(&daemon, RESET_CLIENT_IP_U32, client_mac);
+    boot_vm(&daemon, replacement_vm, "packet_teardown_server");
+    wait_for_serial(
+        &daemon,
+        server_vm,
+        "packet_reset_server: success",
+        Duration::from_secs(20),
+    );
+
+    destroy_vm(&daemon, replacement_vm);
     destroy_vm(&daemon, server_vm);
     wait_for_vm_count(&daemon, 0, Duration::from_secs(5));
     daemon.stop();
