@@ -102,7 +102,7 @@ The settings under test:
 | --- | --- | ---: | --- |
 | `FLUXION_POLL_US` | `poll_interval_us` | 10 us | Zero disables the slow-pass time gate; it does not disable allocation. Every-iteration wake/grant/control work continues for all values. |
 | `FLUXION_MIN_HOLD_US` | `min_hold_time` | 100 us | Per-core elapsed ownership guard. Zero removes the time guard; other donor eligibility conditions remain. |
-| `FLUXION_COOLDOWN_MS` | `cooldown_ms` | 500 ms | Directed donor/recipient pair guard, timestamped when a decision is planned. Zero expires pair entries immediately. LC reclaim of BE surplus bypasses this guard; the separate 50 ms fast-reclaim retry guard is unchanged. |
+| `FLUXION_COOLDOWN_MS` | `cooldown_ms` | 500 ms | Directed donor/recipient pair guard, timestamped when a decision is planned. Zero expires pair entries immediately. LC reclaim of BE surplus bypasses this guard. A VM with work and no core only waits until the donor has had its core for 1 ms; the separate 50 ms fast-reclaim retry guard is unchanged. |
 
 Definitions are in `hyperflux/hyperflux-vmm/src/orchestrator.rs`, environment
 parsing and effective startup logging in `hyperflux/fluxion/src/main.rs`, and

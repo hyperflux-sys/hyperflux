@@ -91,6 +91,10 @@ collection. Host startup markers and warm provenance own startup timing;
   no more cores, work that has waited for a turn (1 ms) takes the core of the sibling
   that has had one the longest. Every vCPU with work must run after a bounded time,
   whatever the threads of the others do.
+  A VM without any core takes turns too: it gets the core of a VM of the same or a lower
+  class after a turn, not after the pair cooldown, which only holds back extra cores. The
+  VM that got a core the longest ago is next, not the one with the most urgent work:
+  packets always look urgent. Prefer a donor that keeps another core.
   An LC VM under ordinary pressure gets one
   grant per pass and none while a granted vCPU is still `Activating`: the delay
   it was granted for stays visible until that vCPU runs. Delay at the

@@ -239,6 +239,8 @@ pub struct ControlPlane {
     /// The vCPU that got a core last. The planner goes on from there, so that all vCPUs
     /// with waiting threads have a turn.
     last_woken: AtomicUsize,
+    /// When that was, as a value of the host's TSC. 0 means never.
+    last_woken_at: AtomicU64,
     host_times: Vec<HostTimes>,
     /// The epoch of `host_times`.
     created: Instant,
@@ -328,6 +330,7 @@ impl ControlPlane {
             runtime_yield_region,
             vcpu_stats,
             last_woken: AtomicUsize::new(num_vcpus.saturating_sub(1)),
+            last_woken_at: AtomicU64::new(0),
             host_times: (0..num_vcpus).map(|_| HostTimes::default()).collect(),
             created: Instant::now(),
             num_vcpus,
@@ -353,6 +356,7 @@ impl ControlPlane {
             runtime_yield_region: std::ptr::null_mut(),
             vcpu_stats: std::ptr::null_mut(),
             last_woken: AtomicUsize::new(0),
+            last_woken_at: AtomicU64::new(0),
             host_times: Vec::new(),
             created: Instant::now(),
             num_vcpus: 0,
@@ -1024,6 +1028,8 @@ impl ControlPlane {
                     ));
                 }
                 self.last_woken.store(vcpu_id, Ordering::Relaxed);
+                self.last_woken_at
+                    .store(crate::host_tsc::host_tsc_now(), Ordering::Relaxed);
                 self.write_status(vcpu_id, ControlStatus::Idle);
                 self.write_command(vcpu_id, ControlCommand::Activate);
                 // A stopped guest may have read the park request already and
@@ -1165,6 +1171,10 @@ impl ControlPlane {
 
     pub fn last_woken(&self) -> usize {
         self.last_woken.load(Ordering::Relaxed)
+    }
+
+    pub fn last_woken_at(&self) -> u64 {
+        self.last_woken_at.load(Ordering::Relaxed)
     }
 
     /// What the guest counts and measures for people and tests. Nothing decides by it.

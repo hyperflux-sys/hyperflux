@@ -812,6 +812,72 @@ fn pinned_threads_share_one_core(num_vcpus: usize, args: &[&str]) {
     daemon.stop();
 }
 
+/// None of them ever gives way, and they all have the same priority.
+#[cfg(not(feature = "cooperative-only"))]
+#[test]
+fn test_daemon_e2e_busy_vms_share_the_only_core_equally() {
+    init_test_tracing();
+    let daemon = FluxionDaemonHandle::spawn(available_cores()[..1].to_vec());
+    let vms = ["busy-0", "busy-1", "busy-2"];
+    for vm in vms {
+        create_vm(&daemon, vm, 1, 32);
+        let resp = daemon.send_cmd(&ApiCommand::Boot {
+            vm: vm.into(),
+            elf_path: guest_app_path("adversarial_donor_compute")
+                .to_str()
+                .unwrap()
+                .to_owned(),
+            attached_dirs: Vec::new(),
+            args: Vec::new(),
+            env: Vec::new(),
+        });
+        assert!(resp.success, "Boot failed: {:?}", resp.message);
+    }
+    for vm in vms {
+        let runs = wait_until(Duration::from_secs(10), || {
+            serial_output(&daemon, vm).contains("worker active")
+        });
+        assert!(runs, "{vm} got no core");
+    }
+
+    let core_time = || {
+        let stats = daemon
+            .send_cmd(&ApiCommand::CoreStats)
+            .data
+            .expect("core stats");
+        let vms = stats["vms"].as_array().expect("VMs").iter();
+        vms.map(|vm| {
+            let cores = vm["cores"].as_array().expect("cores").iter();
+            cores
+                .map(|core| core["busy_ns"].as_u64().expect("a time"))
+                .sum::<u64>()
+        })
+        .collect::<Vec<_>>()
+    };
+    let before = core_time();
+    let mut shares = Vec::new();
+    let long_enough = wait_until(Duration::from_secs(20), || {
+        shares = core_time()
+            .iter()
+            .zip(&before)
+            .map(|(a, b)| a - b)
+            .collect();
+        shares.iter().sum::<u64>() > 600_000_000
+    });
+    assert!(long_enough, "{shares:?}");
+    let equal_share = shares.iter().sum::<u64>() / 3;
+    assert!(
+        shares.iter().all(|&share| share > equal_share * 3 / 4),
+        "core time in ns: {shares:?}"
+    );
+
+    for vm in vms {
+        let resp = daemon.send_cmd(&ApiCommand::Destroy { vm: vm.into() });
+        assert!(resp.success, "Destroy failed: {:?}", resp.message);
+    }
+    daemon.stop();
+}
+
 /// A latency-critical VM takes one of two cores from another VM. One vCPU of that VM
 /// runs a pinned thread and has an empty queue, the other one has movable threads. The
 /// pinned thread has to go on: nothing else can run it.

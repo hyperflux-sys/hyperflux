@@ -14,7 +14,9 @@
 //!
 //! The scenario uses the same synthetic-VmMetrics factory pattern as
 //! `orchestrator_policy_tests.rs` and `orchestrator_guaranteed_floor_tests.rs`:
-//! two VMs (best-effort donor and best-effort needer) with static metrics.
+//! two VMs (best-effort donor and best-effort needer) with static metrics. The needer has a
+//! core and wants another one. One without any core only waits for a turn; see the unit
+//! tests of the orchestrator.
 //! Latency-critical reclaim from non-LC surplus intentionally bypasses this
 //! directed-pair cooldown once current grant-threshold pressure is visible; that
 //! priority path is covered by orchestrator unit tests.
