@@ -8,11 +8,17 @@
 #![no_std]
 #![no_main]
 
+extern crate alloc;
+
+use alloc::boxed::Box;
+use alloc::sync::Arc;
+use core::sync::atomic::{AtomicUsize, Ordering};
 use core::time::Duration;
 
 use hyperflux_fluxos::net::{TcpListener, TcpStream, tcp_listen};
 use hyperflux_fluxos::serial_println;
-use hyperflux_fluxos::time::Instant;
+use hyperflux_fluxos::spawn_closure;
+use hyperflux_fluxos::time::{Instant, sleep};
 
 hyperflux_fluxos::entry!(main);
 
@@ -29,6 +35,28 @@ fn recv_request<const LEN: usize>(stream: &TcpStream) -> [u8; LEN] {
         received += n;
     }
     request
+}
+
+/// Lets two threads wait for data on `stream` and then tells the client on `other`.
+/// Returns how much each thread got.
+fn recv_on_two_threads(stream: &Arc<TcpStream>, other: &TcpStream) -> [usize; 2] {
+    let threads = [(); 2].map(|()| {
+        let stream = Arc::clone(stream);
+        let received = Arc::new(AtomicUsize::new(usize::MAX));
+        let result = Arc::clone(&received);
+        let thread = spawn_closure(Box::new(move || {
+            let n = stream.recv(&mut [0]).expect("recv should succeed");
+            result.store(n, Ordering::Release);
+        }))
+        .expect("spawn a thread");
+        (thread, received)
+    });
+    sleep(Duration::from_millis(50));
+    assert_eq!(other.send(b"WAIT").expect("send should succeed"), 4);
+    threads.map(|(thread, received)| {
+        thread.join();
+        received.load(Ordering::Acquire)
+    })
 }
 
 fn main() {
@@ -83,7 +111,11 @@ fn main() {
     }
     assert_eq!(a.send(b"DONE").expect("send should succeed"), 4);
 
-    a.close();
+    let a = Arc::new(a);
+    assert_eq!(recv_on_two_threads(&a, &b), [1, 1]);
+    assert_eq!(recv_on_two_threads(&a, &b), [0, 0], "the client has closed");
+
+    drop(a);
     b.close();
     listener.close();
     serial_println!("api_net_listener: success");

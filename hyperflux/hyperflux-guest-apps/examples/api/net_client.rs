@@ -93,6 +93,12 @@ fn main() {
     assert_eq!(b.send(&(sent as u32).to_be_bytes()), Ok(4));
     assert_eq!(&recv_reply(&a), b"DONE");
 
+    // One packet for two threads of the server. It is told on B that both wait.
+    assert_eq!(&recv_reply(&b), b"WAIT");
+    assert_eq!(a.send(b"xy").expect("send should succeed"), 2);
+    // Both wait again, now for the end of the connection.
+    assert_eq!(&recv_reply(&b), b"WAIT");
+
     b.close();
     a.close();
     serial_println!("api_net_client: success");
