@@ -67,6 +67,7 @@ const GUEST_APPS_EXAMPLES: &[&str] = &[
     "packet_teardown_server",
     "packet_teardown_client",
     "packet_reset_server",
+    "packet_sleep_server",
     "packet_reset_client",
     "packet_wait_pressure_server",
     "packet_wait_pressure_client",

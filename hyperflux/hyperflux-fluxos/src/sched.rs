@@ -64,8 +64,6 @@ static TEST_PROBE_PORT: AtomicU16 = AtomicU16::new(0);
 #[unsafe(link_section = ".data.fluxos_read_mostly")]
 static HLT_YIELD_NOTIFY: AtomicU8 = AtomicU8::new(HLT_YIELD_NOTIFY_UNINIT);
 #[unsafe(link_section = ".data.fluxos_read_mostly")]
-static EXTERNAL_IO_YIELD_WITH_SLEEPERS: AtomicU8 = AtomicU8::new(HLT_YIELD_NOTIFY_UNINIT);
-#[unsafe(link_section = ".data.fluxos_read_mostly")]
 static RUNTIME_YIELD_GEN: AtomicU8 = AtomicU8::new(HLT_YIELD_NOTIFY_UNINIT);
 #[unsafe(link_section = ".data.fluxos_read_mostly")]
 static LOCAL_HANDOFF_QUEUE: AtomicU8 = AtomicU8::new(HLT_YIELD_NOTIFY_UNINIT);
@@ -320,27 +318,6 @@ fn hlt_yield_notify_enabled() -> bool {
     enabled
 }
 
-fn external_io_yield_with_sleepers_enabled() -> bool {
-    match EXTERNAL_IO_YIELD_WITH_SLEEPERS.load(Ordering::Acquire) {
-        HLT_YIELD_NOTIFY_ENABLED => return true,
-        HLT_YIELD_NOTIFY_DISABLED => return false,
-        _ => {}
-    }
-
-    let enabled =
-        crate::fluxos::runtime::internal_env_var("HYPERFLUX_EXTERNAL_IO_YIELD_WITH_SLEEPERS")
-            .is_some_and(env_bool_enabled);
-    EXTERNAL_IO_YIELD_WITH_SLEEPERS.store(
-        if enabled {
-            HLT_YIELD_NOTIFY_ENABLED
-        } else {
-            HLT_YIELD_NOTIFY_DISABLED
-        },
-        Ordering::Release,
-    );
-    enabled
-}
-
 fn runtime_yield_generation_enabled() -> bool {
     match RUNTIME_YIELD_GEN.load(Ordering::Acquire) {
         HLT_YIELD_NOTIFY_ENABLED => return true,
@@ -515,22 +492,13 @@ fn release_resident_counter(counter: &AtomicUsize) {
     }
 }
 
-fn should_yield_for_external_io_waiters_policy(
-    blocked_threads: usize,
-    external_io_blocked: usize,
-    has_sleepers: bool,
-    packet_progress_due: bool,
-    yield_with_sleepers: bool,
-) -> bool {
-    // External Packet waiters depend on host-published progress. If this
-    // scheduler has no runnable work and no local Packet work to drain, staying
-    // guest-Running in HLT can hide the lane from Fluxion's Packet wake path.
-    // The sleeper guard remains the default for generic guest timers, but the
-    // diagnostic switch also exposes Packet TCP timer sleepers to that path.
-    blocked_threads > 0
-        && external_io_blocked > 0
-        && (!has_sleepers || yield_with_sleepers)
-        && !packet_progress_due
+/// Whether a timed wait ends too soon for the vCPU to give up its core until then.
+/// The host needs tens of microseconds to take the core and to give one back.
+fn sleep_ends_soon(first_deadline_tsc: Option<u64>, now_tsc: u64, tsc_khz: u64) -> bool {
+    const WORTH_YIELDING: Duration = Duration::from_micros(100);
+    first_deadline_tsc.is_some_and(|deadline| {
+        deadline.saturating_sub(now_tsc) < duration_to_cycles(WORTH_YIELDING, tsc_khz)
+    })
 }
 
 fn should_defer_ready_resume(
@@ -2611,16 +2579,15 @@ impl Scheduler {
     fn should_yield_for_external_io_waiters(
         blocked_threads: usize,
         external_io_blocked: usize,
-        has_sleepers: bool,
+        sleep_ends_soon: bool,
         packet_progress_due: bool,
     ) -> bool {
-        should_yield_for_external_io_waiters_policy(
-            blocked_threads,
-            external_io_blocked,
-            has_sleepers,
-            packet_progress_due,
-            false,
-        )
+        // External Packet waiters depend on host-published progress. If this
+        // scheduler has no runnable work and no local Packet work to drain, staying
+        // guest-Running in HLT can hide the lane from Fluxion's Packet wake path.
+        // The host also wakes the vCPU for the first thread that sleeps here; see
+        // `publish_sleep_deadline`.
+        blocked_threads > 0 && external_io_blocked > 0 && !sleep_ends_soon && !packet_progress_due
     }
 
     pub fn enter_parking(&mut self) {
@@ -3832,7 +3799,7 @@ impl Scheduler {
                 if Self::should_yield_for_external_io_waiters(
                     blocked_threads,
                     external_io_blocked,
-                    !self.sleepers.is_empty() && !external_io_yield_with_sleepers_enabled(),
+                    sleep_ends_soon(self.sleepers.first_deadline(), read_tsc(), self.tsc_khz),
                     crate::net::packet_softirq_due_before_yield(self.vcpu_id),
                 ) {
                     if crate::net::packet_idle_poll_before_yield(self.vcpu_id, self.tsc_khz) {
@@ -5068,7 +5035,7 @@ mod sched_oldest_ready_tests {
     }
 
     #[test]
-    fn external_io_waiters_do_not_yield_over_local_timers_or_due_packet_work() {
+    fn external_io_waiters_do_not_yield_over_short_sleeps_or_due_packet_work() {
         assert!(!Scheduler::should_yield_for_external_io_waiters(
             2, 1, true, false
         ));
@@ -5078,13 +5045,13 @@ mod sched_oldest_ready_tests {
     }
 
     #[test]
-    fn external_io_waiters_can_yield_over_sleepers_for_packet_diagnostic() {
-        assert!(should_yield_for_external_io_waiters_policy(
-            2, 1, true, false, true
-        ));
-        assert!(!should_yield_for_external_io_waiters_policy(
-            2, 1, true, true, true
-        ));
+    fn only_a_short_sleep_keeps_the_core() {
+        const TSC_KHZ: u64 = 1_000_000; // One cycle takes 1 ns.
+        let ends_soon = |deadline| sleep_ends_soon(deadline, 1_000_000, TSC_KHZ);
+        assert!(!ends_soon(None), "nothing sleeps");
+        assert!(ends_soon(Some(1_000_000 + 99_999)));
+        assert!(ends_soon(Some(1)), "the time is up already");
+        assert!(!ends_soon(Some(1_000_000 + 100_000)));
     }
 
     #[test]
