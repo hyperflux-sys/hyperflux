@@ -381,6 +381,9 @@ pub struct RuntimeCongestionSignal {
     pub external_wake_pending: bool,
     pub packet_parked_executor_busy: bool,
     pub packet_parked_executor_busy_lane_mask: u64,
+    /// The vCPUs that should look at the network again: a lane they handle has unread
+    /// packets and the guest has taken none for a time slice, or a Packet timer is due.
+    pub packet_neglected_vcpu_mask: u64,
 }
 
 impl RuntimeCongestionSignal {

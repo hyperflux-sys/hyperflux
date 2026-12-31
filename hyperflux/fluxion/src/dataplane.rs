@@ -5265,13 +5265,14 @@ impl Dataplane {
     /// Interrupt the threads of a VM that have used up their time slice while other work
     /// waits that their vCPU could run instead.
     ///
-    /// That is a ready thread on the same vCPU, one whose sleep there is over, or a
-    /// movable thread on a vCPU without a core. A vCPU takes over the last kind whenever it
-    /// looks for work, so one of them is enough for that.
+    /// That is a ready thread on the same vCPU, one whose sleep there is over, network work
+    /// that the vCPU handles, or a movable thread on a vCPU without a core. A vCPU takes
+    /// over the last kind whenever it looks for work, so one of them is enough for that.
     ///
-    /// Received packets and free TX space do not count, so a thread that waits for the
-    /// network goes on only once its vCPU looks at the network again. That does not happen
-    /// while another thread computes there without a pause.
+    /// The guest looks at the network only between threads. While one computes, the threads
+    /// that wait for the network and the network stack itself, which answers new connections
+    /// and sends lost packets again, need this interrupt. Free TX space does not count: the
+    /// peer answers what was sent before, and then there are packets to read.
     ///
     /// Work that only a vCPU without a core can run needs the core itself; see
     /// `Orchestrator::plan_reallocations`.
@@ -5318,7 +5319,10 @@ impl Dataplane {
                 vm.time_slice_checks[vcpu.vcpu_id] = host_now_tsc + left_cycles;
                 continue;
             }
-            let work_here = vcpu.runqueue_depth > 0 || ns_since(lane.sleep_deadline_tsc) > 0;
+            let network = metric.runtime_congestion.packet_neglected_vcpu_mask;
+            let work_here = vcpu.runqueue_depth > 0
+                || ns_since(lane.sleep_deadline_tsc) > 0
+                || (vcpu.vcpu_id < 64 && network & 1 << vcpu.vcpu_id != 0);
             if !(work_here || work_without_core) || !Self::active_preempt_ready(vm, vcpu.vcpu_id) {
                 continue;
             }
@@ -5675,16 +5679,26 @@ impl Dataplane {
         }
 
         let timer_delay_ns = self.packet_runtime_timer_delay_ns(vm_idx, host_now_tsc);
+        let time_slice = self.vms[vm_idx].time_slice;
         let backend = self.vms[vm_idx].net_backend();
-        let (pressure, wake_interest) = {
+        let (pressure, neglected_lanes, wake_interest) = {
             let mut backend = match backend.lock() {
                 Ok(backend) => backend,
                 Err(_) => return RuntimeCongestionSignal::default(),
             };
-            (
-                backend.packet_queue_pressure_snapshot(host_now_tsc),
-                backend.wake_interest_snapshot(),
-            )
+            let pressure = backend.packet_queue_pressure_snapshot(host_now_tsc);
+            let neglected_lanes = match (&pressure, time_slice) {
+                (Some(pressure), Some(time_slice)) => {
+                    let slice_cycles =
+                        time_slice.as_micros() as u64 * self.host_tsc_khz.get() / 1_000;
+                    backend.packet_rx_lanes_untouched_since(
+                        pressure.rx_busy_lane_mask,
+                        host_now_tsc.saturating_sub(slice_cycles),
+                    )
+                }
+                _ => 0,
+            };
+            (pressure, neglected_lanes, backend.wake_interest_snapshot())
         };
         let rx_waiters = wake_interest
             .as_ref()
@@ -5708,7 +5722,7 @@ impl Dataplane {
                 self.preferred_packet_progress_lane(vm_idx),
             );
         }
-        self.congestion_from_packet_snapshot(
+        let mut signal = self.congestion_from_packet_snapshot(
             vm_idx,
             pressure,
             rx_waiters,
@@ -5719,7 +5733,17 @@ impl Dataplane {
             pending_lane_mask,
             timer_lane,
             host_now_tsc,
-        )
+        );
+        signal.packet_neglected_vcpu_mask = Self::packet_progress_owner_mask(
+            pressure.lane_count,
+            active_lane_mask | pending_lane_mask,
+            neglected_lanes,
+        );
+        if timer_delay_ns > 0 {
+            // The guest does not tell whose timer it is.
+            signal.packet_neglected_vcpu_mask |= active_lane_mask;
+        }
+        signal
     }
 
     #[doc(hidden)]

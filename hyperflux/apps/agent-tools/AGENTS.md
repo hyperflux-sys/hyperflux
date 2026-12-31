@@ -56,8 +56,8 @@ parser does not expand macros, so it misses some definitions that macros hide.
   recursive library can nest. Running out of memory does too, so limit what one call can
   use, and what all calls use together with `tool_server::Limit`.
   At most 16 calls run at the same time. The limits here are for a VM with 1 GB.
-- A thread keeps its vCPU until it waits or yields. In a long loop, call
-  `std::thread::yield_now()`, or other callers wait.
+- A thread that computes keeps its vCPU for its time slice. In a long loop, call
+  `std::thread::yield_now()` if other callers should not wait that long.
 - Results are for a model to read. Build them with `tool_server::Output`, which stops
   at a useful length and says that something is missing.
 - An error should tell the model what to do differently.

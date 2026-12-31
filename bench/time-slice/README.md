@@ -15,15 +15,15 @@ VMs and 1000 µs for best-effort VMs.
   guest several microseconds. After it, the next thread may have to load its data into the
   CPU caches again.
 - **0** turns the interrupts off. A thread that never waits or yields then keeps its vCPU
-  for as long as it computes. Other threads, also those whose `sleep` is over, wait until
-  then, unless another vCPU of the VM can run them. Use it only for programs whose threads
-  all give way.
+  for as long as it computes. Other threads, also those whose `sleep` is over or for whom
+  data has arrived, wait until then, unless another vCPU of the VM can run them. Use it
+  only for programs whose threads all give way.
 
 The smallest slice is 10 µs, because Fluxion does not look more often than that. How often
 it looks also limits how exact a short slice is.
 
-The slice only matters while more threads want to run than the VM has running vCPUs. A
-thread that has its vCPU for itself is not interrupted.
+The slice only matters while more threads want to run than the VM has running vCPUs, or
+while packets arrive. A thread that has its vCPU for itself is not interrupted.
 
 ## Run
 
