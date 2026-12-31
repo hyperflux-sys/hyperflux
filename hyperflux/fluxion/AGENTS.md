@@ -19,22 +19,23 @@ also enter scheduler-owned wake handling.
 - `Activating(core)` reserves a core while backend admission is pending. It becomes
   active capacity only on completion. Use control-plane semantic helpers for idle,
   explicit-wake, and reclaim-safe states; see [VMM](../hyperflux-vmm/AGENTS.md).
-- `ManagedVm.vm` must be declared before `control` for drop safety. Cold teardown
-  waits for every vCPU thread to exit before joining. Warm teardown waits for all
-  persistent threads to park before reuse; repeatedly abort kFlux waiters and
-  signal threads until the shutdown boundary is reached.
+- `ManagedVm.vm` must be declared before `control` for drop safety. A VM may only be
+  freed when all its vCPU threads have exited, and a warm shell only be reused when they
+  have parked. Repeatedly abort kFlux waiters and signal threads until then.
 - A guest that stops its own VM (panic, KVM shutdown, vCPU error) ends only one vCPU
   thread. `cleanup_stopped_vms()` ends the others from the slow pass without waiting
-  for them; the VM keeps its cores until the last one is gone.
+  for them; each keeps its core until it is gone or sleeps in the host.
 - SIGTERM and SIGINT request the same orderly teardown as the `shutdown`
   command; a second signal ends the process at once. Teardown frees every VM's
   memory and can take seconds, so stop tooling should wait for the daemon to
   exit after a delivered shutdown before signalling it.
 - `main()` holds the `ControlFiles` and drops them last, which removes the socket and
   the pidfile. After a crash the next start replaces them; never write into old ones.
-- Destroy stops a VM's threads on the dataplane thread, then hands the VM to the
+- Destroy takes a VM off its cores on the dataplane thread, then hands the VM to the
   warm pool's recycler thread with `WarmPool::retire()`. Freeing a VM or cleaning
   its shell there would stop scheduling and packet forwarding for every other VM.
+  So would waiting for a thread that sleeps in a system call, which nobody can end:
+  it loses its core, and the recycler keeps the VM until the call is over.
 - The recycler runs full `Vm::reset()` before pool reuse and drops a shell if the
   reset or the pre-warm fails. A warm shell cannot carry tenant state into another VM.
 - Pre-warm runs a vCPU on the control core. Never activate a vCPU through kFlux on

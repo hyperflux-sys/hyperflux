@@ -3364,33 +3364,84 @@ fn check_reads_survive_core_losses(cores: Vec<usize>, kflux: Option<Arc<KfluxHan
     );
 }
 
-/// Takes a core for good and destroys the VM, both during the same wait on the host.
+/// Ends a VM while its only vCPU waits on the host. Nobody waits for that: the core is free
+/// at once, and the memory when the wait is over.
 #[cfg(not(feature = "cooperative-only"))]
 fn check_vm_goes_away_during_a_host_wait(cores: Vec<usize>, kflux: Option<Arc<KfluxHandle>>) {
-    let (mut dataplane, _files) = dataplane_with_reading_vm(&cores, 1, kflux);
-    let wait = HostWaitGateGuard::enable();
-    assert!(ManagedVm::test_wait_for_host_wait_gate_entry(
-        Duration::from_secs(5)
-    ));
-    let taken = dataplane.cmd_deschedule(0, 0);
-    assert!(taken.success, "{taken:?}");
-    assert_eq!(dataplane.vms[0].control.vcpu_state(0), VcpuState::Detached);
-    // Nobody else needs the core, so only the host can say that it is free.
-    assert!(
+    let core_is_free = |dataplane: &mut Dataplane| {
         wait_until(Duration::from_secs(5), || {
             dataplane.rebuild_free_core_pool();
             dataplane.free_core_scratch.contains(cores[0])
+        })
+    };
+    let waiting_vm = || {
+        let (dataplane, files) = dataplane_with_reading_vm(&cores, 1, kflux.clone());
+        let wait = HostWaitGateGuard::enable();
+        assert!(ManagedVm::test_wait_for_host_wait_gate_entry(
+            Duration::from_secs(5)
+        ));
+        (dataplane, files, wait)
+    };
+
+    for core_is_taken_before in [true, false] {
+        let (mut dataplane, _files, wait) = waiting_vm();
+        if core_is_taken_before {
+            let taken = dataplane.cmd_deschedule(0, 0);
+            assert!(taken.success, "{taken:?}");
+            assert_eq!(dataplane.vms[0].control.vcpu_state(0), VcpuState::Detached);
+            // Nobody else needs the core, so only the host can say that it is free.
+            assert!(core_is_free(&mut dataplane), "the core did not become free");
+        }
+        let destroyed = dataplane.cmd_destroy(0);
+        assert!(destroyed.success, "{destroyed:?}");
+        assert!(core_is_free(&mut dataplane), "the core did not become free");
+        assert_eq!(dataplane.host_wait_core_releases, 1);
+        // The recycler goes on with other work, but not with this VM.
+        std::thread::sleep(Duration::from_millis(50));
+        dataplane.warm_pool.collect_recycled();
+        assert_eq!(dataplane.warm_pool.recycling(), 1);
+        drop(wait);
+        dataplane.warm_pool.wait_for_recycling();
+    }
+
+    // The guest itself stops the VM, on another vCPU.
+    let (mut dataplane, _files, wait) = waiting_vm();
+    dataplane.vms[0].request_shutdown();
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            dataplane.cleanup_stopped_vms();
+            dataplane.host_wait_core_releases == 1
         }),
-        "the core did not become free"
+        "states={:?}",
+        vcpu_states(&dataplane.vms[0])
+    );
+    assert!(core_is_free(&mut dataplane), "the core did not become free");
+    assert_eq!(dataplane.vms[0].status, VmStatus::Running, "not gone yet");
+    drop(wait);
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            dataplane.cleanup_stopped_vms();
+            dataplane.vms[0].status == VmStatus::Stopped
+        }),
+        "states={:?}",
+        vcpu_states(&dataplane.vms[0])
     );
 
-    let end_of_wait = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(50));
-        drop(wait);
-    });
-    let destroyed = dataplane.cmd_destroy(0);
-    assert!(destroyed.success, "{destroyed:?}");
-    end_of_wait.join().expect("end the wait");
+    // Fluxion ends. In this process, the VM is freed later.
+    let users = |kflux: &Option<Arc<KfluxHandle>>| kflux.as_ref().map_or(0, Arc::strong_count);
+    let users_before = users(&kflux);
+    let (mut dataplane, _files, wait) = waiting_vm();
+    let part_of_vm = dataplane.vms[0].control.core_usage().clone();
+    assert!(dataplane.test_shutdown_all_vms_for_teardown());
+    drop(dataplane);
+    assert!(Arc::strong_count(&part_of_vm) > 1, "its thread still waits");
+    drop(wait);
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            Arc::strong_count(&part_of_vm) == 1 && users(&kflux) == users_before
+        }),
+        "the VM is still in memory"
+    );
 }
 
 #[cfg(not(feature = "cooperative-only"))]
