@@ -531,6 +531,24 @@ impl InteractiveVm {
         Ok(())
     }
 
+    /// Waits until the vCPU gives up its core after `request_forced_park`. FluxOS drops
+    /// a request that arrives while it switches threads, so this asks again, like
+    /// Fluxion.
+    pub fn wait_for_forced_park(&self, vcpu_id: usize, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while !self
+            .control
+            .bounded_wait_park_ack(vcpu_id, Duration::from_millis(1))
+        {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            self.forced_preemption.request(vcpu_id);
+            self.interrupt_vcpu(vcpu_id);
+        }
+        true
+    }
+
     pub fn assert_forced_park_cycle(&self, vcpu_id: usize, expected_marker: &str) {
         self.request_forced_park(vcpu_id)
             .expect("request forced park");

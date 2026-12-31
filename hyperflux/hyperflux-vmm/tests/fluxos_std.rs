@@ -252,11 +252,7 @@ fn preempt(vm: &InteractiveVm, vcpu: usize) {
         true
     });
     assert!(
-        requested
-            && (!parking
-                || vm
-                    .control
-                    .bounded_wait_park_ack(vcpu, Duration::from_secs(1))),
+        requested && (!parking || vm.wait_for_forced_park(vcpu, Duration::from_secs(1))),
         "vCPU {vcpu} did not give up its core. State: {:?}, status: {:?}, serial:\n{}",
         vm.control.vcpu_state(vcpu),
         vm.control.check_status(vcpu),
