@@ -175,6 +175,14 @@ name = "packet_teardown_client"
 path = "examples/packet_teardown_client.rs"
 
 [[example]]
+name = "packet_reset_server"
+path = "examples/packet_reset_server.rs"
+
+[[example]]
+name = "packet_reset_client"
+path = "examples/packet_reset_client.rs"
+
+[[example]]
 name = "packet_wait_pressure_server"
 path = "examples/packet_wait_pressure_server.rs"
 
