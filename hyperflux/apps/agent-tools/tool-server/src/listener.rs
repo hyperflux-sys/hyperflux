@@ -1,10 +1,13 @@
 //! Accepts connections.
 
-use std::io;
-use std::net::{TcpListener, TcpStream};
+use std::io::{self, Read};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+/// How long to wait for the client to close a connection too.
+const FAREWELL: Duration = Duration::from_secs(2);
 
 /// Runs `handle` for every connection, each on a thread of its own. Returns only when
 /// no more connections can be accepted.
@@ -32,7 +35,8 @@ pub fn serve(
             let thread = thread::Builder::new().spawn(move || {
                 stream.set_read_timeout(Some(patience))?;
                 stream.set_write_timeout(Some(patience))?;
-                handle(&mut stream)
+                handle(&mut stream)?;
+                finish(stream)
             });
             thread.map(drop)
         } else {
@@ -47,10 +51,21 @@ pub fn serve(
     }
 }
 
+/// Closes the connection once the client has everything. If the client still sends
+/// something, such as a request that was refused, closing at once would reset the
+/// connection, and the client could lose the answer.
+fn finish(mut stream: TcpStream) -> io::Result<()> {
+    stream.shutdown(Shutdown::Write)?;
+    stream.set_read_timeout(Some(FAREWELL))?;
+    let start = Instant::now();
+    while stream.read(&mut [0; 4096])? > 0 && start.elapsed() < FAREWELL {}
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{Read, Write};
+    use std::io::Write;
     use std::net::{Ipv4Addr, SocketAddr};
 
     /// Serves in the background, for as long as the tests run.
@@ -112,5 +127,20 @@ mod tests {
             .read_exact(&mut [0])
             .is_err()
         {}
+    }
+
+    #[test]
+    fn clients_get_the_answer_while_they_still_send() {
+        let address = start(1, Duration::from_secs(60), |stream| {
+            stream.read_exact(&mut [0])?;
+            stream.write_all(b"no")
+        });
+        let mut stream = TcpStream::connect(address).unwrap();
+        for _ in 0..100 {
+            stream.write_all(&[0; 1 << 16]).unwrap();
+        }
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).unwrap();
+        assert_eq!(answer, "no");
     }
 }
