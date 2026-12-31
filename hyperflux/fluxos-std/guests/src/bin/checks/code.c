@@ -6,6 +6,10 @@
 #include <string.h>
 #include <wctype.h>
 
+#if !defined(__fluxos__) || defined(__linux__) || defined(__unix__)
+#error "the compiler does not say that it compiles for FluxOS"
+#endif
+
 #define CHECK(condition) \
   if (!(condition)) return __LINE__
 

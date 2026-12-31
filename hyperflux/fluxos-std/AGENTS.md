@@ -118,6 +118,8 @@ CC_x86_64_unknown_fluxos = { value = "../fluxos-std/c-library/cc.sh", relative =
 `c-library/cc.sh` runs the host's `cc` without the headers of the host and with the
 options that code in FluxOS needs. The most important one is `-mno-red-zone`: interrupts
 use the stack of the code that they interrupt. Never compile C for a guest without it.
+The script also defines `__fluxos__` instead of `__linux__` and `__unix__`. A package that
+does not know this system may use its slowest code, or stop with an error.
 
 C code must not change the rounding mode for longer than one call from Rust
 (`_mm_setcsr`): FluxOS does not save it when a thread waits.
