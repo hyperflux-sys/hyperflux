@@ -279,17 +279,17 @@ impl VcpuMetrics {
         self.inactive_queue_delay_ns = Some(self.inactive_queue_pressure_ns().max(delay_ns));
     }
 
-    /// Policy hint, not a substitute timing measurement. A missing timing
-    /// record must not strand a stopped writer with independently visible work.
+    /// How long the threads in this vCPU's queues have waited, while it has no core.
+    ///
+    /// The guest writes its delays when the queues change, so they stay the same
+    /// while a thread waits. Only the delay that the host computes keeps growing.
     fn inactive_queue_pressure_ns(&self) -> u64 {
-        self.inactive_queue_delay_ns.unwrap_or_else(|| {
-            if self.runqueue_depth == 0 {
-                0
-            } else {
-                // Independently published queue signals can still guide grants.
-                self.queue_delay_ns.max(self.queue_delay_ns_oldest)
-            }
-        })
+        if self.runqueue_depth == 0 {
+            return 0;
+        }
+        self.inactive_queue_delay_ns
+            .unwrap_or(self.queue_delay_ns)
+            .max(self.queue_delay_ns_oldest)
     }
 }
 
@@ -438,9 +438,8 @@ impl VmMetrics {
 
         // MAX across active vCPUs of the oldest-ready-TSC-derived
         // delay. Captures the worst-case head-of-queue wait so a single stuck
-        // worker is not diluted by idle siblings. Filters on Active(_) to
-        // ignore dormant / parked vCPUs whose `queue_delay_ns_oldest` is
-        // unmaintained by the guest publisher.
+        // worker is not diluted by idle siblings. Work on inactive vCPUs counts
+        // separately, in `inactive_runnable_pressure_ns`.
         let max_queue_delay_ns = vcpus
             .iter()
             .filter(|v| matches!(v.state, VcpuState::Active(_)))
@@ -584,9 +583,8 @@ impl VmMetrics {
     /// Does this VM need more cores?
     ///
     /// The zero-core stranded branch is an executor-admission path, not an
-    /// elastic-fill path: once a VM has no active vCPU, runnable work cannot
-    /// reliably age its queue-delay signal, so one recovery core is allowed
-    /// for positive stranded work. The active branch dispatches on `signal`
+    /// elastic-fill path: a VM without an active vCPU gets one recovery core for
+    /// any runnable work. The active branch dispatches on `signal`
     /// (`OldestReadyMax` reads `max_queue_delay_ns`, `Avg` reads
     /// `avg_queue_delay_ns`).
     pub fn needs_cores(&self, threshold_ns: u64, signal: QueueDelaySignal) -> bool {
@@ -616,12 +614,7 @@ impl VmMetrics {
     }
 
     pub fn has_stranded_work(&self) -> bool {
-        self.active_core_count == 0
-            && self.total_runqueue_depth > 0
-            && self.vcpus.iter().any(|vcpu| {
-                vcpu.inactive_queue_delay_ns.is_some_and(|delay| delay > 0)
-                    || (vcpu.runqueue_depth > 0 && vcpu.inactive_queue_delay_ns.is_none())
-            })
+        self.active_core_count == 0 && self.total_runqueue_depth > 0
     }
 
     /// Pressure signal used for grant ordering. See `needs_cores` for the
@@ -2428,6 +2421,49 @@ mod tests {
         assert!(!metrics().has_stranded_work(), "the time is not up yet");
         control.sleep_deadlines().set(1, SLEEP_DEADLINE_NONE);
         assert!(!metrics().has_stranded_work(), "nothing sleeps there");
+    }
+
+    /// A vCPU without a core whose guest wrote a delay of `published_ns` when it
+    /// queued the thread, `waited_ns` ago.
+    fn vcpu_with_waiting_thread(id: usize, published_ns: u64, waited_ns: u64) -> VcpuMetrics {
+        VcpuMetrics {
+            queue_delay_ns: published_ns,
+            queue_delay_ns_oldest: waited_ns,
+            ..make_yielded_vcpu(id, published_ns, 1)
+        }
+    }
+
+    #[test]
+    fn a_waiting_thread_gets_a_core_although_its_vm_has_a_busy_one() {
+        let needs_cores = |waited_ns| {
+            let vcpus = vec![
+                make_active_vcpu(0, 10, 0, 0),
+                vcpu_with_waiting_thread(1, 200, waited_ns),
+            ];
+            VmMetrics::from_vcpus(1, vcpus).needs_cores(10_000, QueueDelaySignal::OldestReadyMax)
+        };
+        assert!(!needs_cores(5_000), "below the threshold");
+        assert!(needs_cores(20_000));
+    }
+
+    #[test]
+    fn a_waiting_thread_of_an_lc_vm_without_cores_skips_the_pair_cooldown() {
+        let orch = Orchestrator::new(OrchestratorConfig {
+            min_hold_time: Duration::ZERO,
+            ..Default::default()
+        });
+        let donor = VmMetrics::from_vcpus(1, vec![make_active_vcpu(0, 10, 0, 0)]);
+        let grants = |waited_ns| {
+            let lc = VmMetrics::from_vcpus_with_priority(
+                0,
+                VmPriorityClass::LatencyCritical,
+                vec![vcpu_with_waiting_thread(0, 200, waited_ns)],
+            );
+            orch.plan_reallocations(&[donor.clone(), lc]).len()
+        };
+        assert_eq!(grants(5_000), 1, "the first one starts the cooldown");
+        assert_eq!(grants(5_000), 0, "a short wait does not end it");
+        assert_eq!(grants(20_000), 1);
     }
 
     #[test]

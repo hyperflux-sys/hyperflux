@@ -130,7 +130,7 @@ Periodic host-side VM allocation residency sample emitted by Fluxion's dataplane
 | `total_runqueue_depth` | integer | Sum of guest-published runqueue depth across vCPUs. |
 | `avg_queue_delay_ns` | integer | Queue-delay signal averaged over active vCPUs. |
 | `max_queue_delay_ns` | integer | Current oldest-ready max queue-delay signal across active vCPUs. |
-| `max_inactive_queue_delay_ns` | integer or null | Maximum coherent inactive delay; null when any vCPU timing sample is unavailable. Scheduling uses independent queue signals when timing is unavailable. |
+| `max_inactive_queue_delay_ns` | integer or null | Maximum coherent delay that the guest wrote when it last changed the queues of an inactive vCPU; null when any vCPU timing sample is unavailable. Scheduling also uses the delay that the host computes, which grows while a thread waits. |
 
 ### 3.6 `policy_snapshot`
 
