@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use crate::attached_dir::{AttachedDirSpec, AttachedDirState, validate_attached_dirs};
 use crate::control::{ControlPlane, GuestStatusAction, VcpuState};
+use crate::host_call::OnFixedCore;
 use crate::host_tsc::{
     HostTscCalibrationError, HostTscKHz, HostTscSource, calibrated_host_tsc_khz, host_tsc_now,
 };
@@ -883,7 +884,7 @@ impl Vm {
                 } else if port == ATTACHED_DIR_PORT {
                     // `attached_dir` hypercall doorbell — service synchronously
                     // from the vCPU thread. See `attached_dir::handle_doorbell`.
-                    self.attached_dir.handle_doorbell(&data);
+                    self.attached_dir.handle_doorbell(&data, &mut OnFixedCore);
                 }
                 Ok(VmExit::IoOut {
                     vcpu_id,
@@ -1058,7 +1059,7 @@ impl Vm {
                                     // inline in this vCPU thread; the host-side
                                     // handle-table mutex is the only cross-vCPU
                                     // serialization point.
-                                    attached_dir.handle_doorbell(&data);
+                                    attached_dir.handle_doorbell(&data, &mut OnFixedCore);
                                 }
                             }
                             Ok(VcpuRunResult::MmioWrite { addr, data }) => {

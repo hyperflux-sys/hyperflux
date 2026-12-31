@@ -786,7 +786,10 @@ fn test_fluxos_closure_stack_churn_survives_forced_preempt_cycles() {
             VcpuState::Parked | VcpuState::Yielded | VcpuState::Stopped => {
                 vm.publish_wake(vcpu_id, core_id);
             }
-            VcpuState::Parking(_) | VcpuState::Activating(_) | VcpuState::Dormant => {
+            VcpuState::Parking(_)
+            | VcpuState::Detached
+            | VcpuState::Activating(_)
+            | VcpuState::Dormant => {
                 std::thread::yield_now();
             }
         }

@@ -19,6 +19,9 @@
 //! - The doorbell handler runs in the vCPU thread that took the VMEXIT, after
 //!   `VcpuRunResult::IoOut`. Different vCPUs may service hypercalls concurrently;
 //!   the handle-table mutex is the only cross-vCPU serialization point.
+//! - The vCPU can lose its core during a call, so every system call that can sleep goes
+//!   through [`HostCall::wait`], without the lock. Copies to the guest do not: they need
+//!   a core of the VM.
 
 use std::ffi::{CStr, CString};
 use std::fs::{File, Metadata};
@@ -37,6 +40,11 @@ use hyperflux_common::attached_dir::{
     OP_LIST, OP_LSTAT, OP_OPEN, OP_OPEN_DIR, OP_OPEN_LIST, OP_READ, OP_RESOLVE, OP_STAT,
 };
 use hyperflux_common::layout::{net_region_base, stack_pd_boundary};
+
+use crate::host_call::{HostCall, OnFixedCore, wait_for};
+
+/// How much a read copies before it checks whether the host wants the core back.
+const READ_STEP: usize = 128 * 1024;
 
 /// Labels an attachment may not use; `VmConfig` rejects them.
 pub const RESERVED_LABELS: &[&str] = &["host", "system", "boot", "self", "root"];
@@ -154,6 +162,8 @@ enum Place<'a> {
 pub struct AttachedDirState {
     attachments: Vec<AttachmentEntry>,
     file_handles: Mutex<Vec<Option<Arc<OpenFile>>>>,
+    /// Not in use now, so empty. At most one per vCPU.
+    loaded_data: Mutex<Vec<LoadedData>>,
     guest_mem_base: *mut u8,
     guest_mem_size: u64,
     guest_heap_end: u64,
@@ -207,6 +217,7 @@ impl AttachedDirState {
         Ok(Arc::new(Self {
             attachments,
             file_handles: Mutex::new(Vec::new()),
+            loaded_data: Mutex::new(Vec::new()),
             guest_mem_base,
             guest_mem_size,
             guest_heap_end,
@@ -218,7 +229,7 @@ impl AttachedDirState {
     ///
     /// This is the single entry point invoked from the IoOut dispatch arms. A guest
     /// that rings with an address outside its memory gets no response.
-    pub fn handle_doorbell(&self, doorbell: &[u8]) {
+    pub fn handle_doorbell(&self, doorbell: &[u8], call: &mut dyn HostCall) {
         let addr = match <[u8; 4]>::try_from(doorbell) {
             Ok(addr) => u64::from(u32::from_le_bytes(addr)),
             Err(_) => ATTACHED_DIR_V1_CALL_ADDR,
@@ -229,31 +240,31 @@ impl AttachedDirState {
         // SAFETY: the call is inside guest memory, which is mapped as long as the VM
         // lives. The guest can change it at any time, so the request is copied once
         // and only the copy is used.
-        let call = unsafe { self.guest_mem_base.add(addr as usize) } as *mut AttachedDirCall;
-        let request = unsafe { (&raw const (*call).request).read_unaligned() };
+        let message = unsafe { self.guest_mem_base.add(addr as usize) } as *mut AttachedDirCall;
+        let request = unsafe { (&raw const (*message).request).read_unaligned() };
         let response = self
-            .dispatch(&request)
+            .dispatch(&request, call)
             .unwrap_or_else(|error| AttachedDirResponse::new(error, 0));
-        unsafe { (&raw mut (*call).response).write_unaligned(response) };
+        unsafe { (&raw mut (*message).response).write_unaligned(response) };
     }
 
     // ── Dispatch ────────────────────────────────────────────────────────────
 
-    fn dispatch(&self, req: &AttachedDirRequest) -> OpResult {
+    fn dispatch(&self, req: &AttachedDirRequest, call: &mut dyn HostCall) -> OpResult {
         if req.abi_version != ATTACHED_DIR_ABI_VERSION {
             return Err(AttachedDirError::InvalidArgument);
         }
         match req.op_kind {
             OP_OPEN_DIR => self.op_open_dir(req),
-            OP_OPEN => self.op_open(req),
-            OP_READ => self.op_read(req),
-            OP_CLOSE => self.op_close(req),
-            OP_STAT => self.op_stat(req, 0),
-            OP_LSTAT => self.op_stat(req, libc::O_NOFOLLOW),
-            OP_FSTAT => self.op_fstat(req),
-            OP_OPEN_LIST => self.op_open_list(req),
-            OP_LIST => self.op_list(req),
-            OP_RESOLVE => self.op_resolve(req),
+            OP_OPEN => self.op_open(req, call),
+            OP_READ => self.op_read(req, call),
+            OP_CLOSE => self.op_close(req, call),
+            OP_STAT => self.op_stat(req, 0, call),
+            OP_LSTAT => self.op_stat(req, libc::O_NOFOLLOW, call),
+            OP_FSTAT => self.op_fstat(req, call),
+            OP_OPEN_LIST => self.op_open_list(req, call),
+            OP_LIST => self.op_list(req, call),
+            OP_RESOLVE => self.op_resolve(req, call),
             _ => Err(AttachedDirError::InvalidOpKind),
         }
     }
@@ -274,37 +285,104 @@ impl AttachedDirState {
         Ok(success(index as u64))
     }
 
-    fn op_open(&self, req: &AttachedDirRequest) -> OpResult {
+    fn op_open(&self, req: &AttachedDirRequest, call: &mut dyn HostCall) -> OpResult {
         let Place::Inside { dir, path } = self.place(req)? else {
             return Err(AttachedDirError::IsDirectory);
         };
-        let (file, metadata) = open_file_beneath(&dir.dirfd, &path)?;
+        let (file, metadata) = open_file_beneath(&dir.dirfd, &path, call)?;
         let mut response = describe(&metadata);
         response.value = self.allocate_handle(OpenFile::File(file))?;
         Ok(response)
     }
 
-    fn op_read(&self, req: &AttachedDirRequest) -> OpResult {
+    fn op_read(&self, req: &AttachedDirRequest, call: &mut dyn HostCall) -> OpResult {
         self.check_destination(req)?;
         let OpenFile::File(file) = &*self.file_of(req)? else {
             return Err(AttachedDirError::IsDirectory);
         };
         // SAFETY: the destination is inside the guest heap (verified above), and
         // `guest_heap_end <= guest_mem_size`; therefore this is a valid pointer into
-        // the per-VM mapping. Only the kernel writes to it.
-        let read = repeat(|| unsafe {
-            libc::pread(
-                file.as_raw_fd(),
-                self.guest_mem_base.add(req.guest_dst_gpa as usize) as *mut libc::c_void,
-                req.len as libc::size_t,
-                req.offset as libc::off_t,
-            ) as libc::c_long
-        });
-        let read = read.map_err(map_io_error)?;
-        Ok(success(read as u64))
+        // the per-VM mapping, for `req.len` bytes. Only the kernel writes to it.
+        let destination = unsafe { self.guest_mem_base.add(req.guest_dst_gpa as usize) };
+        let len = req.len as usize;
+        let mut done = 0;
+        // Less than what the guest asked for means that the file ends there.
+        loop {
+            // SAFETY: `done <= len`.
+            let rest =
+                std::ptr::slice_from_raw_parts_mut(unsafe { destination.add(done) }, len - done);
+            let offset = req.offset.saturating_add(done as u64);
+            // SAFETY: as above.
+            let read = unsafe { self.read_part(file, offset, rest, call) }.map_err(map_io_error)?;
+            done += read;
+            if read == 0 || done == len {
+                return Ok(success(done as u64));
+            }
+            call.step().map_err(map_io_error)?;
+        }
     }
 
-    fn op_close(&self, req: &AttachedDirRequest) -> OpResult {
+    /// Reads from `file` at `offset` into `destination`: at most [`READ_STEP`] bytes, and
+    /// none at the end of the file.
+    ///
+    /// # Safety
+    ///
+    /// `destination` must be memory that the kernel may write to.
+    unsafe fn read_part(
+        &self,
+        file: &File,
+        offset: u64,
+        destination: *mut [u8],
+        call: &mut dyn HostCall,
+    ) -> io::Result<usize> {
+        let (address, len) = (destination.cast(), destination.len().min(READ_STEP));
+        let offset = offset as libc::off_t;
+        let read = |flags| {
+            let part = libc::iovec {
+                iov_base: address,
+                iov_len: len,
+            };
+            // SAFETY: the caller guarantees it.
+            unsafe { libc::preadv2(file.as_raw_fd(), &part, 1, offset, flags) as libc::c_long }
+        };
+        // This fails if it had to wait for the disk, and on some filesystems always.
+        if let Ok(read) = usize::try_from(read(libc::RWF_NOWAIT)) {
+            return Ok(read);
+        }
+
+        let unused = self.loaded_data.lock().unwrap().pop();
+        let data = unused.map_or_else(LoadedData::new, Ok)?;
+        let loaded = repeat(call, || {
+            let (file, pipe) = (file.as_raw_fd(), data.input.as_raw_fd());
+            let mut start = offset;
+            // SAFETY: the kernel writes only to `start`.
+            unsafe {
+                libc::splice(file, &mut start, pipe, std::ptr::null_mut(), len, 0) as libc::c_long
+            }
+        });
+        let loaded = match loaded {
+            // Not all filesystems can do this.
+            Err(error) if error.raw_os_error() == Some(libc::EINVAL) => {
+                return repeat(&mut OnFixedCore, || read(0));
+            }
+            loaded => loaded?,
+        };
+        let mut copied = 0;
+        while copied < loaded {
+            copied += repeat(&mut OnFixedCore, || {
+                let pipe = data.output.as_raw_fd();
+                // SAFETY: the caller guarantees it, and `loaded <= len`.
+                unsafe {
+                    libc::read(pipe, address.byte_add(copied), loaded - copied) as libc::c_long
+                }
+            })?;
+        }
+        // After an error, the pipe can have a rest in it and is not used again.
+        self.loaded_data.lock().unwrap().push(data);
+        Ok(loaded)
+    }
+
+    fn op_close(&self, req: &AttachedDirRequest, call: &mut dyn HostCall) -> OpResult {
         // Take the file out under the lock and release it. `close(2)` runs when the
         // last reference to the file goes.
         let file = self
@@ -313,40 +391,45 @@ impl AttachedDirState {
             .unwrap()
             .get_mut(req.file_handle as usize)
             .and_then(Option::take);
-        match file {
-            Some(_) => Ok(success(0)),
-            None => Err(AttachedDirError::InvalidHandle),
-        }
+        let mut file = Some(file.ok_or(AttachedDirError::InvalidHandle)?);
+        call.wait(&mut || drop(file.take())).map_err(map_io_error)?;
+        Ok(success(0))
     }
 
-    fn op_stat(&self, req: &AttachedDirRequest, flags: libc::c_int) -> OpResult {
+    fn op_stat(
+        &self,
+        req: &AttachedDirRequest,
+        flags: libc::c_int,
+        call: &mut dyn HostCall,
+    ) -> OpResult {
         match self.place(req)? {
             Place::Root => Ok(describe_root()),
             Place::Inside { dir, path } => {
-                let file = open_beneath(&dir.dirfd, &path, libc::O_PATH | flags);
-                let metadata = file.and_then(|file| File::from(file).metadata());
+                let file = open_beneath(&dir.dirfd, &path, libc::O_PATH | flags, call);
+                let metadata = file.and_then(|file| metadata_of(&File::from(file), call));
                 Ok(describe(&metadata.map_err(map_io_error)?))
             }
         }
     }
 
-    fn op_fstat(&self, req: &AttachedDirRequest) -> OpResult {
+    fn op_fstat(&self, req: &AttachedDirRequest, call: &mut dyn HostCall) -> OpResult {
         match &*self.file_of(req)? {
             OpenFile::Root { .. } => Ok(describe_root()),
             OpenFile::File(file) | OpenFile::Directory(file) => {
-                Ok(describe(&file.metadata().map_err(map_io_error)?))
+                Ok(describe(&metadata_of(file, call).map_err(map_io_error)?))
             }
         }
     }
 
-    fn op_open_list(&self, req: &AttachedDirRequest) -> OpResult {
+    fn op_open_list(&self, req: &AttachedDirRequest, call: &mut dyn HostCall) -> OpResult {
         let directory = match self.place(req)? {
             Place::Root => OpenFile::Root {
                 listed: AtomicBool::new(false),
             },
             Place::Inside { dir, path } => {
                 let flags = libc::O_RDONLY | libc::O_DIRECTORY;
-                let directory = open_beneath(&dir.dirfd, &path, flags).map_err(map_io_error)?;
+                let directory =
+                    open_beneath(&dir.dirfd, &path, flags, call).map_err(map_io_error)?;
                 OpenFile::Directory(File::from(directory))
             }
         };
@@ -354,7 +437,7 @@ impl AttachedDirState {
         Ok(success(handle))
     }
 
-    fn op_list(&self, req: &AttachedDirRequest) -> OpResult {
+    fn op_list(&self, req: &AttachedDirRequest, call: &mut dyn HostCall) -> OpResult {
         self.check_destination(req)?;
         let len = req.len as usize;
         if len < MIN_LIST_LEN {
@@ -362,7 +445,9 @@ impl AttachedDirState {
         }
         let entries = match &*self.file_of(req)? {
             OpenFile::File(_) => return Err(AttachedDirError::NotDirectory),
-            OpenFile::Directory(directory) => read_entries(directory, len).map_err(map_io_error)?,
+            OpenFile::Directory(directory) => {
+                read_entries(directory, len, call).map_err(map_io_error)?
+            }
             OpenFile::Root { listed } if listed.swap(true, Ordering::Relaxed) => Vec::new(),
             OpenFile::Root { .. } => {
                 // Even the smallest buffer has room for all of them.
@@ -384,11 +469,11 @@ impl AttachedDirState {
         Ok(success(entries.len() as u64))
     }
 
-    fn op_resolve(&self, req: &AttachedDirRequest) -> OpResult {
+    fn op_resolve(&self, req: &AttachedDirRequest, call: &mut dyn HostCall) -> OpResult {
         let mut resolved = b"/".to_vec();
         if let Place::Inside { dir, path } = self.place(req)? {
-            let file = open_beneath(&dir.dirfd, &path, libc::O_PATH).map_err(map_io_error)?;
-            let inside = path_beneath(&dir.dirfd, &file)?;
+            let file = open_beneath(&dir.dirfd, &path, libc::O_PATH, call).map_err(map_io_error)?;
+            let inside = path_beneath(&dir.dirfd, &file, call)?;
             resolved.extend(dir.label.as_bytes());
             if !inside.as_os_str().is_empty() {
                 resolved.push(b'/');
@@ -528,16 +613,22 @@ fn success(value: u64) -> AttachedDirResponse {
     AttachedDirResponse::new(AttachedDirError::Ok, value)
 }
 
-/// Repeats a system call that a signal interrupted, or that the kernel asks to repeat.
-fn repeat(mut call: impl FnMut() -> libc::c_long) -> io::Result<usize> {
+/// Makes a system call that can sleep. Repeats it if a signal interrupted it, or if the
+/// kernel asks for that.
+fn repeat(
+    call: &mut dyn HostCall,
+    mut system_call: impl FnMut() -> libc::c_long,
+) -> io::Result<usize> {
     const ATTEMPTS: usize = 32;
     let mut attempt = 0;
     loop {
         attempt += 1;
-        if let Ok(result) = usize::try_from(call()) {
-            return Ok(result);
-        }
-        let error = io::Error::last_os_error();
+        let result = wait_for(call, || {
+            usize::try_from(system_call()).map_err(|_| io::Error::last_os_error())
+        });
+        let Err(error) = result else {
+            return result;
+        };
         let again = matches!(error.raw_os_error(), Some(libc::EAGAIN | libc::EINTR));
         if !again || attempt == ATTEMPTS {
             return Err(error);
@@ -547,7 +638,12 @@ fn repeat(mut call: impl FnMut() -> libc::c_long) -> io::Result<usize> {
 
 /// Opens `path` in `dir`. Neither the path nor a symlink on it may lead out of
 /// `dir`.
-fn open_beneath(dir: &impl AsRawFd, path: &CStr, flags: libc::c_int) -> io::Result<OwnedFd> {
+fn open_beneath(
+    dir: &impl AsRawFd,
+    path: &CStr,
+    flags: libc::c_int,
+    call: &mut dyn HostCall,
+) -> io::Result<OwnedFd> {
     // SAFETY: zero is valid for every field.
     let mut how: libc::open_how = unsafe { core::mem::zeroed() };
     how.flags = (flags | libc::O_CLOEXEC) as u64;
@@ -556,7 +652,7 @@ fn open_beneath(dir: &impl AsRawFd, path: &CStr, flags: libc::c_int) -> io::Resu
     // The kernel gives up with EAGAIN when it follows `..` while something in the
     // same filesystem is renamed.
     // SAFETY: `path` and `how` are valid for the call.
-    let fd = repeat(|| unsafe {
+    let fd = repeat(call, || unsafe {
         libc::syscall(
             libc::SYS_openat2,
             dir.as_raw_fd(),
@@ -573,7 +669,9 @@ fn open_beneath(dir: &impl AsRawFd, path: &CStr, flags: libc::c_int) -> io::Resu
     // SAFETY: zero is valid for every field, and the call only writes to `filesystem`.
     let filesystem = unsafe {
         let mut filesystem: libc::statfs = core::mem::zeroed();
-        repeat(|| libc::fstatfs(file.as_raw_fd(), &raw mut filesystem).into())?;
+        repeat(call, || {
+            libc::fstatfs(file.as_raw_fd(), &raw mut filesystem).into()
+        })?;
         filesystem
     };
     if filesystem.f_type == libc::PROC_SUPER_MAGIC {
@@ -583,11 +681,15 @@ fn open_beneath(dir: &impl AsRawFd, path: &CStr, flags: libc::c_int) -> io::Resu
 }
 
 /// Opens the file `path` in `dir` for reading.
-fn open_file_beneath(dir: &OwnedFd, path: &CStr) -> Result<(File, Metadata), AttachedDirError> {
+fn open_file_beneath(
+    dir: &OwnedFd,
+    path: &CStr,
+    call: &mut dyn HostCall,
+) -> Result<(File, Metadata), AttachedDirError> {
     // Opening a named pipe or a device already affects other programs or the hardware.
     // With O_PATH, the kernel only looks the path up.
-    let found = File::from(open_beneath(dir, path, libc::O_PATH).map_err(map_io_error)?);
-    let metadata = found.metadata().map_err(map_io_error)?;
+    let found = File::from(open_beneath(dir, path, libc::O_PATH, call).map_err(map_io_error)?);
+    let metadata = metadata_of(&found, call).map_err(map_io_error)?;
     if metadata.is_dir() {
         return Err(AttachedDirError::IsDirectory);
     }
@@ -596,12 +698,34 @@ fn open_file_beneath(dir: &OwnedFd, path: &CStr) -> Result<(File, Metadata), Att
     }
     // This is the same file, whatever is at `path` by now. O_NONBLOCK is for files that
     // another program has a lease on.
-    let file = File::options()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(format!("/proc/self/fd/{}", found.as_raw_fd()))
-        .map_err(map_io_error)?;
+    let same_file = format!("/proc/self/fd/{}", found.as_raw_fd());
+    let mut options = File::options();
+    options.read(true).custom_flags(libc::O_NONBLOCK);
+    let file = wait_for(call, || options.open(&same_file)).map_err(map_io_error)?;
     Ok((file, metadata))
+}
+
+fn metadata_of(file: &File, call: &mut dyn HostCall) -> io::Result<Metadata> {
+    wait_for(call, || file.metadata())
+}
+
+/// Data of a file that is in the memory of the host, on its way to a guest.
+///
+/// `splice` waits until the data is there and puts references to its pages into a pipe. So
+/// the wait includes no copy, and the kernel reads ahead in the file as in a normal read.
+struct LoadedData {
+    output: io::PipeReader,
+    input: io::PipeWriter,
+}
+
+impl LoadedData {
+    fn new() -> io::Result<Self> {
+        let (output, input) = io::pipe()?;
+        // This can fail if the user has many pipes. Then a read takes more steps.
+        // SAFETY: the call uses no memory.
+        unsafe { libc::fcntl(input.as_raw_fd(), libc::F_SETPIPE_SZ, READ_STEP) };
+        Ok(Self { output, input })
+    }
 }
 
 fn kind_of(metadata: &Metadata) -> FileKind {
@@ -645,7 +769,7 @@ fn entry(kind: FileKind, name: &[u8]) -> Vec<u8> {
 }
 
 /// Reads the next entries of `directory`, at most `capacity` bytes of them.
-fn read_entries(directory: &File, capacity: usize) -> io::Result<Vec<u8>> {
+fn read_entries(directory: &File, capacity: usize, call: &mut dyn HostCall) -> io::Result<Vec<u8>> {
     // Offsets in `struct linux_dirent64`.
     const RECORD_LEN: usize = 16;
     const TYPE: usize = 18;
@@ -658,7 +782,7 @@ fn read_entries(directory: &File, capacity: usize) -> io::Result<Vec<u8>> {
     // The kernel can return only `.` and `..`, which is not the end.
     while entries.is_empty() {
         // SAFETY: the kernel writes at most `records.len()` bytes.
-        let len = repeat(|| unsafe {
+        let len = repeat(call, || unsafe {
             libc::syscall(
                 libc::SYS_getdents64,
                 directory.as_raw_fd(),
@@ -684,8 +808,9 @@ fn read_entries(directory: &File, capacity: usize) -> io::Result<Vec<u8>> {
                 libc::DT_LNK => FileKind::Symlink,
                 // Some filesystems leave it to the caller to find out.
                 libc::DT_UNKNOWN => {
-                    let file = open_beneath(directory, name, libc::O_PATH | libc::O_NOFOLLOW);
-                    match file.and_then(|file| File::from(file).metadata()) {
+                    let flags = libc::O_PATH | libc::O_NOFOLLOW;
+                    let file = open_beneath(directory, name, flags, call);
+                    match file.and_then(|file| metadata_of(&File::from(file), call)) {
                         Ok(metadata) => kind_of(&metadata),
                         // It was deleted in the meantime.
                         Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
@@ -702,7 +827,11 @@ fn read_entries(directory: &File, capacity: usize) -> io::Result<Vec<u8>> {
 }
 
 /// Where `file` is in `dir`, without symlinks.
-fn path_beneath(dir: &OwnedFd, file: &OwnedFd) -> Result<PathBuf, AttachedDirError> {
+fn path_beneath(
+    dir: &OwnedFd,
+    file: &OwnedFd,
+    call: &mut dyn HostCall,
+) -> Result<PathBuf, AttachedDirError> {
     let dir_path = path_of(dir).map_err(map_io_error)?;
     let file_path = path_of(file).map_err(map_io_error)?;
     // Not the case if someone deleted or moved the directory.
@@ -714,7 +843,7 @@ fn path_beneath(dir: &OwnedFd, file: &OwnedFd) -> Result<PathBuf, AttachedDirErr
     let inside_bytes = inside.as_os_str().as_bytes();
     if inside_bytes.ends_with(b" (deleted)") {
         let path = CString::new(inside_bytes).expect("a path from the kernel");
-        open_beneath(dir, &path, libc::O_PATH).map_err(map_io_error)?;
+        open_beneath(dir, &path, libc::O_PATH, call).map_err(map_io_error)?;
     }
     Ok(inside.to_owned())
 }

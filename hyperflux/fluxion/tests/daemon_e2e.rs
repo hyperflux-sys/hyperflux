@@ -886,6 +886,133 @@ fn test_daemon_e2e_takes_the_core_that_runs_no_pinned_thread() {
     daemon.stop();
 }
 
+/// Boots a VM with one thread that reads a file all the time and one that computes. Keep
+/// the directory as long as the VM.
+#[cfg(not(feature = "cooperative-only"))]
+fn boot_reader(daemon: &FluxionDaemonHandle, num_vcpus: usize) -> (String, tempfile::TempDir) {
+    let (vm, _vm_id, _vm_uuid) = create_vm(daemon, "reader", num_vcpus, 32);
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("data"), b"a file").unwrap();
+    let resp = daemon.send_cmd(&ApiCommand::Boot {
+        vm: vm.as_str().into(),
+        elf_path: guest_app_path("host_call_probe")
+            .to_str()
+            .unwrap()
+            .to_owned(),
+        attached_dirs: vec![hyperflux_vmm::AttachedDirSpec {
+            label: "files".to_owned(),
+            host_path: dir.path().to_owned(),
+        }],
+        args: Vec::new(),
+        env: Vec::new(),
+    });
+    assert!(resp.success, "Boot failed: {:?}", resp.message);
+    expect_reader_to_print(daemon, &vm, "read");
+    (vm, dir)
+}
+
+/// Expects a thread of the VM to go on.
+#[cfg(not(feature = "cooperative-only"))]
+fn expect_reader_to_print(daemon: &FluxionDaemonHandle, vm: &str, what: &str) {
+    let line = format!("host_call_probe: {what}");
+    let count = || serial_output(daemon, vm).matches(&line).count();
+    let before = count();
+    let goes_on = wait_until(Duration::from_secs(10), || count() >= before + 3);
+    let metrics = daemon.send_cmd(&ApiCommand::Metrics {
+        vm: Some(vm.into()),
+    });
+    assert!(goes_on, "nothing {what}: {:?}", metrics.data);
+}
+
+/// One thread waits on the host. The other one gets the only core for that time, although
+/// it is on another vCPU, and never gives it back by itself.
+#[cfg(not(feature = "cooperative-only"))]
+#[test]
+fn test_daemon_e2e_a_vm_computes_during_a_wait_on_the_host() {
+    init_test_tracing();
+    let cores = available_cores();
+    if cores.len() < 2 {
+        eprintln!("SKIP: a VM with 2 vCPUs needs 2 VM-safe cores");
+        return;
+    }
+    let daemon = FluxionDaemonHandle::spawn(cores[..2].to_vec());
+    let (vm, _files) = boot_reader(&daemon, 2);
+    let resp = daemon.send_cmd(&ApiCommand::SetCoreSet {
+        vm: vm.as_str().into(),
+        allowed_cores: Some(cores[0].to_string()),
+    });
+    assert!(resp.success, "SetCoreSet failed: {:?}", resp.message);
+    for _ in 0..3 {
+        ManagedVm::test_configure_host_wait_gate(true);
+        assert!(ManagedVm::test_wait_for_host_wait_gate_entry(
+            Duration::from_secs(5)
+        ));
+        expect_reader_to_print(&daemon, &vm, "computed");
+        ManagedVm::test_configure_host_wait_gate(false);
+        expect_reader_to_print(&daemon, &vm, "read");
+    }
+    let info = daemon.send_cmd(&ApiCommand::Info).data.expect("info data");
+    assert_ne!(info["host_wait_core_releases"], 0, "{info}");
+
+    let resp = daemon.send_cmd(&ApiCommand::Destroy { vm: vm.into() });
+    assert!(resp.success, "Destroy failed: {:?}", resp.message);
+    daemon.stop();
+}
+
+/// A VM loses its only core while the host waits for a file that it asked for. The other
+/// VM gets the core at once, and the first one goes on when a core is free again.
+#[cfg(not(feature = "cooperative-only"))]
+#[test]
+fn test_daemon_e2e_takes_a_core_during_a_wait_on_the_host() {
+    init_test_tracing();
+    let daemon = FluxionDaemonHandle::spawn(available_cores()[..1].to_vec());
+    let (reader, _files) = boot_reader(&daemon, 1);
+
+    ManagedVm::test_configure_host_wait_gate(true);
+    assert!(ManagedVm::test_wait_for_host_wait_gate_entry(
+        Duration::from_secs(5)
+    ));
+    let resp = daemon.send_cmd(&ApiCommand::Create {
+        name: Some("taker".to_string()),
+        uuid: None,
+        labels: Default::default(),
+        max_cores: 1,
+        memory_mb: 32,
+        priority: hyperflux_vmm::orchestrator::VmPriorityClass::LatencyCritical,
+        guaranteed_cores: 0,
+        spinning_vcpus: 0,
+        allowed_cores: None,
+        net: None,
+    });
+    assert!(resp.success, "Create failed: {:?}", resp.message);
+    let resp = daemon.send_cmd(&ApiCommand::Boot {
+        vm: "taker".into(),
+        elf_path: guest_app_path("adversarial_donor_compute")
+            .to_str()
+            .unwrap()
+            .to_owned(),
+        attached_dirs: Vec::new(),
+        args: Vec::new(),
+        env: Vec::new(),
+    });
+    assert!(resp.success, "Boot failed: {:?}", resp.message);
+    let taken = wait_until(Duration::from_secs(10), || {
+        !serial_output(&daemon, "taker").is_empty()
+    });
+    ManagedVm::test_configure_host_wait_gate(false);
+    assert!(taken, "the latency-critical VM got no core during the wait");
+    let info = daemon.send_cmd(&ApiCommand::Info).data.expect("info data");
+    assert_ne!(info["host_wait_core_releases"], 0, "{info}");
+
+    let resp = daemon.send_cmd(&ApiCommand::Destroy { vm: "taker".into() });
+    assert!(resp.success, "Destroy failed: {:?}", resp.message);
+    expect_reader_to_print(&daemon, &reader, "read");
+
+    let resp = daemon.send_cmd(&ApiCommand::Destroy { vm: reader.into() });
+    assert!(resp.success, "Destroy failed: {:?}", resp.message);
+    daemon.stop();
+}
+
 /// A vCPU without a core cannot see that a timed wait is over, and no other vCPU
 /// runs its pinned threads. So the host has to wake it when the time is up.
 #[test]

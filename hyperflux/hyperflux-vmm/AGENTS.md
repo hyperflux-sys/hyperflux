@@ -12,6 +12,12 @@ reclaim-safe; only guest `ParkAck` followed by host `Parked` leaves all its work
 A guest that does not park in time is taken out of `KVM_RUN` by its own host thread
 (`Stopped`). Its core can be given away, but the thread it was running is frozen with
 it and may hold locks, so policy reports it as waiting work and wakes it first.
+While a vCPU's thread sleeps in the host, for example until a disk answers, nothing uses
+its core, so the host can take it at once (`Detached`). When the wait ends, the thread
+makes the vCPU `Stopped` and waits for a core. No work for a guest may run on a core
+that its VM does not have, in the guest or in the host. So a handler of a guest call
+gets a `HostCall`: put each system call that can sleep, and only that, in `wait()`, and
+call `step()` between the parts of long work. The thread can lose its core only there.
 `Activating(core)` reserves placement until the backend completes the wake.
 The dataplane and the vCPU's own thread both change this state, so every transition
 is a compare-exchange from the state it was decided on. A plain store can erase a
@@ -77,8 +83,10 @@ collection. Host startup markers and warm provenance own startup timing;
   before progress/wake accounting, and retry suffixes need owned storage.
 - `src/orchestrator.rs` owns priority, donor/recipient selection, floors, limits,
   hysteresis, and reservation rollback. Respect recipient placement constraints
-  on both free-pool and donor grants. Take a core from the vCPU with the fewest pinned
-  threads: running siblings take over its movable ones, but nothing else can run these.
+  on both free-pool and donor grants. Take a core first from a vCPU whose thread sleeps
+  in the host, also for a sibling, before one from another VM. Then prefer the one with
+  the fewest pinned threads: running siblings take over its movable ones, but nothing
+  else can run these.
   A core that a VM gets goes to its vCPUs with waiting threads in turn. If the VM gets
   no more cores, work that has waited for a turn (1 ms) takes the core of the sibling
   that has had one the longest. Every vCPU with work must run after a bounded time,

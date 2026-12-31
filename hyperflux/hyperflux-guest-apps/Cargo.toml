@@ -87,6 +87,10 @@ name = "pinned_wake_probe"
 path = "examples/pinned_wake_probe.rs"
 
 [[example]]
+name = "host_call_probe"
+path = "examples/host_call_probe.rs"
+
+[[example]]
 name = "percpu_test"
 path = "examples/percpu_test.rs"
 
