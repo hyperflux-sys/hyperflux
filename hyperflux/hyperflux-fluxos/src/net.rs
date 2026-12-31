@@ -31,6 +31,7 @@ use hyperflux_common::{
 
 use crate::sync::{Mutex, SpinLock};
 use crate::thread::spawn_closure;
+use crate::time::{Duration, Instant};
 use crate::wait_list::{ThreadRef, WaitList, still_waiting};
 
 mod packet_stack;
@@ -1354,7 +1355,8 @@ impl PacketWaitEvent {
         profile_inc!(readiness_wake_one_signals);
     }
 
-    fn wait_for_change(&self, observed: u64) {
+    /// Returns after a signal, or once `deadline` has passed.
+    fn wait_for_change(&self, observed: u64, deadline: Option<Instant>) {
         let current = crate::sched::current_thread_ptr();
         let owner = self.owner_key();
         assert!(
@@ -1379,8 +1381,10 @@ impl PacketWaitEvent {
             };
 
             if should_park {
-                let _ = crate::sched::park_current_external_io(None);
-                self.finish_wait(current);
+                self.park_registered(current, deadline);
+            }
+            if has_passed(deadline) {
+                return;
             }
         }
     }
@@ -1408,11 +1412,12 @@ impl PacketWaitEvent {
         Some(current)
     }
 
-    fn park_registered(&self, current: *mut crate::thread::Thread) {
+    fn park_registered(&self, current: *mut crate::thread::Thread, deadline: Option<Instant>) {
         if current.is_null() {
             return;
         }
-        let _ = crate::sched::park_current_external_io(None);
+        let timeout = deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
+        let _ = crate::sched::park_current_external_io(timeout);
         self.finish_wait(current);
     }
 
@@ -1429,6 +1434,17 @@ impl PacketWaitEvent {
     fn owner_key(&self) -> usize {
         self as *const Self as usize
     }
+}
+
+/// Callers look for what they wait for once more before they give up, so nothing is
+/// lost if it arrives just as the time is up.
+fn has_passed(deadline: Option<Instant>) -> bool {
+    deadline.is_some_and(|deadline| Instant::now() >= deadline)
+}
+
+/// When a wait of at most `timeout` ends. `None` means that it never does.
+fn deadline_after(timeout: Duration) -> Option<Instant> {
+    Instant::now().checked_add(timeout)
 }
 
 fn packet_wait_wake_one(owner: usize, waiter: &ThreadRef) -> bool {
@@ -3457,7 +3473,7 @@ fn packet_listener_waiters(listener_id: u32) -> Result<Arc<PacketListenerWaiters
     with_packet_runtime(|runtime| runtime.listener_waiters(listener_id))
 }
 
-fn packet_connect(addr: SocketAddrV4) -> Result<TcpStream, NetError> {
+fn packet_connect(addr: SocketAddrV4, deadline: Option<Instant>) -> Result<TcpStream, NetError> {
     // Dropping it closes the connection, also when connecting fails.
     let stream = TcpStream::packet(with_packet_runtime(|runtime| {
         let stream_id = runtime.connect(addr)?;
@@ -3477,13 +3493,17 @@ fn packet_connect(addr: SocketAddrV4) -> Result<TcpStream, NetError> {
         {
             break;
         }
+        if has_passed(deadline) {
+            return Err(NetError::TimedOut);
+        }
         match with_packet_runtime(|runtime| {
             runtime.prepare_stream_wait(handle, PacketStreamWaitKind::Connect)
         })? {
             PacketPreparedWait::Ready | PacketPreparedWait::Closed => continue,
-            PacketPreparedWait::Park(thread) => {
-                handle.waiters.connect_ready.park_registered(thread)
-            }
+            PacketPreparedWait::Park(thread) => handle
+                .waiters
+                .connect_ready
+                .park_registered(thread, deadline),
         }
     }
     Ok(stream)
@@ -3501,7 +3521,13 @@ fn packet_connect_finished(handle: &PacketStreamHandle) -> Result<bool, NetError
     })
 }
 
-fn packet_stream_send(handle: &PacketStreamHandle, data: &[u8]) -> Result<usize, NetError> {
+/// Returns how much it sent. That is less than all of `data` only if the deadline
+/// has passed.
+fn packet_stream_send(
+    handle: &PacketStreamHandle,
+    data: &[u8],
+    deadline: Option<Instant>,
+) -> Result<usize, NetError> {
     if data.is_empty() {
         return Ok(0);
     }
@@ -3530,13 +3556,16 @@ fn packet_stream_send(handle: &PacketStreamHandle, data: &[u8]) -> Result<usize,
                         remaining = &remaining[written..];
                         break;
                     }
+                    if has_passed(deadline) {
+                        return Ok(sent);
+                    }
                     profile_inc!(send_waits);
                     match with_packet_runtime(|runtime| {
                         runtime.prepare_stream_wait(handle, PacketStreamWaitKind::Tx)
                     })? {
                         PacketPreparedWait::Ready | PacketPreparedWait::Closed => continue,
                         PacketPreparedWait::Park(thread) => {
-                            handle.waiters.tx_ready.park_registered(thread)
+                            handle.waiters.tx_ready.park_registered(thread, deadline)
                         }
                     }
                 }
@@ -3557,14 +3586,19 @@ fn packet_stream_try_send(
     with_packet_runtime(|runtime| runtime.try_send(handle, data))
 }
 
-fn packet_stream_recv(handle: &PacketStreamHandle, buf: &mut [u8]) -> Result<usize, NetError> {
+/// Returns `None` if the deadline has passed.
+fn packet_stream_recv(
+    handle: &PacketStreamHandle,
+    buf: &mut [u8],
+    deadline: Option<Instant>,
+) -> Result<Option<usize>, NetError> {
     if buf.is_empty() {
-        return Ok(0);
+        return Ok(Some(0));
     }
     loop {
         match packet_stream_try_recv(handle, buf)? {
             Some(read) => {
-                return Ok(read);
+                return Ok(Some(read));
             }
             None => {
                 let _interest = PacketWakeInterestGuard::arm(NET_WAKE_INTEREST_RX);
@@ -3573,7 +3607,10 @@ fn packet_stream_recv(handle: &PacketStreamHandle, buf: &mut [u8]) -> Result<usi
                     handle.stream_id,
                 ) && let Some(read) = packet_stream_try_recv(handle, buf)?
                 {
-                    return Ok(read);
+                    return Ok(Some(read));
+                }
+                if has_passed(deadline) {
+                    return Ok(None);
                 }
                 profile_inc!(recv_waits);
                 match with_packet_runtime(|runtime| {
@@ -3581,7 +3618,7 @@ fn packet_stream_recv(handle: &PacketStreamHandle, buf: &mut [u8]) -> Result<usi
                 })? {
                     PacketPreparedWait::Ready | PacketPreparedWait::Closed => continue,
                     PacketPreparedWait::Park(thread) => {
-                        handle.waiters.rx_ready.park_registered(thread)
+                        handle.waiters.rx_ready.park_registered(thread, deadline)
                     }
                 }
             }
@@ -3626,27 +3663,34 @@ fn packet_listener_try_accept(listener_id: u32) -> Result<Option<TcpStream>, Net
     })
 }
 
-fn packet_listener_accept(listener_id: u32) -> Result<TcpStream, NetError> {
+/// Returns `None` if the deadline has passed.
+fn packet_listener_accept(
+    listener_id: u32,
+    deadline: Option<Instant>,
+) -> Result<Option<TcpStream>, NetError> {
     let waiters = packet_listener_waiters(listener_id)?;
     loop {
         match packet_listener_try_accept(listener_id)? {
             Some(stream) => {
-                return Ok(stream);
+                return Ok(Some(stream));
             }
             None => {
                 let _interest = PacketWakeInterestGuard::arm(NET_WAKE_INTEREST_RX);
                 let observed = waiters.accept_ready.snapshot();
                 match packet_listener_try_accept(listener_id)? {
-                    Some(stream) => return Ok(stream),
+                    Some(stream) => return Ok(Some(stream)),
                     None => {
                         if packet_softirq_schedule_listener_if_pending(
                             PacketSoftirqReason::ExternalIoBlocked,
                             listener_id,
                         ) && let Some(stream) = packet_listener_try_accept(listener_id)?
                         {
-                            return Ok(stream);
+                            return Ok(Some(stream));
                         }
-                        waiters.accept_ready.wait_for_change(observed);
+                        if has_passed(deadline) {
+                            return Ok(None);
+                        }
+                        waiters.accept_ready.wait_for_change(observed, deadline);
                     }
                 }
             }
@@ -3739,7 +3783,16 @@ impl TcpStream {
     /// [`NetError::HostUnreachable`] after 3 seconds if nobody has the address, and with
     /// [`NetError::TimedOut`] after about 2 minutes if the machine does not answer.
     pub fn connect(addr: impl Into<SocketAddrV4>) -> Result<Self, NetError> {
-        packet_connect(addr.into())
+        packet_connect(addr.into(), None)
+    }
+
+    /// Like [`connect`](Self::connect), but fails with [`NetError::TimedOut`] after
+    /// `timeout` at the latest.
+    pub fn connect_timeout(
+        addr: impl Into<SocketAddrV4>,
+        timeout: Duration,
+    ) -> Result<Self, NetError> {
+        packet_connect(addr.into(), deadline_after(timeout))
     }
 
     pub fn connect_raw(ip: u32, port: u16) -> Result<Self, NetError> {
@@ -3752,7 +3805,13 @@ impl TcpStream {
     /// connection, and with [`NetError::TimedOut`] if it does not answer for about
     /// 15 minutes. Some of `data` may have been sent by then.
     pub fn send(&self, data: &[u8]) -> Result<usize, NetError> {
-        packet_stream_send(&self.handle, data)
+        packet_stream_send(&self.handle, data, None)
+    }
+
+    /// Like [`send`](Self::send), but stops after `timeout`. Returns how much of `data`
+    /// it sent by then, which can be 0.
+    pub fn send_timeout(&self, data: &[u8], timeout: Duration) -> Result<usize, NetError> {
+        packet_stream_send(&self.handle, data, deadline_after(timeout))
     }
 
     /// Sends as much of `data` as fits now. `None` means to try again later;
@@ -3767,7 +3826,18 @@ impl TcpStream {
     /// Fails with [`NetError::ConnectionReset`] if the peer resets the connection.
     /// What arrived before that comes first.
     pub fn recv(&self, buf: &mut [u8]) -> Result<usize, NetError> {
-        packet_stream_recv(&self.handle, buf)
+        let read = packet_stream_recv(&self.handle, buf, None)?;
+        Ok(read.expect("without a deadline, it waits until there is something"))
+    }
+
+    /// Like [`recv`](Self::recv), but waits for at most `timeout`. `None` means that
+    /// nothing arrived by then.
+    pub fn recv_timeout(
+        &self,
+        buf: &mut [u8],
+        timeout: Duration,
+    ) -> Result<Option<usize>, NetError> {
+        packet_stream_recv(&self.handle, buf, deadline_after(timeout))
     }
 
     /// Like [`recv`](Self::recv), but does not wait. `None` means that there is
@@ -3809,7 +3879,14 @@ impl TcpListener {
     }
 
     pub fn accept(&self) -> Result<TcpStream, NetError> {
-        packet_listener_accept(self.listener_id)
+        let stream = packet_listener_accept(self.listener_id, None)?;
+        Ok(stream.expect("without a deadline, it waits until there is a connection"))
+    }
+
+    /// Like [`accept`](Self::accept), but waits for at most `timeout`. `None` means
+    /// that nobody connected by then.
+    pub fn accept_timeout(&self, timeout: Duration) -> Result<Option<TcpStream>, NetError> {
+        packet_listener_accept(self.listener_id, deadline_after(timeout))
     }
 
     pub fn try_accept(&self) -> Result<Option<TcpStream>, NetError> {
