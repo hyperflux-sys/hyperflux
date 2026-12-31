@@ -939,6 +939,7 @@ impl Vm {
         let vcpu_threads: Vec<AtomicU64> = vcpus.iter().map(|_| AtomicU64::new(0)).collect();
         let running_vcpus = AtomicUsize::new(vcpus.len());
         let waiter = std::thread::current();
+        let tsc_offsets = &self.tsc_offsets;
 
         std::thread::scope(|s| {
             for (vcpu, thread_slot) in vcpus.iter_mut().zip(&vcpu_threads) {
@@ -959,6 +960,22 @@ impl Vm {
                         waiter,
                     };
                     let vcpu_id = vcpu.id();
+                    // Without Fluxion, nobody else wakes a yielded vCPU when the time of
+                    // a thread that sleeps there is up.
+                    let wait_for_wake = |observed_seq| {
+                        let sleeper_is_due = || {
+                            let guest_now =
+                                (host_tsc_now() as i64).wrapping_sub(tsc_offsets[vcpu_id]) as u64;
+                            control.vcpu_state(vcpu_id) == VcpuState::Yielded
+                                && control.read_sleep_deadline(vcpu_id) <= guest_now
+                        };
+                        control.wait_for_wake_completion(vcpu_id, observed_seq, || {
+                            shutdown.load(Ordering::Acquire) || sleeper_is_due()
+                        });
+                        if sleeper_is_due() {
+                            let _ = control.publish_wake_on_core(vcpu_id, vcpu_id);
+                        }
+                    };
                     let mut non_explicit_halt_count = 0usize;
                     loop {
                         if shutdown.load(Ordering::Acquire) {
@@ -972,11 +989,7 @@ impl Vm {
                                     {
                                         Ok(GuestStatusAction::WaitForWake) => {
                                             non_explicit_halt_count = 0;
-                                            control.wait_for_wake_completion(
-                                                vcpu_id,
-                                                observed_seq,
-                                                || shutdown.load(Ordering::Acquire),
-                                            );
+                                            wait_for_wake(observed_seq);
                                         }
                                         Ok(GuestStatusAction::Continue) => {}
                                         Err(error) => {
@@ -1006,9 +1019,7 @@ impl Vm {
                                     .then(|| control.wake_completion_seq(vcpu_id))
                                 {
                                     non_explicit_halt_count = 0;
-                                    control.wait_for_wake_completion(vcpu_id, observed_seq, || {
-                                        shutdown.load(Ordering::Acquire)
-                                    });
+                                    wait_for_wake(observed_seq);
                                 } else {
                                     non_explicit_halt_count =
                                         non_explicit_halt_count.saturating_add(1);
