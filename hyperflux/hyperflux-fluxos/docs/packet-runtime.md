@@ -9,6 +9,11 @@ Guest-side TCP via the queue-group shared-memory ABI:
   - After the peer resets the connection, sending and receiving fail with
     `ConnectionReset`. What arrived before the reset can still be received. If the peer
     had ended the connection before, receiving returns 0 as usual.
+  - `connect` fails with `HostUnreachable` after 3 seconds if nobody has the address, and
+    with `TimedOut` after about 2 minutes if the machine does not answer.
+  - Data that the peer does not acknowledge is sent again, after 200 ms at first and then
+    after twice as long each time, up to 2 minutes. After about 15 minutes the connection
+    fails with `TimedOut`. These limits are those of Linux.
 - `TcpListener`: `bind(port, backlog)`, `accept`, `try_accept`, `close`, and
   `serve(max_open, handler)`, which runs a handler for every connection on a thread of its own
 

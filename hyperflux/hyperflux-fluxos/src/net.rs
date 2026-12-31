@@ -1711,9 +1711,9 @@ impl PacketShard {
                     PacketRxPoll::Empty => {}
                 }
             }
-            // Timers send frames and remove finished connections. They make no
-            // connection ready, so there is nobody to signal.
-            rx_timer_progressed |= self.stack.poll_timers(now_us);
+            rx_timer_progressed |= self.stack.poll_timers_progress(now_us, |progress| {
+                self.signal_tcp_progress(progress, &mut signals);
+            });
             rx_timer_progressed |= self.flush_tx_owned();
             if !rx_timer_progressed {
                 hit_iteration_budget = false;
@@ -3737,6 +3737,11 @@ impl TcpStream {
         Self { handle }
     }
 
+    /// Waits until the peer accepts the connection.
+    ///
+    /// Fails with [`NetError::ConnectionRefused`] if nothing listens on the port, with
+    /// [`NetError::HostUnreachable`] after 3 seconds if nobody has the address, and with
+    /// [`NetError::TimedOut`] after about 2 minutes if the machine does not answer.
     pub fn connect(addr: impl Into<SocketAddrV4>) -> Result<Self, NetError> {
         packet_connect(addr.into())
     }
@@ -3748,7 +3753,8 @@ impl TcpStream {
     /// Sends all of `data`, and waits while the peer has no room for more.
     ///
     /// Fails with [`NetError::ConnectionReset`] if the peer resets the
-    /// connection. Some of `data` may have been sent by then.
+    /// connection, and with [`NetError::TimedOut`] if it does not answer for about
+    /// 15 minutes. Some of `data` may have been sent by then.
     pub fn send(&self, data: &[u8]) -> Result<usize, NetError> {
         packet_stream_send(&self.handle, data)
     }
@@ -5523,6 +5529,42 @@ mod tests {
                         .any(|signal| matches!(signal, PacketDeferredSignal::ListenerAccept(_)))
                 );
             }
+        });
+    }
+
+    #[test]
+    fn a_connection_that_ends_without_an_answer_wakes_its_waiters() {
+        with_packet_test_region(1, || {
+            let mut percpu = crate::percpu::PerVcpu::new(0);
+            let _percpu_guard = install_test_percpu(&mut percpu);
+            let shard = PacketShard::new(
+                PacketNetConfig {
+                    mac: [0x02, 0, 0, 0, 0, 2],
+                    ipv4: u32::from_be_bytes([10, 0, 0, 2]),
+                    netmask: 0xffff_ff00,
+                    gateway: 0,
+                    mtu: 1500,
+                    packet_buf_size: packet_buf_size_from_header(),
+                    shard_count: 1,
+                },
+                0,
+                1,
+                false,
+            );
+            let nobody = SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 9), 80);
+            shard.connect(nobody, 50_000).expect("connect");
+            let mut signals = PacketDeferredSignals::default();
+            while let Some(now_us) = shard.stack.next_timer_deadline_us()
+                && signals.signals.is_empty()
+            {
+                shard.stack.poll_timers_progress(now_us, |progress| {
+                    shard.signal_tcp_progress(progress, &mut signals);
+                });
+            }
+            assert!(matches!(
+                signals.signals[..],
+                [PacketDeferredSignal::StreamAll(_)]
+            ));
         });
     }
 
