@@ -15,7 +15,7 @@ use hyperflux_common::{
     CONTROL_BLOCK_SIZE, CONTROL_PLANE_ABI_VERSION, CONTROL_PLANE_BASE, CONTROL_PORT,
     ControlCommand, ControlStatus, GUEST_CODE_START, METRICS_BASE, METRICS_BLOCK_SIZE, PAGE_SIZE,
     RUNTIME_YIELD_ABI_VERSION, RUNTIME_YIELD_BASE, RUNTIME_YIELD_NONE, RuntimeYieldBlock,
-    SLEEP_DEADLINE_NONE, SLEEP_DEADLINES_BASE, SleepDeadlines, VcpuStats, vcpu_stats_addr,
+    SLEEP_DEADLINE_NONE, VcpuStats, vcpu_stats_addr,
 };
 
 use crate::interrupts::init_interrupts;
@@ -1207,8 +1207,9 @@ pub struct Scheduler {
     pinned_run_queue: CachePadded<SpinLock<RunQueue>>,
     // Threads that resume on another vCPU lock this to take themselves off.
     sleepers: CachePadded<SleepList>,
-    // Whether the host sees a deadline in this vCPU's entry of `SleepDeadlines`.
-    sleep_deadline_published: bool,
+    // What the host sees in `RuntimeYieldLane::sleep_deadline_tsc`. No sleeper's
+    // deadline is earlier.
+    sleep_deadline_tsc: u64,
     blocked_threads: AtomicUsize,
     external_io_blocked_threads: AtomicUsize,
     next_thread_id: usize,
@@ -1266,7 +1267,7 @@ impl Scheduler {
             movable_run_queue: CachePadded::new(SampledRunQueue::new(vcpu_id)),
             pinned_run_queue: CachePadded::new(SpinLock::new(RunQueue::new())),
             sleepers: CachePadded::new(SleepList::new()),
-            sleep_deadline_published: false,
+            sleep_deadline_tsc: SLEEP_DEADLINE_NONE,
             blocked_threads: AtomicUsize::new(0),
             external_io_blocked_threads: AtomicUsize::new(0),
             next_thread_id: 0,
@@ -1799,7 +1800,7 @@ impl Scheduler {
         drop(self.movable_run_queue.lock());
         self.pinned_run_queue = CachePadded::new(SpinLock::new(RunQueue::new()));
         self.sleepers = CachePadded::new(SleepList::new());
-        self.sleep_deadline_published = false;
+        self.sleep_deadline_tsc = SLEEP_DEADLINE_NONE;
         self.blocked_threads.store(0, Ordering::Release);
         self.external_io_blocked_threads.store(0, Ordering::Release);
         self.boot_context = ThreadContext::new();
@@ -2475,7 +2476,7 @@ impl Scheduler {
         // workers can strand behind an explicit-wake boundary.
         self.set_parked_draining(true);
         self.refresh_metrics();
-        self.publish_sleep_deadline(self.sleepers.first_deadline());
+        self.publish_first_sleep_deadline();
         // This is a voluntary explicit-wake boundary, not a reclaim ack.
         if hlt_yield_notify_enabled() {
             self.write_status_fast(ControlStatus::Yield);
@@ -2506,7 +2507,6 @@ impl Scheduler {
     fn end_wait(&mut self) {
         self.set_parked_draining(false);
         self.mark_resident();
-        self.publish_sleep_deadline(None);
         // No metrics publication here. The published snapshot is a function of
         // the two run queues, and every mutation of either one publishes a
         // complete snapshot, so nothing this could write is stale: the resume
@@ -2516,20 +2516,24 @@ impl Scheduler {
         // both run queues are empty and the published snapshot already says so.
     }
 
-    /// Tells the host when to wake this vCPU for a thread that sleeps on it.
+    /// Tells the host when the first timed wait on this vCPU ends.
     ///
-    /// Only this vCPU ends the timed waits of its threads, and without a core it
-    /// does not see that the time is up. So the deadline has to be there before
-    /// the status that says that this vCPU stops.
-    fn publish_sleep_deadline(&mut self, deadline_tsc: Option<u64>) {
-        if deadline_tsc.is_none() && !self.sleep_deadline_published {
+    /// Only this vCPU ends the timed waits of its threads. It does not see that the time
+    /// is up while it runs another thread, or without a core. So the exact deadline has
+    /// to be there before the status that says that this vCPU stops.
+    fn publish_first_sleep_deadline(&mut self) {
+        let first = self.sleepers.first_deadline();
+        self.publish_sleep_deadline(first.unwrap_or(SLEEP_DEADLINE_NONE));
+    }
+
+    fn publish_sleep_deadline(&mut self, deadline_tsc: u64) {
+        if deadline_tsc == self.sleep_deadline_tsc {
             return;
         }
-        // SAFETY: the block is in the reserved control memory, which is always
-        // mapped, and both sides access it only with atomic operations.
-        let deadlines = unsafe { &*(SLEEP_DEADLINES_BASE as *const SleepDeadlines) };
-        deadlines.set(self.vcpu_id, deadline_tsc.unwrap_or(SLEEP_DEADLINE_NONE));
-        self.sleep_deadline_published = deadline_tsc.is_some();
+        self.sleep_deadline_tsc = deadline_tsc;
+        if let Some(block) = Self::runtime_yield_block() {
+            block.publish_sleep_deadline(self.vcpu_id, deadline_tsc);
+        }
     }
 
     fn runtime_transfer(&self) -> &hyperflux_common::runtime_transfer::RuntimeTransfer {
@@ -2586,7 +2590,7 @@ impl Scheduler {
         // scheduler has no runnable work and no local Packet work to drain, staying
         // guest-Running in HLT can hide the lane from Fluxion's Packet wake path.
         // The host also wakes the vCPU for the first thread that sleeps here; see
-        // `publish_sleep_deadline`.
+        // `publish_first_sleep_deadline`.
         blocked_threads > 0 && external_io_blocked > 0 && !sleep_ends_soon && !packet_progress_due
     }
 
@@ -2608,7 +2612,7 @@ impl Scheduler {
         self.set_parked_draining(true);
         self.refresh_metrics();
         // The pinned sleepers stay.
-        self.publish_sleep_deadline(self.sleepers.first_deadline());
+        self.publish_first_sleep_deadline();
         #[cfg(feature = "core-transfer-probe")]
         transfer_probe().publish_park();
         self.write_status_notify(ControlStatus::ParkAck);
@@ -3524,11 +3528,13 @@ impl Scheduler {
     }
 
     fn service_timeouts(&mut self) -> bool {
-        if self.sleepers.is_empty() {
+        if self.sleep_deadline_tsc == SLEEP_DEADLINE_NONE {
             return false;
         }
-
         let now_tsc = read_tsc();
+        if now_tsc < self.sleep_deadline_tsc {
+            return false;
+        }
         let expired = self.sleepers.take_ready(|thread| {
             let deadline_tsc = thread.parked_deadline_tsc.load(Ordering::Acquire) as u64;
             deadline_tsc != 0 && deadline_tsc <= now_tsc
@@ -3544,6 +3550,7 @@ impl Scheduler {
             self.enqueue(thread);
             woke_any = true;
         }
+        self.publish_first_sleep_deadline();
         woke_any
     }
 
@@ -3581,8 +3588,11 @@ impl Scheduler {
             (*current)
                 .parked_deadline_tsc
                 .store(deadline_tsc.unwrap_or(0) as usize, Ordering::Release);
-            if deadline_tsc.is_some() {
+            if let Some(deadline_tsc) = deadline_tsc {
                 self.sleepers.insert(self.vcpu_id, current);
+                if deadline_tsc < self.sleep_deadline_tsc {
+                    self.publish_sleep_deadline(deadline_tsc);
+                }
             }
             self.note_thread_blocked(current, reason);
 

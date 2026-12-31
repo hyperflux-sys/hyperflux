@@ -29,7 +29,7 @@ pub const RUNTIME_CAPACITY_BLOCK_SIZE: usize = 64;
 pub const RUNTIME_CAPACITY_ABI_VERSION: u32 = 1;
 
 /// Fixed base address for the guest-owned packet-timer-deadline block. Sleeping
-/// threads have [`SleepDeadlines`].
+/// threads have [`RuntimeYieldLane::sleep_deadline_tsc`].
 pub const PACKET_TIMER_DEADLINE_BASE: u64 =
     RUNTIME_CAPACITY_BASE + RUNTIME_CAPACITY_BLOCK_SIZE as u64;
 
@@ -80,17 +80,6 @@ pub const RUNTIME_PROGRESS_LANE_BLOCK_SIZE: usize = 64 + RUNTIME_PROGRESS_LANE_C
 /// Shared ABI version for the lane-scoped runtime-progress block layout.
 pub const RUNTIME_PROGRESS_LANE_ABI_VERSION: u32 = 1;
 
-/// Fixed base address for the guest-owned sleep deadlines, right after the
-/// lane-scoped runtime-progress block.
-pub const SLEEP_DEADLINES_BASE: u64 =
-    RUNTIME_PROGRESS_LANE_BASE + RUNTIME_PROGRESS_LANE_BLOCK_SIZE as u64;
-
-/// Number of vCPUs that have a sleep deadline.
-pub const SLEEP_DEADLINE_COUNT: usize = 64;
-
-/// No thread sleeps on the vCPU, or the vCPU runs and watches the time itself.
-pub const SLEEP_DEADLINE_NONE: u64 = u64::MAX;
-
 /// Fixed base address for the host-requested runtime-yield block, right after
 /// the boot configuration.
 pub const RUNTIME_YIELD_BASE: u64 = BOOT_CONFIG_BASE + BOOT_CONFIG_SIZE as u64;
@@ -102,7 +91,10 @@ pub const RUNTIME_YIELD_LANE_COUNT: usize = 64;
 pub const RUNTIME_YIELD_BLOCK_SIZE: usize = 64 + RUNTIME_YIELD_LANE_COUNT * 64;
 
 /// Shared ABI version for the runtime-yield block layout.
-pub const RUNTIME_YIELD_ABI_VERSION: u32 = 3;
+pub const RUNTIME_YIELD_ABI_VERSION: u32 = 4;
+
+/// No thread sleeps on the vCPU.
+pub const SLEEP_DEADLINE_NONE: u64 = u64::MAX;
 
 /// Sentinel used before a runtime-yield request is armed.
 pub const RUNTIME_YIELD_NONE: u64 = u64::MAX;
@@ -222,10 +214,10 @@ pub const fn packet_vcpu_owns_logical_lane(
 
 /// Shared ABI version for the control-plane block layout.
 ///
-/// It covers [`VcpuControlBlock`] and [`VcpuStats`]. Bump it when a field changes its
-/// place, owner, unit or meaning, or when reserved bytes get a meaning. The host writes
-/// it, and every vCPU checks it before it uses either block.
-pub const CONTROL_PLANE_ABI_VERSION: u32 = 6;
+/// It covers [`VcpuControlBlock`], [`VcpuStats`] and [`RuntimeYieldLane`]. Bump it when a
+/// field changes its place, owner, unit or meaning, or when reserved bytes get a meaning.
+/// The host writes it, and every vCPU checks it before it uses one of them.
+pub const CONTROL_PLANE_ABI_VERSION: u32 = 7;
 
 /// Fixed base address of the per-vCPU statistics, right after the runtime-yield block.
 pub const VCPU_STATS_BASE: u64 = RUNTIME_YIELD_BASE + RUNTIME_YIELD_BLOCK_SIZE as u64;
@@ -500,7 +492,8 @@ impl Default for RuntimeCapacityBlock {
 ///
 /// It holds one deadline for the whole VM, the first TCP timer of all Packet lanes,
 /// and the host reads it only for VMs in `Packet` mode. It does not name a vCPU: the
-/// host picks a lane to wake. For threads that sleep, see [`SleepDeadlines`].
+/// host picks a lane to wake. For threads that sleep, see
+/// [`RuntimeYieldLane::sleep_deadline_tsc`].
 ///
 /// `raw_generation` implements a seqlock-style stable snapshot protocol:
 /// even values are stable snapshots, odd values indicate an in-progress write.
@@ -815,7 +808,7 @@ impl Default for RuntimeProgressLaneBlock {
     }
 }
 
-/// Per-lane runtime-yield generation state.
+/// What a vCPU runs, and when it has to look at its other threads.
 ///
 /// The guest publishes `scheduler_generation` whenever it changes runtime
 /// execution generation, and publishes `current_run_start_tsc` when the current
@@ -832,6 +825,16 @@ pub struct RuntimeYieldLane {
     pub yield_request_generation: AtomicU64,
     pub scheduler_generation: AtomicU64,
     pub current_run_start_tsc: AtomicU64,
+    /// When the first timed wait on this vCPU ends, in guest TSC, or
+    /// [`SLEEP_DEADLINE_NONE`].
+    ///
+    /// Only this vCPU ends the timed waits of its threads. While it runs another thread
+    /// or has no core, it does not see that the time is up, and the host has to act.
+    ///
+    /// While the vCPU runs, the value can be too early, because a thread that was woken
+    /// before its time does not change it. It is exact once the vCPU reports that it
+    /// stops.
+    pub sleep_deadline_tsc: AtomicU64,
 }
 
 impl RuntimeYieldLane {
@@ -840,6 +843,7 @@ impl RuntimeYieldLane {
             yield_request_generation: AtomicU64::new(RUNTIME_YIELD_NONE),
             scheduler_generation: AtomicU64::new(0),
             current_run_start_tsc: AtomicU64::new(RUNTIME_YIELD_NO_RUNNER_TSC),
+            sleep_deadline_tsc: AtomicU64::new(SLEEP_DEADLINE_NONE),
         }
     }
 }
@@ -862,11 +866,12 @@ pub struct RuntimeYieldBlock {
     pub lanes: [RuntimeYieldLane; RUNTIME_YIELD_LANE_COUNT],
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RuntimeYieldLaneSnapshot {
     pub yield_request_generation: u64,
     pub scheduler_generation: u64,
     pub current_run_start_tsc: u64,
+    pub sleep_deadline_tsc: u64,
 }
 
 impl RuntimeYieldLaneSnapshot {
@@ -916,6 +921,13 @@ impl RuntimeYieldBlock {
         true
     }
 
+    /// Only the vCPU itself calls this.
+    pub fn publish_sleep_deadline(&self, lane_id: usize, deadline_guest_tsc: u64) {
+        self.lanes[lane_id]
+            .sleep_deadline_tsc
+            .store(deadline_guest_tsc, Ordering::Release);
+    }
+
     pub fn lane_snapshot(&self, lane_id: usize) -> Option<RuntimeYieldLaneSnapshot> {
         let lane = self.lanes.get(lane_id)?;
         let scheduler_generation = lane.scheduler_generation.load(Ordering::Acquire);
@@ -925,6 +937,7 @@ impl RuntimeYieldBlock {
             yield_request_generation,
             scheduler_generation,
             current_run_start_tsc,
+            sleep_deadline_tsc: lane.sleep_deadline_tsc.load(Ordering::Acquire),
         })
     }
 
@@ -973,7 +986,7 @@ impl Default for RuntimeYieldBlock {
 ///   to remove or to derive from others before you add a second line.
 /// - Counters and timings that only people and tests look at go to [`VcpuStats`].
 /// - A field with other writers, or that changes at other times, gets a block of its
-///   own, like [`SleepDeadlines`].
+///   own, like [`RuntimeYieldLane`].
 ///
 /// All fields are naturally aligned, so each volatile access is atomic. Fields are not
 /// consistent with each other: the host can read some from before an update and some
@@ -1120,45 +1133,6 @@ const _: () = assert!(core::mem::size_of::<VcpuStats>() == 64);
 #[inline]
 pub const fn vcpu_stats_addr(vcpu_id: usize) -> u64 {
     VCPU_STATS_BASE + (vcpu_id * core::mem::size_of::<VcpuStats>()) as u64
-}
-
-/// When an inactive vCPU has to run again for a thread that sleeps on it, in
-/// guest TSC.
-///
-/// A vCPU ends the timed waits of its threads itself, and no other vCPU can do it
-/// for the pinned ones. While it has no core it cannot see that the time is up,
-/// so the host has to wake it then.
-///
-/// Only the vCPU itself writes its entry, before it reports that it stops and
-/// after it resumes. The queue metrics are not suited for this: other vCPUs write
-/// them too when they enqueue or steal threads, and could erase the deadline.
-/// Neither is [`PacketTimerDeadline`]: it has one deadline for the whole VM, so it
-/// cannot tell which vCPU has to run.
-#[repr(C, align(64))]
-pub struct SleepDeadlines {
-    by_vcpu: [AtomicU64; SLEEP_DEADLINE_COUNT],
-}
-
-impl SleepDeadlines {
-    pub const fn new() -> Self {
-        Self {
-            by_vcpu: [const { AtomicU64::new(SLEEP_DEADLINE_NONE) }; SLEEP_DEADLINE_COUNT],
-        }
-    }
-
-    pub fn get(&self, vcpu_id: usize) -> u64 {
-        self.by_vcpu[vcpu_id].load(Ordering::Acquire)
-    }
-
-    pub fn set(&self, vcpu_id: usize, deadline_guest_tsc: u64) {
-        self.by_vcpu[vcpu_id].store(deadline_guest_tsc, Ordering::Release);
-    }
-}
-
-impl Default for SleepDeadlines {
-    fn default() -> Self {
-        Self::new()
-    }
 }
 
 /// Calculate the address of a vCPU's control block
@@ -1447,10 +1421,11 @@ mod tests {
 
     #[test]
     fn sleep_deadlines_start_empty_and_are_per_vcpu() {
-        let deadlines = SleepDeadlines::new();
-        deadlines.set(SLEEP_DEADLINE_COUNT - 1, 7);
-        assert_eq!(deadlines.get(SLEEP_DEADLINE_COUNT - 1), 7);
-        assert_eq!(deadlines.get(0), SLEEP_DEADLINE_NONE);
+        let block = RuntimeYieldBlock::new();
+        let deadline = |lane| block.lane_snapshot(lane).unwrap().sleep_deadline_tsc;
+        block.publish_sleep_deadline(RUNTIME_YIELD_LANE_COUNT - 1, 7);
+        assert_eq!(deadline(RUNTIME_YIELD_LANE_COUNT - 1), 7);
+        assert_eq!(deadline(0), SLEEP_DEADLINE_NONE);
     }
 
     #[test]
