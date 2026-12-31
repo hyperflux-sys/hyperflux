@@ -14,6 +14,7 @@ mod mcp;
 mod output;
 mod text;
 
+use std::net::{Ipv4Addr, TcpListener};
 use std::num::NonZeroU16;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -94,10 +95,22 @@ pub fn serve(name: &'static str, tools: Vec<Tool>) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    // On Linux, the tools are only for tests on the same machine.
+    let address = if cfg!(target_os = "fluxos") {
+        Ipv4Addr::UNSPECIFIED
+    } else {
+        Ipv4Addr::LOCALHOST
+    };
     let server = Arc::new(mcp::Server::new(name, tools));
-    let error = listener::serve(port, MAX_CONNECTIONS, move |stream| {
-        http::serve_connection(stream, |request| server.answer(request))
-    });
+    let error = match TcpListener::bind((address, port)) {
+        Ok(listener) => {
+            println!("listening on port {port}");
+            listener::serve(&listener, MAX_CONNECTIONS, move |stream| {
+                http::serve_connection(stream, |request| server.answer(request))
+            })
+        }
+        Err(error) => error,
+    };
     eprintln!("cannot accept connections on port {port}: {error}");
     ExitCode::FAILURE
 }

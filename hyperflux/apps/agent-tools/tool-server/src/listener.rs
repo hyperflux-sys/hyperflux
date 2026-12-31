@@ -1,74 +1,87 @@
-//! Accepts connections, from FluxOS or from the standard library.
+//! Accepts connections.
 
 use std::io;
+use std::net::{TcpListener, TcpStream};
+use std::sync::Arc;
+use std::thread;
 
 /// Runs `handle` for every connection, each on a thread of its own. Returns only when
 /// no more connections can be accepted.
-#[cfg(target_os = "fluxos")]
 pub fn serve(
-    port: u16,
+    listener: &TcpListener,
     max_connections: usize,
-    handle: impl Fn(&mut Stream) -> io::Result<()> + Send + Sync + 'static,
+    handle: impl Fn(&mut TcpStream) -> io::Result<()> + Send + Sync + 'static,
 ) -> io::Error {
-    let listener = match hyperflux_fluxos::net::TcpListener::bind(port, max_connections as u32) {
-        Ok(listener) => listener,
-        Err(error) => return io::Error::other(error.to_string()),
-    };
-    println!("listening on port {port}");
-    let error = listener.serve(max_connections, move |stream| {
-        // An error means that the connection is gone, which ends this thread.
-        let _ = handle(&mut Stream(stream));
-    });
-    io::Error::other(error.to_string())
-}
-
-#[cfg(target_os = "fluxos")]
-pub struct Stream(hyperflux_fluxos::net::TcpStream);
-
-#[cfg(target_os = "fluxos")]
-impl io::Read for Stream {
-    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        let received = self.0.recv(buffer);
-        received.map_err(|error| io::Error::other(error.to_string()))
-    }
-}
-
-#[cfg(target_os = "fluxos")]
-impl io::Write for Stream {
-    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        let sent = self.0.send(data);
-        sent.map_err(|error| io::Error::other(error.to_string()))
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-/// Runs `handle` for every connection, each on a thread of its own. Returns only when
-/// no more connections can be accepted.
-#[cfg(not(target_os = "fluxos"))]
-pub fn serve(
-    port: u16,
-    max_connections: usize,
-    handle: impl Fn(&mut std::net::TcpStream) -> io::Result<()> + Send + Sync + 'static,
-) -> io::Error {
-    let listener = match std::net::TcpListener::bind(("127.0.0.1", port)) {
-        Ok(listener) => listener,
-        Err(error) => return error,
-    };
-    println!("listening on port {port}");
     // Each open connection holds one more reference.
-    let handle = std::sync::Arc::new(handle);
+    let handle = Arc::new(handle);
+    // Report only the first of several, not to slow down the others.
+    let mut reported = false;
     loop {
         let mut stream = match listener.accept() {
             Ok((stream, _)) => stream,
             Err(error) => return error,
         };
-        if std::sync::Arc::strong_count(&handle) > max_connections {
-            continue;
+        let open = Arc::strong_count(&handle) - 1;
+        let result = if open < max_connections {
+            let handle = Arc::clone(&handle);
+            // An error of `handle` means that the connection is gone, which ends this
+            // thread.
+            let thread = thread::Builder::new().spawn(move || handle(&mut stream));
+            thread.map(drop)
+        } else {
+            Err(io::Error::other("that is the limit"))
+        };
+        if let Err(error) = &result
+            && !reported
+        {
+            eprintln!("closed a new connection: {open} are open, and {error}");
         }
-        let handle = std::sync::Arc::clone(&handle);
-        std::thread::spawn(move || handle(&mut stream));
+        reported = result.is_err();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::{Ipv4Addr, SocketAddr};
+
+    /// Serves in the background, for as long as the tests run.
+    fn start(
+        max_connections: usize,
+        handle: impl Fn(&mut TcpStream) -> io::Result<()> + Send + Sync + 'static,
+    ) -> SocketAddr {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        thread::spawn(move || serve(&listener, max_connections, handle));
+        address
+    }
+
+    /// Answers each byte with the same one.
+    fn echo(stream: &mut TcpStream) -> io::Result<()> {
+        let mut byte = [0];
+        while stream.read(&mut byte)? > 0 {
+            stream.write_all(&byte)?;
+        }
+        Ok(())
+    }
+
+    fn is_served(stream: &mut TcpStream) -> bool {
+        let mut answer = [0];
+        stream.write_all(b"x").is_ok() && stream.read_exact(&mut answer).is_ok()
+    }
+
+    #[test]
+    fn closes_connections_beyond_the_limit() {
+        let address = start(2, echo);
+        let connect = || TcpStream::connect(address).unwrap();
+        let mut open = [connect(), connect()];
+        assert!(open.iter_mut().all(is_served));
+        assert!(!is_served(&mut connect()));
+        assert!(open.iter_mut().all(is_served));
+
+        drop(open);
+        // The threads of the closed connections need a moment to end.
+        while !is_served(&mut connect()) {}
     }
 }
