@@ -1568,12 +1568,10 @@ impl PacketDeferredSignals {
 struct PacketStreamState {
     handle: TcpConnHandle,
     waiters: Arc<PacketStreamWaiters>,
-    ready: StackReadyState,
 }
 
 struct PacketListener {
     waiters: Arc<PacketListenerWaiters>,
-    accept_ready: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1618,8 +1616,6 @@ struct PacketShard {
 struct PacketShardState {
     streams: BTreeMap<u32, PacketStreamState>,
     listeners: BTreeMap<u32, PacketListener>,
-    stream_scan_ids: Vec<u32>,
-    listener_scan_ids: Vec<u32>,
     next_ephemeral_port: u16,
 }
 
@@ -1644,8 +1640,6 @@ impl PacketShard {
             state: SpinLock::new(PacketShardState {
                 streams: BTreeMap::new(),
                 listeners: BTreeMap::new(),
-                stream_scan_ids: Vec::new(),
-                listener_scan_ids: Vec::new(),
                 next_ephemeral_port: 49152u16.saturating_add(shard_id as u16),
             }),
         }
@@ -1656,7 +1650,6 @@ impl PacketShard {
         let mut iterations = 0u64;
         let mut hit_iteration_budget = true;
         let mut lock_contended = false;
-        let mut timer_progress = false;
         let mut signals = PacketDeferredSignals::default();
         for _ in 0..PACKET_STACK_POLL_BUDGET {
             iterations = iterations.saturating_add(1);
@@ -1718,9 +1711,9 @@ impl PacketShard {
                     PacketRxPoll::Empty => {}
                 }
             }
-            let timers = self.stack.poll_timers(now_us);
-            timer_progress |= timers;
-            rx_timer_progressed |= timers;
+            // Timers send frames and remove finished connections. They make no
+            // connection ready, so there is nobody to signal.
+            rx_timer_progressed |= self.stack.poll_timers(now_us);
             rx_timer_progressed |= self.flush_tx_owned();
             if !rx_timer_progressed {
                 hit_iteration_budget = false;
@@ -1741,10 +1734,6 @@ impl PacketShard {
         }
         if budget_exhausted {
             profile_inc!(poll_budget_exhausted);
-        }
-        if timer_progress {
-            self.signal_readiness(&mut signals);
-            self.signal_listener_accepts(&mut signals);
         }
         self.refresh_timer_deadline();
         PacketPollReport {
@@ -1831,66 +1820,10 @@ impl PacketShard {
             }))
     }
 
-    fn refresh_stream_ready_for_handle(
-        &self,
-        stream_id: u32,
-        handle: &TcpConnHandle,
-    ) -> Result<(), NetError> {
-        let ready = self.stream_ready_for_handle(handle)?;
-        if let Some(stream) = self.state.lock().streams.get_mut(&stream_id) {
-            stream.ready = ready;
-            Ok(())
-        } else {
-            Err(NetError::BadConnId)
-        }
-    }
-
-    fn signal_readiness(&self, signals: &mut PacketDeferredSignals) {
-        let mut stream_ids = {
-            let mut state = self.state.lock();
-            let mut ids = core::mem::take(&mut state.stream_scan_ids);
-            ids.clear();
-            ids.extend(state.streams.keys().copied());
-            ids
-        };
-        for &stream_id in &stream_ids {
-            let Some((previous, waiters)) = self.stream_snapshot(stream_id) else {
-                continue;
-            };
-            let Ok(handle) = self.stream_handle(stream_id) else {
-                continue;
-            };
-            let Ok(ready) = self.stream_ready_for_handle(&handle) else {
-                continue;
-            };
-            if let Some(stream) = self.state.lock().streams.get_mut(&stream_id) {
-                stream.ready = ready;
-            }
-            if ready.closed && !previous.closed {
-                signals.stream_all(waiters);
-                continue;
-            }
-            if ready.rx && !previous.rx {
-                waiters.note_rx_ready();
-                signals.stream_rx(Arc::clone(&waiters));
-            }
-            if ready.tx && !previous.tx {
-                signals.stream_tx(Arc::clone(&waiters));
-            }
-            if ready.connect && !previous.connect {
-                signals.stream_connect(waiters);
-            }
-        }
-        let mut state = self.state.lock();
-        state.stream_scan_ids.clear();
-        core::mem::swap(&mut state.stream_scan_ids, &mut stream_ids);
-    }
-
     fn signal_tcp_progress(&self, progress: TcpProgress, signals: &mut PacketDeferredSignals) {
         if let Some(conn_id) = progress.conn_id {
-            let mut state = self.state.lock();
-            if let Some(stream) = state.streams.get_mut(&conn_id) {
-                stream.ready = progress.ready;
+            let state = self.state.lock();
+            if let Some(stream) = state.streams.get(&conn_id) {
                 let waiters = Arc::clone(&stream.waiters);
                 drop(state);
                 if progress.closed {
@@ -1913,51 +1846,11 @@ impl PacketShard {
         if progress.accept_ready
             && let Some(listener_id) = progress.listener_id
         {
-            let mut state = self.state.lock();
-            if let Some(listener) = state.listeners.get_mut(&listener_id) {
-                // Signal every completion, not only the flag's rising edge.
-                // An acceptor can take this connection before this point; the
-                // flag would then stay set over an empty queue and the next
-                // completion on this shard would wake nobody.
-                signals.listener_accept(Arc::clone(&listener.waiters));
-                listener.accept_ready = true;
-            }
-        }
-    }
-
-    fn signal_listener_accepts(&self, signals: &mut PacketDeferredSignals) {
-        let mut listener_ids = {
-            let mut state = self.state.lock();
-            let mut ids = core::mem::take(&mut state.listener_scan_ids);
-            ids.clear();
-            ids.extend(state.listeners.keys().copied());
-            ids
-        };
-        for &listener_id in &listener_ids {
-            let ready = self.stack.listener_has_accepted(listener_id);
-            let mut state = self.state.lock();
-            let Some(listener) = state.listeners.get_mut(&listener_id) else {
-                continue;
-            };
-            if ready && !listener.accept_ready {
+            let state = self.state.lock();
+            if let Some(listener) = state.listeners.get(&listener_id) {
                 signals.listener_accept(Arc::clone(&listener.waiters));
             }
-            listener.accept_ready = ready;
         }
-        let mut state = self.state.lock();
-        state.listener_scan_ids.clear();
-        core::mem::swap(&mut state.listener_scan_ids, &mut listener_ids);
-    }
-
-    fn stream_snapshot(
-        &self,
-        stream_id: u32,
-    ) -> Option<(StackReadyState, Arc<PacketStreamWaiters>)> {
-        self.state
-            .lock()
-            .streams
-            .get(&stream_id)
-            .map(|stream| (stream.ready, Arc::clone(&stream.waiters)))
     }
 
     fn register_stream(&self, id: u32, handle: TcpConnHandle) -> Result<u32, NetError> {
@@ -1966,14 +1859,10 @@ impl PacketShard {
         if ready.rx {
             waiters.note_rx_ready();
         }
-        self.state.lock().streams.insert(
-            id,
-            PacketStreamState {
-                handle,
-                waiters,
-                ready,
-            },
-        );
+        self.state
+            .lock()
+            .streams
+            .insert(id, PacketStreamState { handle, waiters });
         Ok(id)
     }
 
@@ -2032,13 +1921,10 @@ impl PacketShard {
     ) -> Result<u32, NetError> {
         let backlog = backlog.clamp(1, PACKET_LISTEN_BACKLOG_CAP);
         let listener_id = self.stack.listen(port, backlog)?;
-        self.state.lock().listeners.insert(
-            listener_id,
-            PacketListener {
-                waiters,
-                accept_ready: false,
-            },
-        );
+        self.state
+            .lock()
+            .listeners
+            .insert(listener_id, PacketListener { waiters });
         Ok(listener_id)
     }
 
@@ -2051,21 +1937,9 @@ impl PacketShard {
         let Some((stream_id, handle)) = self.stack.try_accept(listener_id)? else {
             return Ok((None, signals));
         };
-        if let Some(listener) = self.state.lock().listeners.get_mut(&listener_id) {
-            listener.accept_ready = self.stack.listener_has_accepted(listener_id);
-        }
         self.register_stream(stream_id, handle)?;
         self.refresh_timer_deadline();
         Ok((Some(stream_id), signals))
-    }
-
-    fn stream_handle(&self, stream_id: u32) -> Result<TcpConnHandle, NetError> {
-        self.state
-            .lock()
-            .streams
-            .get(&stream_id)
-            .map(|stream| stream.handle.clone())
-            .ok_or(NetError::BadConnId)
     }
 
     fn stream_endpoint(
@@ -2552,10 +2426,8 @@ impl PacketRuntime {
                     }
                     // Transmit from the connection path and leave network/timer
                     // progress to softirqs. Avoid the full Packet poll here; it
-                    // scans RX, timers, and readiness for the whole shard on every
-                    // HTTP response.
+                    // would run on every HTTP response.
                     shard.flush_tx_after_app_io();
-                    shard.refresh_stream_ready_for_handle(handle.local_id, &handle.conn)?;
                     (
                         Ok((written > 0).then_some(written)),
                         signals,
@@ -2619,7 +2491,6 @@ impl PacketRuntime {
                     // ACK/window updates; softirqs own broader RX, timer, and
                     // readiness progress.
                     shard.flush_tx_after_app_io();
-                    shard.refresh_stream_ready_for_handle(handle.local_id, &handle.conn)?;
                 }
                 (Some(read), signals, schedule_worker)
             } else {
@@ -5606,11 +5477,11 @@ mod tests {
     }
 
     // The acceptor scans every shard and can take a connection after the
-    // stack queued it but before this shard signalled it. The ready flag is
-    // then set over an empty queue, and the shard's next completion must
-    // still wake the acceptor.
+    // stack queued it but before this shard signalled it. The signal then finds
+    // an empty queue, and the shard's next completion must still wake the
+    // acceptor.
     #[test]
-    fn listener_completion_signals_when_the_ready_flag_is_already_set() {
+    fn every_listener_completion_signals() {
         with_packet_test_region(1, || {
             let shard = PacketShard::new(
                 PacketNetConfig {
@@ -5629,30 +5500,24 @@ mod tests {
             let listener_id = shard
                 .listen(80, 4, Arc::new(PacketListenerWaiters::new()))
                 .expect("listen");
-            shard
-                .state
-                .lock()
-                .listeners
-                .get_mut(&listener_id)
-                .expect("listener")
-                .accept_ready = true;
+            for _ in 0..2 {
+                let mut signals = PacketDeferredSignals::default();
+                shard.signal_tcp_progress(
+                    TcpProgress {
+                        listener_id: Some(listener_id),
+                        accept_ready: true,
+                        ..TcpProgress::default()
+                    },
+                    &mut signals,
+                );
 
-            let mut signals = PacketDeferredSignals::default();
-            shard.signal_tcp_progress(
-                TcpProgress {
-                    listener_id: Some(listener_id),
-                    accept_ready: true,
-                    ..TcpProgress::default()
-                },
-                &mut signals,
-            );
-
-            assert!(
-                signals
-                    .signals
-                    .iter()
-                    .any(|signal| matches!(signal, PacketDeferredSignal::ListenerAccept(_)))
-            );
+                assert!(
+                    signals
+                        .signals
+                        .iter()
+                        .any(|signal| matches!(signal, PacketDeferredSignal::ListenerAccept(_)))
+                );
+            }
         });
     }
 
