@@ -89,6 +89,10 @@ impl WaitList {
         }
     }
 
+    pub(crate) fn is_empty(&self) -> bool {
+        self.head.is_null()
+    }
+
     /// Appends the current thread.
     ///
     /// # Safety

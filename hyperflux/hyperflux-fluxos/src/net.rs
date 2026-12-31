@@ -13,7 +13,7 @@ use alloc::collections::{BTreeMap, VecDeque};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ptr;
-use core::sync::atomic::{self, AtomicPtr, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{self, AtomicBool, AtomicPtr, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use hyperflux_common::cache::CachePadded;
 
 use hyperflux_common::{
@@ -1294,6 +1294,8 @@ struct PacketWaitState {
 
 struct PacketWaitEvent {
     state: SpinLock<PacketWaitState>,
+    /// Whether threads wait, to find out without the lock. Written under the lock.
+    has_waiters: AtomicBool,
 }
 
 impl PacketWaitEvent {
@@ -1303,7 +1305,25 @@ impl PacketWaitEvent {
                 generation: 0,
                 waiters: WaitList::new(),
             }),
+            has_waiters: AtomicBool::new(false),
         }
+    }
+
+    /// Wakes the next thread if what the threads wait for is still there after one of
+    /// them took its part. A signal wakes only one of them.
+    ///
+    /// Read `still_ready` from the connection after that part was taken. A thread
+    /// checks the connection under its lock when it starts to wait, so it is either
+    /// seen here or sees what is left itself.
+    fn pass_on(&self, still_ready: impl FnOnce() -> bool) {
+        if self.has_waiters.load(Ordering::Acquire) && still_ready() {
+            self.signal();
+        }
+    }
+
+    fn note_waiters(&self, state: &PacketWaitState) {
+        self.has_waiters
+            .store(!state.waiters.is_empty(), Ordering::Release);
     }
 
     fn snapshot(&self) -> u64 {
@@ -1328,6 +1348,7 @@ impl PacketWaitEvent {
             while let Some(waiter) = state.waiters.pop() {
                 let _ = packet_wait_wake_one(owner, &waiter);
             }
+            self.note_waiters(&state);
             drop(state);
             profile_inc!(readiness_wake_signals);
             profile_inc!(readiness_wake_all_signals);
@@ -1342,7 +1363,9 @@ impl PacketWaitEvent {
                     state.generation = state.generation.wrapping_add(1);
                     woken = true;
                 }
-                state.waiters.pop()
+                let waiter = state.waiters.pop();
+                self.note_waiters(&state);
+                waiter
             };
             let Some(waiter) = waiter else {
                 break;
@@ -1377,6 +1400,7 @@ impl PacketWaitEvent {
                     (*current).set_wait_queue_waiting_for(owner);
                 }
                 unsafe { state.waiters.push(current) };
+                self.note_waiters(&state);
                 true
             };
 
@@ -1409,6 +1433,7 @@ impl PacketWaitEvent {
             (*current).set_wait_queue_waiting_for(owner);
         }
         unsafe { state.waiters.push(current) };
+        self.note_waiters(&state);
         Some(current)
     }
 
@@ -1427,7 +1452,9 @@ impl PacketWaitEvent {
     fn finish_wait(&self, current: *mut crate::thread::Thread) {
         let _ = unsafe { (*current).take_wait_queue_waiting_for(self.owner_key()) };
         if still_waiting(current) {
-            unsafe { self.state.lock().waiters.remove(current) };
+            let mut state = self.state.lock();
+            unsafe { state.waiters.remove(current) };
+            self.note_waiters(&state);
         }
     }
 
@@ -2384,6 +2411,13 @@ impl PacketRuntime {
         Ok(ready)
     }
 
+    /// Like `stream_ready_state`, but does not look for new packets first.
+    fn stream_ready(&self, handle: &PacketStreamHandle) -> StackReadyState {
+        self.shards[handle.shard_id]
+            .stack
+            .with_ready_state_for_handle(&handle.conn, |ready| ready)
+    }
+
     fn stream_error(&self, handle: &PacketStreamHandle) -> Option<NetError> {
         self.shards[handle.shard_id]
             .stack
@@ -2467,6 +2501,10 @@ impl PacketRuntime {
         };
         signals.fire();
         if matches!(result, Ok(Some(_))) {
+            handle
+                .waiters
+                .tx_ready
+                .pass_on(|| self.stream_ready(handle).tx);
             packet_softirq_checkpoint_runtime_yield_after_app_progress(handle.shard_id);
         }
         if schedule_worker {
@@ -2522,6 +2560,10 @@ impl PacketRuntime {
         };
         signals.fire();
         if result.is_some() {
+            handle
+                .waiters
+                .rx_ready
+                .pass_on(|| self.stream_ready(handle).rx);
             packet_softirq_checkpoint_runtime_yield_after_app_progress(handle.shard_id);
         }
         if schedule_worker {
