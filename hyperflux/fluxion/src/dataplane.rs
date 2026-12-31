@@ -811,6 +811,13 @@ pub struct HarvestContext {
     pub recipient_vm_id: u32,
 }
 
+impl HarvestContext {
+    /// The core stays with its VM, so there is no harvest to report.
+    fn is_turn(&self) -> bool {
+        self.donor_vm_id == self.recipient_vm_id
+    }
+}
+
 fn probe_id_to_name(probe_id: u16) -> &'static str {
     match probe_id {
         0x0001 => "BOOT_ENTRY",
@@ -1212,7 +1219,9 @@ impl Dataplane {
             donor_vm_id: decision.donor_vm as u32,
             recipient_vm_id: decision.recipient_vm as u32,
         };
-        self.begin_runtime_transfer(&ctx, decision);
+        if !ctx.is_turn() {
+            self.begin_runtime_transfer(&ctx, decision);
+        }
         ctx
     }
 
@@ -1220,7 +1229,7 @@ impl Dataplane {
     /// handed to the recipient (today always 1 per actuate call, but the
     /// schema keeps a byte for future batching).
     fn emit_harvest_success(&self, ctx: &HarvestContext, cores_transferred: u8) {
-        let Some(sink) = self.harvest_sink.as_ref() else {
+        let Some(sink) = self.harvest_sink.as_ref().filter(|_| !ctx.is_turn()) else {
             return;
         };
         let now = host_tsc_now_fence();
@@ -1250,7 +1259,7 @@ impl Dataplane {
     /// reallocation, and `reason` is written as `failure_reason`.
     fn emit_harvest_failure(&mut self, ctx: &HarvestContext, reason: &'static str) {
         self.finish_runtime_transfer(ctx.harvest_id, reason);
-        let Some(sink) = self.harvest_sink.as_ref() else {
+        let Some(sink) = self.harvest_sink.as_ref().filter(|_| !ctx.is_turn()) else {
             return;
         };
         let now = host_tsc_now_fence();
@@ -7014,7 +7023,9 @@ impl Dataplane {
             handoff.donor.started.elapsed(),
         );
 
-        self.monitor.transferred(handoff.donor.started.elapsed());
+        if !handoff.harvest_ctx.is_turn() {
+            self.monitor.transferred(handoff.donor.started.elapsed());
+        }
         // Emit the completed harvest event. One core per
         // `actuate()` call today; the byte in the schema reserves room for
         // future batched transfers.

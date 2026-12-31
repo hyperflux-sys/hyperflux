@@ -165,8 +165,9 @@ pub struct OrchestratorConfig {
     pub active_core_limit: usize,
 
     /// Grace period after a VM transitions to Running during which it is NOT
-    /// eligible to be selected as a needer. Suppresses boot-transient harvests
-    /// that would otherwise fire on the first policy tick after guest admit.
+    /// eligible to be selected as a needer, unless it has work and no core at all.
+    /// Suppresses boot-transient harvests that would otherwise fire on the first
+    /// policy tick after guest admit.
     /// The default covers guest boot with a safety margin.
     pub needer_warmup_grace_ms: u64,
 
@@ -251,6 +252,11 @@ impl Default for OrchestratorConfig {
 /// stops one.
 const STOPPED_VCPU_QUEUE_DELAY_NS: u64 = 10_000_000;
 
+/// How long a vCPU can keep its core while work waits on another vCPU of the same VM.
+/// To hand over a core takes tens of microseconds, so much shorter turns would waste
+/// a good part of it.
+const VCPU_TURN: Duration = Duration::from_millis(1);
+
 /// Snapshot of a single vCPU's metrics, read from shared memory.
 #[derive(Debug, Clone, Copy, Default, serde::Serialize)]
 pub struct VcpuMetrics {
@@ -299,6 +305,16 @@ impl VcpuMetrics {
             return 0;
         }
         self.inactive_queue_delay_ns.max(self.queue_delay_ns_oldest)
+    }
+
+    /// Whether this vCPU, which has no core, can claim one from its own VM.
+    ///
+    /// Before that, a sibling that runs out of work can still take over the waiting
+    /// threads, unless they are pinned. No sibling can take over the thread frozen on a
+    /// stopped vCPU, so the turn of such a vCPU is due at once.
+    fn turn_is_due(&self) -> bool {
+        const _: () = assert!(STOPPED_VCPU_QUEUE_DELAY_NS as u128 >= VCPU_TURN.as_nanos());
+        u128::from(self.inactive_queue_pressure_ns()) >= VCPU_TURN.as_nanos()
     }
 }
 
@@ -604,7 +620,7 @@ impl VmMetrics {
             return self.active_core_count == 0;
         }
         if self.is_warming_up {
-            return false;
+            return self.has_work_but_no_core();
         }
 
         if (self.external_wake_pending || self.runtime_congestion.has_executor_work)
@@ -623,6 +639,11 @@ impl VmMetrics {
             self.runtime_grant_pressure_ns(signal) > threshold_ns
                 || self.has_inactive_runnable_pressure(threshold_ns)
         }
+    }
+
+    /// Such a VM gets a core even during its warm-up, which only holds back extra ones.
+    fn has_work_but_no_core(&self) -> bool {
+        self.active_core_count == 0 && self.has_runtime_executor_work()
     }
 
     pub fn has_stranded_work(&self) -> bool {
@@ -735,11 +756,14 @@ pub const POOL_ACTIVATION_SENTINEL: usize = usize::MAX;
 
 /// A reallocation decision produced by the policy engine.
 ///
-/// Two shapes share this struct:
+/// Three shapes share this struct:
 ///
 /// * **Harvest** (`from_pool = false`): take a core from an active donor VM
 ///   (`donor_vm`, `donor_vcpu`) and hand it to the recipient. This is the only
 ///   event kind that produces a `HarvestEvent` record.
+/// * **Turn** (a harvest with `donor_vm == recipient_vm`): hand a core of a VM to
+///   another of its vCPUs. The VM keeps as many cores as it had, so no
+///   `HarvestEvent` is emitted.
 /// * **Pool activation** (`from_pool = true`): assign an unowned core from
 ///   the orchestrator's free-core pool to the recipient. No donor is
 ///   involved, no donor harm to attribute, and no `HarvestEvent` is emitted.
@@ -780,6 +804,16 @@ impl ReallocationDecision {
         }
     }
 
+    /// Hand a core from one vCPU to another of the same VM.
+    fn turn(vm_id: usize, from_vcpu: usize, to_vcpu: usize, core_id: usize) -> Self {
+        Self::harvest(vm_id, from_vcpu, vm_id, to_vcpu, core_id)
+    }
+
+    /// Whether the core stays with its VM and only changes the vCPU.
+    pub fn is_turn(&self) -> bool {
+        !self.from_pool && self.donor_vm == self.recipient_vm
+    }
+
     /// Construct a pool-activation decision (core from the free-core pool).
     ///
     /// No donor is involved; `donor_vm`/`donor_vcpu` are stamped with
@@ -818,6 +852,8 @@ pub struct PolicyCounters {
     pub no_donor_surplus_blocks: u64,
     pub donor_floor_blocks: u64,
     pub donor_burst_floor_blocks: u64,
+    /// Cores that went from one vCPU to another of the same VM.
+    pub vcpu_turns: u64,
 }
 
 impl PolicyCounters {
@@ -842,6 +878,7 @@ impl PolicyCounters {
         add!(no_donor_surplus_blocks);
         add!(donor_floor_blocks);
         add!(donor_burst_floor_blocks);
+        add!(vcpu_turns);
     }
 }
 
@@ -882,7 +919,8 @@ fn wants_more_effective(
     }
     if vm.is_warming_up {
         let warmup_floor = vm.guaranteed_cores.min(vm.num_vcpus);
-        return effective_active < warmup_floor;
+        return effective_active < warmup_floor
+            || (effective_active == 0 && vm.has_work_but_no_core());
     }
     if (vm.external_wake_pending || vm.runtime_congestion.has_executor_work)
         && effective_active == 0
@@ -904,12 +942,12 @@ fn wants_more_effective(
 
 /// Pick the best inactive vCPU on `vm` whose `vcpu_id` is not in `excluded`.
 ///
-/// Some threads can only run on one vCPU, so the order matters. A stopped vCPU
-/// goes first: no other one can finish the thread frozen on it. Next are those
-/// with queued threads, because some of these may be pinned. They take turns, from
-/// the one after `last_woken` on: threads of two vCPUs can wake each other all the
-/// time, and a third vCPU would hardly ever get the core. An empty vCPU goes last. It
-/// would find nothing to run and yield, and the next pass would wake it again.
+/// Some threads can only run on one vCPU, so the order matters. First are the stopped
+/// vCPUs and those whose work has waited for a whole turn, next the others with queued
+/// threads. Within each group they take turns, from the one after `last_woken` on:
+/// threads of two vCPUs can wake each other all the time, and a third vCPU would hardly
+/// ever get the core. An empty vCPU goes last. It would find nothing to run and yield,
+/// and the next pass would wake it again.
 ///
 /// Skips vCPUs that have already been allocated pool cores earlier in the
 /// current tick (tracked in `excluded`). Used by the Phase 2 loop so a
@@ -928,7 +966,7 @@ fn pick_dormant_vcpu_excluding(vm: &VmMetrics, excluded: &HashSet<usize>) -> Opt
             } else {
                 0
             };
-            (v.state != VcpuState::Stopped, v.runqueue_depth == 0, turn)
+            (!v.turn_is_due(), v.runqueue_depth == 0, turn)
         })
         .map(|v| v.vcpu_id)
 }
@@ -1301,10 +1339,16 @@ impl Orchestrator {
     }
 
     pub fn core_meets_min_hold_time(&self, core_id: usize, now: Instant) -> bool {
-        !self.core_allocations.iter().any(|alloc| {
-            alloc.core_id == core_id
-                && now.duration_since(alloc.assigned_at) < self.config.min_hold_time
-        })
+        self.core_assigned_at(core_id)
+            .is_none_or(|at| now.duration_since(at) >= self.config.min_hold_time)
+    }
+
+    /// When the core got its current vCPU, if this was recorded.
+    fn core_assigned_at(&self, core_id: usize) -> Option<Instant> {
+        self.core_allocations
+            .iter()
+            .find(|alloc| alloc.core_id == core_id)
+            .map(|alloc| alloc.assigned_at)
     }
 
     /// Return cumulative policy counters for Fluxion Info and telemetry.
@@ -1751,6 +1795,84 @@ impl Orchestrator {
         reserved_by_vm: &HashMap<usize, &FixedBitSet>,
         allowed_by_vm: &HashMap<usize, &FixedBitSet>,
     ) -> Vec<ReallocationDecision> {
+        let mut decisions = self.plan_cores_per_vm(vm_metrics, reserved_by_vm, allowed_by_vm);
+        self.plan_turns(vm_metrics, allowed_by_vm, &mut decisions);
+        decisions
+    }
+
+    /// Let the vCPUs of each VM take turns on the cores that the VM has.
+    ///
+    /// How many cores that is has been planned before. It can be fewer than the VM has
+    /// vCPUs with work, and a running guest thread need not ever give way. A vCPU whose
+    /// turn is due then gets the core of the sibling that has had its core the longest.
+    /// So every vCPU with work runs after a bounded time, no matter what the threads of
+    /// the others do. For pinned threads and stopped vCPUs, this is the only way.
+    fn plan_turns(
+        &self,
+        vm_metrics: &[VmMetrics],
+        allowed_by_vm: &HashMap<usize, &FixedBitSet>,
+        decisions: &mut Vec<ReallocationDecision>,
+    ) {
+        for vm in vm_metrics {
+            let Some(recipient) = vm
+                .pick_dormant_vcpu()
+                .and_then(|id| vm.vcpus.iter().find(|v| v.vcpu_id == id))
+                .filter(|v| v.turn_is_due())
+            else {
+                continue;
+            };
+            // One change at a time. The next pass sees what this one has led to.
+            let is_changing = vm
+                .vcpus
+                .iter()
+                .any(|v| matches!(v.state, VcpuState::Activating(_) | VcpuState::Parking(_)))
+                || decisions
+                    .iter()
+                    .any(|d| d.recipient_vm == vm.vm_id || d.donor_vm == vm.vm_id);
+            if is_changing {
+                continue;
+            }
+            // A stopped vCPU can hold a lock that the running ones wait for.
+            let min_turn = if recipient.state == VcpuState::Stopped {
+                self.config.min_hold_time
+            } else {
+                VCPU_TURN.max(self.config.min_hold_time)
+            };
+            let longest = vm
+                .vcpus
+                .iter()
+                .filter(|v| matches!(v.state, VcpuState::Active(_)))
+                .filter_map(|v| v.core_id.map(|core_id| (v.vcpu_id, core_id)))
+                .filter(|&(_, core_id)| core_allowed_for_vm(allowed_by_vm, vm.vm_id, core_id))
+                .min_by_key(|&(_, core_id)| self.core_assigned_at(core_id));
+            let Some((donor_vcpu, core_id)) = longest else {
+                continue;
+            };
+            if self
+                .core_assigned_at(core_id)
+                .is_none_or(|at| at.elapsed() >= min_turn)
+            {
+                decisions.push(ReallocationDecision::turn(
+                    vm.vm_id,
+                    donor_vcpu,
+                    recipient.vcpu_id,
+                    core_id,
+                ));
+                self.add_policy_counters(PolicyCounters {
+                    vcpu_turns: 1,
+                    ..PolicyCounters::default()
+                });
+            }
+        }
+    }
+
+    /// Plan how many cores each VM gets: free ones, and those of VMs with a surplus.
+    fn plan_cores_per_vm(
+        &self,
+        vm_metrics: &[VmMetrics],
+        reserved_by_vm: &HashMap<usize, &FixedBitSet>,
+        allowed_by_vm: &HashMap<usize, &FixedBitSet>,
+    ) -> Vec<ReallocationDecision> {
         let mut decisions = Vec::new();
         let now = Instant::now();
         let pair_cooldown = Duration::from_millis(self.config.cooldown_ms);
@@ -1781,10 +1903,7 @@ impl Orchestrator {
         let signal = self.config.queue_delay_signal;
         let mut needers: Vec<&VmMetrics> = vm_metrics
             .iter()
-            .filter(|m| {
-                !m.is_warming_up
-                    && m.needs_cores(self.config.queue_delay_grant_threshold_ns, signal)
-            })
+            .filter(|m| m.needs_cores(self.config.queue_delay_grant_threshold_ns, signal))
             .collect();
 
         // Most passes find no VM asking for a core. Free cores go only to a
@@ -2258,23 +2377,15 @@ impl Orchestrator {
         decisions
     }
 
-    /// Record a core allocation for hysteresis tracking.
-    ///
-    /// Also prunes expired entries to prevent unbounded growth.
+    /// Record which vCPU got a core and when. Every core has one record at most.
     pub fn record_allocation(&mut self, vm_id: usize, vcpu_id: usize, core_id: usize) {
         let now = Instant::now();
 
-        // Remove previous allocation for this core or vCPU, then prune expired
-        // entries. A vCPU can be rehomed by a late kFlux grant; retaining the
-        // old vCPU/core record leaves the hold-time map inconsistent with the
-        // real owner.
-        // Entries older than 10x min_hold_time are stale and can be removed.
-        let prune_threshold = self.config.min_hold_time * 10;
-        self.core_allocations.retain(|a| {
-            a.core_id != core_id
-                && !(a.vm_id == vm_id && a.vcpu_id == vcpu_id)
-                && now.duration_since(a.assigned_at) < prune_threshold
-        });
+        // Remove the previous record of this core and of this vCPU. A late kFlux grant
+        // can put a vCPU on another core; retaining the old record leaves the
+        // hold-time map inconsistent with the real owner.
+        self.core_allocations
+            .retain(|a| a.core_id != core_id && !(a.vm_id == vm_id && a.vcpu_id == vcpu_id));
 
         self.core_allocations.push(CoreAllocation {
             vm_id,
@@ -2593,6 +2704,182 @@ mod tests {
             granted.push(vcpu_id);
         }
         assert_eq!(granted, [3, 0, 2, 1]);
+    }
+
+    /// vCPUs whose work is due go before the others, also before stopped ones that keep
+    /// coming.
+    #[test]
+    fn a_vcpu_that_waited_for_a_whole_turn_is_not_passed_over() {
+        const DUE: u64 = VCPU_TURN.as_nanos() as u64;
+        let mut metrics = VmMetrics::from_vcpus(
+            1,
+            vec![
+                stopped_vcpu(0),
+                make_yielded_vcpu(1, DUE - 1, 1),
+                make_yielded_vcpu(2, DUE, 1),
+                stopped_vcpu(3),
+            ],
+        );
+        let mut turns = Vec::new();
+        for _ in 0..4 {
+            metrics.last_woken = metrics.pick_dormant_vcpu().unwrap();
+            turns.push(metrics.last_woken);
+        }
+        assert_eq!(turns, [0, 2, 3, 0], "1 is not due yet");
+    }
+
+    fn stopped_vcpu(id: usize) -> VcpuMetrics {
+        let mut vcpu = make_dormant_vcpu(id);
+        vcpu.state = VcpuState::Stopped;
+        vcpu.count_unqueued_thread(STOPPED_VCPU_QUEUE_DELAY_NS);
+        vcpu
+    }
+
+    /// Record that `vcpu_id` of VM 1 got the core `held` ago.
+    fn hold(orch: &mut Orchestrator, vcpu_id: usize, core_id: usize, held: Duration) {
+        orch.record_allocation(1, vcpu_id, core_id);
+        orch.core_allocations.last_mut().unwrap().assigned_at -= held;
+    }
+
+    fn plan_one_vm(orch: &Orchestrator, vcpus: &[VcpuMetrics]) -> Option<(usize, usize, usize)> {
+        let vm = VmMetrics::from_vcpus(1, vcpus.to_vec());
+        let decisions = orch.plan_reallocations_with_reserved(&[vm], &HashMap::new());
+        assert!(decisions.len() <= 1, "{decisions:?}");
+        let turn = decisions.first().filter(|decision| decision.is_turn())?;
+        Some((turn.donor_vcpu, turn.recipient_vcpu, turn.core_id))
+    }
+
+    #[test]
+    fn waiting_work_gets_the_core_that_a_sibling_has_had_the_longest() {
+        const DUE: u64 = VCPU_TURN.as_nanos() as u64;
+        let mut orch = Orchestrator::with_defaults();
+        let running = [make_active_vcpu(0, 4, 0, 0), make_active_vcpu(1, 5, 0, 0)];
+        let with = |waiting: VcpuMetrics| [running[0], running[1], waiting];
+
+        hold(&mut orch, 0, 4, 2 * VCPU_TURN);
+        hold(&mut orch, 1, 5, 3 * VCPU_TURN);
+        let waiting = with(make_yielded_vcpu(2, DUE, 1));
+        assert_eq!(plan_one_vm(&orch, &waiting), Some((1, 2, 5)));
+        assert_eq!(orch.policy_counters().vcpu_turns, 1);
+
+        let not_due = with(make_yielded_vcpu(2, DUE - 1, 1));
+        assert_eq!(
+            plan_one_vm(&orch, &not_due),
+            None,
+            "a sibling can take it over"
+        );
+        let idle = with(make_yielded_vcpu(2, 0, 0));
+        assert_eq!(plan_one_vm(&orch, &idle), None);
+
+        // Nobody has had a whole turn yet.
+        hold(&mut orch, 0, 4, VCPU_TURN / 2);
+        hold(&mut orch, 1, 5, VCPU_TURN / 4);
+        assert_eq!(plan_one_vm(&orch, &waiting), None);
+        // The thread on a stopped vCPU can hold a lock, so this one waits less.
+        assert_eq!(plan_one_vm(&orch, &with(stopped_vcpu(2))), Some((0, 2, 4)));
+        hold(&mut orch, 0, 4, Duration::ZERO);
+        hold(&mut orch, 1, 5, Duration::ZERO);
+        assert_eq!(plan_one_vm(&orch, &with(stopped_vcpu(2))), None);
+    }
+
+    #[test]
+    fn a_vm_changes_one_vcpu_at_a_time_and_takes_a_free_core_first() {
+        const DUE: u64 = VCPU_TURN.as_nanos() as u64;
+        let orch = Orchestrator::with_defaults();
+        let waiting = make_yielded_vcpu(2, DUE, 1);
+        for state in [VcpuState::Parking(5), VcpuState::Activating(5)] {
+            let mut changing = make_active_vcpu(1, 5, 0, 0);
+            changing.state = state;
+            let vcpus = [make_active_vcpu(0, 4, 0, 0), changing, waiting];
+            assert_eq!(plan_one_vm(&orch, &vcpus), None, "{state:?}");
+        }
+
+        orch.return_core_to_pool(9);
+        let vm = VmMetrics::from_vcpus(1, vec![make_active_vcpu(0, 4, 0, 0), waiting]);
+        let decisions = orch.plan_reallocations_with_reserved(&[vm], &HashMap::new());
+        assert_eq!(decisions.len(), 1);
+        assert!(decisions[0].from_pool);
+        assert_eq!(decisions[0].core_id, 9);
+    }
+
+    /// More vCPUs than cores, and no guest thread ever gives way.
+    #[test]
+    fn busy_vcpus_share_the_cores_of_their_vm_equally() {
+        const ROUNDS: usize = 70;
+        for (num_vcpus, num_cores) in [(2, 1), (5, 1), (4, 2), (5, 3), (7, 4)] {
+            let mut orch = Orchestrator::with_defaults();
+            let mut vcpus: Vec<_> = (0..num_vcpus)
+                .map(|id| match id < num_cores {
+                    true => make_active_vcpu(id, id, 0, 0),
+                    false => make_yielded_vcpu(id, 0, 1),
+                })
+                .collect();
+            let mut last_woken = num_cores - 1;
+            let mut rounds_with_core = vec![0_usize; num_vcpus];
+            let mut waited = vec![0; num_vcpus];
+            for _ in 0..num_vcpus * ROUNDS {
+                // Time for one turn passes. Every core can change its vCPU once.
+                for allocation in &mut orch.core_allocations {
+                    allocation.assigned_at -= VCPU_TURN;
+                }
+                for vcpu in vcpus.iter_mut().filter(|vcpu| vcpu.core_id.is_none()) {
+                    vcpu.inactive_queue_delay_ns += VCPU_TURN.as_nanos() as u64;
+                }
+                for _ in 0..num_cores {
+                    let mut vm = VmMetrics::from_vcpus(1, vcpus.clone());
+                    vm.last_woken = last_woken;
+                    let decisions = orch.plan_reallocations_with_reserved(&[vm], &HashMap::new());
+                    for turn in decisions {
+                        assert!(turn.is_turn());
+                        vcpus[turn.donor_vcpu] = make_yielded_vcpu(turn.donor_vcpu, 0, 1);
+                        vcpus[turn.recipient_vcpu] =
+                            make_active_vcpu(turn.recipient_vcpu, turn.core_id, 0, 0);
+                        orch.record_allocation(1, turn.recipient_vcpu, turn.core_id);
+                        last_woken = turn.recipient_vcpu;
+                    }
+                }
+                for vcpu in &vcpus {
+                    let id = vcpu.vcpu_id;
+                    if vcpu.core_id.is_some() {
+                        rounds_with_core[id] += 1;
+                        waited[id] = 0;
+                    } else {
+                        waited[id] += 1;
+                        assert!(waited[id] < num_vcpus, "vCPU {id} of {num_vcpus} starves");
+                    }
+                }
+            }
+            let share = ROUNDS * num_cores;
+            assert!(
+                rounds_with_core
+                    .iter()
+                    .all(|&rounds| rounds.abs_diff(share) <= num_vcpus),
+                "{num_vcpus} vCPUs on {num_cores} cores: {rounds_with_core:?}"
+            );
+        }
+    }
+
+    /// The warm-up holds back extra cores. A VM that has just slept needs one at all.
+    #[test]
+    fn a_warming_vm_with_work_and_no_core_gets_one() {
+        let orch = Orchestrator::with_defaults();
+        let mut warming = VmMetrics::from_vcpus(1, vec![make_yielded_vcpu(0, 1_000, 1)]);
+        warming.is_warming_up = true;
+        let plan = |vms: &[VmMetrics]| orch.plan_reallocations_with_reserved(vms, &HashMap::new());
+
+        let busy = VmMetrics::from_vcpus(2, vec![make_active_vcpu(0, 4, 0, 0)]);
+        let decisions = plan(&[warming.clone(), busy]);
+        assert_eq!(decisions.len(), 1, "no free core, so one of the other VM");
+        assert_eq!((decisions[0].donor_vm, decisions[0].recipient_vm), (2, 1));
+
+        orch.set_free_pool([8, 9]);
+        let decisions = plan(&[warming.clone()]);
+        assert_eq!(decisions.len(), 1, "one core is enough");
+        assert!(decisions[0].from_pool);
+
+        let mut asleep = VmMetrics::from_vcpus(1, vec![make_yielded_vcpu(0, 0, 0)]);
+        asleep.is_warming_up = true;
+        assert!(plan(&[asleep]).is_empty());
     }
 
     #[cfg(feature = "harvest-mechanism-donation")]

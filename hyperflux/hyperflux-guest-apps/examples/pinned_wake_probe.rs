@@ -9,6 +9,9 @@
 //! With a third vCPU, a thread pinned to that one gets ready later, while the other two
 //! still take turns. One of them is ready whenever the core is free, so the host has to
 //! let the third one have a turn as well.
+//!
+//! With the argument `busy`, the coordinator then computes until the worker has run once
+//! more. Now the two share a core, so the host has to take it from the coordinator.
 
 #![no_std]
 #![no_main]
@@ -21,7 +24,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
 
 use hyperflux_fluxos::fluxos::experimental::current_vcpu_id;
-use hyperflux_fluxos::fluxos::runtime::configured_vcpus;
+use hyperflux_fluxos::fluxos::runtime::{self, configured_vcpus};
 use hyperflux_fluxos::sync::Semaphore;
 use hyperflux_fluxos::time::{Instant, sleep};
 use hyperflux_fluxos::{hint, serial_println, spawn_closure, spawn_pinned_closure, yield_now};
@@ -76,6 +79,14 @@ fn take_turns(turns: &Turns) {
             turns.coordinator.acquire();
             waited += 1;
             assert!(waited < MAX_TURNS, "the third thread has no turn");
+        }
+        if runtime::args().any(|arg| arg == "busy") {
+            turns.worker_ran.store(false, Ordering::Release);
+            turns.worker.release();
+            while !turns.worker_ran.load(Ordering::Acquire) {
+                hint::spin_loop();
+            }
+            turns.coordinator.acquire();
         }
         turns.done.release();
     } else if vcpu == 2 {
