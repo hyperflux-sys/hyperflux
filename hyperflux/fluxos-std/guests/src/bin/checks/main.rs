@@ -48,6 +48,7 @@ fn main() {
         ("wall clock", wall_clock),
         ("running a process", running_a_process),
         ("C code", c::code),
+        ("locks of C code", c::locks),
         ("random bytes", random::bytes),
         ("packages with random numbers", random::packages),
         ("reading files", files::reading),
