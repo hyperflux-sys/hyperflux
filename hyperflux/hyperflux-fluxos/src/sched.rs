@@ -2241,6 +2241,7 @@ impl Scheduler {
                         ptr::null_mut()
                     },
                     park_permit: AtomicBool::new(false),
+                    unparked: AtomicBool::new(false),
                     park_timed_out: AtomicBool::new(false),
                     wait_queue_waiting: AtomicBool::new(false),
                     wait_queue_owner: AtomicUsize::new(0),
@@ -4639,6 +4640,7 @@ mod sched_oldest_ready_tests {
             stack_size: 0,
             join_state: ptr::null_mut(),
             park_permit: AtomicBool::new(false),
+            unparked: AtomicBool::new(false),
             park_timed_out: AtomicBool::new(false),
             wait_queue_waiting: AtomicBool::new(false),
             wait_queue_owner: AtomicUsize::new(0),

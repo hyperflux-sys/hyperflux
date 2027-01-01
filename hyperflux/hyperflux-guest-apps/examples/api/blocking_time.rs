@@ -18,7 +18,7 @@ static JOIN_WORKER_DONE: AtomicBool = AtomicBool::new(false);
 static WORKER_RESUMED: AtomicBool = AtomicBool::new(false);
 
 fn main() {
-    // Regression: an unrelated retained unpark permit must not satisfy join.
+    // An unpark does not end a join, and the join leaves it for the next park.
     let join_worker = spawn_closure(Box::new(|| {
         time::sleep(Duration::from_millis(2));
         JOIN_WORKER_DONE.store(true, Ordering::Release);
@@ -30,6 +30,7 @@ fn main() {
         JOIN_WORKER_DONE.load(Ordering::Acquire),
         "join returned before completion"
     );
+    assert!(!park_timeout(Duration::from_secs(1)).timed_out());
 
     let (tx, mut rx) = oneshot::channel();
     let worker = spawn_closure(Box::new(move || {

@@ -90,7 +90,8 @@ fn cycles_to_duration(cycles: u64) -> Duration {
     Duration::from_nanos(nanos)
 }
 
-/// Blocks the thread for at least `duration`. An unpark does not end the sleep.
+/// Blocks the thread for at least `duration`. An unpark does not end the sleep, and is
+/// kept for the thread's next park.
 pub fn sleep(duration: Duration) {
     let _ = sleep_unless_cancelled(duration, None);
 }
