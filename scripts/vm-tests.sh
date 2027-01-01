@@ -30,6 +30,7 @@ if ((cpus < 4)); then
     test_daemon_e2e_create_list_info_destroy_affinity
     test_daemon_e2e_destroys_a_vm_during_a_wait_on_the_host
     test_daemon_e2e_info_reflects_state
+    test_daemon_e2e_sleeps_on_when_the_vcpu_loses_its_core
     test_daemon_e2e_takes_a_core_during_a_wait_on_the_host
     test_daemon_e2e_wakes_a_parked_vcpu_for_its_pinned_sleeper
     test_fluxos_batch_steals_ring_resident_work_after_cold_vcpu_activation

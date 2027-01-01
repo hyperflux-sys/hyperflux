@@ -1135,22 +1135,33 @@ fn test_daemon_e2e_destroys_a_vm_during_a_wait_on_the_host() {
 /// runs its pinned threads. So the host has to wake it when the time is up.
 #[test]
 fn test_daemon_e2e_wakes_a_parked_vcpu_for_its_pinned_sleeper() {
+    take_the_core_from_a_sleeper(&["pinned"]);
+}
+
+/// A thread that is not pinned leaves the vCPU that loses its core, so that another one
+/// can run it. This does not end its sleep.
+#[test]
+fn test_daemon_e2e_sleeps_on_when_the_vcpu_loses_its_core() {
+    take_the_core_from_a_sleeper(&[]);
+}
+
+fn take_the_core_from_a_sleeper(args: &[&str]) {
     init_test_tracing();
-    let probe = guest_app_path("pinned_sleep_probe");
+    let probe = guest_app_path("sleep_probe");
 
     let daemon = FluxionDaemonHandle::spawn(available_cores()[..1].to_vec());
-    let (vm, _vm_id, _vm_uuid) = create_vm(&daemon, "pinned-sleep", 1, 32);
+    let (vm, _vm_id, _vm_uuid) = create_vm(&daemon, "sleeper", 1, 32);
     let boot_resp = daemon.send_cmd(&ApiCommand::Boot {
         vm: vm.as_str().into(),
         elf_path: probe.to_str().unwrap().to_owned(),
         attached_dirs: Vec::new(),
-        args: Vec::new(),
+        args: args.iter().map(|arg| arg.to_string()).collect(),
         env: Vec::new(),
     });
     assert!(boot_resp.success, "Boot failed: {:?}", boot_resp.message);
     assert!(
         wait_until(Duration::from_secs(10), || {
-            serial_output(&daemon, &vm).contains("pinned_sleep_probe: asleep")
+            serial_output(&daemon, &vm).contains("sleep_probe: asleep")
         }),
         "the guest did not start: {}",
         serial_output(&daemon, &vm)
@@ -1162,17 +1173,22 @@ fn test_daemon_e2e_wakes_a_parked_vcpu_for_its_pinned_sleeper() {
     });
     assert!(resp.success, "Deschedule failed: {:?}", resp.message);
     assert!(
-        !serial_output(&daemon, &vm).contains("pinned_sleep_probe: ok"),
+        !serial_output(&daemon, &vm).contains("sleep_probe: ok"),
         "the thread was awake before the vCPU lost its core"
     );
 
     let finished = wait_until(Duration::from_secs(30), || {
-        serial_output(&daemon, &vm).contains("pinned_sleep_probe: ok")
+        serial_output(&daemon, &vm).contains("sleep_probe: ok")
     });
     let metrics = daemon.send_cmd(&ApiCommand::Metrics {
         vm: Some(vm.as_str().into()),
     });
-    assert!(finished, "the thread never woke up: {:?}", metrics.data);
+    assert!(
+        finished,
+        "the thread woke up too early or never: {} {:?}",
+        serial_output(&daemon, &vm),
+        metrics.data
+    );
 
     let resp = daemon.send_cmd(&ApiCommand::Destroy { vm: vm.into() });
     assert!(resp.success, "Destroy failed: {:?}", resp.message);

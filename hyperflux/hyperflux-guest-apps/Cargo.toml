@@ -79,8 +79,8 @@ name = "pinned_run_probe"
 path = "examples/pinned_run_probe.rs"
 
 [[example]]
-name = "pinned_sleep_probe"
-path = "examples/pinned_sleep_probe.rs"
+name = "sleep_probe"
+path = "examples/sleep_probe.rs"
 
 [[example]]
 name = "pinned_wake_probe"

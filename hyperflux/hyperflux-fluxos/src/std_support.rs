@@ -130,17 +130,7 @@ extern "C" fn fluxos_thread_yield() {
 
 #[unsafe(no_mangle)]
 extern "C" fn fluxos_thread_sleep(nanoseconds: u64) {
-    // A late wake from something the thread waited for before can end a sleep
-    // early.
-    let start = Instant::now();
-    let duration = Duration::from_nanos(nanoseconds);
-    loop {
-        let remaining = duration.saturating_sub(start.elapsed());
-        if remaining.is_zero() {
-            return;
-        }
-        crate::time::sleep(remaining);
-    }
+    crate::time::sleep(Duration::from_nanos(nanoseconds));
 }
 
 #[unsafe(no_mangle)]

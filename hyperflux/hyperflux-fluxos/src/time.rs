@@ -3,6 +3,7 @@ pub use core::time::Duration;
 use core::cmp::Ordering;
 
 use crate::sync::{CancellationToken, Cancelled};
+use crate::thread::{WaitOutcome, wait_with_cancel};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Instant {
@@ -89,18 +90,32 @@ fn cycles_to_duration(cycles: u64) -> Duration {
     Duration::from_nanos(nanos)
 }
 
+/// Blocks the thread for at least `duration`. An unpark does not end the sleep.
 pub fn sleep(duration: Duration) {
-    if duration.is_zero() {
-        return;
-    }
-    let _ = crate::thread::park_timeout(duration);
+    let _ = sleep_unless_cancelled(duration, None);
 }
 
+/// Like [`sleep`], but ends early if `token` is cancelled.
 pub fn sleep_cancelable(duration: Duration, token: &CancellationToken) -> Result<(), Cancelled> {
-    if duration.is_zero() {
-        return Ok(());
+    sleep_unless_cancelled(duration, Some(token))
+}
+
+fn sleep_unless_cancelled(
+    duration: Duration,
+    token: Option<&CancellationToken>,
+) -> Result<(), Cancelled> {
+    let start = Instant::now();
+    loop {
+        let remaining = duration.saturating_sub(start.elapsed());
+        if remaining.is_zero() {
+            return Ok(());
+        }
+        // A wait can end before the time is up: because of an unpark, a late wake from
+        // something the thread waited for before, or a vCPU that loses its core.
+        if wait_with_cancel(Some(remaining), token) == WaitOutcome::Cancelled {
+            return Err(Cancelled);
+        }
     }
-    crate::thread::park_timeout_cancelable(duration, token).map(|_| ())
 }
 
 pub fn sleep_until(deadline: Instant) {

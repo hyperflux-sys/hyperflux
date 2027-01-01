@@ -41,7 +41,7 @@ const GUEST_APPS_EXAMPLES: &[&str] = &[
     "runtime_capacity_change_probe",
     "pinned_task_probe",
     "pinned_run_probe",
-    "pinned_sleep_probe",
+    "sleep_probe",
     "pinned_wake_probe",
     "host_call_probe",
     "percpu_test",
