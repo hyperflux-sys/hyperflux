@@ -9,7 +9,7 @@ use core::time::Duration;
 
 use hyperflux_fluxos::sync::oneshot;
 use hyperflux_fluxos::time::{self, Instant};
-use hyperflux_fluxos::{current, park, park_timeout, serial_println, spawn_closure};
+use hyperflux_fluxos::{current, park, park_timeout, serial_println, spawn_closure, yield_now};
 
 hyperflux_fluxos::entry!(main);
 
@@ -69,6 +69,19 @@ fn main() {
         Instant::now().checked_duration_since(deadline).is_some(),
         "sleep_until should not end before the deadline"
     );
+
+    // A short sleep ends before a long one that began first. The short one ends too soon
+    // for the vCPU to give up its core.
+    static LONG_SLEEP_ENDED: AtomicBool = AtomicBool::new(false);
+    let long = spawn_closure(Box::new(|| {
+        time::sleep(Duration::from_secs(1));
+        LONG_SLEEP_ENDED.store(true, Ordering::Release);
+    }))
+    .expect("spawn the long sleeper");
+    yield_now();
+    time::sleep(Duration::from_micros(50));
+    assert!(!LONG_SLEEP_ENDED.load(Ordering::Acquire));
+    long.join();
 
     serial_println!("api_blocking_time: success");
 }

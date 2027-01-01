@@ -31,6 +31,8 @@ const SERVE_CLIENT_IP_U32: u32 = 0x0a4d_001d;
 const RESET_SERVER_IP_U32: u32 = 0x0a4d_0020;
 const RESET_CLIENT_IP_U32: u32 = 0x0a4d_0021;
 const SLEEP_SERVER_IP_U32: u32 = 0x0a4d_0024;
+const COMPUTE_SERVER_IP_U32: u32 = 0x0a4d_002c;
+const COMPUTE_CLIENT_IP_U32: u32 = 0x0a4d_002d;
 #[cfg(feature = "std-guests")]
 const STD_SERVER_IP_U32: u32 = 0x0a4d_0028;
 #[cfg(feature = "std-guests")]
@@ -689,6 +691,49 @@ fn packet_vm_without_a_core_wakes_up_for_its_sleeper() {
         Duration::from_secs(20),
     );
 
+    destroy_vm(&daemon, server_vm);
+    wait_for_vm_count(&daemon, 0, Duration::from_secs(5));
+    daemon.stop();
+}
+
+/// The guest looks at the network only between threads, so the host has to interrupt the
+/// one that computes on the only vCPU.
+#[test]
+fn packet_vm_uses_the_network_while_a_thread_computes() {
+    let Some(daemon) = spawn_packet_daemon(2) else {
+        return;
+    };
+    let server_vm = create_packet_vm(
+        &daemon,
+        COMPUTE_SERVER_IP_U32,
+        [0x02, 0x00, 0x00, 0x00, 0x77, 0x2c],
+    );
+    boot_vm(&daemon, server_vm, "packet_compute_server");
+    wait_for_serial(
+        &daemon,
+        server_vm,
+        "packet_compute_server: listening",
+        Duration::from_secs(20),
+    );
+    let client_vm = create_packet_vm(
+        &daemon,
+        COMPUTE_CLIENT_IP_U32,
+        [0x02, 0x00, 0x00, 0x00, 0x77, 0x2d],
+    );
+    boot_vm(&daemon, client_vm, "packet_compute_client");
+    let output = wait_for_serial(
+        &daemon,
+        client_vm,
+        "packet_compute_client: connected",
+        Duration::from_secs(20),
+    );
+    println!("{output}");
+    assert!(
+        !serial_output(&daemon, server_vm).contains("packet_compute_server: computed"),
+        "the VM accepted the connection only after the thread had computed"
+    );
+
+    destroy_vm(&daemon, client_vm);
     destroy_vm(&daemon, server_vm);
     wait_for_vm_count(&daemon, 0, Duration::from_secs(5));
     daemon.stop();

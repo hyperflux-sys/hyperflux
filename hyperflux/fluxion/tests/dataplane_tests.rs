@@ -25,9 +25,10 @@ use fluxion::monitor::{MonitorConfig, MonitorWriter};
 use fluxion::packet_service::PacketService;
 use fluxion::vcpu_spawner::VcpuThreadSpawner;
 use hyperflux_common::{
-    ControlCommand, ControlStatus, NET_DEFAULT_MTU, PACKET_TIMER_DEADLINE_ABI_VERSION,
-    PACKET_TIMER_DEADLINE_BASE, PacketTimerDeadline, RUNTIME_PROGRESS_BASE, RUNTIME_YIELD_BASE,
-    RuntimeProgressBlock, RuntimeYieldBlock, VcpuControlBlock, control_block_addr,
+    ControlCommand, ControlStatus, NET_DEFAULT_MTU, NET_PACKET_LANE_TABLE_OFFSET, NetPacketLane,
+    NetQueueHeader, PACKET_TIMER_DEADLINE_ABI_VERSION, PACKET_TIMER_DEADLINE_BASE,
+    PacketTimerDeadline, RUNTIME_PROGRESS_BASE, RUNTIME_YIELD_BASE, RuntimeProgressBlock,
+    RuntimeYieldBlock, VcpuControlBlock, control_block_addr,
 };
 use hyperflux_vmm::VCpu;
 use hyperflux_vmm::control::{ControlPlane, VcpuState};
@@ -240,18 +241,17 @@ fn publish_test_running(vm: &ManagedVm, vcpu_id: usize) {
         .expect("test vCPU should accept Running status");
 }
 
-fn packet_timer_deadline_block_ptr(fixture: &mut TestVmFixture) -> *mut PacketTimerDeadline {
+fn packet_timer_deadline_block_ptr(memory: &mut AlignedMemory) -> *mut PacketTimerDeadline {
     unsafe {
-        fixture
-            ._memory
+        memory
             .as_mut_ptr()
             .add(PACKET_TIMER_DEADLINE_BASE as usize)
             .cast::<PacketTimerDeadline>()
     }
 }
 
-fn packet_timer_deadline_block(fixture: &mut TestVmFixture) -> &PacketTimerDeadline {
-    unsafe { &*packet_timer_deadline_block_ptr(fixture) }
+fn packet_timer_deadline_block(memory: &mut AlignedMemory) -> &PacketTimerDeadline {
+    unsafe { &*packet_timer_deadline_block_ptr(memory) }
 }
 
 fn publish_packet_deadline_to_block(
@@ -274,7 +274,8 @@ fn publish_packet_deadline_to_block(
 }
 
 fn publish_packet_deadline(fixture: &mut TestVmFixture, deadline_guest_tsc: u64) {
-    publish_packet_deadline_to_block(packet_timer_deadline_block(fixture), deadline_guest_tsc, 1);
+    let block = packet_timer_deadline_block(&mut fixture._memory);
+    publish_packet_deadline_to_block(block, deadline_guest_tsc, 1);
 }
 
 fn runtime_progress_block_ptr(fixture: &mut TestVmFixture) -> *mut RuntimeProgressBlock {
@@ -7444,28 +7445,11 @@ fn host_tsc_at(dataplane: &Dataplane, vcpu_id: usize, ms: u64) -> u64 {
     guest_tsc.wrapping_add_signed(dataplane.vms[0].vm.tsc_offsets()[vcpu_id])
 }
 
-/// Received packets are no reason: the guest looks at them by itself.
 #[test]
 fn threads_are_not_interrupted_while_nothing_waits() {
     let (mut dataplane, _memory) = dataplane_with_running_threads(2);
-    let mut metric = metrics_with_queued_threads(&dataplane, [(0, 0); 2]);
-    let packets = dataplane.test_congestion_from_packet_snapshot(
-        0,
-        PacketQueuePressureSnapshot {
-            lane_count: 2,
-            rx_occupancy: 2,
-            rx_busy_lanes: 2,
-            rx_busy_lane_mask: 0b11,
-            rx_oldest_busy_since_tsc: Some(1),
-            ..PacketQueuePressureSnapshot::default()
-        },
-        0b11,
-        0,
-        1_000_000,
-    );
-    assert!(packets.has_executor_work);
-    metric.set_runtime_congestion(packets);
     let now = host_tsc_at(&dataplane, 0, 1_000);
+    let metric = metrics_with_network_work(&mut dataplane, now);
     dataplane.interrupt_for_waiting_work(0, &metric, now);
     assert!(asked_to_switch(&dataplane).is_empty());
 }
@@ -7517,6 +7501,98 @@ fn a_thread_is_interrupted_for_one_whose_sleep_is_over() {
     let after = host_tsc_at(&dataplane, 1, 501);
     dataplane.interrupt_for_waiting_work(0, &metric, after);
     assert_eq!(asked_to_switch(&dataplane), [1]);
+}
+
+/// Puts a packet into a lane, which the guest does not read.
+fn queue_packet(dataplane: &Dataplane, lane: usize) {
+    let backend = dataplane.vms[0].net_backend();
+    let mut backend = backend.lock().expect("packet backend lock");
+    let stats = backend.push_packet_rx_batch_to_lane(lane, [[0u8; 64].as_slice()]);
+    assert_eq!(stats.delivered_frames, 1);
+}
+
+/// Takes one packet from a lane, as the guest does.
+fn take_packet(dataplane: &Dataplane, lane_id: usize) {
+    let vm = &dataplane.vms[0];
+    let region = vm.config.net_region_layout().base as usize;
+    // SAFETY: the VM is not running, and its memory holds the region, which starts with
+    // valid lane metadata.
+    unsafe {
+        let region = vm.vm.memory_host_addr().add(region);
+        let lane = region
+            .add(NET_PACKET_LANE_TABLE_OFFSET as usize)
+            .cast::<NetPacketLane>()
+            .add(lane_id)
+            .read_volatile();
+        let ring = region
+            .add(lane.rx_queue_offset as usize)
+            .cast::<NetQueueHeader>();
+        let tail = &raw mut (*ring).tail;
+        tail.write_volatile(tail.read_volatile() + 1);
+    }
+}
+
+/// The metrics of that VM without queued threads, and what the host sees of its network.
+fn metrics_with_network_work(dataplane: &mut Dataplane, host_now_tsc: u64) -> VmMetrics {
+    let mut metric = metrics_with_queued_threads(dataplane, [(0, 0); 2]);
+    metric.set_runtime_congestion(dataplane.test_packet_congestion_for_vm(0, host_now_tsc, false));
+    metric
+}
+
+/// A running vCPU also handles the lanes of those without a core.
+#[test]
+fn a_thread_is_interrupted_for_unread_packets_that_its_vcpu_handles() {
+    for (running, handles_it) in [(2, 1), (1, 0)] {
+        let (mut dataplane, _memory) = dataplane_with_running_threads(running);
+        dataplane.vms[0].time_slice = Some(Duration::from_millis(5));
+        queue_packet(&dataplane, 1);
+
+        for (ms, interrupted) in [(4, vec![]), (6, vec![handles_it])] {
+            let now = host_tsc_at(&dataplane, handles_it, ms);
+            let metric = metrics_with_network_work(&mut dataplane, now);
+            dataplane.interrupt_for_waiting_work(0, &metric, now);
+            assert_eq!(asked_to_switch(&dataplane), interrupted, "after {ms} ms");
+        }
+    }
+}
+
+/// The thread that takes the packets can run for longer than a time slice.
+#[test]
+fn a_thread_is_not_interrupted_while_the_guest_takes_packets() {
+    let (mut dataplane, _memory) = dataplane_with_running_threads(1);
+    dataplane.vms[0].time_slice = Some(Duration::from_millis(5));
+    for _ in 0..3 {
+        queue_packet(&dataplane, 0);
+    }
+
+    for (ms, takes_one, interrupted) in [
+        (16, true, vec![]),
+        (20, false, vec![]),
+        (22, false, vec![0]),
+    ] {
+        if takes_one {
+            take_packet(&dataplane, 0);
+        }
+        let now = host_tsc_at(&dataplane, 0, ms);
+        let metric = metrics_with_network_work(&mut dataplane, now);
+        dataplane.interrupt_for_waiting_work(0, &metric, now);
+        assert_eq!(asked_to_switch(&dataplane), interrupted, "after {ms} ms");
+    }
+}
+
+/// The guest does not tell which vCPU handles the timer.
+#[test]
+fn threads_are_interrupted_for_a_packet_timer() {
+    let (mut dataplane, mut memory) = dataplane_with_running_threads(2);
+    let deadline = 500 * dataplane.host_tsc_khz.get();
+    publish_packet_deadline_to_block(packet_timer_deadline_block(&mut memory), deadline, 1);
+
+    for (ms, interrupted) in [(499, vec![]), (501, vec![0, 1])] {
+        let now = host_tsc_at(&dataplane, 0, ms);
+        let metric = metrics_with_network_work(&mut dataplane, now);
+        dataplane.interrupt_for_waiting_work(0, &metric, now);
+        assert_eq!(asked_to_switch(&dataplane), interrupted, "after {ms} ms");
+    }
 }
 
 /// Any running vCPU can take over a movable thread, so one interrupt is enough.
@@ -7773,7 +7849,7 @@ fn test_due_packet_timer_deadline_enqueues_zero_core_packet_vm_wake() {
 fn test_due_packet_timer_deadline_generation_is_one_shot_until_republished() {
     let mut packet = test_packet_vm(1, 202);
     publish_packet_deadline(&mut packet, 0);
-    let deadline_block = packet_timer_deadline_block_ptr(&mut packet);
+    let deadline_block = packet_timer_deadline_block_ptr(&mut packet._memory);
     let mut dataplane = test_dataplane(vec![7], vec![packet.vm]);
 
     dataplane.process_packet_timer_deadline_wakes();
@@ -7838,7 +7914,7 @@ fn test_due_packet_timer_deadline_does_not_duplicate_wake_for_active_vm() {
 fn test_invalid_packet_timer_deadline_snapshot_is_ignored() {
     let mut packet = test_packet_vm(1, 202);
     unsafe {
-        (*packet_timer_deadline_block_ptr(&mut packet)).abi_version =
+        (*packet_timer_deadline_block_ptr(&mut packet._memory)).abi_version =
             PACKET_TIMER_DEADLINE_ABI_VERSION + 1;
     }
     let mut dataplane = test_dataplane(vec![7], vec![packet.vm]);

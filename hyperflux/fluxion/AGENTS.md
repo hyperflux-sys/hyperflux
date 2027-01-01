@@ -64,9 +64,14 @@ also enter scheduler-owned wake handling.
 
 `interrupt_for_waiting_work()` interrupts a thread that has used up the time slice of its
 VM while other work waits that its vCPU could run: a ready thread or an ended sleep on the
-same vCPU, or a movable thread on a vCPU without a core. This rule holds for both classes;
-only the default slice differs. [The benchmark](../../bench/time-slice/README.md) explains
-the trade-off and measures it, because the cost depends on the machine.
+same vCPU, network work in the lanes that it handles, or a movable thread on a vCPU without
+a core. This rule holds for both classes; only the default slice differs.
+[The benchmark](../../bench/time-slice/README.md) explains the trade-off and measures it,
+because the cost depends on the machine.
+
+Network work is a due Packet timer, or unread packets in a lane from which the guest has
+taken none for a time slice. Whether a thread waits for them does not matter: the network
+stack also has to answer new connections and to send lost packets again.
 
 An interrupt does not help a thread that no running vCPU can take over, because it is
 pinned or was frozen when the host stopped its vCPU. The planner lets the vCPUs of a VM

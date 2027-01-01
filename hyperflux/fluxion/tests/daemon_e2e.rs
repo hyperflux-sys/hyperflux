@@ -895,6 +895,13 @@ fn test_daemon_e2e_wakes_a_sleeper_on_a_busy_vcpu() {
     computing_threads_take_turns("sleeper", 1, ActuationBackend::Affinity);
 }
 
+/// Two threads compute on the only vCPU. If the sleep of a third one is over when one of
+/// them is interrupted, the third one runs before the interrupted one does again.
+#[test]
+fn test_daemon_e2e_an_interrupted_thread_goes_last() {
+    computing_threads_take_turns("sleeper-and-two", 1, ActuationBackend::Affinity);
+}
+
 /// One of two vCPUs loses its core while its thread runs. The other vCPU has an empty
 /// queue and a thread that never gives way, but it can run both threads.
 #[test]
@@ -921,6 +928,7 @@ fn test_daemon_e2e_computing_threads_take_turns_kflux() {
     for (threads, num_vcpus) in [
         ("movable", 1),
         ("sleeper", 1),
+        ("sleeper-and-two", 1),
         ("movable", 2),
         ("sleeper-apart", 2),
         ("pinned", 2),
@@ -996,7 +1004,7 @@ fn computing_threads_take_turns(threads: &str, num_vcpus: usize, backend: Actuat
     });
     assert!(
         finished,
-        "a thread got no turn: {}\n{:?}",
+        "the threads did not take turns as they should: {}\n{:?}",
         serial_output(&daemon, &vm),
         metrics.data
     );

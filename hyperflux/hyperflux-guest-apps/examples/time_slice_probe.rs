@@ -9,6 +9,8 @@
 //! - `sleeper-apart`: the second thread sleeps like that on a vCPU of its own, which gives
 //!   up its core meanwhile. With one core, the host has to take it from the other thread
 //!   when the time is up.
+//! - `sleeper-and-two`: a third thread sleeps on a vCPU where two compute. If its time is up
+//!   when one of them is interrupted, it has to run before that one's next turn.
 //!
 //! Without `MILLISECONDS`, the probe ends once both have had several turns. With it, it
 //! runs for that long and prints how much work they did, which shows what a turn costs.
@@ -25,7 +27,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use core::time::Duration;
 
 use hyperflux_fluxos::fluxos::{experimental, runtime};
-use hyperflux_fluxos::time::{Instant, sleep};
+use hyperflux_fluxos::time::{Instant, sleep, sleep_until};
 use hyperflux_fluxos::{hint, serial_println, spawn_closure, spawn_pinned_closure, yield_now};
 
 hyperflux_fluxos::entry!(main);
@@ -55,6 +57,11 @@ static STOP: AtomicBool = AtomicBool::new(false);
 /// Both threads have had a core at the same time.
 static BOTH_RUN: AtomicBool = AtomicBool::new(false);
 
+/// When the time of the third thread is up, in ns since the start. 0 if it does not sleep.
+static THIRD_SLEEPS_UNTIL_NS: AtomicU64 = AtomicU64::new(0);
+/// How many more sleeps of the third thread have to end during a turn of another thread.
+static SLEEPS_TO_CHECK: AtomicU64 = AtomicU64::new(0);
+
 #[derive(Clone, Copy)]
 struct Limit {
     start: Instant,
@@ -65,9 +72,12 @@ impl Limit {
     fn reached(self, now: Instant) -> bool {
         match self.run_for {
             Some(duration) => now.duration_since(self.start) >= duration,
-            None => PROGRESS
-                .iter()
-                .all(|progress| progress.turns.load(Ordering::Relaxed) >= TURNS_WANTED),
+            None => {
+                SLEEPS_TO_CHECK.load(Ordering::Relaxed) == 0
+                    && PROGRESS
+                        .iter()
+                        .all(|progress| progress.turns.load(Ordering::Relaxed) >= TURNS_WANTED)
+            }
         }
     }
 }
@@ -86,6 +96,7 @@ fn compute(me: usize, limit: Limit) {
     let mut others_steps = others.steps.load(Ordering::Relaxed);
     // While both threads have a core, a pause is not a turn of the other one.
     let mut other_stood_still = true;
+    let mut third_sleeps_until = THIRD_SLEEPS_UNTIL_NS.load(Ordering::Relaxed);
     while !STOP.load(Ordering::Relaxed) {
         for _ in 0..LINES_PER_STEP {
             let word = &mut memory[line * WORDS_PER_LINE];
@@ -96,13 +107,26 @@ fn compute(me: usize, limit: Limit) {
 
         let now = Instant::now();
         let pause = now.duration_since(last);
+        let turn_ended_ns = last.duration_since(limit.start).as_nanos() as u64;
         last = now;
+        let sleeps_until = THIRD_SLEEPS_UNTIL_NS.load(Ordering::Relaxed);
         let steps = others.steps.load(Ordering::Relaxed);
         if pause >= PAUSE {
             if other_stood_still && steps != others_steps {
                 mine.turns.fetch_add(1, Ordering::Relaxed);
                 mine.longest_pause_ns
                     .fetch_max(pause.as_nanos() as u64, Ordering::Relaxed);
+                // The sleep itself starts a little after its end was written down.
+                let time_was_up = third_sleeps_until != 0
+                    && turn_ended_ns > third_sleeps_until + PAUSE.as_nanos() as u64;
+                if time_was_up {
+                    assert_ne!(
+                        sleeps_until, third_sleeps_until,
+                        "an interrupted thread went before one whose sleep was over"
+                    );
+                    let left = SLEEPS_TO_CHECK.load(Ordering::Relaxed);
+                    SLEEPS_TO_CHECK.store(left.saturating_sub(1), Ordering::Relaxed);
+                }
             }
             other_stood_still = true;
         } else if steps != others_steps {
@@ -112,6 +136,7 @@ fn compute(me: usize, limit: Limit) {
             }
         }
         others_steps = steps;
+        third_sleeps_until = sleeps_until;
         if limit.reached(now) {
             STOP.store(true, Ordering::Relaxed);
         }
@@ -164,6 +189,29 @@ fn main() {
                 .expect("spawn the computing thread");
             sleeper.join();
             computer.join();
+        }
+        "sleeper-and-two" => {
+            SLEEPS_TO_CHECK.store(TURNS_WANTED, Ordering::Relaxed);
+            let sleeper = spawn_closure(Box::new(move || {
+                while !STOP.load(Ordering::Relaxed) {
+                    // Not as long as a turn, so that most sleeps end in the middle of one.
+                    let until = Instant::now()
+                        .checked_add(SLEEP / 2)
+                        .expect("a time that exists");
+                    let until_ns = until.duration_since(limit.start).as_nanos() as u64;
+                    THIRD_SLEEPS_UNTIL_NS.store(until_ns, Ordering::Relaxed);
+                    sleep_until(until);
+                    THIRD_SLEEPS_UNTIL_NS.store(0, Ordering::Relaxed);
+                }
+            }))
+            .expect("spawn the sleeper");
+            let threads = [0, 1].map(|me| {
+                spawn_closure(Box::new(move || compute(me, limit))).expect("spawn a thread")
+            });
+            for thread in threads {
+                thread.join();
+            }
+            sleeper.join();
         }
         "pinned" => pinned_to_two_vcpus(limit, move || compute(1, limit)),
         "sleeper-apart" => pinned_to_two_vcpus(limit, move || {

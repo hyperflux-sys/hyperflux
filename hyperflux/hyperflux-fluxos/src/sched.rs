@@ -3205,14 +3205,23 @@ impl Scheduler {
                     self.release_dead_thread(current);
                 }
                 ThreadState::Ready => {
-                    let ready_work_waiting =
-                        self.has_queued_work() || !self.local_handoff_queue.is_empty();
                     let returned_from_async_interrupt =
                         (*current).resume_kind == ThreadResumeKind::AsyncInterrupt;
-                    // A forced-preempted app thread must not jump ahead of
-                    // already-ready local work. Packet stale-active preempts
-                    // rely on this to let a queued softirq worker run before
-                    // the compute thread resumes.
+                    // An interrupted thread has had its turn, so what became
+                    // ready meanwhile goes first. That includes threads whose
+                    // sleep is over and the network worker, which are only
+                    // queued when the scheduler looks for them.
+                    if returned_from_async_interrupt {
+                        let _ = self.service_timeouts();
+                        if crate::net::packet_softirq_needed(self.vcpu_id) {
+                            crate::net::packet_softirq_schedule_if_pending(
+                                crate::net::PacketSoftirqReason::BeforeDequeue,
+                                self.vcpu_id,
+                            );
+                        }
+                    }
+                    let ready_work_waiting =
+                        self.has_queued_work() || !self.local_handoff_queue.is_empty();
                     if should_defer_ready_resume(
                         post_switch_defer_ready,
                         resumed_from_async_interrupt,

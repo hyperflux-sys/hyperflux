@@ -381,6 +381,8 @@ pub struct NetBackend {
     packet_tx_busy_since_tsc: [u64; NET_PACKET_MAX_LANES as usize],
     packet_rx_last_tail: [u32; NET_PACKET_MAX_LANES as usize],
     packet_tx_last_tail: [u32; NET_PACKET_MAX_LANES as usize],
+    /// When a snapshot last saw that the guest had taken packets from the lane.
+    packet_rx_taken_tsc: [u64; NET_PACKET_MAX_LANES as usize],
     packet_rx_free_slots: Vec<VecDeque<u32>>,
     packet_rx_in_use_words: Vec<[u64; NET_PACKET_RX_RELEASE_BITMAP_WORDS]>,
     packet_rx_deferred_head: [u32; NET_PACKET_MAX_LANES as usize],
@@ -438,6 +440,7 @@ impl NetBackend {
             packet_tx_busy_since_tsc: [0; NET_PACKET_MAX_LANES as usize],
             packet_rx_last_tail: [0; NET_PACKET_MAX_LANES as usize],
             packet_tx_last_tail: [0; NET_PACKET_MAX_LANES as usize],
+            packet_rx_taken_tsc: [0; NET_PACKET_MAX_LANES as usize],
             packet_rx_free_slots,
             packet_rx_in_use_words,
             packet_rx_deferred_head: [0; NET_PACKET_MAX_LANES as usize],
@@ -2512,12 +2515,14 @@ impl NetBackend {
             }
             let rx_occupancy = Self::ring_occupancy(rx_head, rx_tail, rx_size);
             snapshot.rx_occupancy = snapshot.rx_occupancy.saturating_add(rx_occupancy);
-            let last_rx_tail = self.packet_rx_last_tail[lane];
+            let rx_tail_progressed = rx_tail != self.packet_rx_last_tail[lane];
             self.packet_rx_last_tail[lane] = rx_tail;
+            if rx_tail_progressed {
+                self.packet_rx_taken_tsc[lane] = now_tsc;
+            }
             if rx_occupancy == 0 {
                 self.packet_rx_busy_since_tsc[lane] = 0;
             } else {
-                let rx_tail_progressed = rx_tail != last_rx_tail;
                 if self.packet_rx_busy_since_tsc[lane] == 0 || rx_tail_progressed {
                     self.packet_rx_busy_since_tsc[lane] = now_tsc;
                 }
@@ -2587,9 +2592,24 @@ impl NetBackend {
             self.packet_tx_busy_since_tsc[lane] = 0;
             self.packet_rx_last_tail[lane] = 0;
             self.packet_tx_last_tail[lane] = 0;
+            self.packet_rx_taken_tsc[lane] = 0;
         }
 
         Some(snapshot)
+    }
+
+    /// Those of `lanes` from which the guest has taken no packets since `since_tsc`, going
+    /// by the calls of [`Self::packet_queue_pressure_snapshot`].
+    pub fn packet_rx_lanes_untouched_since(&self, mut lanes: u64, since_tsc: u64) -> u64 {
+        let mut untouched = 0;
+        while lanes != 0 {
+            let lane = lanes.trailing_zeros() as usize;
+            lanes &= lanes - 1;
+            if self.packet_rx_taken_tsc[lane] <= since_tsc {
+                untouched |= 1 << lane;
+            }
+        }
+        untouched
     }
 
     pub fn packet_tx_coalesce_snapshot<F>(
@@ -4247,6 +4267,11 @@ mod tests {
         assert!(backend.push_packet_rx(&payload));
         let busy_again = backend.packet_queue_pressure_snapshot(300).unwrap();
         assert_eq!(busy_again.rx_oldest_busy_since_tsc, Some(300));
+
+        // The guest took the last packet between the snapshots at 250 and 275.
+        assert_eq!(backend.packet_rx_lanes_untouched_since(1, 274), 0);
+        assert_eq!(backend.packet_rx_lanes_untouched_since(1, 275), 1);
+        assert_eq!(backend.packet_rx_lanes_untouched_since(0, 275), 0);
     }
 
     #[test]
