@@ -457,7 +457,7 @@ fn test_daemon_e2e_kflux_stop_after_dormant_wake_stays_bounded() {
     install_sigusr1_handler();
     ensure_kflux_loaded_once();
 
-    let probe = guest_app_path("queue_drain_probe");
+    let probe = guest_app_path("blocked_idle_probe");
 
     let cores = available_cores();
     if cores.len() < 2 {
@@ -470,7 +470,7 @@ fn test_daemon_e2e_kflux_stop_after_dormant_wake_stays_bounded() {
     let wake_core = cores[1];
     let daemon = FluxionDaemonHandle::spawn(vec![vm_core, wake_core]);
 
-    let vm = "queue-drain".to_string();
+    let vm = "idle".to_string();
     let create_resp = daemon.send_cmd(&ApiCommand::Create {
         name: Some(vm.clone()),
         uuid: None,
@@ -505,9 +505,9 @@ fn test_daemon_e2e_kflux_stop_after_dormant_wake_stays_bounded() {
 
     assert!(
         wait_until(Duration::from_secs(5), || {
-            serial_output(&daemon, &vm).contains("queue_drain_probe: starting")
+            serial_output(&daemon, &vm).contains("blocked_idle_probe: ready")
         }),
-        "queue_drain_probe never started. serial='{}'",
+        "blocked_idle_probe never started. serial='{}'",
         serial_output(&daemon, &vm)
     );
 
@@ -519,7 +519,7 @@ fn test_daemon_e2e_kflux_stop_after_dormant_wake_stays_bounded() {
     let wake_msg = wake_resp.message.as_deref().unwrap_or("");
     assert!(
         wake_resp.success || wake_msg.contains("active"),
-        "Wake (kFlux) failed or VM exited before stop path was exercised: {:?}",
+        "Wake (kFlux) failed: {:?}",
         wake_resp.message
     );
 
@@ -675,7 +675,7 @@ fn test_daemon_e2e_metrics_after_two_vms_booted_affinity() {
 /// a dormant vCPU on a specific core.
 #[test]
 fn test_daemon_e2e_wake_cmd_activates_dormant_vcpu() {
-    let probe = guest_app_path("queue_drain_probe");
+    let probe = guest_app_path("blocked_idle_probe");
 
     let cores = available_cores();
     if cores.len() < 2 {
@@ -718,12 +718,7 @@ fn test_daemon_e2e_wake_cmd_activates_dormant_vcpu() {
     assert!(boot_resp.success, "Boot failed: {:?}", boot_resp.message);
 
     // vCPU 1 should start dormant — wake it via socket.
-    // Because the guest app (queue_drain_probe) may exit very quickly, the VM
-    // may have already stopped by the time the Wake command arrives.
-    // Valid outcomes:
-    //   success:true  — wake accepted
-    //   "already active" — vCPU was woken by orchestrator
-    //   "not running"   — guest exited before we could wake (valid race)
+    // The orchestrator can have woken it already.
     let wake_resp = daemon.send_cmd(&ApiCommand::Wake {
         vm: vm.into(),
         vcpu_id: 1,
@@ -731,15 +726,141 @@ fn test_daemon_e2e_wake_cmd_activates_dormant_vcpu() {
     });
     let msg = wake_resp.message.as_deref().unwrap_or("");
     assert!(
-        wake_resp.success
-            || msg.contains("active")
-            || msg.contains("not running")
-            || msg.contains("stopped")
-            || msg.contains("faulted"),
+        wake_resp.success || msg.contains("active"),
         "Wake returned unexpected error: {:?}",
         wake_resp.message
     );
 
+    daemon.stop();
+}
+
+/// Boots a program in a new VM that has a guarantee for all `cores`, and returns how it
+/// ended once the VM has stopped.
+fn run_until_it_stops(
+    daemon: &FluxionDaemonHandle,
+    name: &str,
+    cores: usize,
+    program: &std::path::Path,
+    args: &[&str],
+) -> serde_json::Value {
+    let resp = create_vm_with_guarantee(daemon, name, cores);
+    assert!(resp.success, "Create failed: {:?}", resp.message);
+    let resp = daemon.send_cmd(&ApiCommand::Boot {
+        vm: name.into(),
+        elf_path: program.to_str().unwrap().to_owned(),
+        attached_dirs: Vec::new(),
+        args: args.iter().map(ToString::to_string).collect(),
+        env: Vec::new(),
+    });
+    assert!(resp.success, "Boot failed: {:?}", resp.message);
+    let mut ending = serde_json::Value::Null;
+    let stopped = wait_until(Duration::from_secs(20), || {
+        let list = daemon.send_cmd(&ApiCommand::List {
+            labels: Default::default(),
+        });
+        let vms = list.data.expect("list data");
+        let vm = (vms.as_array().unwrap().iter())
+            .find(|vm| vm["name"] == name)
+            .expect("the VM stays in the list");
+        ending = vm["ending"].clone();
+        vm["status"] == "stopped"
+    });
+    let output = serial_output(daemon, name);
+    assert!(stopped, "'{name}' did not stop: {output}");
+    ending
+}
+
+fn create_vm_with_guarantee(
+    daemon: &FluxionDaemonHandle,
+    name: &str,
+    cores: usize,
+) -> fluxion::control::ApiResponse {
+    daemon.send_cmd(&ApiCommand::Create {
+        name: Some(name.to_string()),
+        uuid: None,
+        labels: Default::default(),
+        max_cores: cores,
+        memory_mb: 32,
+        priority: hyperflux_vmm::orchestrator::VmPriorityClass::BestEffort,
+        guaranteed_cores: cores,
+        spinning_vcpus: 0,
+        time_slice_us: None,
+        allowed_cores: None,
+        net: None,
+    })
+}
+
+/// A VM stops when its program ends, even if another thread still computes. Others can
+/// have its cores then, and how it went stays known until someone destroys it.
+#[test]
+fn test_daemon_e2e_a_vm_stops_with_its_program() {
+    check_a_vm_stops_with_its_program(ActuationBackend::Affinity);
+}
+
+#[test]
+fn test_daemon_e2e_a_vm_stops_with_its_program_kflux() {
+    if !kflux_integration_enabled() {
+        eprintln!("SKIP: set HF_KFLUX_INTEGRATION=1 to run kFlux daemon e2e tests");
+        return;
+    }
+    ensure_kflux_loaded_once();
+    check_a_vm_stops_with_its_program(ActuationBackend::Kflux);
+}
+
+fn check_a_vm_stops_with_its_program(backend: ActuationBackend) {
+    init_test_tracing();
+    let cores = available_cores();
+    if cores.len() < 2 {
+        eprintln!("SKIP: need at least 2 VM-safe cores for a thread that computes");
+        return;
+    }
+    let daemon = FluxionDaemonHandle::spawn_with_actuation_backend(cores[..2].to_vec(), backend);
+    let program = guest_app_path("panic_probe");
+
+    let ending = run_until_it_stops(&daemon, "returns", 2, &program, &["return"]);
+    assert_eq!(ending, serde_json::json!({"reason": "exited", "status": 0}));
+    // The first VM is still there, but the cores of its guarantee are free.
+    let ending = run_until_it_stops(&daemon, "panics", 2, &program, &[]);
+    assert_eq!(ending["reason"], "panicked");
+    let message = ending["message"].as_str().unwrap();
+    assert!(message.contains("on purpose"), "{message}");
+
+    for name in ["returns", "panics"] {
+        let output = serial_output(&daemon, name);
+        assert!(output.contains("other vCPU busy: true"), "{output}");
+        let resp = daemon.send_cmd(&ApiCommand::SetCoreSet {
+            vm: name.into(),
+            allowed_cores: None,
+        });
+        assert!(!resp.success, "a stopped VM must not reserve cores again");
+        assert!(!create_vm_with_guarantee(&daemon, name, 1).success);
+    }
+
+    // To destroy a stopped VM does not take the guarantee of another one.
+    assert!(create_vm_with_guarantee(&daemon, "next", 2).success);
+    for name in ["returns", "panics"] {
+        let resp = daemon.send_cmd(&ApiCommand::Destroy { vm: name.into() });
+        assert!(resp.success, "Destroy failed: {:?}", resp.message);
+    }
+    assert!(!create_vm_with_guarantee(&daemon, "returns", 2).success);
+    let resp = daemon.send_cmd(&ApiCommand::Destroy { vm: "next".into() });
+    assert!(resp.success, "Destroy failed: {:?}", resp.message);
+    assert!(create_vm_with_guarantee(&daemon, "returns", 2).success);
+    daemon.stop();
+}
+
+#[cfg(feature = "std-guests")]
+#[test]
+fn test_daemon_e2e_reports_the_exit_status() {
+    init_test_tracing();
+    let Some(&core) = available_cores().first() else {
+        eprintln!("SKIP: need a VM-safe core");
+        return;
+    };
+    let daemon = FluxionDaemonHandle::spawn(vec![core]);
+    let program = guests::std_guest_path("endings");
+    let ending = run_until_it_stops(&daemon, "status", 1, &program, &["exit-status"]);
+    assert_eq!(ending, serde_json::json!({"reason": "exited", "status": 4}));
     daemon.stop();
 }
 

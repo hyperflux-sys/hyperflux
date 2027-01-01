@@ -2930,6 +2930,15 @@ fn packet_lane_tx_ring_has_room(lane_id: usize) -> bool {
     (head.wrapping_add(1) & (meta.ring_len - 1)) != tail
 }
 
+fn packet_lane_tx_ring_is_empty(lane_id: usize) -> bool {
+    packet_lane_meta(lane_id).is_none_or(|meta| {
+        let ring = packet_lane_tx_ring_header(meta);
+        let head = unsafe { ptr::read_volatile(&(*ring).head) };
+        let tail = unsafe { ptr::read_volatile(&(*ring).tail) };
+        head == tail
+    })
+}
+
 /// Whether the ring and the slots of the lane have room for a data frame.
 fn packet_lane_accepts_data(lane_id: usize) -> bool {
     let (Some(meta), Some(lane)) = (packet_lane_meta(lane_id), PACKET_LANES.get(lane_id)) else {
@@ -3998,6 +4007,35 @@ fn packet_stream_close(stream_id: u32) {
         runtime.close_stream(stream_id);
         Ok(())
     });
+}
+
+/// For the end of the program: closes all connections and listeners, whoever has them.
+///
+/// It takes no `Mutex`, here and in [`everything_is_delivered`], because a thread that the
+/// end of the program has stopped may hold it.
+pub(crate) fn close_everything() {
+    let _ = with_packet_runtime(|runtime| {
+        for shard in &runtime.shards {
+            let mut signals = PacketDeferredSignals::default();
+            shard.stack.close_all(packet_now_us());
+            shard.flush_tx_after_app_io(&mut signals);
+            signals.fire();
+        }
+        publish_packet_timer_deadline_from_shards(runtime.shard_count);
+        Ok(())
+    });
+}
+
+/// Whether the peers have received everything that was sent before [`close_everything`],
+/// and the host has taken all frames. Also handles what has arrived.
+pub(crate) fn everything_is_delivered() -> bool {
+    let Ok(runtime) = packet_runtime() else {
+        return true;
+    };
+    runtime.poll();
+    (runtime.shards.iter()).all(|shard| {
+        shard.stack.everything_is_delivered() && packet_lane_tx_ring_is_empty(shard.shard_id)
+    })
 }
 
 fn packet_listener_bind(port: u16, backlog: u32) -> Result<TcpListener, NetError> {
@@ -5116,7 +5154,7 @@ fn packet_softirq_worker_entry() {
             .softirq_parked
             .store(1, Ordering::Release);
         profile_inc!(softirq_worker_parks);
-        let _ = crate::sched::park_current_external_io(None);
+        crate::sched::park_packet_worker();
         PACKET_LANES[vcpu_id]
             .softirq_parked
             .store(0, Ordering::Release);

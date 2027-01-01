@@ -10,6 +10,7 @@ mod stack_pool;
 #[macro_use]
 pub mod serial;
 mod context;
+mod ending;
 pub mod fluxos;
 #[cfg(feature = "std")]
 mod fs;
@@ -71,12 +72,12 @@ pub fn __fluxos_halt_forever() -> ! {
     }
 }
 
-fn signal_shutdown(code: u8) {
+fn signal_shutdown(code: u8, status: u8) {
     unsafe {
         core::arch::asm!(
-            "out dx, al",
+            "out dx, ax",
             in("dx") hyperflux_common::SHUTDOWN_PORT,
-            in("al") code,
+            in("ax") u16::from_le_bytes([code, status]),
             options(nomem, nostack),
         );
     }
@@ -93,6 +94,7 @@ fn crash(message: core::fmt::Arguments) -> ! {
     const LATER_PANIC_SPINS: usize = 10_000_000;
     static PANICKED: AtomicBool = AtomicBool::new(false);
 
+    ending::ignore_crash_if_program_is_over();
     // A preemption would set this thread aside and leave the VM running.
     interrupts::local_irq_disable();
     if !PANICKED.swap(true, Ordering::AcqRel) {
@@ -104,7 +106,7 @@ fn crash(message: core::fmt::Arguments) -> ! {
             core::hint::spin_loop();
         }
     }
-    signal_shutdown(hyperflux_common::SHUTDOWN_CODE_PANIC);
+    signal_shutdown(hyperflux_common::SHUTDOWN_CODE_PANIC, 0);
     __fluxos_halt_forever()
 }
 
@@ -146,7 +148,8 @@ pub fn __fluxos_main_wrapper() {
     assert!(main_fn_ptr != 0, "main function pointer not initialized");
     let main_fn: fn() = unsafe { core::mem::transmute(main_fn_ptr) };
     main_fn();
-    signal_shutdown(hyperflux_common::SHUTDOWN_CODE_OK);
+    ending::begin();
+    ending::finish(0)
 }
 
 #[doc(hidden)]

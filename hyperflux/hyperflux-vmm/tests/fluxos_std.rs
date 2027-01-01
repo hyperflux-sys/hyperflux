@@ -165,47 +165,45 @@ fn std_poller_works_without_a_network() {
 }
 
 /// Returns whether the functions ran that are registered to run at the end.
-fn assert_ending(name: &str, crashes: bool, message: &str) -> bool {
+fn assert_ending(name: &str, reason: ShutdownReason, message: &str) -> bool {
     let output = run("endings", config(2, &[name]));
     let text = &output.serial_output;
-    let expected = match output.shutdown_reason {
-        ShutdownReason::Halted => !crashes,
-        ShutdownReason::Panicked => crashes,
-        _ => false,
-    };
+    assert_eq!(output.shutdown_reason, reason, "'{name}' printed:\n{text}");
     assert!(
-        expected && text.contains(message),
-        "'{name}' ended with {:?}, and '{message}' should be in:\n{text}",
-        output.shutdown_reason
+        text.contains(message),
+        "'{name}' should print '{message}':\n{text}"
     );
     text.contains("the last function ran\nthe first function ran\n")
 }
 
 #[test]
-fn std_programs_end_without_a_crash() {
-    for name in ["return", "exit", "leave-threads"] {
-        assert!(assert_ending(name, false, name), "{name}");
+fn std_programs_report_their_status() {
+    for (name, reason) in [
+        ("return", ShutdownReason::Halted),
+        ("exit", ShutdownReason::Halted),
+        ("leave-threads", ShutdownReason::Halted),
+        ("return-status", ShutdownReason::Failed(3)),
+        ("exit-status", ShutdownReason::Failed(4)),
+        ("exit-in-thread", ShutdownReason::Failed(5)),
+        // The second status counts.
+        ("exit-again", ShutdownReason::Failed(6)),
+    ] {
+        assert!(assert_ending(name, reason, name), "{name}");
     }
 }
 
 #[test]
 fn std_programs_report_a_crash() {
     for (name, message) in [
-        ("return-status", "PANIC: the program ended with status 3"),
-        ("exit-status", "PANIC: the program ended with status 4"),
-        ("exit-in-thread", "PANIC: the program ended with status 5"),
-        // The second status counts.
-        ("exit-again", "PANIC: the program ended with status 6"),
-    ] {
-        assert!(assert_ending(name, true, message), "{name}");
-    }
-    for (name, message) in [
         ("panic", "PANIC: thread 'main'"),
         ("panic-in-thread", "in a thread, on purpose"),
         ("abort", "abort"),
         ("out-of-memory", "memory allocation of 1048576 bytes failed"),
     ] {
-        assert!(!assert_ending(name, true, message), "{name}");
+        assert!(
+            !assert_ending(name, ShutdownReason::Panicked, message),
+            "{name}"
+        );
     }
 }
 

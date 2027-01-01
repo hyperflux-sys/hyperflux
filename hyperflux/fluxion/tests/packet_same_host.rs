@@ -858,9 +858,12 @@ fn run_std_server_and_client(name: &str, last_byte: u8) {
     let program = guests::std_guest_path(name);
     // One vCPU, and several that share the connections.
     for vcpus in [1, 4] {
-        let boot = |role, last_byte: u8| {
+        let addresses = |last_byte: u8| {
             let ip = u32::from_be_bytes([10, 77, 0, last_byte]);
-            let mac = [0x02, 0x00, 0x00, 0x00, 0x77, last_byte];
+            (ip, [0x02, 0x00, 0x00, 0x00, 0x77, last_byte])
+        };
+        let boot = |role, last_byte| {
+            let (ip, mac) = addresses(last_byte);
             let vm = create_packet_vm_with_cores(&daemon, ip, mac, vcpus);
             boot_program(&daemon, vm, &program, &[role], Vec::new());
             vm
@@ -872,7 +875,31 @@ fn run_std_server_and_client(name: &str, last_byte: u8) {
         // The server's program can end before the client has everything.
         wait_for_serial(&daemon, client_vm, "client: all checks passed", limit);
         wait_for_serial(&daemon, server_vm, "server: done", limit);
-        for vm in [client_vm, server_vm] {
+
+        // Both VMs stop then, and their addresses are free before they are destroyed.
+        let mut vms = vec![client_vm, server_vm];
+        for last_byte in [last_byte + 1, last_byte] {
+            let (ip, mac) = addresses(last_byte);
+            let deadline = Instant::now() + limit;
+            let response = loop {
+                let response = try_create_packet_vm(&daemon, ip, mac);
+                if response.success || Instant::now() > deadline {
+                    break response;
+                }
+                thread::sleep(Duration::from_millis(10));
+            };
+            assert!(response.success, "{:?}", response.message);
+            vms.push(response.data.unwrap()["vm_id"].as_u64().unwrap() as usize);
+        }
+        let list = ApiCommand::List {
+            labels: Default::default(),
+        };
+        let list = send_ok(&daemon, list, "list");
+        for vm in &list.as_array().unwrap()[..2] {
+            let success = serde_json::json!({"reason": "exited", "status": 0});
+            assert_eq!(vm["ending"], success, "{vm}");
+        }
+        for vm in vms {
             destroy_vm(&daemon, vm);
         }
         wait_for_vm_count(&daemon, 0, Duration::from_secs(5));

@@ -195,37 +195,6 @@ fn test_fluxos_voluntary_yield() {
     );
 }
 
-#[test]
-fn test_fluxos_spinning_vcpus_zero_preserves_idle_yield() {
-    init_tracing();
-
-    let binary = load_guest_app_binary("simple_boot");
-    let core = available_vm_cores(1)[0];
-    let vm = InteractiveVm::boot_with_active_vcpus_and_config(
-        &binary,
-        VmConfig {
-            num_vcpus: 1,
-            memory_size: 0x2000000,
-            spinning_vcpus: 0,
-            ..VmConfig::default()
-        },
-        &[(0, core)],
-    );
-
-    assert!(
-        vm.wait_until(Duration::from_secs(2), |fixture| {
-            fixture.serial_text().contains("FluxOS booted successfully")
-                && fixture.control.vcpu_state(0) == VcpuState::Yielded
-        }),
-        "spinning_vcpus=0 should preserve voluntary idle yield. State: {:?}, status: {:?}, serial: '{}'",
-        vm.control.vcpu_state(0),
-        vm.control.check_status(0),
-        vm.serial_text()
-    );
-    let output = vm.finish();
-    assert!(output.contains("FluxOS booted successfully"));
-}
-
 /// Runs a guest to completion with every vCPU active and polling when idle.
 fn run_polling_vm(binary: &[u8], num_vcpus: usize) -> hyperflux_vmm::VmOutput {
     let binary = binary.to_vec();
@@ -460,48 +429,6 @@ fn test_vm_run_returns_when_polling_vcpus_never_halt() {
 }
 
 #[test]
-fn test_fluxos_spinning_vcpus_holds_single_idle_vcpu_resident() {
-    init_tracing();
-
-    let binary = load_guest_app_binary("simple_boot");
-    let core = available_vm_cores(1)[0];
-    let vm = InteractiveVm::boot_with_active_vcpus_and_config(
-        &binary,
-        VmConfig {
-            num_vcpus: 1,
-            memory_size: 0x2000000,
-            spinning_vcpus: 1,
-            ..VmConfig::default()
-        },
-        &[(0, core)],
-    );
-
-    assert!(
-        vm.wait_until(Duration::from_secs(2), |fixture| {
-            fixture.serial_text().contains("FluxOS booted successfully")
-        }),
-        "spinning_vcpus=1 guest did not boot. State: {:?}, status: {:?}, serial: '{}'",
-        vm.control.vcpu_state(0),
-        vm.control.check_status(0),
-        vm.serial_text()
-    );
-    std::thread::sleep(Duration::from_millis(50));
-    assert!(
-        matches!(vm.control.vcpu_state(0), VcpuState::Active(_)),
-        "spinning_vcpus=1 should keep the last resident idle vCPU active. State: {:?}, status: {:?}, serial: '{}'",
-        vm.control.vcpu_state(0),
-        vm.control.check_status(0),
-        vm.serial_text()
-    );
-    assert!(
-        !vm.control.check_yielded(0),
-        "last resident idle vCPU should not publish Yield while spin floor is 1"
-    );
-    let output = vm.finish();
-    assert!(output.contains("FluxOS booted successfully"));
-}
-
-#[test]
 fn test_fluxos_blocked_idle_yields_without_spin_floor() {
     init_tracing();
 
@@ -580,7 +507,7 @@ fn test_fluxos_spinning_vcpus_vetoes_blocked_idle_active_halt() {
 fn test_fluxos_spinning_vcpus_allows_idle_yield_above_floor() {
     init_tracing();
 
-    let binary = load_guest_app_binary("simple_boot");
+    let binary = load_guest_app_binary("blocked_idle_probe");
     let cores = available_vm_cores(2);
     let vm = InteractiveVm::boot_with_active_vcpus_and_config(
         &binary,
@@ -596,7 +523,7 @@ fn test_fluxos_spinning_vcpus_allows_idle_yield_above_floor() {
     assert!(
         vm.wait_until(Duration::from_secs(2), |fixture| {
             let (active, yielded) = fixture.vcpu_state_counts();
-            fixture.serial_text().contains("FluxOS booted successfully")
+            fixture.serial_text().contains("blocked_idle_probe: ready")
                 && active == 1
                 && yielded == 1
         }),
@@ -616,14 +543,14 @@ fn test_fluxos_spinning_vcpus_allows_idle_yield_above_floor() {
         vm.serial_text()
     );
     let output = vm.finish();
-    assert!(output.contains("FluxOS booted successfully"));
+    assert!(output.contains("blocked_idle_probe: ready"));
 }
 
 #[test]
 fn test_fluxos_spinning_vcpus_forced_park_bypasses_floor() {
     init_tracing();
 
-    let binary = load_guest_app_binary("simple_boot");
+    let binary = load_guest_app_binary("blocked_idle_probe");
     let core = available_vm_cores(1)[0];
     let vm = InteractiveVm::boot_with_active_vcpus_and_config(
         &binary,
@@ -638,7 +565,7 @@ fn test_fluxos_spinning_vcpus_forced_park_bypasses_floor() {
 
     assert!(
         vm.wait_until(Duration::from_secs(2), |fixture| {
-            fixture.serial_text().contains("FluxOS booted successfully")
+            fixture.serial_text().contains("blocked_idle_probe: ready")
                 && matches!(fixture.control.vcpu_state(0), VcpuState::Active(_))
         }),
         "spinning idle vCPU did not become active/resident. State: {:?}, status: {:?}, serial: '{}'",
@@ -662,7 +589,7 @@ fn test_fluxos_spinning_vcpus_forced_park_bypasses_floor() {
         "forced park should reclaim the last spinning resident vCPU"
     );
     let output = vm.finish();
-    assert!(output.contains("FluxOS booted successfully"));
+    assert!(output.contains("blocked_idle_probe: ready"));
 }
 
 /// A yielded vCPU that the host resumes without an Activate command must
@@ -671,7 +598,7 @@ fn test_fluxos_spinning_vcpus_forced_park_bypasses_floor() {
 fn test_fluxos_yield_resumed_without_activate_publishes_running() {
     init_tracing();
 
-    let binary = load_guest_app_binary("simple_boot");
+    let binary = load_guest_app_binary("blocked_idle_probe");
     let cores = available_vm_cores(2);
     let vm = InteractiveVm::boot_with_active_vcpus_and_config(
         &binary,
@@ -685,7 +612,7 @@ fn test_fluxos_yield_resumed_without_activate_publishes_running() {
     );
     assert!(
         vm.wait_until(Duration::from_secs(2), |fixture| {
-            fixture.serial_text().contains("FluxOS booted successfully")
+            fixture.serial_text().contains("blocked_idle_probe: ready")
                 && fixture.vcpu_state_counts() == (1, 1)
         }),
         "one idle vCPU should yield above the spin floor. States: [{:?}, {:?}], serial: '{}'",
@@ -723,7 +650,7 @@ fn test_fluxos_yield_resumed_without_activate_publishes_running() {
         vm.control.check_command(yielded)
     );
     let output = vm.finish();
-    assert!(output.contains("FluxOS booted successfully"));
+    assert!(output.contains("blocked_idle_probe: ready"));
 }
 
 #[test]

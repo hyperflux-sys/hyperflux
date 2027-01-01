@@ -18,7 +18,7 @@ use fluxion::dataplane::{
     PacketCoreLease, PendingGrant, PendingGrantStage, RecentYield, RuntimeCongestionStats,
 };
 use fluxion::managed_vm::{
-    ExplicitWakeOutcome, ManagedVm, PacketSameCoreResumeEvent, RESERVED_CORES_CAPACITY,
+    ExplicitWakeOutcome, ManagedVm, PacketSameCoreResumeEvent, RESERVED_CORES_CAPACITY, VmEnding,
     VmFaultInfo, VmId, VmStatus,
 };
 use fluxion::monitor::{MonitorConfig, MonitorWriter};
@@ -3222,6 +3222,7 @@ fn wake_when_possible(dataplane: &mut Dataplane, vcpu_id: usize, core_id: usize)
     assert!(
         wait_until(Duration::from_secs(5), || {
             dataplane.test_poll_pending_grants();
+            dataplane.cleanup_stopped_vms();
             dataplane.rebuild_free_core_pool();
             dataplane.free_core_scratch.contains(core_id)
                 && dataplane.wake_vcpu(0, vcpu_id, core_id)
@@ -3480,6 +3481,7 @@ fn check_vm_that_stops_itself_gives_back_its_cores(
     cores: Vec<usize>,
     kflux: Option<Arc<KfluxHandle>>,
     guest: &str,
+    args: &[&str],
     active_vcpus: usize,
     last_words: &str,
 ) {
@@ -3489,6 +3491,7 @@ fn check_vm_that_stops_itself_gives_back_its_cores(
         // Idle vCPUs poll for work instead of yielding their core.
         spinning_vcpus: active_vcpus,
         memory_size: HIGH_CONCURRENCY_GUEST_MEMORY_SIZE,
+        args: args.iter().map(ToString::to_string).collect(),
         ..VmConfig::default()
     };
     let vm = boot_zero_core_vm(
@@ -3520,6 +3523,12 @@ fn check_vm_that_stops_itself_gives_back_its_cores(
         "{guest}: vCPU threads are still there: {:?}",
         describe_vm_threads(&dataplane.vms[0])
     );
+    let ending = dataplane.vms[0].info().ending;
+    assert_eq!(
+        ending == Some(VmEnding::Exited { status: 0 }),
+        args == ["return"],
+        "{guest} {args:?}: {ending:?}"
+    );
     // kFlux reports a core as free once it has turned idle.
     assert!(
         wait_until(Duration::from_secs(5), || {
@@ -3542,17 +3551,21 @@ fn test_vm_that_stops_itself_gives_back_its_cores() {
         cores[..1].to_vec(),
         None,
         "stack_guard",
+        &[],
         1,
         "stack_guard: starting",
     );
-    // The guest panics on one vCPU and keeps another busy.
-    check_vm_that_stops_itself_gives_back_its_cores(
-        cores,
-        None,
-        "panic_probe",
-        2,
-        "panic_probe: other vCPU busy: true",
-    );
+    // The guest panics on one vCPU, or its `main` returns there, and another is busy.
+    for args in [&[][..], &["return"]] {
+        check_vm_that_stops_itself_gives_back_its_cores(
+            cores.clone(),
+            None,
+            "panic_probe",
+            args,
+            2,
+            "panic_probe: other vCPU busy: true",
+        );
+    }
 }
 
 #[test]
@@ -3565,16 +3578,20 @@ fn test_live_kflux_vm_that_stops_itself_gives_back_its_cores() {
         context.cores[..1].to_vec(),
         Some(context.kflux.clone()),
         "stack_guard",
+        &[],
         1,
         "stack_guard: starting",
     );
-    check_vm_that_stops_itself_gives_back_its_cores(
-        context.cores.clone(),
-        Some(context.kflux.clone()),
-        "panic_probe",
-        2,
-        "panic_probe: other vCPU busy: true",
-    );
+    for args in [&[][..], &["return"]] {
+        check_vm_that_stops_itself_gives_back_its_cores(
+            context.cores.clone(),
+            Some(context.kflux.clone()),
+            "panic_probe",
+            args,
+            2,
+            "panic_probe: other vCPU busy: true",
+        );
+    }
 }
 
 // A `cooperative-only` build cannot stop a vCPU.

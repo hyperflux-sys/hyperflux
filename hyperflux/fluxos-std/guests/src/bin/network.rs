@@ -48,6 +48,24 @@ fn receive_data(mut stream: &TcpStream) -> usize {
     }
 }
 
+/// Sends `data` until both ends are full, because the peer does not receive. Returns how
+/// much that was.
+fn send_what_fits(stream: &mut TcpStream) -> usize {
+    stream.set_write_timeout(Some(TIMEOUT)).unwrap();
+    // Each call sends what fits. The peer can make more room for a while.
+    let all = data(LARGE);
+    let mut sent = 0;
+    let error = loop {
+        match stream.write(&all[sent..]) {
+            Ok(more) => sent += more,
+            Err(error) => break error.kind(),
+        }
+    };
+    assert_eq!(error, ErrorKind::WouldBlock);
+    assert!(sent > 0 && sent < LARGE, "{sent}");
+    sent
+}
+
 fn server() {
     listening();
     let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, PORT)).unwrap();
@@ -86,7 +104,18 @@ fn server() {
     });
 
     // end_of_the_program
-    accept().write_all(&data(LARGE)).unwrap();
+    let mut stream = accept();
+    let unused = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
+    unused.set_nonblocking(true).unwrap();
+    thread::spawn(move || {
+        loop {
+            // Another error if this goes on after the end of the program.
+            assert_eq!(unused.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+            thread::sleep(Duration::from_millis(1));
+        }
+    });
+    let sent = send_what_fits(&mut stream) as u32;
+    accept().write_all(&sent.to_be_bytes()).unwrap();
     println!("server: done");
 }
 
@@ -197,23 +226,12 @@ fn time_limits() {
     let mut stream = connect();
     let limit = Some(TIMEOUT);
     stream.set_read_timeout(limit).unwrap();
-    stream.set_write_timeout(limit).unwrap();
     assert_eq!(stream.read_timeout().unwrap(), limit);
     let zero = stream.set_read_timeout(Some(Duration::ZERO));
     assert_eq!(zero.unwrap_err().kind(), ErrorKind::InvalidInput);
 
     check_timeout(ErrorKind::WouldBlock, || (&stream).read(&mut [0]));
-    // Each call sends what fits. The peer can make more room for a while.
-    let all = data(LARGE);
-    let mut sent = 0;
-    let error = loop {
-        match stream.write(&all[sent..]) {
-            Ok(more) => sent += more,
-            Err(error) => break error.kind(),
-        }
-    };
-    assert_eq!(error, ErrorKind::WouldBlock);
-    assert!(sent > 0 && sent < LARGE, "{sent}");
+    let sent = send_what_fits(&mut stream);
 
     stream.set_nonblocking(true).unwrap();
     let start = Instant::now();
@@ -284,9 +302,12 @@ fn several_threads() {
     }
 }
 
-/// The server's program ends right after its last write. FluxOS still delivers it.
+/// The server's program ends while much of what it sent has no room here yet, and while
+/// another of its threads uses the network. FluxOS delivers all of it, and then the end.
 fn end_of_the_program() {
     let stream = connect();
+    let mut sent = [0; 4];
+    connect().read_exact(&mut sent).unwrap();
     thread::sleep(TIMEOUT);
-    assert_eq!(receive_data(&stream), LARGE);
+    assert_eq!(receive_data(&stream), u32::from_be_bytes(sent) as usize);
 }
