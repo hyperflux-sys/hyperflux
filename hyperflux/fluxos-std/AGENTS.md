@@ -51,8 +51,8 @@ hyperflux_fluxos::accept_unsupported!(fluxos_unsupported_process_spawn);
 A thread keeps its vCPU until it waits or yields, or until Fluxion interrupts it at the
 end of its [time slice](../../bench/time-slice/README.md) because other threads or the
 network wait. Received data and the time limits of the threads that began to wait on the
-same vCPU, also of `sleep`, are noticed only then, so they can be late by one or two time
-slices. In a VM without time slices or without Fluxion, a long computation should call
+same vCPU, also of `sleep`, are noticed only then, so they can be late by a time slice.
+In a VM without time slices or without Fluxion, a long computation should call
 `std::thread::yield_now()` now and then.
 
 Some answers are fixed: the current directory is `/`, the first argument is `program`,

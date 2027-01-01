@@ -57,6 +57,12 @@ early boot derives vCPU identity from the initial stack.
 - Use IRQ-disabled context-switch variants for uThread-to-scheduler handoff,
   forced-preempt completion, and thread exit so interrupts cannot observe partial
   stack ownership. Async thread resumption uses the saved trap frame and `iretq`.
+- An interrupted thread has had its turn: what became ready meanwhile runs first. So
+  `queue_what_became_ready` ends the sleeps that are over and handles the received packets
+  before the thread is queued again, also if the interrupt had to wait until the thread
+  could be interrupted. It runs on the scheduler's stack while that thread is in no queue.
+  If it waited for something that the thread holds, the vCPU would hang. So packet
+  processing may lock a `SpinLock`, whose holder is not interrupted, but no `Mutex`.
 - Forced preemption returns to the scheduler to consume the pending park request.
   Guest `ParkAck` establishes reclaim safety; voluntary `Yield` does not. There
   is no second guest parked status.

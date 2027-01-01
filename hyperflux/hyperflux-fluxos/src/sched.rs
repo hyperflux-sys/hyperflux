@@ -3215,17 +3215,9 @@ impl Scheduler {
                     let interrupted = post_switch_interrupted
                         || (*current).resume_kind == ThreadResumeKind::AsyncInterrupt;
                     // An interrupted thread has had its turn, so what became
-                    // ready meanwhile goes first. That includes threads whose
-                    // sleep is over and the network worker, which are only
-                    // queued when the scheduler looks for them.
+                    // ready meanwhile goes first.
                     if interrupted {
-                        let _ = self.service_timeouts();
-                        if crate::net::packet_softirq_needed(self.vcpu_id) {
-                            crate::net::packet_softirq_schedule_if_pending(
-                                crate::net::PacketSoftirqReason::BeforeDequeue,
-                                self.vcpu_id,
-                            );
-                        }
+                        self.queue_what_became_ready();
                     }
                     let ready_work_waiting =
                         self.has_queued_work() || !self.local_handoff_queue.is_empty();
@@ -3268,6 +3260,24 @@ impl Scheduler {
             }
         }
         polls_with_nothing_ready
+    }
+
+    /// Queues the threads whose sleep is over and those whose packets have arrived. Nobody
+    /// notices either while a thread computes.
+    fn queue_what_became_ready(&mut self) {
+        let _ = self.service_timeouts();
+        // The network worker would wake the threads only once it runs, and then they would
+        // queue behind the interrupted one. If the host wants the core back, it should not
+        // have to wait for this.
+        if !self.park_command_waits() {
+            crate::net::packet_softirq_run_if_pending(self.vcpu_id);
+        }
+    }
+
+    /// Leaves the command for `handle_control_plane`.
+    fn park_command_waits(&self) -> bool {
+        let command = unsafe { ptr::read_volatile(&raw const (*self.control_block_ptr()).command) };
+        ControlCommand::from(command) == ControlCommand::ParkRequest
     }
 
     fn consume_blocked_park_permit(&mut self, thread: *mut Thread) -> bool {
