@@ -127,7 +127,9 @@ VM without one gets `ErrorKind::NetworkUnreachable`. The differences:
 - When the program ends, the VM still delivers what was sent on closed connections, until
   it is destroyed. It does not close connections that are still open then.
 
-Each thread that waits for the network needs its stack, but no core.
+Each thread that waits for the network needs its stack, but no core. One thread can also
+wait for many connections, with `std::os::fluxos::net`. That is meant for libraries such as
+`mio`, which need it where they use `epoll` on Linux.
 
 ## AVX
 

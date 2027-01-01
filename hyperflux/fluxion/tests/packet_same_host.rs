@@ -34,10 +34,6 @@ const SLEEP_SERVER_IP_U32: u32 = 0x0a4d_0024;
 const COMPUTE_SERVER_IP_U32: u32 = 0x0a4d_002c;
 const COMPUTE_CLIENT_IP_U32: u32 = 0x0a4d_002d;
 const CONNECT_TO_NOBODY_IP_U32: u32 = 0x0a4d_002e;
-#[cfg(feature = "std-guests")]
-const STD_SERVER_IP_U32: u32 = 0x0a4d_0028;
-#[cfg(feature = "std-guests")]
-const STD_CLIENT_IP_U32: u32 = 0x0a4d_0029;
 const SHARED_STREAM_SERVER_IP_U32: u32 = 0x0a4d_0022;
 const SHARED_STREAM_CLIENT_IP_U32: u32 = 0x0a4d_0023;
 const STRESS_BULK_LEN: usize = 256 * 1024;
@@ -852,33 +848,28 @@ fn packet_net_api_guest_to_guest() {
     daemon.stop();
 }
 
-/// Programs that use `std::net`. The guests check the results.
+/// Runs a program for `std` as `server` in one VM and as `client` in another. They check
+/// the results. Their addresses end with `last_byte` and the number after it.
 #[cfg(feature = "std-guests")]
-#[test]
-fn packet_std_net_guest_to_guest() {
+fn run_std_server_and_client(name: &str, last_byte: u8) {
     let Some(daemon) = spawn_packet_daemon(2) else {
         return;
     };
-    let program = guests::std_guest_path("network");
+    let program = guests::std_guest_path(name);
     // One vCPU, and several that share the connections.
     for vcpus in [1, 4] {
-        let server_vm = create_packet_vm_with_cores(
-            &daemon,
-            STD_SERVER_IP_U32,
-            [0x02, 0x00, 0x00, 0x00, 0x77, 0x28],
-            vcpus,
-        );
-        boot_program(&daemon, server_vm, &program, &["server"], Vec::new());
+        let boot = |role, last_byte: u8| {
+            let ip = u32::from_be_bytes([10, 77, 0, last_byte]);
+            let mac = [0x02, 0x00, 0x00, 0x00, 0x77, last_byte];
+            let vm = create_packet_vm_with_cores(&daemon, ip, mac, vcpus);
+            boot_program(&daemon, vm, &program, &[role], Vec::new());
+            vm
+        };
         let limit = Duration::from_secs(20);
+        let server_vm = boot("server", last_byte);
         wait_for_serial(&daemon, server_vm, "server: listening", limit);
-        let client_vm = create_packet_vm_with_cores(
-            &daemon,
-            STD_CLIENT_IP_U32,
-            [0x02, 0x00, 0x00, 0x00, 0x77, 0x29],
-            vcpus,
-        );
-        boot_program(&daemon, client_vm, &program, &["client"], Vec::new());
-        // The server's program ends before the client has everything.
+        let client_vm = boot("client", last_byte + 1);
+        // The server's program can end before the client has everything.
         wait_for_serial(&daemon, client_vm, "client: all checks passed", limit);
         wait_for_serial(&daemon, server_vm, "server: done", limit);
         for vm in [client_vm, server_vm] {
@@ -887,6 +878,20 @@ fn packet_std_net_guest_to_guest() {
         wait_for_vm_count(&daemon, 0, Duration::from_secs(5));
     }
     daemon.stop();
+}
+
+/// Programs that use `std::net`.
+#[cfg(feature = "std-guests")]
+#[test]
+fn packet_std_net_guest_to_guest() {
+    run_std_server_and_client("network", 40);
+}
+
+/// Programs in which one thread waits for many connections.
+#[cfg(feature = "std-guests")]
+#[test]
+fn packet_std_net_poller_guest_to_guest() {
+    run_std_server_and_client("poller", 48);
 }
 
 #[test]

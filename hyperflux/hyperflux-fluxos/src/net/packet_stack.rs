@@ -16,6 +16,7 @@ use hyperflux_common::{
     NET_PACKET_RX_DECOUPLED_BUFFER_RELEASE, NetError,
 };
 
+use super::{POLL_ERROR, POLL_READ_CLOSED, POLL_WRITE_CLOSED};
 use crate::sync::SpinLock;
 
 pub(crate) type MacAddr = [u8; 6];
@@ -118,6 +119,8 @@ pub(crate) struct ReadyState {
     pub(crate) tx: bool,
     pub(crate) connect: bool,
     pub(crate) closed: bool,
+    /// Receiving finds the end after what has arrived.
+    pub(crate) end: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -135,7 +138,8 @@ impl TcpProgress {
     fn conn_transition(conn_id: u32, before: ReadyState, after: ReadyState) -> Self {
         Self {
             conn_id: Some(conn_id),
-            rx_ready: after.rx && !before.rx,
+            // The end is news also for a program that has not received everything yet.
+            rx_ready: after.rx && !before.rx || after.end && !before.end,
             tx_ready: after.tx && !before.tx,
             connect_ready: after.connect && !before.connect,
             closed: after.closed && !before.closed,
@@ -1034,7 +1038,6 @@ impl FluxTcpStack {
         self.close_listener_inner(listener_id, now_us)
     }
 
-    #[cfg(test)]
     pub(crate) fn listener_has_accepted(&self, listener_id: u32) -> bool {
         self.listener_has_accepted_inner(listener_id)
     }
@@ -1076,6 +1079,32 @@ impl FluxTcpStack {
     /// Why the connection ended, if it did not end normally.
     pub(crate) fn error_for_handle(&self, handle: &TcpConnHandle) -> Option<NetError> {
         handle.inner.lock().error
+    }
+
+    #[cfg(test)]
+    pub(super) fn send_next_for_test(&self, handle: &TcpConnHandle) -> u32 {
+        handle.inner.lock().snd_nxt
+    }
+
+    pub(crate) fn ready_state_of(handle: &TcpConnHandle) -> ReadyState {
+        Self::ready_state_for_conn(&handle.inner.lock())
+    }
+
+    /// Which directions of the connection have ended, as `POLL_*`.
+    pub(crate) fn end_of(handle: &TcpConnHandle) -> u8 {
+        let conn = handle.inner.lock();
+        let ready = Self::ready_state_for_conn(&conn);
+        let mut flags = 0;
+        if ready.end {
+            flags |= POLL_READ_CLOSED;
+        }
+        if ready.closed {
+            flags |= POLL_WRITE_CLOSED;
+        }
+        if conn.error.is_some() {
+            flags |= POLL_ERROR;
+        }
+        flags
     }
 
     pub(crate) fn ready_state_for_handle(
@@ -1377,7 +1406,6 @@ impl FluxTcpStack {
         Ok(())
     }
 
-    #[cfg(test)]
     fn listener_has_accepted_inner(&self, listener_id: u32) -> bool {
         self.listener_ref(listener_id)
             .is_some_and(|listener| !listener.lock().accepted.is_empty())
@@ -1519,6 +1547,7 @@ impl FluxTcpStack {
             tx: conn.can_send() && !conn.tx_exclusive || conn.closed_for_sending(),
             connect: conn.connect_ready(),
             closed: !active,
+            end: conn.rx_closed || !active,
         }
     }
 

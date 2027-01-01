@@ -6,7 +6,7 @@ use crate::io::{self, BorrowedCursor, ErrorKind, IoSlice, IoSliceMut};
 use crate::net::{Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, ToSocketAddrs};
 use crate::ptr;
 use crate::sync::Arc;
-use crate::sync::atomic::{Atomic, AtomicBool, AtomicU64, Ordering};
+use crate::sync::atomic::{Atomic, AtomicBool, AtomicPtr, AtomicU64, Ordering};
 use crate::sys::pal::abi::{self, NO_TIMEOUT};
 use crate::sys::pal::{cvt, unsupported_operation};
 use crate::time::Duration;
@@ -24,6 +24,16 @@ const NO_LOOPBACK_LISTENER: io::Error = io::const_error!(
 const NOT_OUR_ADDRESS: io::Error = io::const_error!(
     ErrorKind::AddrNotAvailable,
     "the VM does not have this address: listen on 0.0.0.0 or on the VM's own address"
+);
+const NOT_CONNECTED: io::Error =
+    io::const_error!(ErrorKind::NotConnected, "the stream is not connected");
+const STILL_CONNECTING: io::Error = io::const_error!(
+    ErrorKind::NotConnected,
+    "the other end has not accepted the connection yet"
+);
+const CONNECTED_BEFORE: io::Error = io::const_error!(
+    ErrorKind::InvalidInput,
+    "the stream is connected already, or connecting"
 );
 const ZERO_TIMEOUT: io::Error =
     io::const_error!(ErrorKind::InvalidInput, "cannot set a 0 duration timeout");
@@ -54,7 +64,8 @@ fn nanoseconds(timeout: Option<Duration>) -> io::Result<u64> {
 
 /// What all clones of a stream share.
 struct Connection {
-    handle: *mut c_void,
+    /// Null until it starts to connect. After that, it does not change.
+    handle: Atomic<*mut c_void>,
     nonblocking: Atomic<bool>,
     read_timeout: Atomic<u64>,
     write_timeout: Atomic<u64>,
@@ -63,24 +74,25 @@ struct Connection {
     error_taken: Atomic<bool>,
 }
 
-// SAFETY: every function of FluxOS that takes the handle can run in any thread, also
-// in several at once. `drop` is the last one.
-unsafe impl Send for Connection {}
-unsafe impl Sync for Connection {}
-
+// Every function of FluxOS that takes the handle can run in any thread, also in several at
+// once. `drop` is the last one.
 impl Drop for Connection {
     fn drop(&mut self) {
-        // SAFETY: nobody uses the handle after this.
-        unsafe { abi::fluxos_tcp_close(self.handle) }
+        let handle = *self.handle.get_mut();
+        if !handle.is_null() {
+            // SAFETY: nobody uses the handle after this.
+            unsafe { abi::fluxos_tcp_close(handle) }
+        }
     }
 }
 
 pub struct TcpStream(Arc<Connection>);
 
 impl TcpStream {
+    /// `handle` is null if it is not connected.
     fn new(handle: *mut c_void) -> TcpStream {
         TcpStream(Arc::new(Connection {
-            handle,
+            handle: AtomicPtr::new(handle),
             nonblocking: AtomicBool::new(false),
             read_timeout: AtomicU64::new(NO_TIMEOUT),
             write_timeout: AtomicU64::new(NO_TIMEOUT),
@@ -98,20 +110,65 @@ impl TcpStream {
     }
 
     fn connect_within(address: &SocketAddr, timeout: u64) -> io::Result<TcpStream> {
+        let address = Self::reachable(address)?;
+        let mut handle = ptr::null_mut();
+        // SAFETY: `handle` can be written.
+        cvt(unsafe { abi::fluxos_tcp_connect(address, timeout, &mut handle) })?;
+        Ok(Self::new(handle))
+    }
+
+    /// For `os::fluxos::net`.
+    pub fn unconnected() -> TcpStream {
+        Self::new(ptr::null_mut())
+    }
+
+    /// For `os::fluxos::net`.
+    pub fn start_connect(&self, address: &SocketAddr) -> io::Result<()> {
+        if self.handle().is_ok() {
+            return Err(CONNECTED_BEFORE);
+        }
+        let address = Self::reachable(address)?;
+        let mut handle = ptr::null_mut();
+        // SAFETY: `handle` can be written.
+        cvt(unsafe { abi::fluxos_tcp_start_connect(address, &mut handle) })?;
+        self.0
+            .handle
+            .compare_exchange(ptr::null_mut(), handle, Ordering::AcqRel, Ordering::Acquire)
+            .map_err(|_| {
+                // Another thread was faster.
+                // SAFETY: nobody else has this handle.
+                unsafe { abi::fluxos_tcp_close(handle) };
+                CONNECTED_BEFORE
+            })?;
+        Ok(())
+    }
+
+    fn reachable(address: &SocketAddr) -> io::Result<abi::SocketAddress> {
         let address = ipv4(address)?;
         let own = own_address();
         let ip = *address.ip();
         if !own.is_unspecified() && (ip.is_loopback() || ip.is_unspecified() || ip == own) {
             return Err(NO_LOOPBACK);
         }
-        let address = abi::SocketAddress {
+        Ok(abi::SocketAddress {
             ip: ip.to_bits(),
             port: address.port(),
-        };
-        let mut handle = ptr::null_mut();
-        // SAFETY: `handle` can be written.
-        cvt(unsafe { abi::fluxos_tcp_connect(address, timeout, &mut handle) })?;
-        Ok(Self::new(handle))
+        })
+    }
+
+    /// It is valid while this stream is. Also for `os::fluxos::net`.
+    pub fn handle(&self) -> io::Result<*mut c_void> {
+        let handle = self.0.handle.load(Ordering::Acquire);
+        if handle.is_null() {
+            Err(NOT_CONNECTED)
+        } else {
+            Ok(handle)
+        }
+    }
+
+    /// For `os::fluxos::net`.
+    pub fn nonblocking(&self) -> bool {
+        self.0.nonblocking.load(Ordering::Relaxed)
     }
 
     pub fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
@@ -138,7 +195,7 @@ impl TcpStream {
 
     /// How long a call may wait.
     fn patience(&self, timeout: &Atomic<u64>) -> u64 {
-        if self.0.nonblocking.load(Ordering::Relaxed) {
+        if self.nonblocking() {
             0
         } else {
             timeout.load(Ordering::Relaxed)
@@ -150,7 +207,7 @@ impl TcpStream {
     unsafe fn receive(&self, buffer: *mut u8, len: usize, peek: bool) -> io::Result<usize> {
         let timeout = self.patience(&self.0.read_timeout);
         // SAFETY: as this function requires; the handle is open.
-        cvt(unsafe { abi::fluxos_tcp_receive(self.0.handle, buffer, len, timeout, peek) })
+        cvt(unsafe { abi::fluxos_tcp_receive(self.handle()?, buffer, len, timeout, peek) })
             .map(|received| received as usize)
     }
 
@@ -188,7 +245,7 @@ impl TcpStream {
     pub fn write(&self, data: &[u8]) -> io::Result<usize> {
         let timeout = self.patience(&self.0.write_timeout);
         // SAFETY: the handle is open.
-        cvt(unsafe { abi::fluxos_tcp_send(self.0.handle, data.as_ptr(), data.len(), timeout) })
+        cvt(unsafe { abi::fluxos_tcp_send(self.handle()?, data.as_ptr(), data.len(), timeout) })
             .map(|sent| sent as usize)
     }
 
@@ -204,15 +261,22 @@ impl TcpStream {
     fn addresses(&self) -> io::Result<[SocketAddr; 2]> {
         let mut addresses = [abi::SocketAddress { ip: 0, port: 0 }; 2];
         // SAFETY: there is room for two addresses; the handle is open.
-        cvt(unsafe { abi::fluxos_tcp_addresses(self.0.handle, &mut addresses) })?;
+        cvt(unsafe { abi::fluxos_tcp_addresses(self.handle()?, &mut addresses) })?;
         Ok(addresses.map(from_abi))
     }
 
     pub fn peer_addr(&self) -> io::Result<SocketAddr> {
+        // SAFETY: the handle is open.
+        if unsafe { abi::fluxos_tcp_is_connecting(self.handle()?) } {
+            return Err(STILL_CONNECTING);
+        }
         self.addresses().map(|[_, peer]| peer)
     }
 
     pub fn socket_addr(&self) -> io::Result<SocketAddr> {
+        if self.handle().is_err() {
+            return Ok(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0).into());
+        }
         self.addresses().map(|[own, _]| own)
     }
 
@@ -220,7 +284,7 @@ impl TcpStream {
         let receiving = matches!(how, Shutdown::Read | Shutdown::Both);
         let sending = matches!(how, Shutdown::Write | Shutdown::Both);
         // SAFETY: the handle is open.
-        unsafe { abi::fluxos_tcp_shutdown(self.0.handle, receiving, sending) };
+        unsafe { abi::fluxos_tcp_shutdown(self.handle()?, receiving, sending) };
         Ok(())
     }
 
@@ -263,8 +327,11 @@ impl TcpStream {
     }
 
     pub fn take_error(&self) -> io::Result<Option<io::Error>> {
+        let Ok(handle) = self.handle() else {
+            return Ok(None);
+        };
         // SAFETY: the handle is open.
-        let error = unsafe { abi::fluxos_tcp_error(self.0.handle) };
+        let error = unsafe { abi::fluxos_tcp_error(handle) };
         Ok(cvt(error)
             .err()
             .filter(|_| !self.0.error_taken.swap(true, Ordering::Relaxed)))
@@ -298,7 +365,8 @@ struct Listening {
     nonblocking: Atomic<bool>,
 }
 
-// SAFETY: as for `Connection`.
+// SAFETY: every function of FluxOS that takes the handle can run in any thread, also in
+// several at once. `drop` is the last one.
 unsafe impl Send for Listening {}
 unsafe impl Sync for Listening {}
 
@@ -336,6 +404,16 @@ impl TcpListener {
         })
     }
 
+    /// For `os::fluxos::net`. It is valid while this listener is.
+    pub fn handle(&self) -> io::Result<*mut c_void> {
+        Ok(self.0.handle)
+    }
+
+    /// For `os::fluxos::net`.
+    pub fn nonblocking(&self) -> bool {
+        self.0.nonblocking.load(Ordering::Relaxed)
+    }
+
     pub fn socket_addr(&self) -> io::Result<SocketAddr> {
         // SAFETY: the handle is open.
         let port = cvt(unsafe { abi::fluxos_tcp_listener_port(self.0.handle) })?;
@@ -343,11 +421,7 @@ impl TcpListener {
     }
 
     pub fn accept(&self) -> io::Result<(TcpStream, SocketAddr)> {
-        let timeout = if self.0.nonblocking.load(Ordering::Relaxed) {
-            0
-        } else {
-            NO_TIMEOUT
-        };
+        let timeout = if self.nonblocking() { 0 } else { NO_TIMEOUT };
         let mut handle = ptr::null_mut();
         // SAFETY: the handle of the listener is open; the other one can be written.
         cvt(unsafe { abi::fluxos_tcp_accept(self.0.handle, timeout, &mut handle) })?;

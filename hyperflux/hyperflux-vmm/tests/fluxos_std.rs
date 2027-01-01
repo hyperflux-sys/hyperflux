@@ -151,6 +151,16 @@ fn std_checks_pass_on_4_vcpus() {
     run_checks(4);
 }
 
+/// A poller also works without a network, for programs that only use its wakers.
+#[test]
+fn std_poller_works_without_a_network() {
+    for num_vcpus in [1, 4] {
+        let output = run("poller", config(num_vcpus, &["alone"]));
+        let text = &output.serial_output;
+        assert!(text.contains("alone: all checks passed"), "{text}");
+    }
+}
+
 /// Returns whether the functions ran that are registered to run at the end.
 fn assert_ending(name: &str, crashes: bool, message: &str) -> bool {
     let output = run("endings", config(2, &[name]));
