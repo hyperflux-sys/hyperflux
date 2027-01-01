@@ -82,7 +82,8 @@ assert_eq "server_cpus with a map" "4,8,6" "$(cpus testbed_server_cpus "2 4 6 8"
 assert_contains "server_cpus past the map" "$(cpus testbed_server_cpus "2 4" 0-2)" "harness CPU 2 is past the 2 CPUs"
 assert_eq "map_server_cpus renames set variables only" "6,8|" "$( ( source "${ROOT}/scripts/testbed.sh"; TESTBED_SERVER_CPU_MAP=(2 4 6 8); A=2-3 B=""; testbed_map_server_cpus A B 2>/dev/null; printf '%s|%s' "$A" "$B" ) )"
 kargs() { ( source "${ROOT}/scripts/testbed-host.sh"; kernel_args "$@" ) 2>&1; }
-assert_contains "kernel_args isolates the measurement CPUs but the boot CPU" "$(kargs 2-3,0 1)" "isolcpus=managed_irq,2-3 nohz_full=2-3 rcu_nocbs=2-3 "
+# No machine here has CPUs 1002 and 1003, so neither is a sibling of the boot CPU.
+assert_contains "kernel_args isolates the measurement CPUs but the boot CPU" "$(kargs 1002-1003,0 1)" "isolcpus=managed_irq,1002-1003 nohz_full=1002-1003 rcu_nocbs=1002-1003 "
 nohz="$(kargs 0-3 4 | sed -nE 's/.* nohz_full=([^ ]*) .*/\1/p')"
 siblings="$(cat /sys/devices/system/cpu/cpu0/topology/thread_siblings_list)" # "0,32" or "0-1"
 assert_eq "kernel_args keeps the boot CPU and its sibling ticking (cpu0 siblings: ${siblings})" \

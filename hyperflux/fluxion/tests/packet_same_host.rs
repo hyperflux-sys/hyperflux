@@ -856,8 +856,10 @@ fn run_std_server_and_client(name: &str, last_byte: u8) {
         return;
     };
     let program = guests::std_guest_path(name);
-    // One vCPU, and several that share the connections.
-    for vcpus in [1, 4] {
+    // One vCPU, and several that share the connections: 4, or fewer if Fluxion has
+    // fewer cores.
+    let cores = info_json(&daemon)["num_vm_cores"].as_u64().unwrap() as usize;
+    for vcpus in [1, cores.min(4)] {
         let addresses = |last_byte: u8| {
             let ip = u32::from_be_bytes([10, 77, 0, last_byte]);
             (ip, [0x02, 0x00, 0x00, 0x00, 0x77, last_byte])
