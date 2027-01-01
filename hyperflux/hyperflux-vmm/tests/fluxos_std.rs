@@ -7,12 +7,15 @@ use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use goblin::elf::{Elf, sym::STB_GLOBAL};
 use hyperflux_vmm::control::TransitionError;
 use hyperflux_vmm::{AttachedDirSpec, ShutdownReason, VcpuState, VmConfig, VmOutput};
 
 mod common;
 use common::interactive::InteractiveVm;
-use common::{build_vm, init_tracing, load_avx2_guest_binary, load_std_guest_binary};
+use common::{
+    build_vm, init_tracing, load_avx2_guest_binary, load_guest_app_binary, load_std_guest_binary,
+};
 
 const MEMORY_SIZE: u64 = 256 << 20;
 
@@ -358,4 +361,24 @@ fn std_checks_pass_while_the_host_takes_cores() {
         cycles += 1;
     }
     assert!(cycles >= 10, "only {cycles} preemptions of each vCPU");
+}
+
+/// Rust's own libraries define the same functions, and those are slow for short copies.
+#[test]
+fn guests_copy_with_the_functions_of_fluxos() {
+    for (guest, program) in [
+        ("checks", load_std_guest_binary("checks")),
+        ("packet_listener", load_guest_app_binary("packet_listener")),
+    ] {
+        let elf = Elf::parse(&program).unwrap();
+        for name in ["memcpy", "memmove", "memset"] {
+            let symbol = elf
+                .syms
+                .iter()
+                .find(|symbol| elf.strtab.get_at(symbol.st_name) == Some(name))
+                .unwrap_or_else(|| panic!("{guest} has no {name}"));
+            // Those of Rust are hidden, so the linker makes them local.
+            assert_eq!(symbol.st_bind(), STB_GLOBAL, "{name} in {guest}");
+        }
+    }
 }

@@ -19,6 +19,7 @@ mod global_heap;
 pub mod hint;
 mod interrupts;
 pub mod log;
+mod mem;
 pub mod metrics;
 pub mod net;
 mod packet_timer_deadline;

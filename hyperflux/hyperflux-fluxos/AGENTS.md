@@ -126,6 +126,10 @@ Heap allocation ends at the dynamic `BootInfo.net_region_base`. Preserve stack g
 The allocator layers are per-vCPU magazines, slab classes, and the page pool;
 feature selection lives in `Cargo.toml`.
 
+`src/mem.rs` has the `memcpy`, `memmove` and `memset` of every guest, also for C code.
+They must not use vector registers. Time a change with lengths from 0 to 64 KB and with
+addresses that are not aligned.
+
 Consume stack-clean and host-initialized-network proof flags only during early
 boot before app execution. Reentry still scrubs stacks and must not reread mutable
 BootInfo as evidence. Args/env/blob are immutable boot configuration.
