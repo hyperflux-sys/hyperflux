@@ -37,6 +37,8 @@ const COMPUTE_CLIENT_IP_U32: u32 = 0x0a4d_002d;
 const STD_SERVER_IP_U32: u32 = 0x0a4d_0028;
 #[cfg(feature = "std-guests")]
 const STD_CLIENT_IP_U32: u32 = 0x0a4d_0029;
+const SHARED_STREAM_SERVER_IP_U32: u32 = 0x0a4d_0022;
+const SHARED_STREAM_CLIENT_IP_U32: u32 = 0x0a4d_0023;
 const STRESS_BULK_LEN: usize = 256 * 1024;
 const STRESS_CONNECTIONS: usize = 4;
 const STRESS_PAYLOAD_FLOOR: u64 = (STRESS_BULK_LEN * STRESS_CONNECTIONS * 2) as u64;
@@ -855,6 +857,76 @@ fn packet_serve_goes_on_after_refusing_connections() {
     destroy_vm(&daemon, client_vm);
     destroy_vm(&daemon, server_vm);
     wait_for_vm_count(&daemon, 0, Duration::from_secs(5));
+    daemon.stop();
+}
+
+/// Several threads send on each connection and several receive, and together
+/// they need more of the send queue than there is. A thread that nobody wakes
+/// leaves the transfer unfinished.
+fn run_shared_stream_pair(
+    daemon: &FluxionDaemonHandle,
+    max_cores: usize,
+    client_env: Vec<(String, String)>,
+) {
+    let server_vm = create_packet_vm_with_cores(
+        daemon,
+        SHARED_STREAM_SERVER_IP_U32,
+        [0x02, 0x00, 0x00, 0x00, 0x77, 0x22],
+        max_cores,
+    );
+    boot_vm(daemon, server_vm, "packet_shared_stream_server");
+    wait_for_serial(
+        daemon,
+        server_vm,
+        "packet_shared_stream_server: listening",
+        Duration::from_secs(20),
+    );
+    let client_vm = create_packet_vm_with_cores(
+        daemon,
+        SHARED_STREAM_CLIENT_IP_U32,
+        [0x02, 0x00, 0x00, 0x00, 0x77, 0x23],
+        max_cores,
+    );
+    boot_vm_with_env(daemon, client_vm, "packet_shared_stream_client", client_env);
+    for (vm, marker) in [
+        (client_vm, "packet_shared_stream_client: success"),
+        (server_vm, "packet_shared_stream_server: success"),
+    ] {
+        wait_for_serial(daemon, vm, marker, Duration::from_secs(60));
+    }
+    destroy_vm(daemon, client_vm);
+    destroy_vm(daemon, server_vm);
+    wait_for_vm_count(daemon, 0, Duration::from_secs(5));
+}
+
+#[test]
+fn packet_threads_share_streams() {
+    let Some(daemon) = spawn_packet_daemon(2) else {
+        return;
+    };
+    run_shared_stream_pair(&daemon, 1, Vec::new());
+    daemon.stop();
+}
+
+#[test]
+fn packet_threads_share_streams_on_several_cores() {
+    let Some(daemon) = spawn_packet_daemon(4) else {
+        return;
+    };
+    run_shared_stream_pair(&daemon, 4, Vec::new());
+    daemon.stop();
+}
+
+/// Senders that the send queue turned away sleep, so they are not ready threads that the
+/// host interrupts the computing one for. They go on only if it also does so for the
+/// network, which tells them that there is room.
+#[test]
+fn packet_threads_share_streams_next_to_a_computing_thread() {
+    let Some(daemon) = spawn_packet_daemon(2) else {
+        return;
+    };
+    let compute = ("HF_COMPUTE".to_string(), "1".to_string());
+    run_shared_stream_pair(&daemon, 1, vec![compute]);
     daemon.stop();
 }
 

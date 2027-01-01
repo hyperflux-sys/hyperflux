@@ -9,7 +9,7 @@
 extern crate alloc;
 
 use alloc::boxed::Box;
-use alloc::collections::{BTreeMap, VecDeque};
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ptr;
@@ -38,9 +38,9 @@ mod packet_stack;
 
 use packet_stack::{
     ArpRoute as PacketArpRoute, FlowKey as PacketFlowKey, FluxTcpStack, PacketRxBuffer,
-    PacketTxPayloadSlot, PacketTxPreparedRetainedFrame, ReadyState as StackReadyState, StackConfig,
-    TcpConnHandle, TcpProgress, TxFrameEmit, TxFramePublisher, hash_flow_key, packet_ipv4_dst_hint,
-    tcp_flow_key, tcp_frame_flow_hash,
+    PacketTxPayloadSlot, PacketTxPreparedRetainedFrame, ReadyState as StackReadyState, SendOutcome,
+    StackConfig, TcpConnHandle, TcpProgress, TxFrameEmit, TxFramePublisher, hash_flow_key,
+    packet_ipv4_dst_hint, tcp_flow_key, tcp_frame_flow_hash,
 };
 
 /// Dynamic net region base address, set once during `init_net`.
@@ -95,7 +95,7 @@ static PACKET_RESIDENT_HOLD: CachePadded<PacketResidentHold> =
     });
 
 /// Serialize guest-owned wake-interest updates observed by Fluxion.
-static PACKET_WAKE_INTEREST_LOCK: CachePadded<Mutex<()>> = CachePadded::new(Mutex::new(()));
+static PACKET_WAKE_INTEREST_LOCK: CachePadded<SpinLock<()>> = CachePadded::new(SpinLock::new(()));
 
 /// Guest-owned packet-mode TCP/IP runtime. The outer mutex is only the
 /// initialization anchor; hot Packet paths load `PACKET_RUNTIME_PTR` and lock
@@ -129,6 +129,8 @@ struct PacketLaneState {
     recent_progress_tsc: AtomicU64,
     ingress_queued: AtomicU64,
     tx_full: AtomicU8,
+    /// `TxSpaceWaiters::streams` of the lane is not empty.
+    tx_refused: AtomicU8,
     /// Guest-local Packet TX slots retained as TCP unacked payload backing.
     tx_retained: [AtomicU64; hyperflux_common::NET_PACKET_LANE_TX_SLOT_BITMAP_WORDS],
     tx_retained_cursor: AtomicU64,
@@ -158,6 +160,7 @@ impl PacketLaneState {
             recent_progress_tsc: AtomicU64::new(0),
             ingress_queued: AtomicU64::new(0),
             tx_full: AtomicU8::new(0),
+            tx_refused: AtomicU8::new(0),
             tx_retained: [const { AtomicU64::new(0) };
                 hyperflux_common::NET_PACKET_LANE_TX_SLOT_BITMAP_WORDS],
             tx_retained_cursor: AtomicU64::new(0),
@@ -711,6 +714,9 @@ struct SharedMemTxToken {
 /// window is non-preemptible.
 struct PacketTxLaneOwner {
     lane_id: usize,
+    /// VMs with many lanes have no slots that keep sent data until its ACK.
+    /// Their connections keep a copy of it.
+    has_retained_slots: bool,
     state: AtomicU8,
 }
 
@@ -836,9 +842,10 @@ struct PacketRxConsumePermit<'a> {
 }
 
 impl PacketTxLaneOwner {
-    const fn new(lane_id: usize) -> Self {
+    const fn new(lane_id: usize, has_retained_slots: bool) -> Self {
         Self {
             lane_id,
+            has_retained_slots,
             state: AtomicU8::new(PACKET_TX_OWNER_FREE),
         }
     }
@@ -875,7 +882,7 @@ impl PacketTxLaneOwner {
 
 impl TxFramePublisher for PacketTxLanePublisher<'_> {
     fn supports_prepared_retained_frame(&self) -> bool {
-        true
+        self.owner.has_retained_slots
     }
 
     fn publish_frame(&mut self, fill: &mut dyn FnMut(&mut [u8]) -> Option<usize>) -> TxFrameEmit {
@@ -912,6 +919,9 @@ impl TxFramePublisher for PacketTxLanePublisher<'_> {
         &mut self,
         fill: &mut dyn FnMut(&mut [u8]) -> Option<(usize, usize, usize)>,
     ) -> Result<PacketTxPayloadSlot, TxFrameEmit> {
+        if !self.owner.has_retained_slots {
+            return Err(TxFrameEmit::Invalid);
+        }
         let lane_id = self.owner.lane_id;
         let Some(mut permit) = self.owner.try_begin_publish() else {
             return Err(TxFrameEmit::Busy);
@@ -1655,6 +1665,17 @@ struct PacketPollReport {
     signals: PacketDeferredSignals,
 }
 
+/// Senders that the lane turned away although their connections could send. The
+/// lane was in use, its ring was full, or acknowledgements of any connection
+/// had to free slots first.
+#[derive(Default)]
+struct TxSpaceWaiters {
+    streams: BTreeSet<u32>,
+    /// Asks the host to report free space in the ring. Held while `streams` is
+    /// not empty or the ring is full, with or without a waiting thread.
+    interest: Option<PacketWakeInterestGuard>,
+}
+
 struct PacketShard {
     shard_id: usize,
     shard_count: usize,
@@ -1662,6 +1683,7 @@ struct PacketShard {
     device: SpinLock<SharedMemDevice>,
     rx_owner: PacketRxLaneOwner,
     tx_owner: PacketTxLaneOwner,
+    tx_space: SpinLock<TxSpaceWaiters>,
     stack: FluxTcpStack,
     state: SpinLock<PacketShardState>,
 }
@@ -1680,7 +1702,8 @@ impl PacketShard {
             direct_rx,
             device: SpinLock::new(SharedMemDevice::new(shard_id)),
             rx_owner: PacketRxLaneOwner::new(shard_id),
-            tx_owner: PacketTxLaneOwner::new(shard_id),
+            tx_owner: PacketTxLaneOwner::new(shard_id, packet_lane_has_retained_slots(shard_id)),
+            tx_space: SpinLock::new(TxSpaceWaiters::default()),
             stack: FluxTcpStack::new(StackConfig {
                 mac: config.mac,
                 ipv4: config.ipv4,
@@ -1774,6 +1797,7 @@ impl PacketShard {
             }
             made_progress = true;
         }
+        self.settle_tx_lane(None, &mut signals);
         let ingress_pending = self.device.lock().ingress_pending();
         let budget_exhausted = hit_iteration_budget
             && (ingress_pending
@@ -1800,9 +1824,124 @@ impl PacketShard {
         }
     }
 
-    fn flush_tx_after_app_io(&self) {
+    fn flush_tx_after_app_io(&self, signals: &mut PacketDeferredSignals) {
         let _ = self.flush_tx_owned();
+        self.settle_tx_lane(None, signals);
         self.refresh_timer_deadline();
+    }
+
+    /// Sends, or arranges that the sender is signalled when it can try again.
+    fn try_send(
+        &self,
+        handle: &PacketStreamHandle,
+        data: &[u8],
+        signals: &mut PacketDeferredSignals,
+    ) -> Result<Option<usize>, NetError> {
+        let attempt = || {
+            let mut publisher = self.tx_owner.publisher();
+            self.stack.try_send_handle_with_publisher(
+                &handle.conn,
+                data,
+                packet_now_us(),
+                &mut publisher,
+            )
+        };
+        let mut outcome = attempt();
+        if matches!(outcome, Ok(SendOutcome::LaneRefused)) {
+            // The lane may have become free before it knew of this sender, so
+            // try once more after telling it.
+            self.wait_for_tx_lane(handle.local_id);
+            outcome = attempt();
+            if !matches!(outcome, Ok(SendOutcome::LaneRefused)) {
+                self.stop_waiting_for_tx_lane(handle, signals);
+            }
+        }
+        if !matches!(outcome, Ok(SendOutcome::Sent(_))) {
+            // This attempt used the lane for a moment and can have been the
+            // reason why another sender was turned away.
+            self.settle_tx_lane(Some(handle.local_id), signals);
+        }
+        outcome.map(SendOutcome::sent)
+    }
+
+    fn wait_for_tx_lane(&self, stream_id: u32) {
+        let mut tx_space = self.tx_space.lock();
+        tx_space.streams.insert(stream_id);
+        self.update_tx_space_waiters(&mut tx_space);
+    }
+
+    /// Other threads may wait for the lane on behalf of the same connection, so
+    /// this wakes one of them.
+    fn stop_waiting_for_tx_lane(
+        &self,
+        handle: &PacketStreamHandle,
+        signals: &mut PacketDeferredSignals,
+    ) {
+        let waited = {
+            let mut tx_space = self.tx_space.lock();
+            let waited = tx_space.streams.remove(&handle.local_id);
+            self.update_tx_space_waiters(&mut tx_space);
+            waited
+        };
+        if waited {
+            signals.stream_tx(Arc::clone(&handle.waiters));
+        }
+    }
+
+    fn waits_for_tx_lane(&self, stream_id: u32) -> bool {
+        packet_lane_tx_refused(self.shard_id) && self.tx_space.lock().streams.contains(&stream_id)
+    }
+
+    fn update_tx_space_waiters(&self, tx_space: &mut TxSpaceWaiters) {
+        let refused = !tx_space.streams.is_empty();
+        if let Some(lane) = PACKET_LANES.get(self.shard_id) {
+            lane.tx_refused.store(refused as u8, Ordering::Release);
+        }
+        let wanted = refused || packet_shard_tx_full(self.shard_id);
+        if wanted != tx_space.interest.is_some() {
+            tx_space.interest = wanted.then(|| PacketWakeInterestGuard::arm(NET_WAKE_INTEREST_TX));
+        }
+        // The caller looks at the lane next. Whoever frees it does so first and
+        // then looks for waiters.
+        atomic::fence(Ordering::SeqCst);
+    }
+
+    /// Call it after using the lane or freeing slots. It wakes the senders that
+    /// the lane turned away, except `current`, if there is room for them now.
+    fn settle_tx_lane(&self, current: Option<u32>, signals: &mut PacketDeferredSignals) {
+        atomic::fence(Ordering::SeqCst);
+        while packet_shard_tx_full(self.shard_id) {
+            self.update_tx_space_waiters(&mut self.tx_space.lock());
+            if !packet_lane_tx_ring_has_room(self.shard_id) {
+                break;
+            }
+            PACKET_LANES[self.shard_id]
+                .tx_full
+                .store(0, Ordering::Release);
+            // Frames may have stayed behind when the ring was full.
+            let _ = self.flush_tx_owned();
+            self.update_tx_space_waiters(&mut self.tx_space.lock());
+        }
+        if !packet_lane_tx_refused(self.shard_id) || !packet_lane_accepts_data(self.shard_id) {
+            return;
+        }
+        let ready = {
+            let mut tx_space = self.tx_space.lock();
+            let mut ready = core::mem::take(&mut tx_space.streams);
+            if let Some(current) = current
+                && ready.remove(&current)
+            {
+                tx_space.streams.insert(current);
+            }
+            self.update_tx_space_waiters(&mut tx_space);
+            ready
+        };
+        let state = self.state.lock();
+        for stream_id in ready {
+            if let Some(stream) = state.streams.get(&stream_id) {
+                signals.stream_tx(Arc::clone(&stream.waiters));
+            }
+        }
     }
 
     fn flush_tx_owned(&self) -> bool {
@@ -1844,7 +1983,7 @@ impl PacketShard {
 
     fn prepare_stream_wait(
         &self,
-        _stream_id: u32,
+        stream_id: u32,
         handle: &TcpConnHandle,
         waiters: &PacketStreamWaiters,
         kind: PacketStreamWaitKind,
@@ -1859,7 +1998,9 @@ impl PacketShard {
             .stack
             .with_ready_state_for_handle(handle, |ready| match kind {
                 PacketStreamWaitKind::Rx if ready.rx => PacketPreparedWait::Ready,
-                PacketStreamWaitKind::Tx if ready.tx => PacketPreparedWait::Ready,
+                PacketStreamWaitKind::Tx if ready.tx && !self.waits_for_tx_lane(stream_id) => {
+                    PacketPreparedWait::Ready
+                }
                 PacketStreamWaitKind::Connect if ready.connect => PacketPreparedWait::Ready,
                 PacketStreamWaitKind::Connect if ready.closed => PacketPreparedWait::Closed,
                 PacketStreamWaitKind::Rx | PacketStreamWaitKind::Tx if ready.closed => {
@@ -2017,12 +2158,13 @@ impl PacketShard {
     }
 
     fn close_listener(&self, listener_id: u32) -> Option<Arc<PacketListenerWaiters>> {
-        if let Some(listener) = self.state.lock().listeners.remove(&listener_id) {
-            let _ = self.stack.close_listener(listener_id, packet_now_us());
-            self.flush_tx_after_app_io();
-            return Some(listener.waiters);
-        }
-        None
+        // The lock is free again after this line. Waking senders takes it.
+        let listener = self.state.lock().listeners.remove(&listener_id)?;
+        let mut signals = PacketDeferredSignals::default();
+        let _ = self.stack.close_listener(listener_id, packet_now_us());
+        self.flush_tx_after_app_io(&mut signals);
+        signals.fire();
+        Some(listener.waiters)
     }
 }
 
@@ -2468,17 +2610,7 @@ impl PacketRuntime {
             let shard = &self.shards[handle.shard_id];
             let mut signals = PacketDeferredSignals::default();
             let mut schedule_worker = false;
-            let mut written = {
-                let mut publisher = shard.tx_owner.publisher();
-                let written = shard.stack.try_send_handle_with_publisher(
-                    &handle.conn,
-                    data,
-                    packet_now_us(),
-                    &mut publisher,
-                );
-                drop(publisher);
-                written
-            };
+            let mut written = shard.try_send(handle, data, &mut signals);
             // In worker mode, miss-side polling belongs to the Packet softirq
             // worker. Let the application park so the worker can run at the
             // runqueue head instead of racing it on the same shard lock.
@@ -2487,15 +2619,7 @@ impl PacketRuntime {
                     schedule_worker = true;
                 } else {
                     signals.extend(shard.poll_report().signals);
-                    written = {
-                        let mut publisher = shard.tx_owner.publisher();
-                        shard.stack.try_send_handle_with_publisher(
-                            &handle.conn,
-                            data,
-                            packet_now_us(),
-                            &mut publisher,
-                        )
-                    };
+                    written = shard.try_send(handle, data, &mut signals);
                 }
             }
             match written {
@@ -2506,7 +2630,7 @@ impl PacketRuntime {
                     // Transmit from the connection path and leave network/timer
                     // progress to softirqs. Avoid the full Packet poll here; it
                     // would run on every HTTP response.
-                    shard.flush_tx_after_app_io();
+                    shard.flush_tx_after_app_io(&mut signals);
                     (
                         Ok((written > 0).then_some(written)),
                         signals,
@@ -2555,37 +2679,39 @@ impl PacketRuntime {
             };
             let mut signals = PacketDeferredSignals::default();
             let mut schedule_worker = false;
-            let mut recv_result = recv(buf)?;
+            let mut recv_result = recv(buf);
             // In worker mode, miss-side polling belongs to the Packet softirq
             // worker. Let the application park so the worker can run at the
             // runqueue head instead of racing it on the same shard lock.
-            if recv_result.is_none() {
+            if matches!(recv_result, Ok(None)) {
                 if packet_softirq_workers_enabled() {
                     schedule_worker = true;
                 } else {
                     signals.extend(shard.poll_report().signals);
-                    recv_result = recv(buf)?;
+                    recv_result = recv(buf);
                 }
             }
-            if let Some(read) = recv_result {
-                if read > 0 {
-                    profile_inc!(try_recv_bytes, read as u64);
+            match recv_result {
+                Ok(Some(read)) => {
+                    if read > 0 {
+                        profile_inc!(try_recv_bytes, read as u64);
+                    }
+                    if read > 0 && mode == PacketRecvMode::Take {
+                        // Reads can enqueue a window-update ACK, but they should
+                        // not run full shard progress. The connection path owns
+                        // ACK/window updates; softirqs own broader RX, timer, and
+                        // readiness progress.
+                        shard.flush_tx_after_app_io(&mut signals);
+                    }
                 }
-                if read > 0 && mode == PacketRecvMode::Take {
-                    // Reads can enqueue a window-update ACK, but they should
-                    // not run full shard progress. The connection path owns
-                    // ACK/window updates; softirqs own broader RX, timer, and
-                    // readiness progress.
-                    shard.flush_tx_after_app_io();
-                }
-                (Some(read), signals, schedule_worker)
-            } else {
-                profile_inc!(try_recv_would_block);
-                (None, signals, schedule_worker)
+                Ok(None) => profile_inc!(try_recv_would_block),
+                // As in `try_send`, signals of other connections have to fire.
+                Err(_) => {}
             }
+            (recv_result, signals, schedule_worker)
         };
         signals.fire();
-        if result.is_some() {
+        if matches!(result, Ok(Some(_))) {
             handle
                 .waiters
                 .rx_ready
@@ -2596,13 +2722,17 @@ impl PacketRuntime {
             packet_softirq_schedule_target_lane_after_app_miss(handle.shard_id);
         }
         publish_packet_timer_deadline_from_shards(self.shard_count);
-        Ok(result)
+        result
     }
 
     fn shutdown_send(&self, handle: &PacketStreamHandle) {
         let shard = &self.shards[handle.shard_id];
+        let mut signals = PacketDeferredSignals::default();
         shard.stack.close_sending(&handle.conn, packet_now_us());
-        shard.flush_tx_after_app_io();
+        shard.flush_tx_after_app_io(&mut signals);
+        // Its senders fail now and need no room in the lane.
+        shard.stop_waiting_for_tx_lane(handle, &mut signals);
+        signals.fire();
         handle.waiters.tx_ready.signal_all();
         publish_packet_timer_deadline_from_shards(self.shard_count);
     }
@@ -2701,6 +2831,49 @@ fn packet_shard_tx_full(shard_id: usize) -> bool {
     PACKET_LANES
         .get(shard_id)
         .is_some_and(|lane| lane.tx_full.load(Ordering::Acquire) != 0)
+}
+
+fn packet_lane_tx_refused(lane_id: usize) -> bool {
+    PACKET_LANES
+        .get(lane_id)
+        .is_some_and(|lane| lane.tx_refused.load(Ordering::Acquire) != 0)
+}
+
+fn packet_lane_wants_tx_space(lane_id: usize) -> bool {
+    packet_shard_tx_full(lane_id) || packet_lane_tx_refused(lane_id)
+}
+
+fn packet_lane_has_retained_slots(lane_id: usize) -> bool {
+    packet_lane_meta(lane_id).is_some_and(|meta| meta.tx_packet_slots > meta.ring_len)
+}
+
+fn packet_lane_tx_ring_has_room(lane_id: usize) -> bool {
+    let Some(meta) = packet_lane_meta(lane_id) else {
+        return false;
+    };
+    let ring = packet_lane_tx_ring_header(meta);
+    let head = unsafe { ptr::read_volatile(&(*ring).head) };
+    let tail = unsafe { ptr::read_volatile(&(*ring).tail) };
+    (head.wrapping_add(1) & (meta.ring_len - 1)) != tail
+}
+
+/// Whether the ring and the slots of the lane have room for a data frame.
+fn packet_lane_accepts_data(lane_id: usize) -> bool {
+    let (Some(meta), Some(lane)) = (packet_lane_meta(lane_id), PACKET_LANES.get(lane_id)) else {
+        return false;
+    };
+    let has_free_slot = || {
+        (meta.ring_len..meta.tx_packet_slots).any(|slot| {
+            packet_tx_retained_word_and_mask(slot).is_some_and(|(word, mask)| {
+                lane.tx_retained[word].load(Ordering::Acquire) & mask == 0
+            })
+        })
+    };
+    packet_lane_tx_ring_has_room(lane_id)
+        && (meta.tx_packet_slots <= meta.ring_len || has_free_slot() || {
+            drain_packet_tx_retained_releases_for_lane(lane_id, meta);
+            has_free_slot()
+        })
 }
 
 fn publish_packet_timer_deadline_from_shards(shard_count: usize) {
@@ -4375,7 +4548,7 @@ fn observe_packet_progress_assigned(assigned: u64) -> u64 {
             {
                 lane.progress_tx_space_seq_seen
                     .store(snapshot.packet_tx_space_seq, Ordering::Release);
-                if packet_shard_tx_full(logical_lane) {
+                if packet_lane_wants_tx_space(logical_lane) {
                     observed_mask |= RUNTIME_PROGRESS_SOURCE_PACKET_TX_SPACE;
                 }
             }
@@ -4452,7 +4625,7 @@ fn assigned_packet_progress_source_mask_changed_assigned(assigned: u64) -> u64 {
             mask |= RUNTIME_PROGRESS_SOURCE_PACKET_RX;
         }
         if snapshot.packet_tx_space_seq != lane.progress_tx_space_seq_seen.load(Ordering::Acquire) {
-            if packet_shard_tx_full(logical_lane) {
+            if packet_lane_wants_tx_space(logical_lane) {
                 mask |= RUNTIME_PROGRESS_SOURCE_PACKET_TX_SPACE;
             } else {
                 lane.progress_tx_space_seq_seen
@@ -5363,6 +5536,7 @@ pub fn init_net(base: u64, size: u64, host_initialized: bool) {
         lane.timer_deadline.store(0, Ordering::Release);
         lane.ingress_queued.store(0, Ordering::Release);
         lane.tx_full.store(0, Ordering::Release);
+        lane.tx_refused.store(0, Ordering::Release);
         for word in &lane.tx_retained {
             word.store(0, Ordering::Release);
         }
@@ -5818,6 +5992,207 @@ mod tests {
         });
     }
 
+    /// A shard of lane 0 with accepted connections that can send.
+    fn with_sending_streams(
+        lane_count: u16,
+        stream_count: usize,
+        f: impl FnOnce(&PacketShard, &[PacketStreamHandle]),
+    ) {
+        struct LaneReset;
+        impl Drop for LaneReset {
+            fn drop(&mut self) {
+                let lane = &PACKET_LANES[0];
+                lane.tx_full.store(0, Ordering::Release);
+                lane.tx_refused.store(0, Ordering::Release);
+                for word in &lane.tx_retained {
+                    word.store(0, Ordering::Release);
+                }
+            }
+        }
+
+        with_host_initialized_packet_test_region(lane_count, 1, |_, _, _| {
+            let mut percpu = crate::percpu::PerVcpu::new(0);
+            // Time passes so slowly that no retransmission timer expires.
+            percpu.scheduler.tsc_khz = 3_000_000_000;
+            let _percpu_guard = install_test_percpu(&mut percpu);
+            NET_MODE.store(NetMode::Packet as u8, Ordering::Release);
+            drop(LaneReset);
+            let _lane_reset = LaneReset;
+
+            let config = PacketNetConfig {
+                mac: [0x02, 0, 0, 0, 0, 2],
+                ipv4: u32::from_be_bytes([10, 0, 0, 2]),
+                netmask: 0xffff_ff00,
+                gateway: 0,
+                mtu: 1500,
+                packet_buf_size: packet_buf_size_from_header(),
+                shard_count: 1,
+            };
+            let shard = PacketShard::new(config, 0, 1, false);
+            let listener = shard
+                .listen(80, stream_count, Arc::new(PacketListenerWaiters::new()))
+                .expect("listen");
+            let streams: Vec<_> = (0..stream_count)
+                .map(|index| {
+                    let from_client = |ack, flags| {
+                        let seq = if flags == 0x02 { 1000 } else { 1001 };
+                        let mut frame = tcp_ipv4_data_test_frame(seq, ack, flags, &[]);
+                        frame[34..36].copy_from_slice(&(2000 + index as u16).to_be_bytes());
+                        frame
+                    };
+                    assert!(shard.stack.process_frame(&from_client(0, 0x02), 10));
+                    let syn_ack = shard
+                        .stack
+                        .pop_pending_tx_frame_for_test()
+                        .expect("SYN/ACK");
+                    let server_isn = u32::from_be_bytes(syn_ack[38..42].try_into().unwrap());
+                    assert!(
+                        shard
+                            .stack
+                            .process_frame(&from_client(server_isn + 1, 0x10), 20)
+                    );
+                    let (id, conn) = shard
+                        .stack
+                        .try_accept(listener)
+                        .expect("accept")
+                        .expect("accepted connection");
+                    shard.register_stream(id, conn).expect("register");
+                    let (waiters, conn) = shard.stream_endpoint(id).expect("endpoint");
+                    PacketStreamHandle {
+                        stream_id: id,
+                        shard_id: 0,
+                        local_id: id,
+                        waiters,
+                        conn,
+                    }
+                })
+                .collect();
+            f(&shard, &streams);
+        });
+    }
+
+    fn try_send_byte(shard: &PacketShard, stream: &PacketStreamHandle) -> Option<usize> {
+        shard
+            .try_send(stream, b"x", &mut PacketDeferredSignals::default())
+            .expect("send")
+    }
+
+    fn wakes_senders_of(signals: &PacketDeferredSignals, stream: &PacketStreamHandle) -> bool {
+        signals.signals.iter().any(|signal| {
+            matches!(signal, PacketDeferredSignal::StreamTx(waiters)
+                if Arc::ptr_eq(waiters, &stream.waiters))
+        })
+    }
+
+    fn tx_interest() -> u32 {
+        unsafe { ptr::read_volatile(wake_interest_ptr()) }.tx_waiters
+    }
+
+    /// Does what the host does after it has sent all frames of lane 0.
+    fn drain_tx_ring_as_host() {
+        let ring = packet_lane_tx_ring_header(packet_lane_meta(0).expect("lane metadata"));
+        unsafe {
+            let head = ptr::read_volatile(&(*ring).head);
+            ptr::write_volatile(&mut (*ring).tail, head);
+        }
+    }
+
+    #[test]
+    fn a_full_ring_wakes_the_senders_it_turned_away() {
+        with_sending_streams(1, 2, |shard, streams| {
+            while try_send_byte(shard, &streams[0]).is_some() {}
+            assert_eq!(try_send_byte(shard, &streams[1]), None);
+            for stream in streams {
+                // Only the lane is in the way, so a sender has to wait for it.
+                let ready = shard.stream_ready_for_handle(&stream.conn).unwrap();
+                assert!(ready.tx);
+                assert!(shard.waits_for_tx_lane(stream.local_id));
+            }
+            assert!(packet_lane_wants_tx_space(0));
+            assert_eq!(tx_interest(), 1);
+            let signals = shard.poll_report().signals;
+            assert!(!streams.iter().any(|s| wakes_senders_of(&signals, s)));
+
+            drain_tx_ring_as_host();
+            let signals = shard.poll_report().signals;
+            for stream in streams {
+                assert!(wakes_senders_of(&signals, stream));
+                assert!(!shard.waits_for_tx_lane(stream.local_id));
+            }
+            assert!(!packet_lane_wants_tx_space(0));
+            assert_eq!(tx_interest(), 0);
+            assert_eq!(try_send_byte(shard, &streams[1]), Some(1));
+        });
+    }
+
+    #[test]
+    fn an_ack_wakes_senders_of_other_connections_that_need_its_slots() {
+        with_sending_streams(1, 2, |shard, streams| {
+            let mut sent = 0;
+            while try_send_byte(shard, &streams[0]).is_some() {
+                drain_tx_ring_as_host();
+                sent += 1;
+            }
+            assert_eq!(try_send_byte(shard, &streams[1]), None);
+            let signals = shard.poll_report().signals;
+            assert!(!wakes_senders_of(&signals, &streams[1]));
+            assert!(shard.waits_for_tx_lane(streams[1].local_id));
+
+            let first_seq = {
+                let meta = packet_lane_meta(0).unwrap();
+                let desc = unsafe { ptr::read_volatile(packet_lane_tx_packet_desc_slot(meta, 0)) };
+                let frame = unsafe {
+                    core::slice::from_raw_parts(packet_buf_ptr(desc.buf_idx), desc.len as usize)
+                };
+                u32::from_be_bytes(frame[38..42].try_into().unwrap())
+            };
+            let mut ack = tcp_ipv4_data_test_frame(1001, first_seq + sent, 0x10, &[]);
+            ack[34..36].copy_from_slice(&2000u16.to_be_bytes());
+            assert!(shard.stack.process_frame(&ack, packet_now_us()));
+            let signals = shard.poll_report().signals;
+            assert!(wakes_senders_of(&signals, &streams[1]));
+            assert_eq!(tx_interest(), 0);
+            assert_eq!(try_send_byte(shard, &streams[1]), Some(1));
+        });
+    }
+
+    #[test]
+    fn the_user_of_a_lane_wakes_the_senders_it_kept_out() {
+        with_sending_streams(1, 1, |shard, streams| {
+            let permit = shard.tx_owner.try_begin_publish().expect("lane is free");
+            assert_eq!(try_send_byte(shard, &streams[0]), None);
+            assert!(shard.waits_for_tx_lane(streams[0].local_id));
+            drop(permit);
+
+            let mut signals = PacketDeferredSignals::default();
+            shard.flush_tx_after_app_io(&mut signals);
+            assert!(wakes_senders_of(&signals, &streams[0]));
+            assert_eq!(try_send_byte(shard, &streams[0]), Some(1));
+            assert_eq!(tx_interest(), 0);
+        });
+    }
+
+    #[test]
+    fn closing_a_listener_can_wake_senders() {
+        with_sending_streams(1, 1, |shard, streams| {
+            while try_send_byte(shard, &streams[0]).is_some() {}
+            drain_tx_ring_as_host();
+
+            let listener = *shard.state.lock().listeners.keys().next().unwrap();
+            assert!(shard.close_listener(listener).is_some());
+            assert!(!shard.waits_for_tx_lane(streams[0].local_id));
+            assert_eq!(tx_interest(), 0);
+        });
+    }
+
+    #[test]
+    fn lanes_without_retained_slots_can_send() {
+        with_sending_streams(33, 1, |shard, streams| {
+            assert!(!packet_lane_has_retained_slots(0));
+            assert_eq!(try_send_byte(shard, &streams[0]), Some(1));
+        });
+    }
+
     #[test]
     fn a_connection_that_ends_without_an_answer_wakes_its_waiters() {
         with_packet_test_region(1, || {
@@ -5880,7 +6255,7 @@ mod tests {
 
     #[test]
     fn packet_tx_lane_owner_allows_one_publisher_at_a_time() {
-        let owner = PacketTxLaneOwner::new(0);
+        let owner = PacketTxLaneOwner::new(0, true);
         let first = owner
             .try_begin_publish()
             .expect("first publisher owns lane");
@@ -6004,7 +6379,7 @@ mod tests {
             let expected_hash =
                 hyperflux_common::net::packet_tcp_flow_hash([10, 0, 0, 1], [10, 0, 0, 2], 1234, 80);
 
-            let owner = PacketTxLaneOwner::new(0);
+            let owner = PacketTxLaneOwner::new(0, true);
             let mut publisher = owner.publisher();
             let result = publisher.publish_frame(&mut |buf| {
                 buf[..frame.len()].copy_from_slice(&frame);
@@ -6036,7 +6411,7 @@ mod tests {
             }
             let frame = tcp_ipv4_test_frame([10, 0, 0, 1], [10, 0, 0, 2], 1234, 80);
 
-            let owner = PacketTxLaneOwner::new(0);
+            let owner = PacketTxLaneOwner::new(0, true);
             let mut publisher = owner.publisher();
             let result = publisher.publish_frame(&mut |buf| {
                 buf[..frame.len()].copy_from_slice(&frame);
@@ -6065,7 +6440,7 @@ mod tests {
             let frame = tcp_ipv4_test_frame([10, 0, 0, 1], [10, 0, 0, 2], 1234, 80);
             let payload_offset = frame.len().saturating_sub(8);
 
-            let owner = PacketTxLaneOwner::new(0);
+            let owner = PacketTxLaneOwner::new(0, true);
             let mut publisher = owner.publisher();
             let slot = publisher
                 .publish_retained_frame(&mut |buf| {
@@ -6118,7 +6493,7 @@ mod tests {
             }
             let frame = tcp_ipv4_test_frame([10, 0, 0, 1], [10, 0, 0, 2], 1234, 80);
 
-            let owner = PacketTxLaneOwner::new(0);
+            let owner = PacketTxLaneOwner::new(0, true);
             let mut publisher = owner.publisher();
             let result = publisher.publish_host_released_frame(&mut |buf| {
                 buf[..frame.len()].copy_from_slice(&frame);
@@ -6161,7 +6536,7 @@ mod tests {
             let frame_a = tcp_ipv4_test_frame([10, 0, 0, 1], [10, 0, 0, 2], 1234, 80);
             let frame_b = tcp_ipv4_test_frame([10, 0, 0, 1], [10, 0, 0, 2], 1234, 80);
 
-            let owner = PacketTxLaneOwner::new(0);
+            let owner = PacketTxLaneOwner::new(0, true);
             let mut publisher = owner.publisher();
             assert!(publisher.begin_prepared_retained_commit_batch());
             assert_eq!(
@@ -6225,7 +6600,7 @@ mod tests {
             let frame_a = tcp_ipv4_data_test_frame(1, 1, 0x18, b"alpha");
             let frame_b = tcp_ipv4_data_test_frame(6, 1, 0x18, b"bravo");
 
-            let owner = PacketTxLaneOwner::new(0);
+            let owner = PacketTxLaneOwner::new(0, true);
             let mut publisher = owner.publisher();
             let prepared_a = publisher
                 .prepare_retained_frame(&mut |buf| {

@@ -3290,18 +3290,25 @@ impl PacketService {
         scratch.clear();
     }
 
+    /// Return the slot of a frame that waited for room in its target VM. The
+    /// source VM was told about its ring space long ago, so tell it again.
     fn publish_retained_local_release_token(&mut self, release: RetainedLocalRelease) {
-        if let Some(backend_handle) = self
+        let Some(backend_handle) = self
             .vms
             .get(&release.source_vm)
             .map(|vm| vm.backend.clone())
-        {
-            let published = backend_handle
-                .lock()
-                .unwrap()
-                .publish_packet_tx_host_release_tokens(core::iter::once(release.release));
-            let _ = (release.source_vm, published);
-        }
+        else {
+            return;
+        };
+        let wake_interest = {
+            let backend = backend_handle.lock().unwrap();
+            let _ =
+                backend.publish_packet_tx_host_release_tokens(core::iter::once(release.release));
+            backend.wake_interest_snapshot()
+        };
+        let mut lanes = InlineLaneSet::new();
+        lanes.push_unique(Some(release.release.lane as usize));
+        self.apply_tx_space_after_drain(release.source_vm, lanes, Some(wake_interest));
     }
 
     fn route_retained_leased_local_sweep_batch(

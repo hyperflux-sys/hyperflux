@@ -76,6 +76,8 @@ const GUEST_APPS_EXAMPLES: &[&str] = &[
     "packet_wait_pressure_client",
     "packet_serve_server",
     "packet_serve_client",
+    "packet_shared_stream_server",
+    "packet_shared_stream_client",
     "tpch_packet_drain_client",
     "net_bench_server",
     "net_bench_client",

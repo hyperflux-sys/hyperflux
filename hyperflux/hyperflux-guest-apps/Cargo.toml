@@ -219,6 +219,14 @@ name = "packet_serve_client"
 path = "examples/packet_serve_client.rs"
 
 [[example]]
+name = "packet_shared_stream_server"
+path = "examples/packet_shared_stream_server.rs"
+
+[[example]]
+name = "packet_shared_stream_client"
+path = "examples/packet_shared_stream_client.rs"
+
+[[example]]
 name = "tpch_packet_drain_client"
 path = "examples/tpch_packet_drain_client.rs"
 
