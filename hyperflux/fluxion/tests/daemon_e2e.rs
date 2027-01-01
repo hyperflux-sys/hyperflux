@@ -457,7 +457,7 @@ fn test_daemon_e2e_kflux_stop_after_dormant_wake_stays_bounded() {
     install_sigusr1_handler();
     ensure_kflux_loaded_once();
 
-    let probe = guest_app_path("queue_drain_probe");
+    let probe = guest_app_path("blocked_idle_probe");
 
     let cores = available_cores();
     if cores.len() < 2 {
@@ -470,7 +470,7 @@ fn test_daemon_e2e_kflux_stop_after_dormant_wake_stays_bounded() {
     let wake_core = cores[1];
     let daemon = FluxionDaemonHandle::spawn(vec![vm_core, wake_core]);
 
-    let vm = "queue-drain".to_string();
+    let vm = "idle".to_string();
     let create_resp = daemon.send_cmd(&ApiCommand::Create {
         name: Some(vm.clone()),
         uuid: None,
@@ -505,9 +505,9 @@ fn test_daemon_e2e_kflux_stop_after_dormant_wake_stays_bounded() {
 
     assert!(
         wait_until(Duration::from_secs(5), || {
-            serial_output(&daemon, &vm).contains("queue_drain_probe: starting")
+            serial_output(&daemon, &vm).contains("blocked_idle_probe: ready")
         }),
-        "queue_drain_probe never started. serial='{}'",
+        "blocked_idle_probe never started. serial='{}'",
         serial_output(&daemon, &vm)
     );
 
@@ -519,7 +519,7 @@ fn test_daemon_e2e_kflux_stop_after_dormant_wake_stays_bounded() {
     let wake_msg = wake_resp.message.as_deref().unwrap_or("");
     assert!(
         wake_resp.success || wake_msg.contains("active"),
-        "Wake (kFlux) failed or VM exited before stop path was exercised: {:?}",
+        "Wake (kFlux) failed: {:?}",
         wake_resp.message
     );
 
@@ -675,7 +675,7 @@ fn test_daemon_e2e_metrics_after_two_vms_booted_affinity() {
 /// a dormant vCPU on a specific core.
 #[test]
 fn test_daemon_e2e_wake_cmd_activates_dormant_vcpu() {
-    let probe = guest_app_path("queue_drain_probe");
+    let probe = guest_app_path("blocked_idle_probe");
 
     let cores = available_cores();
     if cores.len() < 2 {
@@ -718,12 +718,7 @@ fn test_daemon_e2e_wake_cmd_activates_dormant_vcpu() {
     assert!(boot_resp.success, "Boot failed: {:?}", boot_resp.message);
 
     // vCPU 1 should start dormant — wake it via socket.
-    // Because the guest app (queue_drain_probe) may exit very quickly, the VM
-    // may have already stopped by the time the Wake command arrives.
-    // Valid outcomes:
-    //   success:true  — wake accepted
-    //   "already active" — vCPU was woken by orchestrator
-    //   "not running"   — guest exited before we could wake (valid race)
+    // The orchestrator can have woken it already.
     let wake_resp = daemon.send_cmd(&ApiCommand::Wake {
         vm: vm.into(),
         vcpu_id: 1,
@@ -731,11 +726,7 @@ fn test_daemon_e2e_wake_cmd_activates_dormant_vcpu() {
     });
     let msg = wake_resp.message.as_deref().unwrap_or("");
     assert!(
-        wake_resp.success
-            || msg.contains("active")
-            || msg.contains("not running")
-            || msg.contains("stopped")
-            || msg.contains("faulted"),
+        wake_resp.success || msg.contains("active"),
         "Wake returned unexpected error: {:?}",
         wake_resp.message
     );
@@ -803,13 +794,27 @@ fn create_vm_with_guarantee(
 /// have its cores then, and how it went stays known until someone destroys it.
 #[test]
 fn test_daemon_e2e_a_vm_stops_with_its_program() {
+    check_a_vm_stops_with_its_program(ActuationBackend::Affinity);
+}
+
+#[test]
+fn test_daemon_e2e_a_vm_stops_with_its_program_kflux() {
+    if !kflux_integration_enabled() {
+        eprintln!("SKIP: set HF_KFLUX_INTEGRATION=1 to run kFlux daemon e2e tests");
+        return;
+    }
+    ensure_kflux_loaded_once();
+    check_a_vm_stops_with_its_program(ActuationBackend::Kflux);
+}
+
+fn check_a_vm_stops_with_its_program(backend: ActuationBackend) {
     init_test_tracing();
     let cores = available_cores();
     if cores.len() < 2 {
         eprintln!("SKIP: need at least 2 VM-safe cores for a thread that computes");
         return;
     }
-    let daemon = FluxionDaemonHandle::spawn(cores[..2].to_vec());
+    let daemon = FluxionDaemonHandle::spawn_with_actuation_backend(cores[..2].to_vec(), backend);
     let program = guest_app_path("panic_probe");
 
     let ending = run_until_it_stops(&daemon, "returns", 2, &program, &["return"]);
