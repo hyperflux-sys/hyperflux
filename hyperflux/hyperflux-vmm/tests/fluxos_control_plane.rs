@@ -16,7 +16,9 @@ use common::{
     init_tracing, load_guest_app_binary, run_app_all_active, run_app_with_vm_active_vcpus,
 };
 
-const LOADED_DONOR_PARK_TIMEOUT: Duration = Duration::from_millis(10);
+/// Only catches a vCPU that never answers. A busy one answers when its thread yields, and
+/// on a machine with few CPUs it can take over a second until Linux lets it get that far.
+const LOADED_DONOR_PARK_TIMEOUT: Duration = Duration::from_secs(5);
 const HIGH_CONCURRENCY_GUEST_MEMORY_SIZE: u64 = 0x40_00000;
 const BATCH_STEAL_GUEST_MEMORY_SIZE: u64 = 0x80_00000;
 
