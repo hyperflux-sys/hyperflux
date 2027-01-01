@@ -27,8 +27,6 @@ cd hyperflux/apps/agent-tools && cargo build --release
 ```
 
 `Cargo.toml` takes `mio`, `socket2` and `tokio` from repositories with changes for FluxOS.
-These are still private, so building needs access to them. If Cargo cannot log in although
-`git` can, set `CARGO_NET_GIT_FETCH_WITH_CLI=true`.
 
 They also run on Linux, where they listen on the loopback address only. That is how
 their tests run, without a VM:
