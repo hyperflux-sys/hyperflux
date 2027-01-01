@@ -899,6 +899,15 @@ fn run_std_server_and_client(name: &str, last_byte: u8) {
             let success = serde_json::json!({"reason": "exited", "status": 0});
             assert_eq!(vm["ending"], success, "{vm}");
         }
+        // What they have sent and received stays known.
+        let info = info_json(&daemon);
+        for vm in [client_vm, server_vm] {
+            let network = (info["packet_vms"].as_array().unwrap().iter())
+                .find(|network| network["vm_id"] == vm)
+                .unwrap_or_else(|| panic!("nothing about VM {vm}: {info:#}"));
+            assert_ne!(network["tx_bytes"], 0, "{network}");
+            assert_ne!(network["rx_bytes"], 0, "{network}");
+        }
         for vm in vms {
             destroy_vm(&daemon, vm);
         }

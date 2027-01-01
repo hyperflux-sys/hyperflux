@@ -357,16 +357,18 @@ pub fn collect_metrics_with_startup(
     startup_host: Option<&StartupHostTimestamps>,
 ) -> Option<CollectedMetrics> {
     let gpa = metrics_block_addr(vcpu_id) as usize;
-    let slice = memory.as_slice();
+    let block = memory.as_slice().get(gpa..gpa + METRICS_BLOCK_SIZE)?;
+    collect_metrics_from_block(block, vcpu_id, host_tsc_khz, startup_host)
+}
 
-    if gpa + METRICS_BLOCK_SIZE > slice.len() {
-        return None;
-    }
-
-    let header_bytes: &[u8; MetricsBlockHeader::BYTE_LEN] = slice
-        [gpa..gpa + MetricsBlockHeader::BYTE_LEN]
-        .try_into()
-        .ok()?;
+/// The same for a metrics block that was copied out of the guest's memory.
+pub fn collect_metrics_from_block(
+    slice: &[u8],
+    vcpu_id: u32,
+    host_tsc_khz: u64,
+    startup_host: Option<&StartupHostTimestamps>,
+) -> Option<CollectedMetrics> {
+    let header_bytes = slice.first_chunk::<{ MetricsBlockHeader::BYTE_LEN }>()?;
     let header = MetricsBlockHeader::from_bytes(header_bytes);
 
     if header.magic != METRICS_MAGIC {
@@ -385,7 +387,7 @@ pub fn collect_metrics_with_startup(
     let tsc_offset = header.tsc_offset;
     let mut probes = Vec::with_capacity(probe_count);
     for i in 0..probe_count {
-        let offset = gpa + MetricsBlockHeader::probe_offset(i);
+        let offset = MetricsBlockHeader::probe_offset(i);
         if offset + MetricsProbe::BYTE_LEN > slice.len() {
             break;
         }

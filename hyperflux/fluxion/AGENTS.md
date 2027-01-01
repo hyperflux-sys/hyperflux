@@ -25,8 +25,9 @@ also enter scheduler-owned wake handling.
 - A VM that stops by itself (the program ended, panic, KVM shutdown, vCPU error) ends
   only one vCPU thread. `cleanup_stopped_vms()` ends the others from the slow pass
   without waiting for them; each keeps its core until it is gone or sleeps in the host.
-- Then the VM is `Stopped`: its cores, its guarantee and its network addresses are free
-  for others. Its name, output, metrics and `VmInfo::ending` stay until `destroy`.
+- Then it is freed like a destroyed VM. Until `destroy`, a `StoppedVm` keeps what the
+  commands show of it: its name, output, metrics, network counters and `VmInfo::ending`.
+  A VM that faulted keeps its memory until `destroy`.
 - SIGTERM and SIGINT request the same orderly teardown as the `shutdown`
   command; a second signal ends the process at once. Teardown frees every VM's
   memory and can take seconds, so stop tooling should wait for the daemon to

@@ -49,10 +49,12 @@ use crate::control::{ApiCommand, ApiResponse, InternalCommand, VmSelector};
 #[cfg(feature = "dpdk-net")]
 use crate::dpdk::{DPDK_BURST, DpdkBackend};
 use crate::managed_vm::{
-    ManagedVm, PacketSameCoreResumeEvent, RESERVED_CORES_CAPACITY, VmFaultInfo, VmId, VmStatus,
+    ManagedVm, PacketSameCoreResumeEvent, RESERVED_CORES_CAPACITY, VmFaultInfo, VmId, VmInfo,
+    VmStatus,
 };
 use crate::monitor::{MonitorConfig, MonitorWriter};
 use crate::packet_service::{DEFAULT_PACKET_FRAME_MIX_COUNTERS, PacketService};
+use crate::stopped_vm::{BenchData, NetworkCounters, StoppedVm};
 use crate::topology::{parse_cpu_list_for_pool, set_thread_affinity_to_cores};
 use crate::vcpu_spawner::VcpuThreadSpawner;
 use crate::warm_pool::{WarmPool, WarmPoolConfig};
@@ -120,6 +122,48 @@ fn env_bool(name: &str, default: bool) -> bool {
     std::env::var(name)
         .map(|value| parse_env_bool_enabled(&value))
         .unwrap_or(default)
+}
+
+/// What `info` says about the network of a VM, whether it runs or has stopped.
+fn packet_vm_json(
+    vm_id: VmId,
+    net: &hyperflux_vmm::VmNetConfig,
+    counters: &NetworkCounters,
+) -> serde_json::Value {
+    let NetworkCounters {
+        packet_buf_size,
+        status,
+        profile,
+    } = counters;
+    serde_json::json!({
+        "vm_id": vm_id,
+        "ipv4": format_ipv4(net.ipv4),
+        "mac": format_mac(net.mac),
+        "mtu": status.mtu,
+        "requested_mtu": net.mtu,
+        "effective_mtu": net.effective_mtu(),
+        "jumbo_frame": format!("{:?}", net.jumbo_frame).to_ascii_lowercase(),
+        "jumbo_enabled": status.mtu > NET_DEFAULT_MTU,
+        "packet_buf_size": packet_buf_size,
+        "state": format!("{:?}", status.state()),
+        "link_up": status.link_up,
+        "tx_packets": status.tx_packets,
+        "rx_packets": status.rx_packets,
+        "tx_bytes": status.tx_bytes,
+        "rx_bytes": status.rx_bytes,
+        "tx_drops": status.tx_drops,
+        "rx_drops": status.rx_drops,
+        "tx_invalid_desc": status.tx_invalid_desc,
+        "rx_truncated": status.rx_truncated,
+        "tx_ring_high_water": status.tx_ring_high_water,
+        "rx_ring_high_water": status.rx_ring_high_water,
+        "last_error": status.last_error,
+        "tx_doorbells_suppressed": status.tx_doorbells_suppressed,
+        "rx_buffer_releases": status.rx_buffer_releases,
+        "rx_buffer_release_invalid": status.rx_buffer_release_invalid,
+        "rx_buffer_free_empty": status.rx_buffer_free_empty,
+        "profile": profile.map(packet_profile_json),
+    })
 }
 
 fn packet_profile_json(profile: NetDeviceProfile) -> serde_json::Value {
@@ -493,6 +537,13 @@ pub struct PendingGrant {
     pub requested_at: std::time::Instant,
 }
 
+impl PendingGrant {
+    /// Whether the VM gives or gets the core.
+    fn involves(&self, vm_id: VmId) -> bool {
+        self.vm_id == vm_id || self.handoff.is_some_and(|h| h.donor.vm_id == vm_id)
+    }
+}
+
 /// The donor side of a pending transfer.
 #[derive(Debug, Clone, Copy)]
 #[doc(hidden)]
@@ -584,6 +635,8 @@ pub struct Dataplane {
     pub kflux: Option<Arc<KfluxHandle>>,
     /// Managed VMs, indexed by VM ID.
     pub vms: Vec<ManagedVm>,
+    /// VMs that have stopped by themselves and are not destroyed yet.
+    pub stopped_vms: Vec<StoppedVm>,
     /// Next VM ID to assign.
     pub next_vm_id: VmId,
     /// Cores available for VM vCPUs.
@@ -1066,6 +1119,7 @@ impl Dataplane {
             orchestrator: Orchestrator::new(config.orchestrator_config),
             kflux,
             vms: Vec::new(),
+            stopped_vms: Vec::new(),
             next_vm_id: 0,
             vm_cores: config.vm_cores,
             assigned_core_scratch: FixedBitSet::with_capacity(core_bit_capacity),
@@ -1910,7 +1964,7 @@ impl Dataplane {
                 Ok(vm_id) => self.cmd_boot(vm_id, &elf_path, attached_dirs, args, env),
                 Err(response) => response,
             },
-            ApiCommand::Destroy { vm } => match self.resolve_vm(&vm) {
+            ApiCommand::Destroy { vm } => match self.resolve_vm_or_stopped(&vm) {
                 Ok(vm_id) => self.cmd_destroy(vm_id),
                 Err(response) => response,
             },
@@ -1982,11 +2036,11 @@ impl Dataplane {
                 )
             }
             ApiCommand::SetPolicyPaused { paused } => self.cmd_set_policy_paused(paused),
-            ApiCommand::SerialOutput { vm } => match self.resolve_vm(&vm) {
+            ApiCommand::SerialOutput { vm } => match self.resolve_vm_or_stopped(&vm) {
                 Ok(vm_id) => self.cmd_serial_output(vm_id),
                 Err(response) => response,
             },
-            ApiCommand::BenchMetrics { vm } => match self.resolve_vm(&vm) {
+            ApiCommand::BenchMetrics { vm } => match self.resolve_vm_or_stopped(&vm) {
                 Ok(vm_id) => self.cmd_bench_metrics(vm_id),
                 Err(response) => response,
             },
@@ -1994,16 +2048,31 @@ impl Dataplane {
         }
     }
 
-    fn resolve_vm(&self, selector: &VmSelector) -> Result<VmId, ApiResponse> {
-        let vm = match selector {
-            VmSelector::Id { id } => self.vms.iter().find(|vm| vm.id == *id),
-            VmSelector::Uuid { uuid } => self.vms.iter().find(|vm| vm.uuid == *uuid),
-            VmSelector::Name { name } | VmSelector::LegacyName(name) => {
-                self.vms.iter().find(|vm| vm.name == *name)
-            }
+    /// Finds a VM for a command that also works when the VM has stopped.
+    fn resolve_vm_or_stopped(&self, selector: &VmSelector) -> Result<VmId, ApiResponse> {
+        let selected = |id: VmId, vm_uuid: Uuid, vm_name: &str| match selector {
+            VmSelector::Id { id: wanted } => id == *wanted,
+            VmSelector::Uuid { uuid } => vm_uuid == *uuid,
+            VmSelector::Name { name } | VmSelector::LegacyName(name) => vm_name == name,
         };
-        vm.map(|vm| vm.id)
+        let vms = self.vms.iter().map(|vm| (vm.id, vm.uuid, &vm.name));
+        let stopped = (self.stopped_vms.iter()).map(|vm| (vm.info.id, vm.info.uuid, &vm.info.name));
+        vms.chain(stopped)
+            .find(|&(id, uuid, name)| selected(id, uuid, name))
+            .map(|(id, ..)| id)
             .ok_or_else(|| ApiResponse::error(format!("VM selector {selector:?} not found")))
+    }
+
+    fn resolve_vm(&self, selector: &VmSelector) -> Result<VmId, ApiResponse> {
+        let vm_id = self.resolve_vm_or_stopped(selector)?;
+        if self.stopped_vm(vm_id).is_some() {
+            return Err(ApiResponse::error(format!("VM {vm_id} has stopped")));
+        }
+        Ok(vm_id)
+    }
+
+    fn stopped_vm(&self, vm_id: VmId) -> Option<&StoppedVm> {
+        self.stopped_vms.iter().find(|vm| vm.info.id == vm_id)
     }
 
     fn resolve_optional_vm(
@@ -2011,7 +2080,7 @@ impl Dataplane {
         selector: Option<&VmSelector>,
     ) -> Result<Option<VmId>, ApiResponse> {
         selector
-            .map(|selector| self.resolve_vm(selector))
+            .map(|selector| self.resolve_vm_or_stopped(selector))
             .transpose()
     }
 
@@ -2286,12 +2355,18 @@ impl Dataplane {
         if vm_uuid.is_nil() {
             return ApiResponse::error("VM UUID must not be nil");
         }
-        if self.vms.iter().any(|vm| vm.uuid == vm_uuid) {
+        let uuid_is_taken = self.vms.iter().any(|vm| vm.uuid == vm_uuid)
+            || self.stopped_vms.iter().any(|vm| vm.info.uuid == vm_uuid);
+        if uuid_is_taken {
             return ApiResponse::error(format!("VM UUID '{vm_uuid}' already exists"));
         }
+        let name_is_taken = |name: &str| {
+            self.vms.iter().any(|vm| vm.name == name)
+                || self.stopped_vms.iter().any(|vm| vm.info.name == name)
+        };
         let name = name.unwrap_or_else(|| {
             let base = format!("vm-{vm_id}");
-            if self.vms.iter().any(|vm| vm.name == base) {
+            if name_is_taken(&base) {
                 format!("{base}-{}", vm_uuid.simple())
             } else {
                 base
@@ -2300,7 +2375,7 @@ impl Dataplane {
         if let Err(message) = Self::validate_vm_name(&name) {
             return ApiResponse::error(message);
         }
-        if self.vms.iter().any(|vm| vm.name.as_str() == name.as_str()) {
+        if name_is_taken(&name) {
             return ApiResponse::error(format!("VM name '{name}' already exists"));
         }
         if let Err(message) = Self::validate_vm_labels(&labels) {
@@ -2537,9 +2612,6 @@ impl Dataplane {
         if self.vms[vm_idx].status == VmStatus::Faulted {
             return ApiResponse::error(format!("VM {vm_id} is faulted; destroy it before reuse"));
         }
-        if self.vms[vm_idx].status == VmStatus::Stopped {
-            return ApiResponse::error(format!("VM {vm_id} has stopped and needs no cores"));
-        }
 
         let new_allowed = match self.parse_allowed_cores_spec(allowed_cores.as_deref()) {
             Ok(allowed_cores) => allowed_cores,
@@ -2717,7 +2789,7 @@ impl Dataplane {
 
         for vm in &self.vms {
             let existing = &vm.config.net;
-            if existing.mode != hyperflux_vmm::VmNetMode::Packet || vm.status == VmStatus::Stopped {
+            if existing.mode != hyperflux_vmm::VmNetMode::Packet {
                 continue;
             }
             if existing.ipv4 == net.ipv4 {
@@ -3159,6 +3231,11 @@ impl Dataplane {
 
     #[doc(hidden)]
     pub fn cmd_destroy(&mut self, vm_id: VmId) -> ApiResponse {
+        let stopped = (self.stopped_vms.iter()).position(|vm| vm.info.id == vm_id);
+        if let Some(pos) = stopped {
+            let VmInfo { uuid, name, .. } = self.stopped_vms.remove(pos).info;
+            return self.vm_destroyed(vm_id, uuid, &name);
+        }
         let pos = match self.vms.iter().position(|vm| vm.id == vm_id) {
             Some(pos) => pos,
             None => return ApiResponse::error(format!("VM {vm_id} not found")),
@@ -3166,9 +3243,7 @@ impl Dataplane {
 
         // Commands naming this VM's threads must retire before they exit.
         self.stop_handoff_donors(Some(vm_id));
-        self.wait_for_handoffs(|grant| {
-            grant.vm_id == vm_id || grant.handoff.is_some_and(|h| h.donor.vm_id == vm_id)
-        });
+        self.wait_for_handoffs(|grant| grant.involves(vm_id));
         self.poll_runtime_transfers();
         for vcpu in 0..self.vms[pos].control.num_vcpus() {
             self.close_runtime_lane(pos, vcpu, "vm_destroyed");
@@ -3176,14 +3251,17 @@ impl Dataplane {
         self.unregister_vm_network(vm_id);
         self.stop_vm(pos);
         let vm = self.vms.remove(pos);
-        self.monitor.vm_destroyed(vm_id);
         let vm_uuid = vm.uuid;
         let vm_name = vm.name.clone();
         self.orchestrator.release_reserved_cores(&vm.reserved_cores);
 
         // Freeing it takes too long for this thread.
         self.warm_pool.retire(vm);
+        self.vm_destroyed(vm_id, vm_uuid, &vm_name)
+    }
 
+    fn vm_destroyed(&self, vm_id: VmId, vm_uuid: Uuid, vm_name: &str) -> ApiResponse {
+        self.monitor.vm_destroyed(vm_id);
         info!(vm_id, vm_uuid = %vm_uuid, vm_name = %vm_name, "VM destroyed");
         ApiResponse::ok_with_data(
             format!("VM {vm_id} ('{vm_name}') destroyed"),
@@ -3202,21 +3280,23 @@ impl Dataplane {
 
     #[doc(hidden)]
     pub fn cmd_list_filtered(&self, labels: &BTreeMap<String, String>) -> ApiResponse {
-        let vms: Vec<_> = self
-            .vms
-            .iter()
-            .filter(|vm| {
-                labels
-                    .iter()
-                    .all(|(key, value)| vm.labels.get(key) == Some(value))
-            })
+        let selected = |vm_labels: &BTreeMap<String, String>| {
+            labels
+                .iter()
+                .all(|(key, value)| vm_labels.get(key) == Some(value))
+        };
+        let running = self.vms.iter().filter(|vm| selected(&vm.labels));
+        let stopped = (self.stopped_vms.iter()).filter(|vm| selected(&vm.info.labels));
+        let mut vms: Vec<_> = running
             .map(|vm| {
                 let mut info = vm.info();
                 info.effective_max_cores =
                     self.effective_max_cores_for(vm.config.num_vcpus, vm.allowed_cores.as_ref());
                 info
             })
+            .chain(stopped.map(|vm| vm.info.clone()))
             .collect();
+        vms.sort_by_key(|vm| vm.id);
         ApiResponse::ok_with_data(
             format!("{} VM(s)", vms.len()),
             serde_json::to_value(&vms).unwrap_or_default(),
@@ -3233,6 +3313,7 @@ impl Dataplane {
                     ));
                 }
                 Some(vm) => vec![vm],
+                None if self.stopped_vm(id).is_some() => Vec::new(),
                 None => return ApiResponse::error(format!("VM {id} not found")),
             }
         } else {
@@ -3278,18 +3359,20 @@ impl Dataplane {
 
     #[doc(hidden)]
     pub fn cmd_serial_output(&self, vm_id: VmId) -> ApiResponse {
-        let vm = match self.vms.iter().find(|vm| vm.id == vm_id) {
-            Some(vm) => vm,
-            None => return ApiResponse::error(format!("VM {vm_id} not found")),
+        let text = |output: &[u8]| String::from_utf8_lossy(output).into_owned();
+        let (uuid, name, text) = if let Some(vm) = self.vms.iter().find(|vm| vm.id == vm_id) {
+            (vm.uuid, &vm.name, text(&vm.serial_output.lock().unwrap()))
+        } else if let Some(vm) = self.stopped_vm(vm_id) {
+            (vm.info.uuid, &vm.info.name, text(&vm.serial_output))
+        } else {
+            return ApiResponse::error(format!("VM {vm_id} not found"));
         };
-        let output = vm.serial_output.lock().unwrap();
-        let text = String::from_utf8_lossy(&output).into_owned();
         ApiResponse::ok_with_data(
             format!("Serial output for VM {vm_id}"),
             serde_json::json!({
                 "vm_id": vm_id,
-                "uuid": vm.uuid,
-                "name": vm.name,
+                "uuid": uuid,
+                "name": name,
                 "output": text,
             }),
         )
@@ -3297,21 +3380,24 @@ impl Dataplane {
 
     #[doc(hidden)]
     pub fn cmd_bench_metrics(&self, vm_id: VmId) -> ApiResponse {
-        let vm = match self.vms.iter().find(|vm| vm.id == vm_id) {
-            Some(vm) => vm,
-            None => return ApiResponse::error(format!("VM {vm_id} not found")),
+        let copied;
+        let (uuid, name, data) = if let Some(vm) = self.vms.iter().find(|vm| vm.id == vm_id) {
+            copied = BenchData::new(vm);
+            (vm.uuid, &vm.name, &copied)
+        } else if let Some(vm) = self.stopped_vm(vm_id) {
+            (vm.info.uuid, &vm.info.name, &vm.bench_data)
+        } else {
+            return ApiResponse::error(format!("VM {vm_id} not found"));
         };
 
-        let memory = vm.vm.memory();
-        let num_vcpus = vm.vm.num_vcpus();
         let mut vcpus_json = Vec::new();
 
-        for vcpu_id in 0..num_vcpus {
-            let collected = hyperflux_vmm::metrics::collect_metrics_with_startup(
-                memory,
+        for (vcpu_id, block) in data.blocks.iter().enumerate() {
+            let collected = hyperflux_vmm::metrics::collect_metrics_from_block(
+                block,
                 vcpu_id as u32,
                 self.host_tsc_khz.get(),
-                Some(vm.startup_timestamps()),
+                Some(&data.startup),
             );
 
             if let Some(cm) = collected {
@@ -3471,7 +3557,7 @@ impl Dataplane {
                 vcpus_json.push(serde_json::json!({
                     "vcpu_id": cm.vcpu_id,
                     "tsc_offset": cm.tsc_offset,
-                    "host_tid": vm.vcpu_tids.get(vcpu_id),
+                    "host_tid": data.vcpu_tids.get(vcpu_id),
                     "probes": probes,
                     "deltas": cm.deltas,
                     "boot_latency_ns": cm.boot_latency_ns,
@@ -3484,8 +3570,8 @@ impl Dataplane {
             format!("Bench metrics for VM {vm_id}"),
             serde_json::json!({
                 "vm_id": vm_id,
-                "uuid": vm.uuid,
-                "name": vm.name,
+                "uuid": uuid,
+                "name": name,
                 "vcpus": vcpus_json,
             }),
         )
@@ -3578,8 +3664,7 @@ impl Dataplane {
                         });
                 let backend = vm.net_backend();
                 let backend = backend.lock().ok()?;
-                let status = backend.device_status_snapshot()?;
-                let profile = backend.device_profile_snapshot();
+                let counters = NetworkCounters::read(&backend)?;
                 let tx_activity = backend.packet_tx_activity_snapshot().map(|activity| {
                     serde_json::json!({
                         "valid": activity.valid,
@@ -3611,33 +3696,9 @@ impl Dataplane {
                         })
                         .collect::<Vec<_>>()
                 });
-                Some(serde_json::json!({
-                    "vm_id": vm.id,
-                    "ipv4": format_ipv4(vm.config.net.ipv4),
-                    "mac": format_mac(vm.config.net.mac),
-                    "mtu": status.mtu,
-                    "requested_mtu": vm.config.net.mtu,
-                    "effective_mtu": vm.config.net.effective_mtu(),
-                    "jumbo_frame": format!("{:?}", vm.config.net.jumbo_frame).to_ascii_lowercase(),
-                    "jumbo_enabled": status.mtu > NET_DEFAULT_MTU,
-                    "packet_buf_size": backend.packet_buf_size(),
-                    "state": format!("{:?}", status.state()),
-                    "link_up": status.link_up,
-                    "tx_packets": status.tx_packets,
-                    "rx_packets": status.rx_packets,
-                    "tx_bytes": status.tx_bytes,
-                    "rx_bytes": status.rx_bytes,
-                    "tx_drops": status.tx_drops,
-                    "rx_drops": status.rx_drops,
-                    "tx_invalid_desc": status.tx_invalid_desc,
-                    "rx_truncated": status.rx_truncated,
-                    "tx_ring_high_water": status.tx_ring_high_water,
-                    "rx_ring_high_water": status.rx_ring_high_water,
-                    "last_error": status.last_error,
-                    "tx_doorbells_suppressed": status.tx_doorbells_suppressed,
-                    "rx_buffer_releases": status.rx_buffer_releases,
-                    "rx_buffer_release_invalid": status.rx_buffer_release_invalid,
-                    "rx_buffer_free_empty": status.rx_buffer_free_empty,
+                let mut info = packet_vm_json(vm.id, &vm.config.net, &counters);
+                // What only a running VM has.
+                let live = serde_json::json!({
                     "tx_activity": tx_activity,
                     "packet_lanes": packet_lanes,
                     "packet_progress": {
@@ -3651,9 +3712,16 @@ impl Dataplane {
                     },
                     "packet_timer_deadline": packet_timer_deadline,
                     "vcpus": vcpus,
-                    "profile": profile.map(packet_profile_json),
-                }))
+                });
+                if let (Some(info), serde_json::Value::Object(live)) = (info.as_object_mut(), live) {
+                    info.extend(live);
+                }
+                Some(info)
             })
+            .chain(self.stopped_vms.iter().filter_map(|vm| {
+                let counters = vm.network_counters.as_ref()?;
+                Some(packet_vm_json(vm.info.id, &vm.net, counters))
+            }))
             .collect();
         #[cfg(feature = "dpdk-net")]
         let dpdk_stats = self.dpdk_backend.as_ref().map(|dpdk| {
@@ -4715,7 +4783,8 @@ impl Dataplane {
                 "policy_plan_decisions": self.policy_plan_decisions,
                 "num_vm_cores": self.vm_cores.len(),
                 "vm_cores": self.vm_cores,
-                "num_vms": self.vms.len(),
+                "num_vms": self.vms.len() + self.stopped_vms.len(),
+                "stopped_vms": self.stopped_vms.len(),
                 "recycling_vms": self.warm_pool.recycling(),
                 "running_vms": self.vms.iter().filter(|vm| vm.status == VmStatus::Running).count(),
                 "boot_pending_vms": self.vms.iter().filter(|vm| vm.status == VmStatus::BootPending).count(),
@@ -4916,44 +4985,66 @@ impl Dataplane {
     #[doc(hidden)]
     pub fn cleanup_stopped_vms(&mut self) {
         let mut unregister_ids = Vec::new();
+        let mut stopped_ids = Vec::new();
         let mut stopping_ids = Vec::new();
         for vm in &mut self.vms {
             let stopped = vm.status == VmStatus::Running && !vm.is_running();
             if !stopped && vm.status != VmStatus::Faulted {
                 continue;
             }
-            if !vm.try_reap_vcpu_threads() {
+            // A grant that is under way looks the VM up when it arrives.
+            let in_grant = (self.pending_grants.iter()).any(|grant| grant.involves(vm.id));
+            if !vm.try_reap_vcpu_threads() || (stopped && in_grant) {
                 stopping_ids.push(vm.id);
                 continue;
             }
-            unregister_ids.push(vm.id);
             vm.close_core_usage();
             if stopped {
-                // Others can have them from now on, so this VM must not release them again.
-                self.orchestrator.release_reserved_cores(&vm.reserved_cores);
-                vm.reserved_cores.clear();
-                vm.mark_stopped();
-                debug!(vm_id = vm.id, "VM detected as stopped");
+                stopped_ids.push(vm.id);
             } else {
+                unregister_ids.push(vm.id);
                 debug!(vm_id = vm.id, "Faulted VM reaped after shutdown");
             }
         }
         for vm_id in unregister_ids {
             self.unregister_vm_network(vm_id);
         }
+        for vm_id in stopped_ids {
+            self.keep_only_record(vm_id);
+        }
         for vm_id in stopping_ids {
             self.stop_remaining_vcpus(vm_id);
         }
+    }
+
+    /// Gives back all that a VM has whose vCPU threads have ended, and remembers how it went.
+    fn keep_only_record(&mut self, vm_id: VmId) {
+        let Some(vm_idx) = self.vms.iter().position(|vm| vm.id == vm_id) else {
+            return;
+        };
+        self.poll_runtime_transfers();
+        for vcpu in 0..self.vms[vm_idx].control.num_vcpus() {
+            self.close_runtime_lane(vm_idx, vcpu, "vm_stopped");
+        }
+        self.unregister_vm_network(vm_id);
+        let mut vm = self.vms.remove(vm_idx);
+        self.orchestrator.release_reserved_cores(&vm.reserved_cores);
+        vm.mark_stopped();
+        let effective_max_cores =
+            self.effective_max_cores_for(vm.config.num_vcpus, vm.allowed_cores.as_ref());
+        self.stopped_vms
+            .push(StoppedVm::new(&vm, effective_max_cores));
+        // Freeing it takes too long for this thread.
+        self.warm_pool.retire(vm);
+        debug!(vm_id, "VM has stopped");
     }
 
     /// Each vCPU keeps its core until its thread has ended or sleeps on the host.
     fn stop_remaining_vcpus(&mut self, vm_id: VmId) {
         // Commands naming this VM's threads must retire before they exit.
         self.stop_handoff_donors(Some(vm_id));
-        let in_handoff = self.pending_grants.iter().any(|grant| {
-            grant.vm_id == vm_id || grant.handoff.is_some_and(|h| h.donor.vm_id == vm_id)
-        });
-        if !in_handoff && let Some(vm_idx) = self.vms.iter().position(|vm| vm.id == vm_id) {
+        let in_grant = (self.pending_grants.iter()).any(|grant| grant.involves(vm_id));
+        if !in_grant && let Some(vm_idx) = self.vms.iter().position(|vm| vm.id == vm_id) {
             self.detach_sleeping_vcpus(vm_idx);
             self.vms[vm_idx].nudge_shutdown();
         }
