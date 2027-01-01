@@ -19,15 +19,15 @@ use hyperflux_fluxos::{serial_println, spawn_closure};
 
 hyperflux_fluxos::entry!(main);
 
-const ADDRESSES: usize = 128;
-const CONNECTIONS: usize = 2 * ADDRESSES;
+/// Each goes to its own address, because connections to one address share the requests.
+const CONNECTIONS: usize = 256;
 
 static FAILED: AtomicUsize = AtomicUsize::new(0);
 
 fn main() {
     for index in 0..CONNECTIONS {
-        let address = Ipv4Addr::new(10, 77, 0, (100 + index % ADDRESSES) as u8);
-        let nobody = SocketAddrV4::new(address, 1 + (index / ADDRESSES) as u16);
+        let address = Ipv4Addr::new(10, 77, 1 + (index / 128) as u8, (index % 128) as u8);
+        let nobody = SocketAddrV4::new(address, 1);
         spawn_closure(Box::new(move || {
             let error = TcpStream::connect(nobody).err();
             assert_eq!(error, Some(NetError::HostUnreachable));
