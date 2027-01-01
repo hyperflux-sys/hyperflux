@@ -15,14 +15,14 @@
 #define CHECK(condition) \
   if (!(condition)) return __LINE__
 
-/* Of `before_main.rs`. The functions are not in the order in which they must run. */
+/* Of `before_and_after_main.rs`. The functions are not in the order in which they must run. */
 void ran_before_main(int priority);
 
 __attribute__((constructor)) static void run_last(void) { ran_before_main(0); }
 __attribute__((constructor(200))) static void run_second(void) { ran_before_main(200); }
 __attribute__((constructor(101))) static void run_first(void) { ran_before_main(101); }
 
-/* They run in the opposite order. */
+/* Also of `before_and_after_main.rs`. They run in the opposite order. */
 void ran_after_main(int priority);
 
 __attribute__((destructor(101))) static void end_last(void) { ran_after_main(101); }

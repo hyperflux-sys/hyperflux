@@ -26,7 +26,7 @@ extern "C" fn use_std(count: c_int, arguments: *const *const c_char, env: *const
     thread::spawn(|| ran_before_main(300)).join().unwrap();
 }
 
-pub fn functions() {
+pub fn check_before() {
     // The last one has no priority.
     assert_eq!(*RAN.lock().unwrap(), [101, 200, 300, 0]);
 }

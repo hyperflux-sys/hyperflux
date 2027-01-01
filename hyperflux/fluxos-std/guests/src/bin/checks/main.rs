@@ -15,7 +15,7 @@ use std::sync::{Arc, Barrier, Condvar, LazyLock, Mutex, Once, OnceLock, RwLock, 
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-mod before_main;
+mod before_and_after_main;
 mod c;
 mod files;
 mod random;
@@ -27,7 +27,7 @@ const SHORT: Duration = Duration::from_millis(5);
 
 fn main() {
     let checks: &[(&str, fn())] = &[
-        ("functions before main", before_main::functions),
+        ("functions before main", before_and_after_main::check_before),
         ("arguments and environment", arguments_and_environment),
         ("standard streams", standard_streams),
         ("floating point", floating_point),
