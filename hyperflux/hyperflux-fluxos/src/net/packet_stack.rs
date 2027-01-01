@@ -6,6 +6,7 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::mem::MaybeUninit;
+use core::ops::Bound;
 use core::sync::atomic::{AtomicUsize, Ordering};
 #[cfg(test)]
 use hyperflux_common::NET_PACKET_BUF_SIZE;
@@ -867,6 +868,16 @@ impl TcpConn {
             self.state,
             TcpState::SynReceived | TcpState::FinWait2 | TcpState::TimeWait | TcpState::Closed
         )
+    }
+
+    /// The program is done with the connection, but the peer has not received everything
+    /// that was sent, or not the end of it.
+    fn has_undelivered_data(&self) -> bool {
+        self.tx_close_pending
+            || matches!(
+                self.state,
+                TcpState::FinWait1 | TcpState::Closing | TcpState::LastAck
+            )
     }
 
     /// Nobody can read any more, and everything that was sent still has to arrive.
@@ -1930,6 +1941,48 @@ impl FluxTcpStack {
     fn close_inner(&self, conn_id: u32, now_us: u64) -> Option<FlowKey> {
         let conn = self.conn_ref(conn_id)?;
         self.close_conn(&conn, now_us)
+    }
+
+    /// Closes every listener and every connection that the program has open.
+    pub(crate) fn close_all(&self, now_us: u64) {
+        loop {
+            let listener = self.maps.lock().listeners.keys().next().copied();
+            let Some(listener_id) = listener else {
+                break;
+            };
+            let _ = self.close_listener_inner(listener_id, now_us);
+        }
+        self.any_conn(|conn| {
+            if conn.lock().held {
+                self.close_conn(conn, now_us);
+            }
+            false
+        });
+    }
+
+    /// Whether the peers have received everything that was sent on closed connections, and
+    /// no frame waits for room in the TX ring.
+    pub(crate) fn everything_is_delivered(&self) -> bool {
+        !self.any_conn(|conn| conn.lock().has_undelivered_data()) && !self.pending_tx()
+    }
+
+    /// Whether `check` is true for a connection. It may lock the connection: the maps are
+    /// not locked meanwhile.
+    fn any_conn(&self, mut check: impl FnMut(&Arc<SpinLock<TcpConn>>) -> bool) -> bool {
+        let next = |after: Option<u32>| {
+            let from = after.map_or(Bound::Unbounded, Bound::Excluded);
+            let maps = self.maps.lock();
+            let (id, conn) = maps.conns.range((from, Bound::Unbounded)).next()?;
+            Some((*id, Arc::clone(conn)))
+        };
+        let mut last = None;
+        while let Some((id, conn)) = next(last) {
+            if check(&conn) {
+                return true;
+            }
+            last = Some(id);
+        }
+        false
     }
 
     fn close_conn(&self, conn: &Arc<SpinLock<TcpConn>>, now_us: u64) -> Option<FlowKey> {
@@ -5448,6 +5501,53 @@ mod tests {
         assert_eq!(sent_flags(&stack), [TCP_RST | TCP_ACK]);
         run_timers(&stack, 2 * DAY);
         assert_eq!(conn_count(&stack), 0);
+    }
+
+    #[test]
+    fn closing_everything_waits_until_the_peer_has_it() {
+        let mut stack = FluxTcpStack::new(config());
+        let (_listener, conn, server_next) = establish_passive(&mut stack, 1);
+        assert!(stack.everything_is_delivered());
+        assert_eq!(stack.try_send(conn, b"the end", 30), Ok(Some(7)));
+        stack.close_all(40);
+        assert_eq!(conn_state(&stack, conn), TcpState::FinWait1);
+        assert!(!stack.everything_is_delivered(), "frames wait to be sent");
+        stack.clear_pending_tx_for_test();
+        assert!(
+            !stack.everything_is_delivered(),
+            "the peer has not answered"
+        );
+
+        let ack_data = tcp_test_frame(CLIENT_ISN + 1, server_next + 7, TCP_ACK, &[], None);
+        assert!(stack.process_frame(&ack_data, 50));
+        assert!(!stack.everything_is_delivered(), "the end is not confirmed");
+        let ack_end = tcp_test_frame(CLIENT_ISN + 1, server_next + 8, TCP_ACK, &[], None);
+        assert!(stack.process_frame(&ack_end, 60));
+        assert_eq!(conn_state(&stack, conn), TcpState::FinWait2);
+        assert!(stack.everything_is_delivered());
+
+        // Nobody can connect any more.
+        let syn = from_client_port(
+            tcp_test_frame(CLIENT_ISN, 0, TCP_SYN, &[], Some(1460)),
+            CLIENT_PORT + 1,
+        );
+        stack.process_frame(&syn, 70);
+        assert_eq!(conn_count(&stack), 1);
+    }
+
+    #[test]
+    fn closing_everything_resets_what_nobody_accepted() {
+        let stack = FluxTcpStack::new(config());
+        stack.listen(SERVER_PORT, 1).unwrap();
+        let syn = tcp_test_frame(CLIENT_ISN, 0, TCP_SYN, &[], Some(1460));
+        assert!(stack.process_frame(&syn, 10));
+        let syn_ack = stack.pop_pending_tx_frame_for_test().unwrap();
+        let server_next = parse_tcp_packet(&syn_ack).unwrap().tcp.seq + 1;
+        let ack = tcp_test_frame(CLIENT_ISN + 1, server_next, TCP_ACK, &[], None);
+        assert!(stack.process_frame(&ack, 20));
+        stack.close_all(30);
+        assert_eq!(sent_flags(&stack), [TCP_RST | TCP_ACK]);
+        assert!(stack.everything_is_delivered());
     }
 
     #[test]

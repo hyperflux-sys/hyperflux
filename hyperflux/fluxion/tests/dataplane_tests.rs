@@ -3222,6 +3222,7 @@ fn wake_when_possible(dataplane: &mut Dataplane, vcpu_id: usize, core_id: usize)
     assert!(
         wait_until(Duration::from_secs(5), || {
             dataplane.test_poll_pending_grants();
+            dataplane.cleanup_stopped_vms();
             dataplane.rebuild_free_core_pool();
             dataplane.free_core_scratch.contains(core_id)
                 && dataplane.wake_vcpu(0, vcpu_id, core_id)

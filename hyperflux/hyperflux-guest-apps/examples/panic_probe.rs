@@ -1,5 +1,5 @@
 //! Panics while a thread on another vCPU keeps running guest code, so only the
-//! host can end that vCPU.
+//! host can end that vCPU. With the argument `return`, `main` returns instead.
 
 #![no_std]
 #![no_main]
@@ -7,6 +7,7 @@
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
 
+use hyperflux_fluxos::fluxos::runtime;
 use hyperflux_fluxos::time::Deadline;
 use hyperflux_fluxos::{serial_println, spawn};
 
@@ -32,5 +33,8 @@ fn main() {
         "panic_probe: other vCPU busy: {}",
         SPINNING.load(Ordering::Acquire)
     );
+    if runtime::args().any(|arg| arg == "return") {
+        return;
+    }
     panic!("panic_probe: on purpose");
 }

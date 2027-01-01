@@ -132,7 +132,7 @@ In another terminal, start a VM and read its output:
 ctl="hyperflux/target/release/hf-ctl --socket /tmp/fluxion.sock"
 $ctl run --config configs/hyperflux/single-vm.toml
 $ctl serial-output --name example    # the guest's output ends with "many_threads final counter: 320"
-$ctl list
+$ctl list                            # the VM has stopped, because its program has ended
 $ctl destroy --name example
 ```
 

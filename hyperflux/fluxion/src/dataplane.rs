@@ -2537,6 +2537,9 @@ impl Dataplane {
         if self.vms[vm_idx].status == VmStatus::Faulted {
             return ApiResponse::error(format!("VM {vm_id} is faulted; destroy it before reuse"));
         }
+        if self.vms[vm_idx].status == VmStatus::Stopped {
+            return ApiResponse::error(format!("VM {vm_id} has stopped and needs no cores"));
+        }
 
         let new_allowed = match self.parse_allowed_cores_spec(allowed_cores.as_deref()) {
             Ok(allowed_cores) => allowed_cores,
@@ -2714,7 +2717,7 @@ impl Dataplane {
 
         for vm in &self.vms {
             let existing = &vm.config.net;
-            if existing.mode != hyperflux_vmm::VmNetMode::Packet {
+            if existing.mode != hyperflux_vmm::VmNetMode::Packet || vm.status == VmStatus::Stopped {
                 continue;
             }
             if existing.ipv4 == net.ipv4 {
@@ -4926,8 +4929,10 @@ impl Dataplane {
             unregister_ids.push(vm.id);
             vm.close_core_usage();
             if stopped {
-                vm.set_status(VmStatus::Stopped);
-                vm.running_since = None;
+                // Others can have them from now on, so this VM must not release them again.
+                self.orchestrator.release_reserved_cores(&vm.reserved_cores);
+                vm.reserved_cores.clear();
+                vm.mark_stopped();
                 debug!(vm_id = vm.id, "VM detected as stopped");
             } else {
                 debug!(vm_id = vm.id, "Faulted VM reaped after shutdown");

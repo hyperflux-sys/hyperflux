@@ -22,9 +22,11 @@ also enter scheduler-owned wake handling.
 - `ManagedVm.vm` must be declared before `control` for drop safety. A VM may only be
   freed when all its vCPU threads have exited, and a warm shell only be reused when they
   have parked. Repeatedly abort kFlux waiters and signal threads until then.
-- A guest that stops its own VM (panic, KVM shutdown, vCPU error) ends only one vCPU
-  thread. `cleanup_stopped_vms()` ends the others from the slow pass without waiting
-  for them; each keeps its core until it is gone or sleeps in the host.
+- A VM that stops by itself (the program ended, panic, KVM shutdown, vCPU error) ends
+  only one vCPU thread. `cleanup_stopped_vms()` ends the others from the slow pass
+  without waiting for them; each keeps its core until it is gone or sleeps in the host.
+- Then the VM is `Stopped`: its cores, its guarantee and its network addresses are free
+  for others. Its name, output, metrics and `VmInfo::ending` stay until `destroy`.
 - SIGTERM and SIGINT request the same orderly teardown as the `shutdown`
   command; a second signal ends the process at once. Teardown frees every VM's
   memory and can take seconds, so stop tooling should wait for the daemon to

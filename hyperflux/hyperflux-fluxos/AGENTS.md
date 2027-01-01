@@ -77,9 +77,16 @@ early boot derives vCPU identity from the initial stack.
 ## Boot and memory
 
 `entry!(main)` clears BSS, initializes runtime state, and runs main as a uThread.
-Returning main signals VM shutdown. A panic in any thread prints its message and
-stops the whole VM. Applications using it must not define a second
-`_start` or panic handler; see [guest apps](../hyperflux-guest-apps/AGENTS.md).
+Applications using it must not define a second `_start` or panic handler; see
+[guest apps](../hyperflux-guest-apps/AGENTS.md). A panic in any thread prints its message
+and stops the whole VM.
+
+When main returns, the program ends and its VM with it, by `src/ending.rs`: the other
+threads stop at their next wait, FluxOS closes all connections, and the VM stays for up
+to a second until the peers have received everything.
+
+- Threads stop in `park_current`. Only the packet workers wait without it.
+- Code that runs then must take no guest `Mutex`: a stopped thread may hold it.
 
 [`fluxos.ld`](fluxos.ld) is the linker script for every guest. `build.rs` writes it
 to `OUT_DIR` and adds that directory to the linker search path of each binary that
@@ -150,8 +157,8 @@ feature none of it is in a guest, and that must stay so: put new code, fields of
 - FluxOS code can run where no thread does, and must not use thread-local variables.
   All vCPUs start with the same spare block, only so that a panic there can be reported.
   After a vCPU has run a thread, a panic outside of threads uses that thread's variables.
-- `main` returning, or `exit(0)`, ends the VM like returning from `entry!(main)` does,
-  and another status counts as a crash. Other threads run until the VM is gone.
+- `main` returning, or `exit`, ends the VM like returning from `entry!(main)` does, after
+  the functions that are registered to run then. The host gets the exit status.
 - Of the code for `std`, only `src/fs.rs` and the text of one error in the library know
   that files come from attached directories. Keep it so: another filesystem is to take
   their place.

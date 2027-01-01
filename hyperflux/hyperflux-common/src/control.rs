@@ -232,13 +232,13 @@ pub const VCPU_BOOT_STACK_SIZE: u64 = 0x4000;
 pub const CONTROL_PORT: u16 = 0x510;
 
 /// I/O port for explicit VM shutdown (guest -> host).
-/// The guest writes one of the `SHUTDOWN_CODE_*` bytes.
+/// The guest writes two bytes: one of the `SHUTDOWN_CODE_*`, and the exit status.
 pub const SHUTDOWN_PORT: u16 = 0x520;
 
-/// `main()` returned.
-pub const SHUTDOWN_CODE_OK: u8 = 0;
+/// The program ended: `main()` returned or a thread called `exit`.
+pub const SHUTDOWN_CODE_EXIT: u8 = 0;
 
-/// The guest panicked. Its message is on the serial port.
+/// The guest panicked. Its message is on the serial port, and the exit status is 0.
 pub const SHUTDOWN_CODE_PANIC: u8 = 1;
 
 /// I/O port of the host's wall clock (host -> guest). One read of two 32-bit

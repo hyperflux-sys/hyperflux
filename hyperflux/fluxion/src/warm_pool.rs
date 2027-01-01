@@ -9,7 +9,7 @@
 
 use std::os::unix::thread::JoinHandleExt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Barrier, Condvar, Mutex, mpsc};
+use std::sync::{Arc, Barrier, Condvar, Mutex, OnceLock, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -22,7 +22,9 @@ use hyperflux_vmm::vm::{Vm, VmConfig};
 use hyperflux_vmm::{AttachedDirState, ForcedPreemption, HostTscKHz, HostTscSource};
 use tracing::{debug, info, warn};
 
-use crate::managed_vm::{ExplicitWakeTrace, ManagedVm, PacketSameCoreResumeEvent, VmStatus};
+use crate::managed_vm::{
+    ExplicitWakeTrace, ManagedVm, PacketSameCoreResumeEvent, VmEnding, VmStatus,
+};
 use crate::topology::set_thread_affinity_to_cores;
 
 const PERSISTENT_THREAD_WAKE_RETRY_SLICE: Duration = Duration::from_micros(25);
@@ -89,6 +91,7 @@ where
 pub struct SharedVcpuState {
     pub vm_id: usize,
     pub shutdown: Arc<AtomicBool>,
+    pub ending: Arc<OnceLock<VmEnding>>,
     pub control: Arc<ControlPlane>,
     pub serial_output: Arc<Mutex<Vec<u8>>>,
     pub net: NetBackendHandle,
@@ -413,6 +416,7 @@ fn persistent_vcpu_loop(
             let guard = shared_state.lock().unwrap();
             guard.as_ref().map(|s| SharedVcpuState {
                 shutdown: s.shutdown.clone(),
+                ending: s.ending.clone(),
                 vm_id: s.vm_id,
                 control: s.control.clone(),
                 serial_output: s.serial_output.clone(),
@@ -453,6 +457,7 @@ fn persistent_vcpu_loop(
                     state.vm_id,
                     &mut vcpu,
                     state.shutdown,
+                    state.ending,
                     state.control,
                     state.serial_output,
                     state.net,

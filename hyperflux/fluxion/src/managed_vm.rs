@@ -10,7 +10,7 @@ use std::path::Path;
 #[cfg(any(test, feature = "testing"))]
 use std::sync::atomic::AtomicU32;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -94,12 +94,25 @@ pub enum VmStatus {
     Running,
     /// VM hit a host-detected fault and has been quarantined.
     Faulted,
-    /// VM has stopped.
+    /// The VM has stopped and has given back its cores and its network addresses. What is
+    /// left is for those who want to know how it went, until they destroy it.
     Stopped,
 }
 
-/// The latest panic message in a guest's serial output, for the log. The guest
-/// controls the text, so log it escaped.
+/// How a VM stopped by itself. The record of the VM keeps it until someone destroys it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "reason", rename_all = "snake_case")]
+pub enum VmEnding {
+    /// The program returned from `main` or called `exit`.
+    Exited { status: u8 },
+    /// A thread of the program panicked or aborted.
+    Panicked { message: String },
+    /// The CPU or KVM could not go on.
+    Crashed { message: String },
+}
+
+/// The latest panic message in a guest's serial output. The guest controls the text, so
+/// log it escaped.
 fn last_panic_message(serial_output: &[u8]) -> String {
     const MARKER: &[u8] = b"PANIC: ";
     const MAX_LEN: usize = 1024;
@@ -150,6 +163,9 @@ pub struct VmInfo {
     pub forced_preemption: Vec<ForcedPreemptionStats>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fault: Option<VmFaultInfo>,
+    /// How it ended, if the status is `Stopped`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ending: Option<VmEnding>,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -496,6 +512,8 @@ pub struct ManagedVm {
     /// Raw host-side startup markers and benchmark provenance.
     startup_timestamps: StartupHostTimestamps,
     pub fault: Option<VmFaultInfo>,
+    /// The vCPU thread that stops the VM sets it before the shutdown flag. The first counts.
+    ending: Arc<OnceLock<VmEnding>>,
     /// Shared shutdown flag for vCPU threads.
     shutdown: Arc<AtomicBool>,
     /// Pending forced-preempt requests, consumed by the owner vCPU threads.
@@ -879,6 +897,7 @@ impl ManagedVm {
             scheduling,
             startup_timestamps: StartupHostTimestamps::default(),
             fault: None,
+            ending: Arc::default(),
             shutdown: Arc::new(AtomicBool::new(false)),
             forced_preemption: Arc::new(ForcedPreemption::new(num_vcpus)),
             vcpu_handles: Vec::new(),
@@ -990,6 +1009,7 @@ impl ManagedVm {
             scheduling,
             startup_timestamps: StartupHostTimestamps::default(),
             fault: None,
+            ending: Arc::default(),
             shutdown: Arc::new(AtomicBool::new(false)),
             forced_preemption: Arc::new(ForcedPreemption::new(num_vcpus)),
             vcpu_handles: Vec::new(),
@@ -1323,6 +1343,7 @@ impl ManagedVm {
 
         // Shared state across all vCPU threads
         let shutdown = self.shutdown.clone();
+        let ending = self.ending.clone();
         let control = self.control.clone();
         let serial_output = self.serial_output.clone();
         let kflux = self.kflux.clone();
@@ -1356,6 +1377,7 @@ impl ManagedVm {
         for vcpu in vcpus.drain(..) {
             let vcpu_id = vcpu.id();
             let shutdown = shutdown.clone();
+            let ending = ending.clone();
             let control = control.clone();
             let serial_output = serial_output.clone();
             let kflux = kflux.clone();
@@ -1462,6 +1484,7 @@ impl ManagedVm {
                         vm_id,
                         &mut vcpu,
                         shutdown,
+                        ending,
                         control,
                         serial_output,
                         net,
@@ -1712,6 +1735,7 @@ impl ManagedVm {
             *thread.shared_state.lock().unwrap() = Some(SharedVcpuState {
                 vm_id: self.id,
                 shutdown: self.shutdown.clone(),
+                ending: self.ending.clone(),
                 control: self.control.clone(),
                 serial_output: self.serial_output.clone(),
                 net: self.vm.net_backend(),
@@ -2063,6 +2087,7 @@ impl ManagedVm {
         vm_id: usize,
         vcpu: &mut hyperflux_vmm::vcpu::VCpu,
         shutdown: Arc<AtomicBool>,
+        ending: Arc<OnceLock<VmEnding>>,
         control: Arc<ControlPlane>,
         serial_output: Arc<std::sync::Mutex<Vec<u8>>>,
         net: NetBackendHandle,
@@ -2098,6 +2123,10 @@ impl ManagedVm {
                 &kflux_waiter_ready,
             )
         };
+        let stop_vm = |how: VmEnding| {
+            let _ = ending.set(how);
+            shutdown.store(true, Ordering::Release);
+        };
         loop {
             // Test-only deterministic seam for requests delivered after a VM
             // exit but before the owner thread re-enters KVM_RUN.
@@ -2130,7 +2159,9 @@ impl ManagedVm {
                             error = %error,
                             "failed to inject forced-preempt interrupt"
                         );
-                        shutdown.store(true, Ordering::Release);
+                        stop_vm(VmEnding::Crashed {
+                            message: format!("KVM could not interrupt vCPU {vcpu_id}: {error}"),
+                        });
                         break;
                     }
                     forced_preemption.record_injected_interrupt(vcpu_id);
@@ -2193,12 +2224,16 @@ impl ManagedVm {
                         {
                             let _ = wait_for_wake(observed_seq);
                         }
-                    } else if port == SHUTDOWN_PORT && data.first() == Some(&SHUTDOWN_CODE_PANIC) {
-                        // Only a panic ends a managed VM. After `main()` returns it
-                        // idles until it is destroyed.
-                        let panic = last_panic_message(&serial_output.lock().unwrap());
-                        warn!(vm_id, vcpu_id, ?panic, "guest panicked; stopping the VM");
-                        shutdown.store(true, Ordering::Release);
+                    } else if port == SHUTDOWN_PORT {
+                        if data.first() == Some(&SHUTDOWN_CODE_PANIC) {
+                            let message = last_panic_message(&serial_output.lock().unwrap());
+                            warn!(vm_id, vcpu_id, panic = ?message, "guest panicked; stopping the VM");
+                            stop_vm(VmEnding::Panicked { message });
+                        } else {
+                            let status = data.get(1).copied().unwrap_or(0);
+                            info!(vm_id, status, "the program ended; stopping the VM");
+                            stop_vm(VmEnding::Exited { status });
+                        }
                         break;
                     } else if port == ATTACHED_DIR_PORT {
                         let mut call = PreemptibleCall {
@@ -2340,7 +2375,9 @@ impl ManagedVm {
                             "guest vCPU reported KVM shutdown; failed to read registers"
                         ),
                     }
-                    shutdown.store(true, Ordering::Release);
+                    stop_vm(VmEnding::Crashed {
+                        message: format!("vCPU {vcpu_id} had a fault that the guest cannot handle"),
+                    });
                     break;
                 }
                 Ok(VcpuRunResult::IrqWindowOpen) => continue,
@@ -2352,7 +2389,9 @@ impl ManagedVm {
                 ) => {}
                 Err(e) => {
                     error!(vm_id, vcpu_id, error = %e, "vCPU error");
-                    shutdown.store(true, Ordering::Release);
+                    stop_vm(VmEnding::Crashed {
+                        message: format!("KVM could not run vCPU {vcpu_id}: {e}"),
+                    });
                     break;
                 }
             }
@@ -2954,17 +2993,7 @@ impl ManagedVm {
             uuid: self.uuid,
             name: self.name.clone(),
             labels: self.labels.clone(),
-            status: if self.status == VmStatus::Faulted {
-                VmStatus::Faulted
-            } else if self.is_running() {
-                VmStatus::Running
-            } else if self.status == VmStatus::BootPending {
-                VmStatus::BootPending
-            } else if self.status == VmStatus::Created {
-                VmStatus::Created
-            } else {
-                VmStatus::Stopped
-            },
+            status: self.status,
             priority: self.priority,
             guaranteed_cores: self.scheduling.guaranteed_cores,
             spinning_vcpus: self.config.spinning_vcpus,
@@ -2987,6 +3016,14 @@ impl ManagedVm {
                 .load(Ordering::Acquire),
             forced_preemption: self.forced_preemption.stats(),
             fault: self.fault.clone(),
+            ending: (self.status == VmStatus::Stopped).then(|| {
+                self.ending
+                    .get()
+                    .cloned()
+                    .unwrap_or_else(|| VmEnding::Crashed {
+                        message: "a vCPU could not go on; Fluxion's log has the reason".to_string(),
+                    })
+            }),
         }
     }
 

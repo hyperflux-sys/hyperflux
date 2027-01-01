@@ -4018,11 +4018,25 @@ pub(crate) fn complete_runtime_yield_checkpoint() -> bool {
 }
 
 pub(crate) fn park_current(timeout: Option<Duration>) -> bool {
-    park_current_with_reason(timeout, ThreadBlockReason::Generic)
+    let timed_out = park_current_with_reason(timeout, ThreadBlockReason::Generic);
+    crate::ending::stop_if_program_is_over();
+    timed_out
 }
 
 pub(crate) fn park_current_external_io(timeout: Option<Duration>) -> bool {
-    park_current_with_reason(timeout, ThreadBlockReason::ExternalIo)
+    let timed_out = park_current_with_reason(timeout, ThreadBlockReason::ExternalIo);
+    crate::ending::stop_if_program_is_over();
+    timed_out
+}
+
+/// For a packet worker, which has to go on while the program ends.
+pub(crate) fn park_packet_worker() {
+    let _ = park_current_with_reason(None, ThreadBlockReason::ExternalIo);
+}
+
+/// For a thread that the end of the program has stopped.
+pub(crate) fn park_stopped() {
+    let _ = park_current_with_reason(None, ThreadBlockReason::Generic);
 }
 
 fn park_current_with_reason(timeout: Option<Duration>, reason: ThreadBlockReason) -> bool {

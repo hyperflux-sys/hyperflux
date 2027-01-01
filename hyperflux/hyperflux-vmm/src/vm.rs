@@ -376,8 +376,10 @@ const SERIAL_PORT: u16 = 0x3f8;
 /// Reason why the VM stopped running.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ShutdownReason {
-    /// The guest's `main()` returned.
+    /// The program ended normally, with status 0.
     Halted,
+    /// The program ended with this status, which is not 0.
+    Failed(u8),
     /// The guest panicked. The serial output has the message.
     Panicked,
     /// Guest triggered a shutdown (e.g., triple fault).
@@ -1059,7 +1061,10 @@ impl Vm {
                                             Some(if data.first() == Some(&SHUTDOWN_CODE_PANIC) {
                                                 ShutdownReason::Panicked
                                             } else {
-                                                ShutdownReason::Halted
+                                                match data.get(1) {
+                                                    None | Some(0) => ShutdownReason::Halted,
+                                                    Some(&status) => ShutdownReason::Failed(status),
+                                                }
                                             });
                                     }
                                     shutdown.store(true, Ordering::Release);

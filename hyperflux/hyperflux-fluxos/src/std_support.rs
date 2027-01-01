@@ -10,20 +10,20 @@ use core::alloc::{GlobalAlloc, Layout};
 use core::ffi::{c_char, c_int, c_void};
 use core::mem::MaybeUninit;
 use core::num::NonZeroI32;
-use core::ptr::{addr_of, null_mut};
-use core::sync::atomic::{AtomicPtr, AtomicU8, AtomicU32, AtomicUsize, Ordering};
+use core::ptr::addr_of;
+use core::sync::atomic::{AtomicU8, AtomicU32, AtomicUsize, Ordering};
 use core::time::Duration;
 
-use hyperflux_common::{NetError, PAGE_SIZE, SHUTDOWN_CODE_OK, SHUTDOWN_CODE_PANIC};
+use hyperflux_common::{NetError, PAGE_SIZE, SHUTDOWN_CODE_PANIC};
 
+use crate::ending;
 use crate::fluxos::runtime;
 use crate::fs;
 use crate::global_heap::HEAP_ALLOCATOR;
 use crate::net::{
     self, PollError, PollEvent, PollWaker, Poller, SocketAddrV4, TcpListener, TcpStream,
 };
-use crate::sched::current_thread_ptr;
-use crate::thread::{JoinHandle, Thread};
+use crate::thread::JoinHandle;
 use crate::time::Instant;
 
 /// The number is from `abi.rs`.
@@ -103,8 +103,7 @@ unsafe fn run_functions_before_main() {
 }
 
 /// Calls the functions that are registered to run when the program ends, for example in
-/// C with `__attribute__((destructor))`. Does not return to a second thread that wants
-/// to end the program.
+/// C with `__attribute__((destructor))`. Only for the thread that ends the program.
 fn run_functions_after_main() {
     type AfterMain = unsafe extern "C" fn();
     unsafe extern "C" {
@@ -112,17 +111,10 @@ fn run_functions_after_main() {
         static __fluxos_fini_array_start: [AfterMain; 0];
         static __fluxos_fini_array_end: [AfterMain; 0];
     }
-    /// The thread that ends the program.
-    static ENDING: AtomicPtr<Thread> = AtomicPtr::new(null_mut());
     /// How many functions it has called. One of them may end the program again, and then
     /// the ones after it are still to run.
     static CALLED: AtomicUsize = AtomicUsize::new(0);
 
-    let this = current_thread_ptr();
-    let first = ENDING.compare_exchange(null_mut(), this, Ordering::Relaxed, Ordering::Relaxed);
-    if first.is_err_and(|ending| ending != this) {
-        wait_forever();
-    }
     let start = addr_of!(__fluxos_fini_array_start).cast::<AfterMain>();
     let end = addr_of!(__fluxos_fini_array_end).cast::<AfterMain>();
     let count = (end as usize - start as usize) / size_of::<AfterMain>();
@@ -133,32 +125,22 @@ fn run_functions_after_main() {
     }
 }
 
-/// For a thread of a program that has ended. Fluxion keeps the VM until it is destroyed,
-/// and must be able to take the core.
-fn wait_forever() -> ! {
-    loop {
-        crate::thread::park();
-    }
-}
-
 #[unsafe(no_mangle)]
 extern "C" fn fluxos_abort() -> ! {
+    ending::ignore_crash_if_program_is_over();
     // The caller has printed why. A preemption would set this thread aside and
     // leave the VM running.
     crate::interrupts::local_irq_disable();
-    crate::signal_shutdown(SHUTDOWN_CODE_PANIC);
+    crate::signal_shutdown(SHUTDOWN_CODE_PANIC, 0);
     crate::__fluxos_halt_forever()
 }
 
 #[unsafe(no_mangle)]
 extern "C" fn fluxos_exit(status: i32) -> ! {
+    ending::begin();
     run_functions_after_main();
-    if status != 0 {
-        crate::serial_println!("PANIC: the program ended with status {status}");
-        fluxos_abort();
-    }
-    crate::signal_shutdown(SHUTDOWN_CODE_OK);
-    wait_forever()
+    // As on Linux, the lowest eight bits count.
+    ending::finish(status as u8)
 }
 
 #[unsafe(no_mangle)]

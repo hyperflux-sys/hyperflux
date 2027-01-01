@@ -74,7 +74,8 @@ arguments and environment variables: use `std::env` or `getenv`.
 Functions that are registered to run at the end, for example with
 `__attribute__((destructor))`, run in the opposite order when `main` returns or a thread
 calls `std::process::exit`, whatever the status. They do not run after a panic or
-`abort`. The VM is there until the last one returns.
+`abort`. Other threads run until the last one returns. Then the VM stops, and
+`hf-ctl list` shows the exit status, of which the lowest eight bits count, as on Linux.
 
 The package `inventory` from crates.io does not know FluxOS. It compiles, but registers
 nothing, and its lists are empty.
@@ -124,8 +125,8 @@ VM without one gets `ErrorKind::NetworkUnreachable`. The differences:
   accept `fluxos_unsupported_net_lookup_host`.
 - FluxOS sends everything at once, as if `set_nodelay(true)` was always on. Options for
   TTL, linger and keepalive are unsupported operations.
-- When the program ends, the VM still delivers what was sent on closed connections, until
-  it is destroyed. It does not close connections that are still open then.
+- When the program ends, FluxOS closes the connections that are still open. The VM stays
+  for up to a second until the peers have received everything that was sent.
 
 Each thread that waits for the network needs its stack, but no core. One thread can also
 wait for many connections, with `std::os::fluxos::net`. That is meant for libraries such as
