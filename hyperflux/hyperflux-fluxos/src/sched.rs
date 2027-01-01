@@ -213,10 +213,10 @@ impl StackDiagRing {
     }
 }
 
-struct SchedulerPreemptGuard;
+pub(crate) struct SchedulerPreemptGuard;
 
 impl SchedulerPreemptGuard {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         crate::percpu::preempt_disable();
         Self
     }
@@ -1202,6 +1202,9 @@ pub struct Scheduler {
     // handoff/lifecycle cases, not a general run queue.
     local_handoff_queue: ThreadBatch,
     post_switch_defer_ready: bool,
+    // The thread gives way for an interrupt that came while it could not be
+    // interrupted. It switches like one that yields, so `resume_kind` does not tell.
+    post_switch_interrupted: bool,
     // Other vCPUs write this when they wake or steal threads. It has its own cache line,
     // because the scheduler loop reads the fields around it.
     metrics: CachePadded<SpinLock<SchedulerMetricsState>>,
@@ -1256,6 +1259,7 @@ impl Scheduler {
             park_requested: false,
             local_handoff_queue: ThreadBatch::new(),
             post_switch_defer_ready: false,
+            post_switch_interrupted: false,
             metrics: CachePadded::new(SpinLock::new(SchedulerMetricsState::new())),
             park_request_observed_tsc: 0,
             resident_accounted: false,
@@ -1786,6 +1790,7 @@ impl Scheduler {
         self.set_parked_draining(false);
         self.local_handoff_queue = ThreadBatch::new();
         self.post_switch_defer_ready = false;
+        self.post_switch_interrupted = false;
         self.metrics = CachePadded::new(SpinLock::new(SchedulerMetricsState::new()));
         self.park_request_observed_tsc = 0;
         self.runtime_yield_generation = 1;
@@ -3168,6 +3173,8 @@ impl Scheduler {
         let mut polls_with_nothing_ready = false;
         let post_switch_defer_ready = self.post_switch_defer_ready;
         self.post_switch_defer_ready = false;
+        let post_switch_interrupted = self.post_switch_interrupted;
+        self.post_switch_interrupted = false;
         // Snapshot the self-published post-switch state while the owner pointer
         // is still visible, then clear ownership before handling Blocked.
         // Unparks that arrive after this point may enqueue remotely instead of
@@ -3206,32 +3213,24 @@ impl Scheduler {
                     self.release_dead_thread(current);
                 }
                 ThreadState::Ready => {
-                    let returned_from_async_interrupt =
-                        (*current).resume_kind == ThreadResumeKind::AsyncInterrupt;
+                    let interrupted = post_switch_interrupted
+                        || (*current).resume_kind == ThreadResumeKind::AsyncInterrupt;
                     // An interrupted thread has had its turn, so what became
-                    // ready meanwhile goes first. That includes threads whose
-                    // sleep is over and the network worker, which are only
-                    // queued when the scheduler looks for them.
-                    if returned_from_async_interrupt {
-                        let _ = self.service_timeouts();
-                        if crate::net::packet_softirq_needed(self.vcpu_id) {
-                            crate::net::packet_softirq_schedule_if_pending(
-                                crate::net::PacketSoftirqReason::BeforeDequeue,
-                                self.vcpu_id,
-                            );
-                        }
+                    // ready meanwhile goes first.
+                    if interrupted {
+                        self.queue_what_became_ready();
                     }
                     let ready_work_waiting =
                         self.has_queued_work() || !self.local_handoff_queue.is_empty();
                     if should_defer_ready_resume(
                         post_switch_defer_ready,
                         resumed_from_async_interrupt,
-                        returned_from_async_interrupt,
+                        interrupted,
                         ready_work_waiting,
                     ) {
                         Self::finish_thread_handoff(current);
                         self.enqueue_deferred_ready(current);
-                    } else if returned_from_async_interrupt {
+                    } else if interrupted {
                         Self::finish_thread_handoff(current);
                         self.enqueue_preempted(current);
                     } else {
@@ -3262,6 +3261,24 @@ impl Scheduler {
             }
         }
         polls_with_nothing_ready
+    }
+
+    /// Queues the threads whose sleep is over and those whose packets have arrived. Nobody
+    /// notices either while a thread computes.
+    fn queue_what_became_ready(&mut self) {
+        let _ = self.service_timeouts();
+        // The network worker would wake the threads only once it runs, and then they would
+        // queue behind the interrupted one. If the host wants the core back, it should not
+        // have to wait for this.
+        if !self.park_command_waits() {
+            crate::net::packet_softirq_run_if_pending(self.vcpu_id);
+        }
+    }
+
+    /// Leaves the command for `handle_control_plane`.
+    fn park_command_waits(&self) -> bool {
+        let command = unsafe { ptr::read_volatile(&raw const (*self.control_block_ptr()).command) };
+        ControlCommand::from(command) == ControlCommand::ParkRequest
     }
 
     fn consume_blocked_park_permit(&mut self, thread: *mut Thread) -> bool {
@@ -3877,6 +3894,12 @@ impl Scheduler {
     pub fn yield_current_behind_ready(&mut self) {
         self.yield_current_with_policy(true);
     }
+
+    /// Gives way for an interrupt that came while the thread could not be interrupted.
+    fn yield_interrupted(&mut self) {
+        self.post_switch_interrupted = true;
+        self.yield_current_with_policy(false);
+    }
 }
 
 #[unsafe(link_section = ".data.fluxos_read_mostly")]
@@ -4322,7 +4345,7 @@ pub fn service_deferred_forced_preempt() {
     }
 
     let _ = take_forced_preempt();
-    percpu.scheduler.yield_current();
+    percpu.scheduler.yield_interrupted();
 }
 
 fn thread_trampoline() -> ! {

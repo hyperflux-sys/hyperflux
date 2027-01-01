@@ -11,6 +11,8 @@
 //!   when the time is up.
 //! - `sleeper-and-two`: a third thread sleeps on a vCPU where two compute. If its time is up
 //!   when one of them is interrupted, it has to run before that one's next turn.
+//! - `sleeper-and-two-deferred`: the same, but the two cannot be interrupted while they work,
+//!   like a thread that allocates memory. They give way a moment later.
 //!
 //! Without `MILLISECONDS`, the probe ends once both have had several turns. With it, it
 //! runs for that long and prints how much work they did, which shows what a turn costs.
@@ -26,6 +28,7 @@ use alloc::vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use core::time::Duration;
 
+use hyperflux_fluxos::fluxos::experimental::runtime::{preempt_disable, preempt_enable};
 use hyperflux_fluxos::fluxos::{experimental, runtime};
 use hyperflux_fluxos::time::{Instant, sleep, sleep_until};
 use hyperflux_fluxos::{hint, serial_println, spawn_closure, spawn_pinned_closure, yield_now};
@@ -61,6 +64,8 @@ static BOTH_RUN: AtomicBool = AtomicBool::new(false);
 static THIRD_SLEEPS_UNTIL_NS: AtomicU64 = AtomicU64::new(0);
 /// How many more sleeps of the third thread have to end during a turn of another thread.
 static SLEEPS_TO_CHECK: AtomicU64 = AtomicU64::new(0);
+/// The computing threads cannot be interrupted while they work.
+static DEFER_INTERRUPTS: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Copy)]
 struct Limit {
@@ -97,13 +102,21 @@ fn compute(me: usize, limit: Limit) {
     // While both threads have a core, a pause is not a turn of the other one.
     let mut other_stood_still = true;
     let mut third_sleeps_until = THIRD_SLEEPS_UNTIL_NS.load(Ordering::Relaxed);
+    let defer_interrupts = DEFER_INTERRUPTS.load(Ordering::Relaxed);
     while !STOP.load(Ordering::Relaxed) {
+        if defer_interrupts {
+            preempt_disable();
+        }
         for _ in 0..LINES_PER_STEP {
             let word = &mut memory[line * WORDS_PER_LINE];
             *word = core::hint::black_box(word.wrapping_mul(31).wrapping_add(1));
             line = (line + 1) % lines;
         }
         mine.steps.fetch_add(1, Ordering::Relaxed);
+        if defer_interrupts {
+            // An interrupt that came meanwhile takes effect here.
+            preempt_enable();
+        }
 
         let now = Instant::now();
         let pause = now.duration_since(last);
@@ -190,7 +203,8 @@ fn main() {
             sleeper.join();
             computer.join();
         }
-        "sleeper-and-two" => {
+        threads @ ("sleeper-and-two" | "sleeper-and-two-deferred") => {
+            DEFER_INTERRUPTS.store(threads.ends_with("-deferred"), Ordering::Relaxed);
             SLEEPS_TO_CHECK.store(TURNS_WANTED, Ordering::Relaxed);
             let sleeper = spawn_closure(Box::new(move || {
                 while !STOP.load(Ordering::Relaxed) {

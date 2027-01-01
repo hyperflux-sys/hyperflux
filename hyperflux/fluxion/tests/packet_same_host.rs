@@ -702,27 +702,9 @@ fn packet_vm_without_a_core_wakes_up_for_its_sleeper() {
 /// one that computes on the only vCPU.
 #[test]
 fn packet_vm_uses_the_network_while_a_thread_computes() {
-    let Some(daemon) = spawn_packet_daemon(2) else {
+    let Some((daemon, server_vm, client_vm)) = boot_compute_server_and_client(Vec::new()) else {
         return;
     };
-    let server_vm = create_packet_vm(
-        &daemon,
-        COMPUTE_SERVER_IP_U32,
-        [0x02, 0x00, 0x00, 0x00, 0x77, 0x2c],
-    );
-    boot_vm(&daemon, server_vm, "packet_compute_server");
-    wait_for_serial(
-        &daemon,
-        server_vm,
-        "packet_compute_server: listening",
-        Duration::from_secs(20),
-    );
-    let client_vm = create_packet_vm(
-        &daemon,
-        COMPUTE_CLIENT_IP_U32,
-        [0x02, 0x00, 0x00, 0x00, 0x77, 0x2d],
-    );
-    boot_vm(&daemon, client_vm, "packet_compute_client");
     let output = wait_for_serial(
         &daemon,
         client_vm,
@@ -739,6 +721,53 @@ fn packet_vm_uses_the_network_while_a_thread_computes() {
     destroy_vm(&daemon, server_vm);
     wait_for_vm_count(&daemon, 0, Duration::from_secs(5));
     daemon.stop();
+}
+
+/// A thread whose data arrives while another one computes runs before that one's next turn.
+#[test]
+fn packet_vm_answers_before_the_next_turn_of_a_computing_thread() {
+    let env = vec![("COUNT_TURNS".to_string(), "1".to_string())];
+    let Some((daemon, server_vm, client_vm)) = boot_compute_server_and_client(env) else {
+        return;
+    };
+    let output = wait_for_serial(
+        &daemon,
+        server_vm,
+        "packet_compute_server: answered in order",
+        Duration::from_secs(20),
+    );
+    println!("{output}");
+
+    destroy_vm(&daemon, client_vm);
+    destroy_vm(&daemon, server_vm);
+    wait_for_vm_count(&daemon, 0, Duration::from_secs(5));
+    daemon.stop();
+}
+
+/// Each gets one vCPU and a core of its own.
+fn boot_compute_server_and_client(
+    server_env: Vec<(String, String)>,
+) -> Option<(FluxionDaemonHandle, usize, usize)> {
+    let daemon = spawn_packet_daemon(2)?;
+    let server_vm = create_packet_vm(
+        &daemon,
+        COMPUTE_SERVER_IP_U32,
+        [0x02, 0x00, 0x00, 0x00, 0x77, 0x2c],
+    );
+    boot_vm_with_env(&daemon, server_vm, "packet_compute_server", server_env);
+    wait_for_serial(
+        &daemon,
+        server_vm,
+        "packet_compute_server: listening",
+        Duration::from_secs(20),
+    );
+    let client_vm = create_packet_vm(
+        &daemon,
+        COMPUTE_CLIENT_IP_U32,
+        [0x02, 0x00, 0x00, 0x00, 0x77, 0x2d],
+    );
+    boot_vm(&daemon, client_vm, "packet_compute_client");
+    Some((daemon, server_vm, client_vm))
 }
 
 /// The guests check the results of the TCP calls themselves.

@@ -4824,6 +4824,20 @@ pub(crate) fn packet_softirq_schedule_if_pending(
     true
 }
 
+/// Handles pending packets and timers of this vCPU at once instead of in its worker. The
+/// threads that they wake are queued when this returns.
+///
+/// The worker may be queued already, but older threads can still run before it. It then
+/// finds nothing left to do.
+///
+/// The scheduler calls this while an interrupted thread is in no queue, so nothing here may
+/// wait for a thread that can be interrupted. It may lock a `SpinLock`, but no `Mutex`.
+pub(crate) fn packet_softirq_run_if_pending(vcpu_id: usize) {
+    if packet_softirq_source_mask_for_lane(vcpu_id) != 0 {
+        run_packet_softirq(PacketSoftirqReason::BeforeDequeue, vcpu_id);
+    }
+}
+
 fn packet_softirq_owner_for_logical_lane(logical_lane: usize) -> Option<usize> {
     if !packet_mode_active() {
         return None;
