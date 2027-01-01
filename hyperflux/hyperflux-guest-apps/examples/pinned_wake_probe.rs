@@ -101,6 +101,29 @@ fn take_turns(turns: &Turns) {
     }
 }
 
+/// Leaves a pinned thread on the vCPU that runs this, and keeps that vCPU busy until all
+/// have one.
+///
+/// A thread that ended early would not do: the vCPUs that are free take over every thread
+/// that waits, so a vCPU that is always busy might never get one of them.
+fn pin_a_thread_to_every_vcpu(turns: &Arc<Turns>) {
+    while !turns
+        .taken
+        .iter()
+        .all(|taken| taken.load(Ordering::Acquire))
+    {
+        if !turns.taken[current_vcpu_id()].load(Ordering::Acquire) {
+            let theirs = turns.clone();
+            spawn_pinned_closure(Box::new(move || take_turns(&theirs)))
+                .expect("spawn a pinned thread");
+        }
+        for _ in 0..10_000 {
+            hint::spin_loop();
+        }
+        yield_now();
+    }
+}
+
 fn main() {
     let turns = Arc::new(Turns {
         taken: (0..configured_vcpus())
@@ -114,24 +137,13 @@ fn main() {
         done: Semaphore::new(0),
     });
 
-    // Each of these threads leaves a pinned one on the vCPU that it happens to
-    // run on. While this thread is busy, that can be another vCPU.
-    while !turns
-        .taken
-        .iter()
-        .all(|taken| taken.load(Ordering::Acquire))
-    {
+    // One busy thread per vCPU, so none of them can do without the others' vCPUs.
+    for _ in 1..configured_vcpus() {
         let theirs = turns.clone();
-        spawn_closure(Box::new(move || {
-            spawn_pinned_closure(Box::new(move || take_turns(&theirs)))
-                .expect("spawn a pinned thread");
-        }))
-        .expect("spawn a thread");
-        for _ in 0..10_000 {
-            hint::spin_loop();
-        }
-        yield_now();
+        spawn_closure(Box::new(move || pin_a_thread_to_every_vcpu(&theirs)))
+            .expect("spawn a thread");
     }
+    pin_a_thread_to_every_vcpu(&turns);
 
     serial_println!("pinned_wake_probe: started");
     turns.coordinator.release();
