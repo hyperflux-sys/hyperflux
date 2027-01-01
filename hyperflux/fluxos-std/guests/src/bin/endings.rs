@@ -3,8 +3,31 @@
 use hyperflux_fluxos as _;
 
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
+
+/// Functions that run when the program ends, unless it crashes. The last one is first.
+#[used]
+#[unsafe(link_section = ".fini_array")]
+static AT_THE_END: [extern "C" fn(); 2] = [say_goodbye, end_again];
+
+/// Whether `end_again` ends the program once more.
+static END_AGAIN: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn end_again() {
+    // Another thread can want to end the program now, but must not cut this short.
+    thread::spawn(|| std::process::exit(7));
+    thread::sleep(Duration::from_millis(5));
+    println!("the last function ran");
+    if END_AGAIN.load(Ordering::Relaxed) {
+        std::process::exit(6);
+    }
+}
+
+extern "C" fn say_goodbye() {
+    println!("the first function ran");
+}
 
 fn main() -> ExitCode {
     let ending = std::env::args().nth(1).expect("the way to end");
@@ -17,6 +40,10 @@ fn main() -> ExitCode {
         "exit-in-thread" => {
             thread::spawn(|| std::process::exit(5)).join().unwrap();
             unreachable!()
+        }
+        "exit-again" => {
+            END_AGAIN.store(true, Ordering::Relaxed);
+            ExitCode::SUCCESS
         }
         "panic" => panic!("on purpose"),
         "panic-in-thread" => {

@@ -80,7 +80,8 @@ pub struct Metadata {
 unsafe extern "C" {
     /// Stops the VM and reports a crash.
     pub safe fn fluxos_abort() -> !;
-    /// Ends the program. The host sees any status but 0 as a crash.
+    /// Ends the program, after the functions that are registered to run then. The host
+    /// sees any status but 0 as a crash.
     pub safe fn fluxos_exit(status: i32) -> !;
 
     /// Returns null when there is no memory.
