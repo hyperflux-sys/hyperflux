@@ -16,6 +16,7 @@ covers machine setup, host tuning, inputs and a first run.
 | [`core-realloc/cross-vm.md`](core-realloc/cross-vm.md) | Time to move a core from one VM to another |
 | [`thread-spawn/`](thread-spawn/README.md) | Thread creation in FluxOS, pthreads, Go and Tokio |
 | [`fluxos-contention/`](fluxos-contention/README.md) | Cost of FluxOS allocation, spawn and wakeup when every vCPU of a guest uses them at once |
+| [`time-slice/`](time-slice/README.md) | What it costs when threads of a VM take turns on a vCPU, and how to choose the time slice |
 | [`layout-sensitivity/`](layout-sensitivity/README.md) | How far memcached + x264 results move when the guests are linked at different layouts |
 
 ## Program pairs
