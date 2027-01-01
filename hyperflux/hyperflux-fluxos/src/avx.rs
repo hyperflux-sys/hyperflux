@@ -19,6 +19,13 @@ compile_error!(
 #[cfg(feature = "avx2")]
 pub(crate) const SAVED_REGISTERS: u32 = 0b111;
 
+/// Whether the CPU has AVX, for code that asks on every call. It must not be in `.bss`,
+/// which FluxOS clears after the first vCPU has set this.
+#[cfg(feature = "avx2")]
+#[unsafe(link_section = ".data.fluxos_read_mostly")]
+pub(crate) static IS_ON: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
 /// Turns AVX on for this vCPU. On a CPU without it, only SSE registers are saved, and
 /// programs that ask the CPU before they use AVX still work.
 #[cfg(feature = "avx2")]
@@ -55,6 +62,10 @@ pub(crate) fn enable() {
             options(nostack),
         );
     }
+    IS_ON.store(
+        registers == SAVED_REGISTERS,
+        core::sync::atomic::Ordering::Relaxed,
+    );
 }
 
 #[cfg(feature = "avx2")]
