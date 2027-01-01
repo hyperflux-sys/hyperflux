@@ -305,6 +305,8 @@ fn build_std_guests(std_dir: &Path) {
         "guests/Cargo.toml",
         "guests/build.rs",
         "guests/src",
+        "guests/tokio/Cargo.toml",
+        "guests/tokio/src",
     ] {
         rerun_if_changed(std_dir.join(input));
     }
@@ -316,7 +318,7 @@ fn build_std_guests(std_dir: &Path) {
     assert!(status.success(), "Failed to build the standard library");
     cargo_build(
         &std_dir.join("guests"),
-        &["build", "--release"],
+        &["build", "--release", "--workspace"],
         "fluxos-std/guests",
     );
     // A program with the feature, next to the same one without it.

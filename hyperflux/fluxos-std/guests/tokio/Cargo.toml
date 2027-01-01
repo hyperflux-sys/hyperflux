@@ -1,0 +1,14 @@
+[package]
+name = "fluxos-tokio-guests"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "Guests that test tokio, and packages that are built on it"
+
+[dependencies]
+fluxos-c-library = { path = "../../c-library" }
+hyperflux-fluxos = { path = "../../../hyperflux-fluxos", features = ["std"] }
+axum = "0.8"
+reqwest = { version = "0.13", default-features = false, features = ["json"] }
+socket2 = "0.6"
+tokio = { version = "1", features = ["full"] }

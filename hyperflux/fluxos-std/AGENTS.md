@@ -131,6 +131,16 @@ Each thread that waits for the network needs its stack, but no core. One thread 
 wait for many connections, with `std::os::fluxos::net`. That is meant for libraries such as
 `mio`, which need it where they use `epoll` on Linux.
 
+## tokio
+
+`tokio`, `mio` and `socket2` do not know FluxOS. Take them from the repositories that
+[`guests/Cargo.toml`](guests/Cargo.toml) names, with the same `[patch.crates-io]`, which
+counts only in the `Cargo.toml` of the workspace. Packages that are built on them, such as
+`axum` and `reqwest`, then work as they are. [`guests/tokio`](guests/tokio/src/bin) has
+examples, which also show the unsupported operations that a program has to accept.
+
+`tokio::signal::ctrl_c` waits forever, because nobody can send a signal to a VM.
+
 ## AVX
 
 Programs use SSE2, and libraries that ask the CPU can use up to SSE4.2. For AVX and AVX2,

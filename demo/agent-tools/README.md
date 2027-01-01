@@ -54,9 +54,6 @@ git clone --depth 1 --branch v6.12 https://github.com/torvalds/linux.git \
   demo/agent-tools/code/linux
 ```
 
-The tools use three packages from repositories that are still private. Without access to
-them, the command for `agent-tools` fails.
-
 On the client:
 
 ```bash

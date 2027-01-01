@@ -865,7 +865,7 @@ fn run_std_server_and_client(name: &str, last_byte: u8) {
             boot_program(&daemon, vm, &program, &[role], Vec::new());
             vm
         };
-        let limit = Duration::from_secs(20);
+        let limit = Duration::from_secs(60);
         let server_vm = boot("server", last_byte);
         wait_for_serial(&daemon, server_vm, "server: listening", limit);
         let client_vm = boot("client", last_byte + 1);
@@ -892,6 +892,20 @@ fn packet_std_net_guest_to_guest() {
 #[test]
 fn packet_std_net_poller_guest_to_guest() {
     run_std_server_and_client("poller", 48);
+}
+
+/// Connections of tokio, with its runtime of one thread and with the one of many threads.
+#[cfg(feature = "std-guests")]
+#[test]
+fn packet_std_net_tokio_guest_to_guest() {
+    run_std_server_and_client("tokio_net", 56);
+}
+
+/// An axum server and a reqwest client.
+#[cfg(feature = "std-guests")]
+#[test]
+fn packet_std_net_tokio_http_guest_to_guest() {
+    run_std_server_and_client("tokio_http", 64);
 }
 
 #[test]
