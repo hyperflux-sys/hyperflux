@@ -49,8 +49,20 @@ SECTIONS
     /* They are on the stack of each thread. */
     ASSERT(__fluxos_tls_end - __fluxos_tls_start <= 64K, "the thread-local variables need more than 64 KB")
 
-    .init_array : { KEEP(*(.init_array .init_array.* .ctors .ctors.*)) }
-    ASSERT(SIZEOF(.init_array) == 0, "FluxOS does not run functions registered to run before main")
+    /*
+     * The functions that are registered to run before main, in the order in which
+     * they run: first those with a priority. See src/std_support.rs.
+     */
+    .init_array : {
+        . = ALIGN(8);
+        __fluxos_init_array_start = .;
+        KEEP(*(SORT_BY_INIT_PRIORITY(.init_array.*)))
+        KEEP(*(.init_array))
+        __fluxos_init_array_end = .;
+    }
+    /* A few compilers use this instead, and expect the opposite order. */
+    .ctors : { KEEP(*(.ctors .ctors.*)) }
+    ASSERT(SIZEOF(.ctors) == 0, "FluxOS runs functions before main only from .init_array, not from .ctors")
     /* @STD_END@ */
 
     /*

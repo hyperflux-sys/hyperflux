@@ -15,6 +15,13 @@
 #define CHECK(condition) \
   if (!(condition)) return __LINE__
 
+/* Of `before_main.rs`. The functions are not in the order in which they must run. */
+void ran_before_main(int priority);
+
+__attribute__((constructor)) static void run_last(void) { ran_before_main(0); }
+__attribute__((constructor(200))) static void run_second(void) { ran_before_main(200); }
+__attribute__((constructor(101))) static void run_first(void) { ran_before_main(101); }
+
 static bool is_filled(const uint8_t *block, uint8_t value, size_t size) {
   for (size_t i = 0; i < size; i++) {
     if (block[i] != value) return false;
