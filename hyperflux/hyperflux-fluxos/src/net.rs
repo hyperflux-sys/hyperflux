@@ -6225,9 +6225,10 @@ mod tests {
     #[test]
     fn a_sender_that_finds_room_tells_the_host() {
         with_sending_streams(1, 1, |shard, streams| {
-            let nobody = SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 9), 80);
-            for port in 0..130 {
-                shard.connect(nobody, 50_000 + port).expect("connect");
+            // Connections to one address would share the requests for it.
+            for host in 100..230 {
+                let nobody = SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, host), 80);
+                shard.connect(nobody, 50_000).expect("connect");
             }
             let _ = shard.poll_report();
             assert_eq!(tx_interest(), (1, 1, 0));

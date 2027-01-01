@@ -84,6 +84,7 @@ const TCP_TX_INLINE_CAP: usize = 256;
 const TCP_MBUF_FREE_CAP: usize = 512;
 const TCP_RX_PACKETBUF_PAYLOAD_ENABLED: bool = NET_PACKET_RX_DECOUPLED_BUFFER_RELEASE;
 const TCP_RX_PACKETBUF_RETAINED_LANE_LIMIT: usize = (NET_PACKET_LANE_RING_LEN as usize) / 2;
+/// How long to wait for an answer before asking for a hardware address again.
 const ARP_RETRY_US: u64 = 200_000;
 /// How long to ask for the hardware address of a machine, as on Linux.
 const ARP_TIMEOUT_US: u64 = 3_000_000;
@@ -772,6 +773,7 @@ struct TcpConn {
     held: bool,
     /// When to remove the connection, if `ends_at_deadline`.
     close_ready_us: u64,
+    /// When the stack last asked for `remote_mac`, for this or another connection.
     last_arp_us: u64,
     delayed_ack_deadline_us: u64,
     delayed_ack_count: u8,
@@ -932,11 +934,11 @@ impl TcpConn {
     }
 }
 
-// Locks are taken in the order connection, then `timers`.
+// Locks are taken in the order connection, then `timers` or `arp`.
 pub(crate) struct FluxTcpStack {
     config: StackConfig,
     maps: SpinLock<FluxTcpMaps>,
-    arp: SpinLock<BTreeMap<u32, MacAddr>>,
+    arp: SpinLock<ArpTable>,
     timers: SpinLock<TimerQueue>,
     tx: SpinLock<TxQueue>,
     mbufs: SpinLock<MbufPool>,
@@ -953,6 +955,42 @@ struct FluxTcpMaps {
     next_listener_id: u32,
     next_conn_id: u32,
     next_iss: u32,
+}
+
+/// The hardware addresses of other machines.
+#[derive(Default)]
+struct ArpTable {
+    known: BTreeMap<u32, MacAddr>,
+    /// When the stack last asked for an address that it does not know. All connections
+    /// that wait for the address share this, so one request serves all of them.
+    asked: BTreeMap<u32, u64>,
+    /// When to remove old entries from `asked` again.
+    clean_up_us: u64,
+}
+
+impl ArpTable {
+    fn learn(&mut self, ip: u32, mac: MacAddr) {
+        if self.known.insert(ip, mac).is_none() {
+            self.asked.remove(&ip);
+        }
+    }
+
+    /// Returns whether to send a request now, and when the last one was sent.
+    fn ask(&mut self, ip: u32, now_us: u64) -> (bool, u64) {
+        let is_recent = |asked_us: u64| now_us.saturating_sub(asked_us) < ARP_RETRY_US;
+        if let Some(&asked_us) = self.asked.get(&ip)
+            && is_recent(asked_us)
+        {
+            return (false, asked_us);
+        }
+        // An old entry means the same as none. Nobody may be waiting for it any more.
+        if now_us >= self.clean_up_us {
+            self.asked.retain(|_, &mut asked_us| is_recent(asked_us));
+            self.clean_up_us = now_us.saturating_add(ARP_RETRY_US);
+        }
+        self.asked.insert(ip, now_us);
+        (true, now_us)
+    }
 }
 
 /// The next deadline of every connection that has one, earliest first. An entry
@@ -980,7 +1018,7 @@ impl FluxTcpStack {
         Self {
             config,
             maps: SpinLock::new(FluxTcpMaps::new(config)),
-            arp: SpinLock::new(BTreeMap::new()),
+            arp: SpinLock::new(ArpTable::default()),
             timers: SpinLock::new(TimerQueue::default()),
             tx: SpinLock::new(TxQueue::new()),
             mbufs: SpinLock::new(MbufPool::new()),
@@ -1403,7 +1441,7 @@ impl FluxTcpStack {
             local_port,
             remote_ip,
             remote_port,
-            remote_mac: self.arp.lock().get(&self.next_hop_ip(remote_ip)).copied(),
+            remote_mac: None,
             state: TcpState::SynSent,
             iss,
             irs: 0,
@@ -1451,12 +1489,11 @@ impl FluxTcpStack {
         maps.conns.insert(conn_id, Arc::clone(&conn_ref));
         drop(maps);
         let mut conn = conn_ref.lock();
-        if conn.remote_mac.is_some() {
-            self.send_control(&mut conn, TCP_SYN, None, now_us);
-        } else {
-            self.send_arp_request(remote_ip);
-            conn.last_arp_us = now_us;
+        // Look up the address only now. An answer that comes later finds the connection,
+        // also if it answers a request for another one.
+        if conn.remote_mac.is_none() {
             conn.expect_answer(now_us);
+            self.resolve_remote_mac(&mut conn, now_us);
         }
         self.update_conn_timer_deadline(&mut conn);
         Ok(conn_id)
@@ -2001,12 +2038,7 @@ impl FluxTcpStack {
                 continue;
             }
             if conn.remote_mac.is_none() && conn.is_active() {
-                if now_us.saturating_sub(conn.last_arp_us) >= ARP_RETRY_US {
-                    let remote_ip = conn.remote_ip;
-                    self.send_arp_request(remote_ip);
-                    conn.last_arp_us = now_us;
-                    made_progress = true;
-                }
+                made_progress |= self.resolve_remote_mac(&mut conn, now_us);
                 self.update_conn_timer_deadline(&mut conn);
                 continue;
             }
@@ -2265,11 +2297,7 @@ impl FluxTcpStack {
                     if conn.remote_mac.is_none()
                         && self.next_hop_ip(conn.remote_ip) == arp.sender_ip
                     {
-                        conn.remote_mac = Some(arp.sender_mac);
-                        conn.unanswered_since_us = 0;
-                        if conn.state == TcpState::SynSent && conn.snd_nxt == conn.iss {
-                            self.send_control(&mut conn, TCP_SYN, None, now_us);
-                        }
+                        self.set_remote_mac(&mut conn, arp.sender_mac, now_us);
                         self.update_conn_timer_deadline(&mut conn);
                     }
                 }
@@ -2924,9 +2952,32 @@ impl FluxTcpStack {
         self.push_pending_tx(PendingFrame::ArpReply { dst_mac, dst_ip });
     }
 
-    fn send_arp_request(&self, remote_ip: u32) {
-        let target_ip = self.next_hop_ip(remote_ip);
-        self.push_pending_tx(PendingFrame::ArpRequest { target_ip });
+    /// Takes the hardware address for a connection from the table, or asks for it unless
+    /// that was done recently. Returns whether there is something to send.
+    fn resolve_remote_mac(&self, conn: &mut TcpConn, now_us: u64) -> bool {
+        let target_ip = self.next_hop_ip(conn.remote_ip);
+        let mut arp = self.arp.lock();
+        if let Some(&mac) = arp.known.get(&target_ip) {
+            drop(arp);
+            self.set_remote_mac(conn, mac, now_us);
+            return true;
+        }
+        let (send, asked_us) = arp.ask(target_ip, now_us);
+        drop(arp);
+        conn.last_arp_us = asked_us;
+        if send {
+            self.push_pending_tx(PendingFrame::ArpRequest { target_ip });
+        }
+        send
+    }
+
+    /// Also sends the SYN that waited for the address.
+    fn set_remote_mac(&self, conn: &mut TcpConn, mac: MacAddr, now_us: u64) {
+        conn.remote_mac = Some(mac);
+        conn.unanswered_since_us = 0;
+        if conn.state == TcpState::SynSent && conn.snd_nxt == conn.iss {
+            self.send_control(conn, TCP_SYN, None, now_us);
+        }
     }
 
     fn cleanup_acked_tx_locked(&self, conn: &mut TcpConn) {
@@ -3105,7 +3156,7 @@ impl FluxTcpStack {
 
     fn learn_arp(&self, ip: u32, mac: MacAddr) {
         if ip != 0 && mac != [0; 6] {
-            self.arp.lock().insert(ip, mac);
+            self.arp.lock().learn(ip, mac);
         }
     }
 
@@ -5604,6 +5655,117 @@ mod tests {
             .expect("SYN emitted after ARP");
         let syn_view = parse_tcp_packet(&syn).expect("parse SYN");
         assert_eq!(syn_view.tcp.flags & (TCP_SYN | TCP_ACK), TCP_SYN);
+    }
+
+    /// Takes all frames that wait to be sent, and returns what the ARP requests ask for.
+    fn take_arp_targets(stack: &FluxTcpStack) -> Vec<u32> {
+        let mut targets = Vec::new();
+        while let Some(frame) = stack.pop_pending_tx_frame_for_test() {
+            let arp = parse_arp(&frame).expect("only ARP requests are sent");
+            assert_eq!(arp.operation, ARP_OP_REQUEST);
+            targets.push(arp.target_ip);
+        }
+        targets
+    }
+
+    #[test]
+    fn connections_to_one_machine_share_the_arp_requests() {
+        const OTHER_IP: u32 = REMOTE_IP + 7;
+        let stack = FluxTcpStack::new(config());
+        let connect = |ip, index: u16, now_us| {
+            stack
+                .connect(ip, SERVER_PORT, CLIENT_PORT + index, now_us)
+                .unwrap()
+        };
+        // They start at different times, but before the first request is repeated.
+        for index in 0..100 {
+            connect(REMOTE_IP, index, 10 + 1000 * index as u64);
+        }
+        connect(OTHER_IP, 0, 10);
+        assert_eq!(take_arp_targets(&stack), [REMOTE_IP, OTHER_IP]);
+
+        // Each address is asked for again on time, and only once.
+        for round in 1..=3 {
+            let due = 10 + round * ARP_RETRY_US;
+            assert_eq!(stack.next_timer_deadline_us(), Some(due));
+            assert!(stack.poll_timers(due));
+            let mut targets = take_arp_targets(&stack);
+            targets.sort();
+            assert_eq!(targets, [REMOTE_IP, OTHER_IP], "round {round}");
+        }
+
+        // One answer is enough for all connections to this machine.
+        assert!(stack.process_frame(&arp_reply(), 700_000));
+        let mut syns = BTreeSet::new();
+        while let Some(frame) = stack.pop_pending_tx_frame_for_test() {
+            let syn = parse_tcp_packet(&frame).expect("only SYNs are sent");
+            assert_eq!(syn.tcp.flags & (TCP_SYN | TCP_ACK), TCP_SYN);
+            assert_eq!(syn.ip.dst, REMOTE_IP);
+            assert!(syns.insert(syn.tcp.src_port), "a second SYN");
+        }
+        assert_eq!(syns.len(), 100);
+    }
+
+    #[test]
+    fn connections_that_share_arp_requests_give_up_on_their_own() {
+        let stack = FluxTcpStack::new(config());
+        let starts = [10, 150_010, 1_000_010];
+        let handles = starts.map(|start| {
+            while let Some(now_us) = stack.next_timer_deadline_us()
+                && now_us <= start
+            {
+                assert!(stack.poll_timers(now_us));
+            }
+            let port = CLIENT_PORT + (start / 10_000) as u16;
+            let conn = stack.connect(REMOTE_IP, SERVER_PORT, port, start).unwrap();
+            stack.conn_handle(conn).unwrap()
+        });
+        for (start, handle) in starts.into_iter().zip(handles) {
+            let end = start + ARP_TIMEOUT_US;
+            run_timers(&stack, end - 1);
+            assert_eq!(stack.error_for_handle(&handle), None);
+            run_timers(&stack, end);
+            let error = stack.error_for_handle(&handle);
+            assert_eq!(error, Some(NetError::HostUnreachable));
+        }
+        run_timers(&stack, DAY);
+        assert_eq!(conn_count(&stack), 0);
+    }
+
+    #[test]
+    fn a_waiting_connection_uses_an_address_learned_from_another_packet() {
+        let stack = FluxTcpStack::new(config());
+        stack
+            .connect(REMOTE_IP, SERVER_PORT, CLIENT_PORT, 10)
+            .unwrap();
+        assert_eq!(take_arp_targets(&stack), [REMOTE_IP]);
+        // The machine asks for our address, which also tells us its own.
+        let mut request = arp_reply();
+        write_u16(&mut request[20..22], ARP_OP_REQUEST);
+        assert!(stack.process_frame(&request, 20));
+        stack.clear_pending_tx_for_test();
+
+        assert!(stack.poll_timers(10 + ARP_RETRY_US));
+        let frame = stack.pop_pending_tx_frame_for_test().expect("SYN sent");
+        let syn = parse_tcp_packet(&frame).expect("parse SYN");
+        assert_eq!(syn.tcp.flags & (TCP_SYN | TCP_ACK), TCP_SYN);
+        assert!(stack.pop_pending_tx_frame_for_test().is_none());
+    }
+
+    #[test]
+    fn old_arp_requests_are_forgotten() {
+        let stack = FluxTcpStack::new(config());
+        let connect = |ip, now_us| stack.connect(ip, SERVER_PORT, CLIENT_PORT, now_us).unwrap();
+        connect(REMOTE_IP, 10);
+        assert_eq!(stack.arp.lock().asked.len(), 1);
+        assert!(stack.process_frame(&arp_reply(), 20));
+        assert!(stack.arp.lock().asked.is_empty());
+
+        // Each connection goes to another address that nobody has.
+        for index in 1..=100 {
+            connect(REMOTE_IP + index, 20 + index as u64 * ARP_RETRY_US / 10);
+        }
+        assert!(stack.arp.lock().asked.len() <= 20);
     }
 
     #[test]
