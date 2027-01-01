@@ -5271,8 +5271,8 @@ impl Dataplane {
     ///
     /// The guest looks at the network only between threads. While one computes, the threads
     /// that wait for the network and the network stack itself, which answers new connections
-    /// and sends lost packets again, need this interrupt. Free TX space does not count: the
-    /// peer answers what was sent before, and then there are packets to read.
+    /// and sends lost packets again, need this interrupt. So do senders that wait for room in
+    /// a TX ring. If nobody answers what was in it, no packet wakes them.
     ///
     /// Work that only a vCPU without a core can run needs the core itself; see
     /// `Orchestrator::plan_reallocations`.
@@ -5687,18 +5687,23 @@ impl Dataplane {
                 Err(_) => return RuntimeCongestionSignal::default(),
             };
             let pressure = backend.packet_queue_pressure_snapshot(host_now_tsc);
+            let wake_interest = backend.wake_interest_snapshot();
             let neglected_lanes = match (&pressure, time_slice) {
                 (Some(pressure), Some(time_slice)) => {
                     let slice_cycles =
                         time_slice.as_micros() as u64 * self.host_tsc_khz.get() / 1_000;
-                    backend.packet_rx_lanes_untouched_since(
+                    let unread = backend.packet_rx_lanes_untouched_since(
                         pressure.rx_busy_lane_mask,
                         host_now_tsc.saturating_sub(slice_cycles),
-                    )
+                    );
+                    let unseen_space = wake_interest.as_ref().map_or(0, |interest| {
+                        backend.packet_tx_lanes_with_unseen_space(interest)
+                    });
+                    unread | unseen_space
                 }
                 _ => 0,
             };
-            (pressure, neglected_lanes, backend.wake_interest_snapshot())
+            (pressure, neglected_lanes, wake_interest)
         };
         let rx_waiters = wake_interest
             .as_ref()

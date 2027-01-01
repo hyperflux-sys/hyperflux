@@ -628,7 +628,11 @@ pub struct NetWakeInterest {
     pub tx_waiters: u32,
     pub arm_count: u64,
     pub clear_count: u64,
-    pub _reserved: [u8; 32],
+    /// The lanes whose TX ring was full when the guest looked last.
+    pub tx_full_lanes: u64,
+    /// The lanes that turned away senders, who wait for a free payload slot or for the ring.
+    pub tx_refused_lanes: u64,
+    pub _reserved: [u8; 16],
 }
 
 impl NetWakeInterest {
@@ -640,7 +644,9 @@ impl NetWakeInterest {
             tx_waiters: 0,
             arm_count: 0,
             clear_count: 0,
-            _reserved: [0u8; 32],
+            tx_full_lanes: 0,
+            tx_refused_lanes: 0,
+            _reserved: [0u8; 16],
         }
     }
 

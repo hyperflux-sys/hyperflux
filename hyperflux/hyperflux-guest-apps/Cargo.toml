@@ -195,6 +195,10 @@ name = "packet_compute_client"
 path = "examples/packet_compute_client.rs"
 
 [[example]]
+name = "packet_connect_to_nobody"
+path = "examples/packet_connect_to_nobody.rs"
+
+[[example]]
 name = "packet_sleep_server"
 path = "examples/packet_sleep_server.rs"
 

@@ -134,8 +134,12 @@ rely on guest scheduler polling, runtime progress, yield boundaries, same-core
 resume, and pool wakes. The only forced-preempt signals into already-active lanes are
 those at the end of a time slice (see [Fluxion's guide](../AGENTS.md#time-slices)):
 without them, a thread that computes without a pause would keep its vCPU from
-looking at queued frames and Packet timers. TX space is no reason for one. The peer
-answers what was sent before, and the guest fills the free space when it takes that.
+looking at queued frames, Packet timers, and new room in a TX ring that was full. Often
+the answer to an earlier frame comes first, but nobody has to answer, and FluxOS
+reports no Packet timer while it takes a ring for full. In `NetWakeInterest` the guest
+says which lanes were full when it looked last and which turned senders away. A lane
+counts until the guest looks again, and not while its senders wait only for
+acknowledgements.
 
 Use `just build dpdk` to build the pinned DPDK submodule for the AF_PACKET live
 path. Use `just build dpdk all` or `just build fluxion-dpdk all` to build a

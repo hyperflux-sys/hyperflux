@@ -2616,6 +2616,45 @@ impl NetBackend {
         untouched
     }
 
+    /// The lanes with room for more frames that the guest has not noticed yet, going by
+    /// what it says about them in `interest`.
+    ///
+    /// Once it looks, it uses the room or takes back what it said. A lane whose senders wait
+    /// only for acknowledgements does not count, because looking would not help them.
+    pub fn packet_tx_lanes_with_unseen_space(&self, interest: &NetWakeInterest) -> u64 {
+        let mut waiting = interest.tx_full_lanes | interest.tx_refused_lanes;
+        let mut unseen = 0;
+        while waiting != 0 {
+            let lane = waiting.trailing_zeros() as usize;
+            let bit = 1u64 << lane;
+            waiting &= waiting - 1;
+            let Some(meta) = self.packet_lane_meta(lane) else {
+                break;
+            };
+            let ring = self.packet_lane_tx_ring(meta);
+            let head = unsafe { ptr::read_volatile(&(*ring).head) };
+            let tail = unsafe { ptr::read_volatile(&(*ring).tail) };
+            let size = meta.ring_len;
+            if head >= size || tail >= size || Self::ring_occupancy(head, tail, size) >= size - 1 {
+                continue;
+            }
+            if interest.tx_full_lanes & bit != 0 || self.packet_lane_has_released_tx_slots(meta) {
+                unseen |= bit;
+            }
+        }
+        unseen
+    }
+
+    /// Whether the host has released payload slots that the guest has not taken back.
+    fn packet_lane_has_released_tx_slots(&self, meta: NetPacketLane) -> bool {
+        if meta.tx_release_ring_len == 0 {
+            return false;
+        }
+        let bitmap = self.packet_lane_tx_release_bitmap(meta);
+        (0..NET_PACKET_TX_RELEASE_BITMAP_WORDS)
+            .any(|word| unsafe { ptr::read_volatile(&(*bitmap).words[word]) } != 0)
+    }
+
     pub fn packet_tx_coalesce_snapshot<F>(
         &self,
         inspect_limit: usize,
@@ -4276,6 +4315,56 @@ mod tests {
         assert_eq!(backend.packet_rx_lanes_untouched_since(1, 274), 0);
         assert_eq!(backend.packet_rx_lanes_untouched_since(1, 275), 1);
         assert_eq!(backend.packet_rx_lanes_untouched_since(0, 275), 0);
+    }
+
+    #[test]
+    fn only_space_that_helps_waiting_senders_is_unseen() {
+        let mut mem = AlignedMem::new();
+        let backend =
+            NetBackend::new_with_config(mem.as_mut_ptr(), mem.len() as u64, packet_net_config());
+        let ring = packet_lane_tx_ring(&backend, 0);
+        let released = packet_lane_tx_release_bitmap(&backend, 0);
+        let last = packet_lane(&backend, 0).ring_len - 1;
+        let full = NetWakeInterest {
+            tx_full_lanes: 1,
+            ..NetWakeInterest::new()
+        };
+        let refused = NetWakeInterest {
+            tx_refused_lanes: 1,
+            ..NetWakeInterest::new()
+        };
+        // For each: frames in the ring, a released slot, and whether the space counts for a
+        // full ring and for refused senders.
+        for (frames, slot, for_full, for_refused) in [
+            (last, 0, 0, 0),
+            (last, 1, 0, 0),
+            (last - 1, 0, 1, 0),
+            (0, 0, 1, 0),
+            (0, 1, 1, 1),
+        ] {
+            unsafe {
+                ptr::write_volatile(&mut (*ring).head, frames);
+                ptr::write_volatile(&mut (*released).words[1], slot);
+            }
+            let unseen =
+                |interest: &NetWakeInterest| backend.packet_tx_lanes_with_unseen_space(interest);
+            assert_eq!(unseen(&NetWakeInterest::new()), 0);
+            assert_eq!(unseen(&full), for_full, "{frames} frames, slot {slot}");
+            assert_eq!(
+                unseen(&refused),
+                for_refused,
+                "{frames} frames, slot {slot}"
+            );
+        }
+
+        // The guest writes the masks, so they can name lanes that do not exist.
+        let all = NetWakeInterest {
+            tx_full_lanes: u64::MAX,
+            tx_refused_lanes: u64::MAX,
+            ..NetWakeInterest::new()
+        };
+        let lanes = (1u64 << backend.packet_lane_count()) - 1;
+        assert_eq!(backend.packet_tx_lanes_with_unseen_space(&all), lanes);
     }
 
     #[test]
