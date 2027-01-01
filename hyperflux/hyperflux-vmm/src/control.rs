@@ -13,8 +13,8 @@ use hyperflux_common::{
     RUNTIME_PROGRESS_SOURCE_PACKET_TX_SPACE, RUNTIME_YIELD_ABI_VERSION, RUNTIME_YIELD_BASE,
     RuntimeCapacityBlock, RuntimeCapacitySnapshot, RuntimeProgressBlock, RuntimeProgressLaneBlock,
     RuntimeProgressLaneSnapshot, RuntimeProgressSnapshot, RuntimeYieldBlock,
-    RuntimeYieldLaneSnapshot, SLEEP_DEADLINES_BASE, SleepDeadlines, VCPU_STATS_BASE,
-    VcpuControlBlock, VcpuControlMetrics, VcpuStats,
+    RuntimeYieldLaneSnapshot, SLEEP_DEADLINE_NONE, VCPU_STATS_BASE, VcpuControlBlock,
+    VcpuControlMetrics, VcpuStats,
 };
 use tracing::warn;
 
@@ -230,8 +230,6 @@ pub struct ControlPlane {
     runtime_progress_region: *mut RuntimeProgressBlock,
     /// Raw pointer to the host-owned lane-scoped runtime-progress block in VM memory.
     runtime_progress_lane_region: *mut RuntimeProgressLaneBlock,
-    /// Raw pointer to the guest-owned sleep deadlines in VM memory.
-    sleep_deadlines: *mut SleepDeadlines,
     /// Raw pointer to the shared runtime-yield request block in VM memory.
     runtime_yield_region: *mut RuntimeYieldBlock,
     /// Raw pointer to the guest-owned statistics of the first vCPU in VM memory.
@@ -277,8 +275,6 @@ impl ControlPlane {
         let runtime_progress_lane_region = unsafe {
             memory_base.add(RUNTIME_PROGRESS_LANE_BASE as usize) as *mut RuntimeProgressLaneBlock
         };
-        let sleep_deadlines =
-            unsafe { memory_base.add(SLEEP_DEADLINES_BASE as usize) as *mut SleepDeadlines };
         let runtime_yield_region =
             unsafe { memory_base.add(RUNTIME_YIELD_BASE as usize) as *mut RuntimeYieldBlock };
         let vcpu_stats = unsafe { memory_base.add(VCPU_STATS_BASE as usize) as *mut VcpuStats };
@@ -295,7 +291,6 @@ impl ControlPlane {
             *packet_timer_deadline_region = PacketTimerDeadline::new();
             *runtime_progress_region = RuntimeProgressBlock::new();
             *runtime_progress_lane_region = RuntimeProgressLaneBlock::new();
-            *sleep_deadlines = SleepDeadlines::new();
             *runtime_yield_region = RuntimeYieldBlock::new();
         }
 
@@ -326,7 +321,6 @@ impl ControlPlane {
             packet_timer_deadline_region,
             runtime_progress_region,
             runtime_progress_lane_region,
-            sleep_deadlines,
             runtime_yield_region,
             vcpu_stats,
             last_woken: AtomicUsize::new(num_vcpus.saturating_sub(1)),
@@ -352,7 +346,6 @@ impl ControlPlane {
             packet_timer_deadline_region: std::ptr::null_mut(),
             runtime_progress_region: std::ptr::null_mut(),
             runtime_progress_lane_region: std::ptr::null_mut(),
-            sleep_deadlines: std::ptr::null_mut(),
             runtime_yield_region: std::ptr::null_mut(),
             vcpu_stats: std::ptr::null_mut(),
             last_woken: AtomicUsize::new(0),
@@ -399,11 +392,6 @@ impl ControlPlane {
         if !self.runtime_progress_lane_region.is_null() {
             unsafe {
                 *self.runtime_progress_lane_region = RuntimeProgressLaneBlock::new();
-            }
-        }
-        if !self.sleep_deadlines.is_null() {
-            unsafe {
-                *self.sleep_deadlines = SleepDeadlines::new();
             }
         }
         if !self.runtime_yield_region.is_null() {
@@ -1198,18 +1186,19 @@ impl ControlPlane {
         unsafe { ptr::read_volatile(&self.get_block(vcpu_id).oldest_ready_tsc) }
     }
 
-    /// When this vCPU, if it is inactive, has to run for a thread that sleeps on
-    /// it, in guest TSC, or [`hyperflux_common::SLEEP_DEADLINE_NONE`].
+    /// When the first timed wait on this vCPU ends; see
+    /// [`hyperflux_common::RuntimeYieldLane::sleep_deadline_tsc`].
     pub fn read_sleep_deadline(&self, vcpu_id: usize) -> u64 {
-        assert!(vcpu_id < self.num_vcpus);
-        self.sleep_deadlines().get(vcpu_id)
+        self.read_runtime_yield_lane_snapshot(vcpu_id)
+            .map_or(SLEEP_DEADLINE_NONE, |lane| lane.sleep_deadline_tsc)
     }
 
-    pub(crate) fn sleep_deadlines(&self) -> &SleepDeadlines {
-        assert!(!self.sleep_deadlines.is_null());
-        // SAFETY: `new` got the VM's memory, which outlives this control plane, and
-        // the guest accesses the block only with atomic operations.
-        unsafe { &*self.sleep_deadlines }
+    /// Stands in for the guest in tests.
+    #[doc(hidden)]
+    pub fn publish_sleep_deadline(&self, vcpu_id: usize, deadline_guest_tsc: u64) {
+        self.try_get_runtime_yield_block()
+            .unwrap()
+            .publish_sleep_deadline(vcpu_id, deadline_guest_tsc);
     }
 
     pub fn read_runtime_capacity_snapshot(&self) -> RuntimeCapacitySnapshot {

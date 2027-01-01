@@ -2644,7 +2644,7 @@ mod tests {
         };
         let guest_now = || crate::host_tsc::host_tsc_now() - tsc_offset as u64;
 
-        control.sleep_deadlines().set(1, guest_now());
+        control.publish_sleep_deadline(1, guest_now());
         assert!(
             !metrics().has_stranded_work(),
             "a running vCPU looks itself"
@@ -2658,9 +2658,9 @@ mod tests {
         assert!(metrics().has_stranded_work());
         assert_eq!(metrics().pick_dormant_vcpu(), Some(1));
 
-        control.sleep_deadlines().set(1, u64::MAX / 4);
+        control.publish_sleep_deadline(1, u64::MAX / 4);
         assert!(!metrics().has_stranded_work(), "the time is not up yet");
-        control.sleep_deadlines().set(1, SLEEP_DEADLINE_NONE);
+        control.publish_sleep_deadline(1, SLEEP_DEADLINE_NONE);
         assert!(!metrics().has_stranded_work(), "nothing sleeps there");
     }
 

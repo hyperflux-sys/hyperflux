@@ -31,7 +31,7 @@ maximum-tail helper.
   tests read go to `VcpuStats`, which the planner does not touch.
 - Runtime capacity and progress blocks are host-owned. The two kinds of deadlines are
   guest-owned: `PacketTimerDeadline` has the first Packet TCP timer of the VM, and
-  `SleepDeadlines` has the first sleeper of each vCPU, written only by that vCPU.
+  `RuntimeYieldLane` has the first sleeper of each vCPU, written only by that vCPU.
   Seqlock readers need stable snapshots; dataplane reads must skip
   in-progress writers instead of spinning without bound.
 - `RuntimeProgressLaneBlock` directs Packet work to the mapped scheduler lane.

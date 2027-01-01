@@ -416,10 +416,10 @@ fn test_memory_zeroed_after_release() {
     unsafe {
         &*(mem_slice
             .as_ptr()
-            .add(hyperflux_common::SLEEP_DEADLINES_BASE as usize)
-            as *const hyperflux_common::SleepDeadlines)
+            .add(hyperflux_common::RUNTIME_YIELD_BASE as usize)
+            as *const hyperflux_common::RuntimeYieldBlock)
     }
-    .set(0, 1);
+    .publish_sleep_deadline(0, 1);
     let lane = NetPacketLane::new(0);
     let lane_queue_offsets = [
         lane.tx_queue_offset,
@@ -488,13 +488,16 @@ fn test_memory_zeroed_after_release() {
     assert_eq!(stats.steal_count.load(Ordering::Relaxed), 0);
 
     // A deadline from the previous tenant would wake the next one's vCPUs.
-    let deadlines = unsafe {
+    let lanes = unsafe {
         &*(mem_slice
             .as_ptr()
-            .add(hyperflux_common::SLEEP_DEADLINES_BASE as usize)
-            as *const hyperflux_common::SleepDeadlines)
+            .add(hyperflux_common::RUNTIME_YIELD_BASE as usize)
+            as *const hyperflux_common::RuntimeYieldBlock)
     };
-    assert_eq!(deadlines.get(0), hyperflux_common::SLEEP_DEADLINE_NONE);
+    assert_eq!(
+        lanes.lane_snapshot(0).unwrap().sleep_deadline_tsc,
+        hyperflux_common::SLEEP_DEADLINE_NONE
+    );
 
     // Metrics header must be reinitialized for the next tenant.
     let metrics_header =
