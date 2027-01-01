@@ -13,6 +13,12 @@ serde_json = "1"
 source-files = { path = "source-files" }
 tool-server = { path = "tool-server" }
 
+# The versions of these packages that also run on FluxOS.
+[patch.crates-io]
+mio = { git = "https://github.com/totoroyyb/mio", rev = "4cbfc8fd1c2f6a3689301276d67916f37952a7f3" }
+socket2 = { git = "https://github.com/totoroyyb/socket2", rev = "bc0ba004504691367706fa220e34be10be26e922" }
+tokio = { git = "https://github.com/totoroyyb/tokio", rev = "94a6ba26c42d1c5561e6fc17a008b98197551824" }
+
 [profile.release]
 panic = "abort"
 opt-level = 3

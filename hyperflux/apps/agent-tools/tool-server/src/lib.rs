@@ -1,34 +1,34 @@
 //! A server that offers tools to agents, for programs that run in a VM of their own.
 //!
 //! It speaks the Model Context Protocol over HTTP, so an agent on another machine
-//! connects to `http://ADDRESS/mcp` and needs nothing else. Every connection has its
-//! own thread. While nobody calls, all of them wait for the network and the VM needs
-//! no core.
+//! connects to `http://ADDRESS/mcp` and needs nothing else. While nobody calls, all
+//! threads wait and the VM needs no core.
 //!
 //! It also runs on Linux, for tests.
 
-mod http;
+mod connections;
 mod limit;
-mod listener;
 mod mcp;
 mod output;
 mod text;
 
-use std::net::{Ipv4Addr, TcpListener};
+use std::io;
+use std::net::Ipv4Addr;
 use std::num::NonZeroU16;
 use std::process::ExitCode;
-use std::sync::Arc;
 use std::time::Duration;
 
+use rmcp::model::ToolAnnotations;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
+use tokio::net::TcpListener;
+use tokio::runtime::Builder;
 
 pub use limit::Limit;
 pub use output::Output;
 pub use text::push_line;
 
-/// Connections beyond this are closed at once. Each needs a thread with a stack of
-/// 1 MB, in a quarter of the VM's memory.
+/// Connections beyond this are closed at once.
 const MAX_CONNECTIONS: usize = 48;
 
 /// A connection is closed when its client neither sends nor receives for this long, so
@@ -37,16 +37,14 @@ const MAX_CONNECTIONS: usize = 48;
 const PATIENCE: Duration = Duration::from_secs(120);
 
 /// Of all connections together. Others wait, so that the memory is enough for those
-/// that run.
+/// that run. Each has a thread with a stack of 1 MB.
 const MAX_RUNNING_CALLS: usize = 16;
 
 type Run = dyn Fn(Value) -> Result<String, String> + Send + Sync;
 
 /// One tool, as agents see it.
 pub struct Tool {
-    name: &'static str,
-    description: String,
-    input_schema: Value,
+    definition: rmcp::model::Tool,
     run: Box<Run>,
 }
 
@@ -73,15 +71,20 @@ impl Tool {
                 .map_err(|error| format!("The arguments are not valid: {error}"))?;
             run(arguments)
         };
+        let schema = json!({
+            "type": "object",
+            "properties": properties,
+            "required": required,
+            "additionalProperties": false,
+        });
+        let Value::Object(schema) = schema else {
+            unreachable!("it is an object");
+        };
+        // Agents call several tools at a time only if they know that this is safe.
+        let annotations = ToolAnnotations::new().read_only(true).open_world(false);
         Self {
-            name,
-            description: description.into(),
-            input_schema: json!({
-                "type": "object",
-                "properties": properties,
-                "required": required,
-                "additionalProperties": false,
-            }),
+            definition: rmcp::model::Tool::new(name, description.into(), schema)
+                .with_annotations(annotations),
             run: Box::new(run),
         }
     }
@@ -107,16 +110,23 @@ pub fn serve(name: &'static str, tools: Vec<Tool>) -> ExitCode {
     } else {
         Ipv4Addr::LOCALHOST
     };
-    let server = Arc::new(mcp::Server::new(name, tools));
-    let error = match TcpListener::bind((address, port)) {
-        Ok(listener) => {
-            println!("listening on port {port}");
-            listener::serve(&listener, MAX_CONNECTIONS, PATIENCE, move |stream| {
-                http::serve_connection(stream, |request| server.answer(request))
-            })
-        }
-        Err(error) => error,
+    let error = match run((address, port), mcp::router(name, tools)) {
+        Ok(error) | Err(error) => error,
     };
     eprintln!("cannot accept connections on port {port}: {error}");
     ExitCode::FAILURE
+}
+
+/// Returns why the server cannot accept more connections, or why it did not start.
+fn run(address: (Ipv4Addr, u16), router: axum::Router) -> io::Result<io::Error> {
+    let runtime = Builder::new_multi_thread()
+        .enable_all()
+        // Only tools run on these.
+        .max_blocking_threads(MAX_RUNNING_CALLS)
+        .build()?;
+    runtime.block_on(async {
+        let listener = TcpListener::bind(address).await?;
+        println!("listening on port {}", address.1);
+        Ok(connections::serve(listener, MAX_CONNECTIONS, PATIENCE, router).await)
+    })
 }

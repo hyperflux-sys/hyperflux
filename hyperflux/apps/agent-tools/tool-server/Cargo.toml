@@ -6,9 +6,20 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-httparse = "1"
+axum = { version = "0.8", default-features = false }
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["service", "tokio"] }
+rmcp = { version = "3", default-features = false, features = ["transport-streamable-http-server"] }
 serde.workspace = true
 serde_json.workspace = true
+tokio = { version = "1", features = ["io-util", "net", "rt-multi-thread", "sync", "time"] }
+tokio-io-timeout = "1"
+tower-http = { version = "0.6", features = ["timeout"] }
+
+[dev-dependencies]
+http-body-util = "0.1"
+tokio = { version = "1", features = ["macros"] }
+tower = { version = "0.5", features = ["util"] }
 
 # The compiler for Linux, where the tests run, does not know this system.
 [lints.rust]
