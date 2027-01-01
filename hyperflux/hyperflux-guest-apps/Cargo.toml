@@ -287,6 +287,10 @@ name = "join_completion_probe"
 path = "examples/join_completion_probe.rs"
 
 [[example]]
+name = "unpark_probe"
+path = "examples/unpark_probe.rs"
+
+[[example]]
 name = "thread_reuse_stress"
 path = "examples/thread_reuse_stress.rs"
 

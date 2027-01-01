@@ -8,9 +8,11 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
 
 use hyperflux_fluxos::fluxos::runtime;
-use hyperflux_fluxos::sync::{CancellationToken, mpsc};
+use hyperflux_fluxos::sync::{CancellationToken, Cancelled, mpsc};
 use hyperflux_fluxos::time::{self, Instant};
-use hyperflux_fluxos::{current, serial_println, spawn, spawn_closure};
+use hyperflux_fluxos::{
+    current, park_cancelable, park_timeout_cancelable, serial_println, spawn, spawn_closure,
+};
 
 hyperflux_fluxos::entry!(main);
 
@@ -55,6 +57,14 @@ fn main() {
         Ok(())
     );
     assert!(sleep_start.elapsed() >= Duration::from_millis(3));
+
+    // That unpark is for the next park. A cancelled one leaves it there.
+    assert_eq!(park_cancelable(&sleep_token), Err(Cancelled));
+    let token = CancellationToken::new();
+    let first_park = park_timeout_cancelable(Duration::from_secs(1), &token);
+    assert!(!first_park.expect("nobody cancels this").timed_out());
+    let second_park = park_timeout_cancelable(Duration::from_millis(1), &token);
+    assert!(second_park.expect("nobody cancels this").timed_out());
 
     let join_handle = spawn(long_join_worker).expect("join worker should spawn");
     assert_eq!(

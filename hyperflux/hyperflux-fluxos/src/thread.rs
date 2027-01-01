@@ -472,8 +472,16 @@ pub struct UnparkHandle {
 }
 
 impl UnparkHandle {
+    /// Ends the park that the thread is in, or else its next one. What the thread does
+    /// until then does not use the unpark up. Several unparks before a park count as one.
+    ///
+    /// Returns false if the thread still has an earlier unpark for its next park.
     pub fn unpark(&self) -> bool {
-        crate::sched::unpark_thread(self.thread.as_ptr())
+        let thread = self.thread.as_ptr();
+        // Before the wake, so that the park that it ends finds the unpark.
+        let first = !unsafe { (*thread).unparked.swap(true, Ordering::AcqRel) };
+        crate::sched::unpark_thread(thread);
+        first
     }
 }
 
@@ -666,31 +674,66 @@ pub fn yield_to_ready() {
     crate::sched::yield_to_ready();
 }
 
+/// Blocks the thread until it is unparked. Returns at once if that has happened since its
+/// last park.
 pub fn park() {
-    let _ = crate::sched::park_current(None);
+    let _ = wait_for_unpark(None, None);
 }
 
+/// Like [`park`], but for at most `duration`.
 pub fn park_timeout(duration: Duration) -> ParkTimeoutResult {
     ParkTimeoutResult {
-        timed_out: crate::sched::park_current(Some(duration)),
+        timed_out: wait_for_unpark(Some(duration), None) == WaitOutcome::TimedOut,
     }
 }
 
+/// Like [`park`], but ends early if `token` is cancelled.
 pub fn park_cancelable(token: &CancellationToken) -> Result<(), Cancelled> {
-    match wait_with_cancel(None, Some(token)) {
+    match wait_for_unpark(None, Some(token)) {
         WaitOutcome::Cancelled => Err(Cancelled),
         WaitOutcome::Ready | WaitOutcome::TimedOut => Ok(()),
     }
 }
 
+/// Like [`park_timeout`], but ends early if `token` is cancelled.
 pub fn park_timeout_cancelable(
     duration: Duration,
     token: &CancellationToken,
 ) -> Result<ParkTimeoutResult, Cancelled> {
-    match wait_with_cancel(Some(duration), Some(token)) {
+    match wait_for_unpark(Some(duration), Some(token)) {
         WaitOutcome::Cancelled => Err(Cancelled),
         WaitOutcome::Ready => Ok(ParkTimeoutResult { timed_out: false }),
         WaitOutcome::TimedOut => Ok(ParkTimeoutResult { timed_out: true }),
+    }
+}
+
+/// Waits until the thread is unparked, `timeout` passes or `token` is cancelled.
+///
+/// The wake of an unpark is not enough to know: any other wait can have used it up, and
+/// a wake that was meant for an earlier wait can end this one. So this looks at
+/// `Thread::unparked` before it waits and after every wake.
+fn wait_for_unpark(timeout: Option<Duration>, token: Option<&CancellationToken>) -> WaitOutcome {
+    let current = crate::sched::current_thread_ptr();
+    assert!(!current.is_null(), "a park requires a running guest thread");
+
+    let deadline = timeout.and_then(|timeout| Instant::now().checked_add(timeout));
+    loop {
+        if token.is_some_and(CancellationToken::is_cancelled) {
+            return WaitOutcome::Cancelled;
+        }
+        if unsafe { (*current).unparked.swap(false, Ordering::AcqRel) } {
+            // If the wake of this unpark is still there, it would only disturb the next
+            // wait. The thread is in no list now, so no other wake is lost.
+            unsafe { (*current).consume_park_permit() };
+            return WaitOutcome::Ready;
+        }
+        let remaining = deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
+        if remaining == Some(Duration::ZERO) {
+            return WaitOutcome::TimedOut;
+        }
+        if wait_with_cancel(remaining, token) == WaitOutcome::Cancelled {
+            return WaitOutcome::Cancelled;
+        }
     }
 }
 
@@ -747,7 +790,10 @@ pub(crate) struct Thread {
     pub stack_base: *mut u8,
     pub stack_size: usize,
     pub join_state: *mut JoinState,
+    /// Set by every wake, and used up by whatever wait the thread is in or starts next.
     pub park_permit: AtomicBool,
+    /// Set by `UnparkHandle::unpark`. Only the public park functions clear it.
+    pub(crate) unparked: AtomicBool,
     pub park_timed_out: AtomicBool,
     pub wait_queue_waiting: AtomicBool,
     pub wait_queue_owner: AtomicUsize,
@@ -886,6 +932,7 @@ pub(crate) fn test_thread() -> *mut Thread {
         stack_size: 0,
         join_state: ptr::null_mut(),
         park_permit: AtomicBool::new(false),
+        unparked: AtomicBool::new(false),
         park_timed_out: AtomicBool::new(false),
         wait_queue_waiting: AtomicBool::new(false),
         wait_queue_owner: AtomicUsize::new(0),

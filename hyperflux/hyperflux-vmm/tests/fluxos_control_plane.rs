@@ -279,6 +279,24 @@ fn test_fluxos_joins_wait_for_completion() {
     );
 }
 
+/// A thread that is unparked before or during a sleep, a lock, a wait for a condition
+/// variable or a join must not block in its next park. Neither must one that is
+/// unparked just when it parks.
+#[test]
+fn test_fluxos_no_unpark_is_lost() {
+    init_tracing();
+
+    let binary = load_guest_app_binary("unpark_probe");
+    for num_vcpus in [1, 2] {
+        let output = run_polling_vm(&binary, num_vcpus);
+        assert!(
+            output.serial_output.contains("unpark_probe: ok"),
+            "{num_vcpus} vCPUs, serial: '{}'",
+            output.serial_output
+        );
+    }
+}
+
 /// The guest has 128 MiB. Threads that leaked their descriptors would need
 /// about 400 MiB before it finishes.
 #[test]

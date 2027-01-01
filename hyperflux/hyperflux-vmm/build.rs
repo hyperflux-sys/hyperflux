@@ -93,6 +93,7 @@ const GUEST_APPS_EXAMPLES: &[&str] = &[
     "heap_multivcpu_allocation_stress",
     "remote_wake_sleep_probe",
     "join_completion_probe",
+    "unpark_probe",
     "thread_reuse_stress",
     "yield_fairness_probe",
     "stack_reclaim_probe",
