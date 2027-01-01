@@ -25,10 +25,11 @@ use fluxion::monitor::{MonitorConfig, MonitorWriter};
 use fluxion::packet_service::PacketService;
 use fluxion::vcpu_spawner::VcpuThreadSpawner;
 use hyperflux_common::{
-    ControlCommand, ControlStatus, NET_DEFAULT_MTU, NET_PACKET_LANE_TABLE_OFFSET, NetPacketLane,
-    NetQueueHeader, PACKET_TIMER_DEADLINE_ABI_VERSION, PACKET_TIMER_DEADLINE_BASE,
-    PacketTimerDeadline, RUNTIME_PROGRESS_BASE, RUNTIME_YIELD_BASE, RuntimeProgressBlock,
-    RuntimeYieldBlock, VcpuControlBlock, control_block_addr,
+    ControlCommand, ControlStatus, NET_DEFAULT_MTU, NET_PACKET_LANE_TABLE_OFFSET,
+    NET_WAKE_INTEREST_OFFSET, NetPacketLane, NetQueueHeader, NetWakeInterest,
+    PACKET_TIMER_DEADLINE_ABI_VERSION, PACKET_TIMER_DEADLINE_BASE, PacketTimerDeadline,
+    RUNTIME_PROGRESS_BASE, RUNTIME_YIELD_BASE, RuntimeProgressBlock, RuntimeYieldBlock,
+    VcpuControlBlock, control_block_addr,
 };
 use hyperflux_vmm::VCpu;
 use hyperflux_vmm::control::{ControlPlane, VcpuState};
@@ -7511,14 +7512,19 @@ fn queue_packet(dataplane: &Dataplane, lane: usize) {
     assert_eq!(stats.delivered_frames, 1);
 }
 
-/// Takes one packet from a lane, as the guest does.
-fn take_packet(dataplane: &Dataplane, lane_id: usize) {
+/// The network region of that VM, which is not running.
+fn net_region(dataplane: &Dataplane) -> *mut u8 {
     let vm = &dataplane.vms[0];
     let region = vm.config.net_region_layout().base as usize;
-    // SAFETY: the VM is not running, and its memory holds the region, which starts with
-    // valid lane metadata.
+    // SAFETY: the VM's memory holds the region.
+    unsafe { vm.vm.memory_host_addr().add(region) }
+}
+
+/// Takes one packet from a lane, as the guest does.
+fn take_packet(dataplane: &Dataplane, lane_id: usize) {
+    let region = net_region(dataplane);
+    // SAFETY: the VM is not running, and the region starts with valid lane metadata.
     unsafe {
-        let region = vm.vm.memory_host_addr().add(region);
         let lane = region
             .add(NET_PACKET_LANE_TABLE_OFFSET as usize)
             .cast::<NetPacketLane>()
@@ -7577,6 +7583,27 @@ fn a_thread_is_not_interrupted_while_the_guest_takes_packets() {
         let metric = metrics_with_network_work(&mut dataplane, now);
         dataplane.interrupt_for_waiting_work(0, &metric, now);
         assert_eq!(asked_to_switch(&dataplane), interrupted, "after {ms} ms");
+    }
+}
+
+/// The guest said that the ring of lane 1 was full, and now it is empty.
+#[test]
+fn a_thread_is_interrupted_for_unseen_room_in_a_tx_ring() {
+    let (mut dataplane, _memory) = dataplane_with_running_threads(2);
+    let region = net_region(&dataplane);
+    // SAFETY: the VM is not running, and the offset is that of this block.
+    let interest = unsafe {
+        &mut *region
+            .add(NET_WAKE_INTEREST_OFFSET as usize)
+            .cast::<NetWakeInterest>()
+    };
+    for (full_lanes, interrupted) in [(0, vec![]), (0b10, vec![1])] {
+        interest.tx_waiters = 1;
+        interest.tx_full_lanes = full_lanes;
+        let now = host_tsc_at(&dataplane, 1, 1_000);
+        let metric = metrics_with_network_work(&mut dataplane, now);
+        dataplane.interrupt_for_waiting_work(0, &metric, now);
+        assert_eq!(asked_to_switch(&dataplane), interrupted);
     }
 }
 

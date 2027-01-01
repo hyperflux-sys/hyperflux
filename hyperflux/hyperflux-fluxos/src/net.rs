@@ -1671,9 +1671,24 @@ struct PacketPollReport {
 #[derive(Default)]
 struct TxSpaceWaiters {
     streams: BTreeSet<u32>,
-    /// Asks the host to report free space in the ring. Held while `streams` is
-    /// not empty or the ring is full, with or without a waiting thread.
-    interest: Option<PacketWakeInterestGuard>,
+    /// What the host was told last.
+    interest: TxSpaceInterest,
+}
+
+/// Why a lane needs space, with or without a waiting thread. The host reports free space
+/// then, and it interrupts a computing thread if the guest does not look at it.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct TxSpaceInterest {
+    /// The ring was full at the last look.
+    full: bool,
+    /// Senders were turned away.
+    refused: bool,
+}
+
+impl TxSpaceInterest {
+    fn any(self) -> bool {
+        self.full || self.refused
+    }
 }
 
 struct PacketShard {
@@ -1860,6 +1875,9 @@ impl PacketShard {
             // This attempt used the lane for a moment and can have been the
             // reason why another sender was turned away.
             self.settle_tx_lane(Some(handle.local_id), signals);
+        } else if packet_shard_tx_full(self.shard_id) {
+            // There is room again, and this sender is the first one to notice.
+            self.settle_tx_lane(None, signals);
         }
         outcome.map(SendOutcome::sent)
     }
@@ -1893,13 +1911,17 @@ impl PacketShard {
     }
 
     fn update_tx_space_waiters(&self, tx_space: &mut TxSpaceWaiters) {
-        let refused = !tx_space.streams.is_empty();
+        let interest = TxSpaceInterest {
+            full: packet_shard_tx_full(self.shard_id),
+            refused: !tx_space.streams.is_empty(),
+        };
         if let Some(lane) = PACKET_LANES.get(self.shard_id) {
-            lane.tx_refused.store(refused as u8, Ordering::Release);
+            lane.tx_refused
+                .store(interest.refused as u8, Ordering::Release);
         }
-        let wanted = refused || packet_shard_tx_full(self.shard_id);
-        if wanted != tx_space.interest.is_some() {
-            tx_space.interest = wanted.then(|| PacketWakeInterestGuard::arm(NET_WAKE_INTEREST_TX));
+        if interest != tx_space.interest {
+            publish_tx_space_interest(self.shard_id, tx_space.interest, interest);
+            tx_space.interest = interest;
         }
         // The caller looks at the lane next. Whoever frees it does so first and
         // then looks for waiters.
@@ -1910,7 +1932,14 @@ impl PacketShard {
     /// the lane turned away, except `current`, if there is room for them now.
     fn settle_tx_lane(&self, current: Option<u32>, signals: &mut PacketDeferredSignals) {
         atomic::fence(Ordering::SeqCst);
-        while packet_shard_tx_full(self.shard_id) {
+        while packet_shard_tx_full(self.shard_id)
+            // The last frame that fits does not mark the ring as full.
+            || (packet_lane_tx_refused(self.shard_id)
+                && !packet_lane_tx_ring_has_room(self.shard_id))
+        {
+            PACKET_LANES[self.shard_id]
+                .tx_full
+                .store(1, Ordering::Release);
             self.update_tx_space_waiters(&mut self.tx_space.lock());
             if !packet_lane_tx_ring_has_room(self.shard_id) {
                 break;
@@ -3013,6 +3042,44 @@ fn mark_packet_tx_lane_active(queue_id: u16) {
 }
 
 fn update_packet_wake_interest(bits: u32, arm: bool) {
+    change_packet_wake_interest(|interest| count_packet_waiter(interest, bits, arm));
+}
+
+/// Tells the host what a lane needs, which was `before` and is `now`.
+fn publish_tx_space_interest(lane_id: usize, before: TxSpaceInterest, now: TxSpaceInterest) {
+    let lane = if lane_id < 64 { 1u64 << lane_id } else { 0 };
+    let mark = |lanes: &mut u64, on: bool| *lanes = if on { *lanes | lane } else { *lanes & !lane };
+    change_packet_wake_interest(|interest| {
+        mark(&mut interest.tx_full_lanes, now.full);
+        mark(&mut interest.tx_refused_lanes, now.refused);
+        if before.any() != now.any() {
+            count_packet_waiter(interest, NET_WAKE_INTEREST_TX, now.any());
+        }
+    });
+}
+
+fn count_packet_waiter(interest: &mut NetWakeInterest, bits: u32, arm: bool) {
+    let count = |waiters: &mut u32| {
+        *waiters = if arm {
+            waiters.saturating_add(1)
+        } else {
+            waiters.saturating_sub(1)
+        };
+    };
+    if bits & NET_WAKE_INTEREST_RX != 0 {
+        count(&mut interest.rx_waiters);
+    }
+    if bits & NET_WAKE_INTEREST_TX != 0 {
+        count(&mut interest.tx_waiters);
+    }
+    if arm {
+        interest.arm_count = interest.arm_count.saturating_add(1);
+    } else {
+        interest.clear_count = interest.clear_count.saturating_add(1);
+    }
+}
+
+fn change_packet_wake_interest(change: impl FnOnce(&mut NetWakeInterest)) {
     if !packet_mode_active() {
         return;
     }
@@ -3023,26 +3090,7 @@ fn update_packet_wake_interest(bits: u32, arm: bool) {
         if interest.abi_version != NET_ABI_VERSION {
             interest = NetWakeInterest::new();
         }
-
-        if bits & NET_WAKE_INTEREST_RX != 0 {
-            interest.rx_waiters = if arm {
-                interest.rx_waiters.saturating_add(1)
-            } else {
-                interest.rx_waiters.saturating_sub(1)
-            };
-        }
-        if bits & NET_WAKE_INTEREST_TX != 0 {
-            interest.tx_waiters = if arm {
-                interest.tx_waiters.saturating_add(1)
-            } else {
-                interest.tx_waiters.saturating_sub(1)
-            };
-        }
-        if arm {
-            interest.arm_count = interest.arm_count.saturating_add(1);
-        } else {
-            interest.clear_count = interest.clear_count.saturating_add(1);
-        }
+        change(&mut interest);
         interest.generation = interest.generation.wrapping_add(1);
         atomic::fence(Ordering::Release);
         ptr::write_volatile(wake_interest_ptr(), interest);
@@ -3482,9 +3530,6 @@ fn reserve_packet_tx_token(queue_id: usize) -> Option<SharedMemTxToken> {
         profile_max!(tx_ring_high_water_guest, size as u64 - 1);
         return None;
     }
-    if lane_id < PACKET_MAX_SHARDS {
-        PACKET_LANES[lane_id].tx_full.store(0, Ordering::Release);
-    }
     let occupancy = head.wrapping_sub(tail) & (size - 1);
     profile_max!(tx_ring_high_water_guest, occupancy as u64);
     let buf_idx = meta.tx_packet_base_idx + head;
@@ -3526,9 +3571,6 @@ fn begin_packet_tx_commit_batch(queue_id: usize) -> Option<PacketTxCommitBatchSt
         profile_inc!(tx_token_ring_full);
         profile_max!(tx_ring_high_water_guest, size as u64 - 1);
         return None;
-    }
-    if lane_id < PACKET_MAX_SHARDS {
-        PACKET_LANES[lane_id].tx_full.store(0, Ordering::Release);
     }
     let occupancy = head.wrapping_sub(tail) & (size - 1);
     profile_max!(tx_ring_high_water_guest, occupancy as u64);
@@ -6098,8 +6140,15 @@ mod tests {
         })
     }
 
-    fn tx_interest() -> u32 {
-        unsafe { ptr::read_volatile(wake_interest_ptr()) }.tx_waiters
+    /// Whether the host knows that lane 0 waits, that its ring was full, and that it turned
+    /// senders away.
+    fn tx_interest() -> (u32, u64, u64) {
+        let interest = unsafe { ptr::read_volatile(wake_interest_ptr()) };
+        (
+            interest.tx_waiters,
+            interest.tx_full_lanes,
+            interest.tx_refused_lanes,
+        )
     }
 
     /// Does what the host does after it has sent all frames of lane 0.
@@ -6123,7 +6172,7 @@ mod tests {
                 assert!(shard.waits_for_tx_lane(stream.local_id));
             }
             assert!(packet_lane_wants_tx_space(0));
-            assert_eq!(tx_interest(), 1);
+            assert_eq!(tx_interest(), (1, 1, 1));
             let signals = shard.poll_report().signals;
             assert!(!streams.iter().any(|s| wakes_senders_of(&signals, s)));
 
@@ -6134,7 +6183,7 @@ mod tests {
                 assert!(!shard.waits_for_tx_lane(stream.local_id));
             }
             assert!(!packet_lane_wants_tx_space(0));
-            assert_eq!(tx_interest(), 0);
+            assert_eq!(tx_interest(), (0, 0, 0));
             assert_eq!(try_send_byte(shard, &streams[1]), Some(1));
         });
     }
@@ -6151,6 +6200,8 @@ mod tests {
             let signals = shard.poll_report().signals;
             assert!(!wakes_senders_of(&signals, &streams[1]));
             assert!(shard.waits_for_tx_lane(streams[1].local_id));
+            // The ring is empty, so an interrupt for free space would not help.
+            assert_eq!(tx_interest(), (1, 0, 1));
 
             let first_seq = {
                 let meta = packet_lane_meta(0).unwrap();
@@ -6165,8 +6216,44 @@ mod tests {
             assert!(shard.stack.process_frame(&ack, packet_now_us()));
             let signals = shard.poll_report().signals;
             assert!(wakes_senders_of(&signals, &streams[1]));
-            assert_eq!(tx_interest(), 0);
+            assert_eq!(tx_interest(), (0, 0, 0));
             assert_eq!(try_send_byte(shard, &streams[1]), Some(1));
+        });
+    }
+
+    /// Otherwise the host would go on waking the VM for room that nobody waits for.
+    #[test]
+    fn a_sender_that_finds_room_tells_the_host() {
+        with_sending_streams(1, 1, |shard, streams| {
+            let nobody = SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 9), 80);
+            for port in 0..130 {
+                shard.connect(nobody, 50_000 + port).expect("connect");
+            }
+            let _ = shard.poll_report();
+            assert_eq!(tx_interest(), (1, 1, 0));
+            assert!(shard.stack.pending_tx());
+
+            drain_tx_ring_as_host();
+            assert_eq!(try_send_byte(shard, &streams[0]), Some(1));
+            assert_eq!(tx_interest(), (0, 0, 0));
+            assert!(!shard.stack.pending_tx());
+        });
+    }
+
+    /// The sender fills the ring only later, so nothing has found it full yet.
+    #[test]
+    fn the_host_learns_that_a_ring_became_full_while_a_sender_waited() {
+        with_sending_streams(1, 2, |shard, streams| {
+            let permit = shard.tx_owner.try_begin_publish().expect("lane is free");
+            assert_eq!(try_send_byte(shard, &streams[0]), None);
+            drop(permit);
+            assert_eq!(tx_interest(), (1, 0, 1));
+
+            while packet_lane_tx_ring_has_room(0) {
+                assert_eq!(try_send_byte(shard, &streams[1]), Some(1));
+            }
+            let _ = shard.poll_report();
+            assert_eq!(tx_interest(), (1, 1, 1));
         });
     }
 
@@ -6182,7 +6269,7 @@ mod tests {
             shard.flush_tx_after_app_io(&mut signals);
             assert!(wakes_senders_of(&signals, &streams[0]));
             assert_eq!(try_send_byte(shard, &streams[0]), Some(1));
-            assert_eq!(tx_interest(), 0);
+            assert_eq!(tx_interest(), (0, 0, 0));
         });
     }
 
@@ -6195,7 +6282,7 @@ mod tests {
             let listener = *shard.state.lock().listeners.keys().next().unwrap();
             assert!(shard.close_listener(listener).is_some());
             assert!(!shard.waits_for_tx_lane(streams[0].local_id));
-            assert_eq!(tx_interest(), 0);
+            assert_eq!(tx_interest(), (0, 0, 0));
         });
     }
 

@@ -70,6 +70,7 @@ const GUEST_APPS_EXAMPLES: &[&str] = &[
     "packet_reset_server",
     "packet_compute_server",
     "packet_compute_client",
+    "packet_connect_to_nobody",
     "packet_sleep_server",
     "packet_reset_client",
     "packet_wait_pressure_server",

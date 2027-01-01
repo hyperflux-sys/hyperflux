@@ -33,6 +33,7 @@ const RESET_CLIENT_IP_U32: u32 = 0x0a4d_0021;
 const SLEEP_SERVER_IP_U32: u32 = 0x0a4d_0024;
 const COMPUTE_SERVER_IP_U32: u32 = 0x0a4d_002c;
 const COMPUTE_CLIENT_IP_U32: u32 = 0x0a4d_002d;
+const CONNECT_TO_NOBODY_IP_U32: u32 = 0x0a4d_002e;
 #[cfg(feature = "std-guests")]
 const STD_SERVER_IP_U32: u32 = 0x0a4d_0028;
 #[cfg(feature = "std-guests")]
@@ -768,6 +769,49 @@ fn boot_compute_server_and_client(
     );
     boot_vm(&daemon, client_vm, "packet_compute_client");
     Some((daemon, server_vm, client_vm))
+}
+
+/// The address lookups fill the send queue and get no answer. The guest sees only between
+/// threads that there is room again, so the host has to interrupt the computing one.
+#[test]
+fn packet_vm_gives_up_on_unknown_addresses_while_a_thread_computes() {
+    let Some(daemon) = spawn_packet_daemon(1) else {
+        return;
+    };
+    let mac = [0x02, 0x00, 0x00, 0x00, 0x77, 0x2e];
+    let create = ApiCommand::Create {
+        name: Some("packet-connect-to-nobody".to_string()),
+        uuid: None,
+        labels: Default::default(),
+        max_cores: 1,
+        // A quarter is for stacks, and each of the 256 connection attempts needs one.
+        memory_mb: 384,
+        priority: VmPriorityClass::BestEffort,
+        guaranteed_cores: 0,
+        spinning_vcpus: 0,
+        // Long, so that all lookups come due between two interrupts.
+        time_slice_us: Some(50_000),
+        allowed_cores: None,
+        net: Some(VmNetConfig::packet(
+            CONNECT_TO_NOBODY_IP_U32,
+            NETMASK_U32,
+            0,
+            mac,
+        )),
+    };
+    let created = send_ok(&daemon, create, "create VM");
+    let vm = created["vm_id"].as_u64().expect("create response vm_id") as usize;
+    boot_vm(&daemon, vm, "packet_connect_to_nobody");
+    wait_for_serial(
+        &daemon,
+        vm,
+        "packet_connect_to_nobody: success",
+        Duration::from_secs(30),
+    );
+
+    destroy_vm(&daemon, vm);
+    wait_for_vm_count(&daemon, 0, Duration::from_secs(5));
+    daemon.stop();
 }
 
 /// The guests check the results of the TCP calls themselves.
