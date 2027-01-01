@@ -2,7 +2,8 @@
 //!
 //! Usage:
 //!   bench_elf_runner [--vcpus N] [--cores LIST] [--spinning-vcpus S]
-//!                    [--memory-mb M] [--attach-dir LABEL=PATH]... <elf-path>
+//!                    [--memory-mb M] [--attach-dir LABEL=PATH]...
+//!                    [--env NAME=VALUE]... <elf-path>
 //!
 //! vCPU i is activated on the i-th host core of `--cores`, a comma-separated
 //! list (default: cores 0..N-1). That sets the core the guest sees as
@@ -25,6 +26,7 @@ fn main() {
     let Args {
         elf_path,
         attached_dirs,
+        env,
         vcpus,
         cores,
         spinning_vcpus,
@@ -44,6 +46,7 @@ fn main() {
             num_vcpus: vcpus,
             spinning_vcpus,
             attached_dirs,
+            env,
             ..VmConfig::default()
         };
         if let Some(mb) = memory_mb {
@@ -80,6 +83,7 @@ fn main() {
 struct Args {
     elf_path: String,
     attached_dirs: Vec<AttachedDirSpec>,
+    env: Vec<(String, String)>,
     vcpus: usize,
     cores: Vec<usize>,
     spinning_vcpus: usize,
@@ -98,6 +102,7 @@ fn number<T: std::str::FromStr>(flag: &str, value: Option<String>) -> T {
 
 fn parse_args() -> Args {
     let mut attached_dirs: Vec<AttachedDirSpec> = Vec::new();
+    let mut env = Vec::new();
     let mut elf_path: Option<String> = None;
     let mut vcpus = 1;
     let mut cores: Option<Vec<usize>> = None;
@@ -122,6 +127,13 @@ fn parse_args() -> Args {
             spinning_vcpus = number("--spinning-vcpus", args.next());
         } else if arg == "--memory-mb" {
             memory_mb = Some(number("--memory-mb", args.next()));
+        } else if arg == "--env" {
+            let variable = args.next().unwrap_or_default();
+            let Some((name, value)) = variable.split_once('=') else {
+                eprintln!("error: --env expects NAME=VALUE, got '{variable}'");
+                std::process::exit(2);
+            };
+            env.push((name.to_string(), value.to_string()));
         } else if arg == "--attach-dir" {
             let spec = match args.next() {
                 Some(s) => s,
@@ -163,7 +175,8 @@ fn parse_args() -> Args {
                    --spinning-vcpus S       Idle vCPUs that keep polling (default 0)\n  \
                    --memory-mb M            Guest memory in MiB (default: VMM default)\n  \
                    --attach-dir LABEL=PATH  Attach a host directory into the guest\n  \
-                                            (repeatable up to {})\n",
+                                            (repeatable up to {})\n  \
+                   --env NAME=VALUE         Environment variable of the guest (repeatable)\n",
                 hyperflux_common::MAX_ATTACHED_DIRS
             );
             std::process::exit(0);
@@ -197,6 +210,7 @@ fn parse_args() -> Args {
     Args {
         elf_path: elf,
         attached_dirs,
+        env,
         vcpus,
         cores,
         spinning_vcpus,

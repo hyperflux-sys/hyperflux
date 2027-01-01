@@ -1,0 +1,24 @@
+[workspace]
+
+[package]
+name = "file-read"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "Times what a program does to read files, in a VM and on Linux"
+
+[target.'cfg(target_os = "fluxos")'.dependencies]
+hyperflux-fluxos = { path = "../../../hyperflux/hyperflux-fluxos", features = ["std"] }
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+opt-level = 3
+codegen-units = 1
+lto = true
+
+# The compiler for Linux does not know this system.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("fluxos"))'] }

@@ -195,6 +195,7 @@ single pair. The other launchers use it.
 | How fast are pthreads, Go and Tokio? | [`bench/thread-spawn/run.sh`](../bench/thread-spawn/README.md) | Docker, QEMU or Firecracker, depending on `--environment` |
 | What does it cost when threads take turns on a vCPU? | [`bench/time-slice/run.py`](../bench/time-slice/README.md) | KVM only |
 | What do FluxOS allocation, spawn and wakeup cost as vCPUs are added? | [`bench/fluxos-contention/run.sh`](../bench/fluxos-contention/README.md) | KVM only |
+| Why is reading files slower in a VM than on Linux? | [`bench/file-read/run.py`](../bench/file-read/README.md) | KVM only |
 | How much do results depend on where the linker places FluxOS? | [`bench/layout-sensitivity/run.sh`](../bench/layout-sensitivity/README.md) | kFlux, Packet |
 | How fast is VM-to-VM networking? | [`just bench packet local full`](../eval/packet-net/README.md) | Nothing extra |
 | How fast is networking to the host? | `just bench packet af-packet` | Packet |

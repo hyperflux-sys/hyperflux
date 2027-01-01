@@ -35,6 +35,8 @@ build hyperflux/apps/webserver -p webserver-hyperflux "${GUEST[@]}"
 build hyperflux/apps/webserver -p webserver-linux "${HOST[@]}"
 build hyperflux/apps/x264 -p x264-hyperflux "${GUEST[@]}"
 build hyperflux/apps/x264 -p x264-linux "${HOST[@]}"
+build bench/file-read/guest --release
+build bench/file-read/guest "${HOST[@]}"
 build bench/thread-spawn/workloads/tokio --release
 build eval/common/guests/hyperflux-hello --release
 build eval/common/host-runners/hyperflux-runner --release
