@@ -817,7 +817,11 @@ fn packet_serve_goes_on_after_refusing_connections() {
 /// Several threads send on each connection and several receive, and together
 /// they need more of the send queue than there is. A thread that nobody wakes
 /// leaves the transfer unfinished.
-fn run_shared_stream_pair(daemon: &FluxionDaemonHandle, max_cores: usize) {
+fn run_shared_stream_pair(
+    daemon: &FluxionDaemonHandle,
+    max_cores: usize,
+    client_env: Vec<(String, String)>,
+) {
     let server_vm = create_packet_vm_with_cores(
         daemon,
         SHARED_STREAM_SERVER_IP_U32,
@@ -837,7 +841,7 @@ fn run_shared_stream_pair(daemon: &FluxionDaemonHandle, max_cores: usize) {
         [0x02, 0x00, 0x00, 0x00, 0x77, 0x23],
         max_cores,
     );
-    boot_vm(daemon, client_vm, "packet_shared_stream_client");
+    boot_vm_with_env(daemon, client_vm, "packet_shared_stream_client", client_env);
     for (vm, marker) in [
         (client_vm, "packet_shared_stream_client: success"),
         (server_vm, "packet_shared_stream_server: success"),
@@ -854,7 +858,7 @@ fn packet_threads_share_streams() {
     let Some(daemon) = spawn_packet_daemon(2) else {
         return;
     };
-    run_shared_stream_pair(&daemon, 1);
+    run_shared_stream_pair(&daemon, 1, Vec::new());
     daemon.stop();
 }
 
@@ -863,7 +867,20 @@ fn packet_threads_share_streams_on_several_cores() {
     let Some(daemon) = spawn_packet_daemon(4) else {
         return;
     };
-    run_shared_stream_pair(&daemon, 4);
+    run_shared_stream_pair(&daemon, 4, Vec::new());
+    daemon.stop();
+}
+
+/// Senders that the send queue turned away sleep, so they are not ready threads that the
+/// host interrupts the computing one for. They go on only if it also does so for the
+/// network, which tells them that there is room.
+#[test]
+fn packet_threads_share_streams_next_to_a_computing_thread() {
+    let Some(daemon) = spawn_packet_daemon(2) else {
+        return;
+    };
+    let compute = ("HF_COMPUTE".to_string(), "1".to_string());
+    run_shared_stream_pair(&daemon, 1, vec![compute]);
     daemon.stop();
 }
 
