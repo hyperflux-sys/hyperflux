@@ -23,6 +23,7 @@ cores, so run nothing else on it. A nested VM is not suitable.
 | Need | Details |
 | --- | --- |
 | CPU | Intel, with the TSC readable by guests without a VM exit. `hyperflux/scripts/check-rdtsc-exiting.sh` tests this; it builds and boots a small VM. |
+| Clock | Linux trusts the TSC: `cat /sys/devices/system/clocksource/clocksource0/available_clocksource` lists `tsc`. Fluxion does not start otherwise. |
 | Cores | Most colocation benchmarks use CPUs 0-2 for Fluxion and helpers, 3-10 for VMs and 11 up for load generators. `eval/resource-efficiency` and `eval/core-transfer-colocation` assume 32 physical cores in two NUMA nodes. |
 | OS | Developed on Ubuntu 24.04 with kernel 6.8 and its headers |
 | Access | Read/write access to `/dev/kvm`, and `sudo` without a password prompt for anything that uses kFlux or external networking |

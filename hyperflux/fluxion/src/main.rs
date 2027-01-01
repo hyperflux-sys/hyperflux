@@ -97,6 +97,14 @@ struct Cli {
     #[arg(long, value_enum, default_value_t = ActuationBackendArg::Auto)]
     actuation_backend: ActuationBackendArg,
 
+    /// Start although the CPU or Linux says that the TSC is not reliable.
+    ///
+    /// Fluxion and its guests take the time from the TSC. If the cores' TSCs
+    /// disagree or change their rate, sleeps and timeouts end early or late, and
+    /// Fluxion moves cores based on wrong waiting times.
+    #[arg(long)]
+    allow_unreliable_tsc: bool,
+
     /// Enable Packet external I/O through DPDK AF_PACKET on this Linux interface.
     #[cfg(feature = "dpdk-net")]
     #[arg(long, value_name = "IFACE")]
@@ -304,6 +312,18 @@ fn main() {
     // (KfluxHandle::open() also installs this, but we need it even when
     // kFlux is unavailable.)
     hyperflux_vmm::kflux::install_sigusr1_handler().expect("install SIGUSR1 handler");
+
+    if let Err(problem) = hyperflux_vmm::host_tsc::check_host_tsc() {
+        if !cli.allow_unreliable_tsc {
+            eprintln!(
+                "fluxion: this host's TSC is not reliable: {problem}. Fluxion and its guests \
+                 take the time from it. To start anyway, pass --allow-unreliable-tsc; sleeps \
+                 and timeouts can then end early or late."
+            );
+            std::process::exit(3);
+        }
+        warn!(%problem, "Starting although this host's TSC is not reliable");
+    }
 
     if matches!(cli.actuation_backend, ActuationBackendArg::Kflux) {
         match hyperflux_vmm::KfluxHandle::open() {

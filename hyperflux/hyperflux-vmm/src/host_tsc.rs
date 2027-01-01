@@ -74,6 +74,64 @@ pub enum HostTscCalibrationError {
     },
 }
 
+/// Why the host's TSC cannot serve as the clock of Fluxion and its guests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum UnreliableTsc {
+    #[error("the CPU does not report an invariant TSC, so its rate can change")]
+    NotInvariant,
+
+    #[error(
+        "Linux does not list the TSC in {AVAILABLE_CLOCKSOURCES}, \
+         which means that it found the TSC unstable (see `dmesg | grep -i tsc`)"
+    )]
+    RejectedByLinux,
+}
+
+const AVAILABLE_CLOCKSOURCES: &str =
+    "/sys/devices/system/clocksource/clocksource0/available_clocksource";
+
+/// Checks that the TSC runs at one rate and agrees between the cores.
+///
+/// Guests compare timestamps from different cores: threads and vCPUs move, and
+/// the host compares its own TSC with values that guests wrote. Linux checks the
+/// cores against each other when they start and watches the TSC afterwards. It
+/// stops offering a TSC that fails, and KVM then no longer gives the vCPUs of a VM
+/// one common offset. The clock source in use does not matter: an administrator
+/// can choose another one although the TSC is fine.
+pub fn check_host_tsc() -> Result<(), UnreliableTsc> {
+    let clocksources = std::fs::read_to_string(AVAILABLE_CLOCKSOURCES).unwrap_or_default();
+    judge_tsc(cpu_has_invariant_tsc(), &clocksources)
+}
+
+fn judge_tsc(invariant: bool, clocksources: &str) -> Result<(), UnreliableTsc> {
+    if !invariant {
+        return Err(UnreliableTsc::NotInvariant);
+    }
+    if !clocksources.split_whitespace().any(|name| name == "tsc") {
+        return Err(UnreliableTsc::RejectedByLinux);
+    }
+    Ok(())
+}
+
+#[cfg(target_arch = "x86_64")]
+fn cpu_has_invariant_tsc() -> bool {
+    const POWER_MANAGEMENT_LEAF: u32 = 0x8000_0007;
+    const INVARIANT_TSC: u32 = 1 << 8;
+    let cpuid = |leaf| {
+        #[allow(unused_unsafe)]
+        unsafe {
+            core::arch::x86_64::__cpuid(leaf)
+        }
+    };
+    cpuid(0x8000_0000).eax >= POWER_MANAGEMENT_LEAF
+        && cpuid(POWER_MANAGEMENT_LEAF).edx & INVARIANT_TSC != 0
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn cpu_has_invariant_tsc() -> bool {
+    false
+}
+
 pub fn calibrated_host_tsc_khz() -> Result<HostTscKHz, HostTscCalibrationError> {
     cached_calibration(&HOST_TSC_KHZ, calibrate_host_tsc_khz)
 }
@@ -248,6 +306,23 @@ fn host_tsc_now_serialized_end() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tsc_is_reliable_if_the_cpu_and_linux_say_so() {
+        assert_eq!(judge_tsc(true, "tsc hpet acpi_pm \n"), Ok(()));
+        assert_eq!(judge_tsc(true, "hpet tsc\n"), Ok(()));
+        assert_eq!(
+            judge_tsc(false, "tsc hpet\n"),
+            Err(UnreliableTsc::NotInvariant)
+        );
+        // Linux found it unstable, or only has the early, uncalibrated one.
+        for clocksources in ["hpet acpi_pm \n", "tsc-early hpet\n", ""] {
+            assert_eq!(
+                judge_tsc(true, clocksources),
+                Err(UnreliableTsc::RejectedByLinux)
+            );
+        }
+    }
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
