@@ -902,6 +902,12 @@ fn test_daemon_e2e_an_interrupted_thread_goes_last() {
     computing_threads_take_turns("sleeper-and-two", 1, ActuationBackend::Affinity);
 }
 
+/// The same while the threads cannot be interrupted, so that they give way a moment later.
+#[test]
+fn test_daemon_e2e_a_thread_with_a_deferred_interrupt_goes_last() {
+    computing_threads_take_turns("sleeper-and-two-deferred", 1, ActuationBackend::Affinity);
+}
+
 /// One of two vCPUs loses its core while its thread runs. The other vCPU has an empty
 /// queue and a thread that never gives way, but it can run both threads.
 #[test]
@@ -929,6 +935,7 @@ fn test_daemon_e2e_computing_threads_take_turns_kflux() {
         ("movable", 1),
         ("sleeper", 1),
         ("sleeper-and-two", 1),
+        ("sleeper-and-two-deferred", 1),
         ("movable", 2),
         ("sleeper-apart", 2),
         ("pinned", 2),
