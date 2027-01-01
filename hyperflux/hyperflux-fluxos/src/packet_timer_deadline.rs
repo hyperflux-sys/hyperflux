@@ -5,6 +5,8 @@ use hyperflux_common::{
     PacketTimerDeadline, PacketTimerDeadlineSnapshot,
 };
 
+use crate::sched::SchedulerPreemptGuard;
+
 fn block() -> &'static PacketTimerDeadline {
     let block = unsafe { &*(PACKET_TIMER_DEADLINE_BASE as *const PacketTimerDeadline) };
     assert_eq!(
@@ -12,6 +14,15 @@ fn block() -> &'static PacketTimerDeadline {
         "packet-timer-deadline ABI version mismatch"
     );
     block
+}
+
+/// Keeps the thread from being interrupted while it writes.
+///
+/// Everyone waits while the generation says that a write is in progress, also the scheduler.
+/// If it waited for a thread that was interrupted in the middle, that thread would never go
+/// on.
+fn guard_write() -> SchedulerPreemptGuard {
+    SchedulerPreemptGuard::new()
 }
 
 pub(crate) fn publish(deadline_guest_tsc: u64) {
@@ -27,6 +38,7 @@ pub(crate) fn publish(deadline_guest_tsc: u64) {
             return;
         }
 
+        let _guard = guard_write();
         match block.raw_generation.compare_exchange(
             raw_generation,
             raw_generation.wrapping_add(1),
@@ -70,6 +82,7 @@ pub(crate) fn clear() {
             return;
         }
 
+        let _guard = guard_write();
         match block.raw_generation.compare_exchange(
             raw_generation,
             raw_generation.wrapping_add(1),

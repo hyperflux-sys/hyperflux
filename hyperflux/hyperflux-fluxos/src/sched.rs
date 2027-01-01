@@ -213,10 +213,10 @@ impl StackDiagRing {
     }
 }
 
-struct SchedulerPreemptGuard;
+pub(crate) struct SchedulerPreemptGuard;
 
 impl SchedulerPreemptGuard {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         crate::percpu::preempt_disable();
         Self
     }
