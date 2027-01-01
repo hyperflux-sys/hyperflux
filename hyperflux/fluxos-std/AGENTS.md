@@ -64,13 +64,17 @@ current number uses `capacity()` and `wait_for_capacity_change()` from
 `hyperflux_fluxos::fluxos::runtime`. The package `num_cpus` from crates.io does not know
 FluxOS and always gives 1.
 
-## Functions that run before `main`
+## Functions that run before and after `main`
 
 Packages and C code can register functions that run before `main`, for example with the
 package `ctor` or `__attribute__((constructor))`. FluxOS calls them in the first thread,
 in the order of their priorities, and they can use all of `std`. They get empty lists of
-arguments and environment variables: use `std::env` or `getenv`. Functions that are
-registered to run after `main` never run.
+arguments and environment variables: use `std::env` or `getenv`.
+
+Functions that are registered to run at the end, for example with
+`__attribute__((destructor))`, run in the opposite order when `main` returns or a thread
+calls `std::process::exit`, whatever the status. They do not run after a panic or
+`abort`. The VM is there until the last one returns.
 
 The package `inventory` from crates.io does not know FluxOS. It compiles, but registers
 nothing, and its lists are empty.

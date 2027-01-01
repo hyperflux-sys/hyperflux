@@ -1,4 +1,4 @@
-//! Functions that run before `main`.
+//! Functions that run before `main`, and after it.
 
 use std::ffi::{c_char, c_int};
 use std::sync::Mutex;
@@ -29,4 +29,10 @@ extern "C" fn use_std(count: c_int, arguments: *const *const c_char, env: *const
 pub fn functions() {
     // The last one has no priority.
     assert_eq!(*RAN.lock().unwrap(), [101, 200, 300, 0]);
+}
+
+/// Of the functions in `code.c` that run at the end. The host checks the lines.
+#[unsafe(no_mangle)]
+extern "C" fn ran_after_main(priority: c_int) {
+    println!("after main: {priority}");
 }

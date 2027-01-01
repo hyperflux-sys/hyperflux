@@ -118,6 +118,17 @@ fn run_checks(num_vcpus: usize) {
         assert!(text.contains(line), "no '{line}' in:\n{text}");
     }
 
+    // The functions that are registered to run at the end, by their priorities.
+    let at_the_end: Vec<&str> = text
+        .lines()
+        .skip_while(|line| *line != "all checks passed")
+        .skip(1)
+        .collect();
+    assert_eq!(
+        at_the_end,
+        [0, 200, 101].map(|n| format!("after main: {n}"))
+    );
+
     let guest_time = text
         .lines()
         .find_map(|line| line.strip_prefix("nanoseconds since 1970: "))
@@ -140,7 +151,8 @@ fn std_checks_pass_on_4_vcpus() {
     run_checks(4);
 }
 
-fn assert_ending(name: &str, crashes: bool, message: &str) {
+/// Returns whether the functions ran that are registered to run at the end.
+fn assert_ending(name: &str, crashes: bool, message: &str) -> bool {
     let output = run("endings", config(2, &[name]));
     let text = &output.serial_output;
     let expected = match output.shutdown_reason {
@@ -153,12 +165,13 @@ fn assert_ending(name: &str, crashes: bool, message: &str) {
         "'{name}' ended with {:?}, and '{message}' should be in:\n{text}",
         output.shutdown_reason
     );
+    text.contains("the last function ran\nthe first function ran\n")
 }
 
 #[test]
 fn std_programs_end_without_a_crash() {
     for name in ["return", "exit", "leave-threads"] {
-        assert_ending(name, false, name);
+        assert!(assert_ending(name, false, name), "{name}");
     }
 }
 
@@ -168,12 +181,18 @@ fn std_programs_report_a_crash() {
         ("return-status", "PANIC: the program ended with status 3"),
         ("exit-status", "PANIC: the program ended with status 4"),
         ("exit-in-thread", "PANIC: the program ended with status 5"),
+        // The second status counts.
+        ("exit-again", "PANIC: the program ended with status 6"),
+    ] {
+        assert!(assert_ending(name, true, message), "{name}");
+    }
+    for (name, message) in [
         ("panic", "PANIC: thread 'main'"),
         ("panic-in-thread", "in a thread, on purpose"),
         ("abort", "abort"),
         ("out-of-memory", "memory allocation of 1048576 bytes failed"),
     ] {
-        assert_ending(name, true, message);
+        assert!(!assert_ending(name, true, message), "{name}");
     }
 }
 

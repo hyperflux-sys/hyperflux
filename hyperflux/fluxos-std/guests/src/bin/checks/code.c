@@ -22,6 +22,13 @@ __attribute__((constructor)) static void run_last(void) { ran_before_main(0); }
 __attribute__((constructor(200))) static void run_second(void) { ran_before_main(200); }
 __attribute__((constructor(101))) static void run_first(void) { ran_before_main(101); }
 
+/* They run in the opposite order. */
+void ran_after_main(int priority);
+
+__attribute__((destructor(101))) static void end_last(void) { ran_after_main(101); }
+__attribute__((destructor)) static void end_first(void) { ran_after_main(0); }
+__attribute__((destructor(200))) static void end_second(void) { ran_after_main(200); }
+
 static bool is_filled(const uint8_t *block, uint8_t value, size_t size) {
   for (size_t i = 0; i < size; i++) {
     if (block[i] != value) return false;

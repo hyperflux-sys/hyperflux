@@ -51,7 +51,8 @@ SECTIONS
 
     /*
      * The functions that are registered to run before main, in the order in which
-     * they run: first those with a priority. See src/std_support.rs.
+     * they run: first those with a priority. Then those to run after main, which run
+     * from the last to the first. See src/std_support.rs.
      */
     .init_array : {
         . = ALIGN(8);
@@ -60,9 +61,18 @@ SECTIONS
         KEEP(*(.init_array))
         __fluxos_init_array_end = .;
     }
-    /* A few compilers use this instead, and expect the opposite order. */
+    .fini_array : {
+        . = ALIGN(8);
+        __fluxos_fini_array_start = .;
+        KEEP(*(SORT_BY_INIT_PRIORITY(.fini_array.*)))
+        KEEP(*(.fini_array))
+        __fluxos_fini_array_end = .;
+    }
+    /* A few compilers use these instead, and expect the opposite order. */
     .ctors : { KEEP(*(.ctors .ctors.*)) }
     ASSERT(SIZEOF(.ctors) == 0, "FluxOS runs functions before main only from .init_array, not from .ctors")
+    .dtors : { KEEP(*(.dtors .dtors.*)) }
+    ASSERT(SIZEOF(.dtors) == 0, "FluxOS runs functions after main only from .fini_array, not from .dtors")
     /* @STD_END@ */
 
     /*
