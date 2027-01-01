@@ -6,7 +6,7 @@
 
 **Lightweight VMs that share CPU cores in microseconds**
 
-[![CI](https://github.com/totoroyyb/hyperflux/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/totoroyyb/hyperflux/actions/workflows/ci.yml)
+[![CI](https://github.com/hyperflux-sys/hyperflux/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/hyperflux-sys/hyperflux/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-e11d48)](#license)
 [![Platform: Linux x86-64 with KVM](https://img.shields.io/badge/platform-Linux%20x86--64%20%C2%B7%20KVM-57606a)](#requirements)
 [![Guests: Rust](https://img.shields.io/badge/guests-Rust-f97316)](#writing-a-guest-program)
