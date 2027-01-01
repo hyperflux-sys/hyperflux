@@ -31,6 +31,7 @@ pub fn decode_error_kind(code: i32) -> ErrorKind {
         abi::ERROR_HOST_UNREACHABLE => ErrorKind::HostUnreachable,
         abi::ERROR_BROKEN_PIPE => ErrorKind::BrokenPipe,
         abi::ERROR_WOULD_BLOCK => ErrorKind::WouldBlock,
+        abi::ERROR_ALREADY_EXISTS => ErrorKind::AlreadyExists,
         _ => ErrorKind::Uncategorized,
     }
 }

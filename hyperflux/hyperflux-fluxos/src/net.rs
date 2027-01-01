@@ -35,12 +35,18 @@ use crate::time::{Duration, Instant};
 use crate::wait_list::{ThreadRef, WaitList, still_waiting};
 
 mod packet_stack;
+mod poller;
 
 use packet_stack::{
     ArpRoute as PacketArpRoute, FlowKey as PacketFlowKey, FluxTcpStack, PacketRxBuffer,
     PacketTxPayloadSlot, PacketTxPreparedRetainedFrame, ReadyState as StackReadyState, SendOutcome,
     StackConfig, TcpConnHandle, TcpProgress, TxFrameEmit, TxFramePublisher, hash_flow_key,
     packet_ipv4_dst_hint, tcp_flow_key, tcp_frame_flow_hash,
+};
+use poller::PollSlot;
+pub use poller::{
+    POLL_ERROR, POLL_READ_CLOSED, POLL_READABLE, POLL_WRITABLE, POLL_WRITE_CLOSED, PollError,
+    PollEvent, PollWaker, Poller,
 };
 
 /// Dynamic net region base address, set once during `init_net`.
@@ -1499,6 +1505,7 @@ struct PacketStreamWaiters {
     connect_ready: PacketWaitEvent,
     closed: PacketWaitEvent,
     rx_ready_tsc: AtomicU64,
+    poll: PollSlot,
 }
 
 impl PacketStreamWaiters {
@@ -1509,6 +1516,7 @@ impl PacketStreamWaiters {
             connect_ready: PacketWaitEvent::new(),
             closed: PacketWaitEvent::new(),
             rx_ready_tsc: AtomicU64::new(0),
+            poll: PollSlot::new(),
         }
     }
 
@@ -1517,6 +1525,7 @@ impl PacketStreamWaiters {
         self.tx_ready.signal_all();
         self.connect_ready.signal_all();
         self.closed.signal_all();
+        self.poll.notify(POLL_READABLE | POLL_WRITABLE);
     }
 
     fn note_rx_ready(&self) {
@@ -1552,6 +1561,7 @@ struct PacketStreamHandle {
 struct PacketListenerWaiters {
     accept_ready: PacketWaitEvent,
     closed: PacketWaitEvent,
+    poll: PollSlot,
 }
 
 impl PacketListenerWaiters {
@@ -1559,6 +1569,7 @@ impl PacketListenerWaiters {
         Self {
             accept_ready: PacketWaitEvent::new(),
             closed: PacketWaitEvent::new(),
+            poll: PollSlot::new(),
         }
     }
 
@@ -1611,11 +1622,23 @@ impl PacketDeferredSignals {
     fn fire(self) {
         for signal in self.signals {
             match signal {
-                PacketDeferredSignal::StreamRx(waiters) => waiters.rx_ready.signal(),
-                PacketDeferredSignal::StreamTx(waiters) => waiters.tx_ready.signal(),
-                PacketDeferredSignal::StreamConnect(waiters) => waiters.connect_ready.signal(),
+                PacketDeferredSignal::StreamRx(waiters) => {
+                    waiters.rx_ready.signal();
+                    waiters.poll.notify(POLL_READABLE);
+                }
+                PacketDeferredSignal::StreamTx(waiters) => {
+                    waiters.tx_ready.signal();
+                    waiters.poll.notify(POLL_WRITABLE);
+                }
+                PacketDeferredSignal::StreamConnect(waiters) => {
+                    waiters.connect_ready.signal();
+                    waiters.poll.notify(POLL_WRITABLE);
+                }
                 PacketDeferredSignal::StreamAll(waiters) => waiters.signal_all(),
-                PacketDeferredSignal::ListenerAccept(waiters) => waiters.accept_ready.signal(),
+                PacketDeferredSignal::ListenerAccept(waiters) => {
+                    waiters.accept_ready.signal();
+                    waiters.poll.notify(POLL_READABLE);
+                }
             }
         }
     }
@@ -2683,6 +2706,12 @@ impl PacketRuntime {
                 .pass_on(|| self.stream_ready(handle).tx);
             packet_softirq_checkpoint_runtime_yield_after_app_progress(handle.shard_id);
         }
+        if let Ok(sent) = result {
+            let shard = &self.shards[handle.shard_id];
+            handle.waiters.poll.after_send(sent.is_some(), || {
+                self.stream_ready(handle).tx && !shard.waits_for_tx_lane(handle.local_id)
+            });
+        }
         if schedule_worker {
             packet_softirq_schedule_target_lane_after_app_miss(handle.shard_id);
         }
@@ -2763,6 +2792,7 @@ impl PacketRuntime {
         shard.stop_waiting_for_tx_lane(handle, &mut signals);
         signals.fire();
         handle.waiters.tx_ready.signal_all();
+        handle.waiters.poll.notify(POLL_WRITABLE);
         publish_packet_timer_deadline_from_shards(self.shard_count);
     }
 
@@ -2770,12 +2800,24 @@ impl PacketRuntime {
         let shard = &self.shards[handle.shard_id];
         shard.stack.close_receiving(&handle.conn);
         handle.waiters.rx_ready.signal_all();
+        handle.waiters.poll.notify(POLL_READABLE);
     }
 
     fn flow_key(&self, handle: &PacketStreamHandle) -> PacketFlowKey {
         self.shards[handle.shard_id]
             .stack
             .flow_key_for_handle(&handle.conn)
+    }
+
+    /// Whether there is a connection to accept.
+    fn listener_has_accepted(&self, listener_id: u32) -> bool {
+        let table = self.listeners.lock();
+        table.listeners.get(&listener_id).is_some_and(|group| {
+            group
+                .local_ids
+                .iter()
+                .any(|&(shard_id, id)| self.shards[shard_id].stack.listener_has_accepted(id))
+        })
     }
 
     fn listener_port(&self, listener_id: u32) -> Result<u16, NetError> {
@@ -2796,6 +2838,7 @@ impl PacketRuntime {
                 // From the handle, because the stack may have removed the connection.
                 let key = shard.stack.flow_key_for_handle(&stream.handle);
                 self.flow_shards.lock().remove(&key);
+                stream.waiters.poll.close();
                 stream.waiters.signal_all();
             }
             signals.fire();
@@ -2812,6 +2855,7 @@ impl PacketRuntime {
                     shard.close_listener(local_id)
                 };
             }
+            group.waiters.poll.close();
             group.waiters.signal_all();
             publish_packet_timer_deadline_from_shards(self.shard_count);
         }
@@ -3787,10 +3831,7 @@ fn packet_listener_waiters(listener_id: u32) -> Result<Arc<PacketListenerWaiters
 
 fn packet_connect(addr: SocketAddrV4, deadline: Option<Instant>) -> Result<TcpStream, NetError> {
     // Dropping it closes the connection, also when connecting fails.
-    let stream = TcpStream::packet(with_packet_runtime(|runtime| {
-        let stream_id = runtime.connect(addr)?;
-        runtime.stream_handle(stream_id)
-    })?);
+    let stream = TcpStream::start_connect(addr)?;
     let handle = &stream.handle;
 
     loop {
@@ -4104,6 +4145,24 @@ impl TcpStream {
         timeout: Duration,
     ) -> Result<Self, NetError> {
         packet_connect(addr.into(), deadline_after(timeout))
+    }
+
+    /// Like [`connect`](Self::connect), but does not wait. Until the peer accepts the
+    /// connection, [`try_send`](Self::try_send) and [`try_recv`](Self::try_recv) return
+    /// `None`, and a [`Poller`] reports `POLL_WRITABLE` when it does. If connecting fails,
+    /// the poller reports that too, and [`error`](Self::error) says why.
+    pub fn start_connect(addr: impl Into<SocketAddrV4>) -> Result<Self, NetError> {
+        let addr = addr.into();
+        with_packet_runtime(|runtime| {
+            let stream_id = runtime.connect(addr)?;
+            runtime.stream_handle(stream_id).map(Self::packet)
+        })
+    }
+
+    /// Whether the peer has neither accepted nor refused the connection yet.
+    pub fn is_connecting(&self) -> bool {
+        let ready = FluxTcpStack::ready_state_of(&self.handle.conn);
+        !ready.connect && !ready.closed
     }
 
     pub fn connect_raw(ip: u32, port: u16) -> Result<Self, NetError> {
@@ -6049,7 +6108,7 @@ mod tests {
     }
 
     /// A shard of lane 0 with accepted connections that can send.
-    fn with_sending_streams(
+    pub(super) fn with_sending_streams(
         lane_count: u16,
         stream_count: usize,
         f: impl FnOnce(&PacketShard, &[PacketStreamHandle]),
@@ -6127,7 +6186,7 @@ mod tests {
         });
     }
 
-    fn try_send_byte(shard: &PacketShard, stream: &PacketStreamHandle) -> Option<usize> {
+    pub(super) fn try_send_byte(shard: &PacketShard, stream: &PacketStreamHandle) -> Option<usize> {
         shard
             .try_send(stream, b"x", &mut PacketDeferredSignals::default())
             .expect("send")
@@ -6152,7 +6211,7 @@ mod tests {
     }
 
     /// Does what the host does after it has sent all frames of lane 0.
-    fn drain_tx_ring_as_host() {
+    pub(super) fn drain_tx_ring_as_host() {
         let ring = packet_lane_tx_ring_header(packet_lane_meta(0).expect("lane metadata"));
         unsafe {
             let head = ptr::read_volatile(&(*ring).head);
@@ -6436,7 +6495,12 @@ mod tests {
         frame
     }
 
-    fn tcp_ipv4_data_test_frame(seq: u32, ack: u32, flags: u16, payload: &[u8]) -> Vec<u8> {
+    pub(super) fn tcp_ipv4_data_test_frame(
+        seq: u32,
+        ack: u32,
+        flags: u16,
+        payload: &[u8],
+    ) -> Vec<u8> {
         let ip_len = 20 + 20 + payload.len();
         let mut frame = vec![0u8; 14 + ip_len];
         frame[0..6].copy_from_slice(&[0x02, 0, 0, 0, 0, 2]);

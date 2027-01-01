@@ -19,7 +19,9 @@ use hyperflux_common::{NetError, PAGE_SIZE, SHUTDOWN_CODE_OK, SHUTDOWN_CODE_PANI
 use crate::fluxos::runtime;
 use crate::fs;
 use crate::global_heap::HEAP_ALLOCATOR;
-use crate::net::{self, SocketAddrV4, TcpListener, TcpStream};
+use crate::net::{
+    self, PollError, PollEvent, PollWaker, Poller, SocketAddrV4, TcpListener, TcpStream,
+};
 use crate::sched::current_thread_ptr;
 use crate::thread::{JoinHandle, Thread};
 use crate::time::Instant;
@@ -545,6 +547,115 @@ unsafe extern "C" fn fluxos_tcp_accept(
 #[unsafe(no_mangle)]
 unsafe extern "C" fn fluxos_tcp_listener_close(listener: *mut TcpListener) {
     drop(unsafe { Box::from_raw(listener) });
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn fluxos_tcp_start_connect(
+    address: SocketAddress,
+    stream: *mut *mut TcpStream,
+) -> i32 {
+    let result = TcpStream::start_connect((address.ip, address.port));
+    unsafe { store_handle(result.map(Some), stream) }
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn fluxos_tcp_is_connecting(stream: &TcpStream) -> bool {
+    stream.is_connecting()
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn fluxos_poller_new() -> *mut Poller {
+    Box::into_raw(Box::new(Poller::new()))
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn fluxos_poller_wait(
+    poller: &Poller,
+    events: *mut PollEvent,
+    len: usize,
+    timeout: u64,
+) -> usize {
+    let events = unsafe { core::slice::from_raw_parts_mut(events, len) };
+    poller.wait(events, time_limit(timeout))
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn fluxos_poller_close(poller: *mut Poller) {
+    drop(unsafe { Box::from_raw(poller) });
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn fluxos_waker_new(poller: &Poller, token: usize) -> *mut PollWaker {
+    Box::into_raw(Box::new(poller.waker(token)))
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn fluxos_waker_wake(waker: &PollWaker) {
+    waker.wake();
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn fluxos_waker_close(waker: *mut PollWaker) {
+    drop(unsafe { Box::from_raw(waker) });
+}
+
+/// The numbers are from `abi.rs`.
+fn value_or_poll_error(result: Result<(), PollError>) -> i32 {
+    match result {
+        Ok(()) => 0,
+        Err(PollError::NotRegistered) => -2,
+        Err(PollError::AlreadyRegistered) => -21,
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn fluxos_tcp_register(
+    stream: &TcpStream,
+    poller: &Poller,
+    token: usize,
+    interest: u8,
+) -> i32 {
+    value_or_poll_error(stream.register(poller, token, interest))
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn fluxos_tcp_reregister(
+    stream: &TcpStream,
+    poller: &Poller,
+    token: usize,
+    interest: u8,
+) -> i32 {
+    value_or_poll_error(stream.reregister(poller, token, interest))
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn fluxos_tcp_deregister(stream: &TcpStream, poller: &Poller) -> i32 {
+    value_or_poll_error(stream.deregister(poller))
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn fluxos_tcp_listener_register(
+    listener: &TcpListener,
+    poller: &Poller,
+    token: usize,
+    interest: u8,
+) -> i32 {
+    value_or_poll_error(listener.register(poller, token, interest))
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn fluxos_tcp_listener_reregister(
+    listener: &TcpListener,
+    poller: &Poller,
+    token: usize,
+    interest: u8,
+) -> i32 {
+    value_or_poll_error(listener.reregister(poller, token, interest))
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn fluxos_tcp_listener_deregister(listener: &TcpListener, poller: &Poller) -> i32 {
+    value_or_poll_error(listener.deregister(poller))
 }
 
 /// Bytes that never change, or null.

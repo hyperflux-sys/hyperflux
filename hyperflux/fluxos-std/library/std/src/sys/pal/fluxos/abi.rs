@@ -28,6 +28,7 @@ pub const ERROR_CONNECTION_RESET: i32 = 17;
 pub const ERROR_HOST_UNREACHABLE: i32 = 18;
 pub const ERROR_BROKEN_PIPE: i32 = 19;
 pub const ERROR_WOULD_BLOCK: i32 = 20;
+pub const ERROR_ALREADY_EXISTS: i32 = 21;
 
 pub const KIND_FILE: u8 = 1;
 pub const KIND_DIRECTORY: u8 = 2;
@@ -39,6 +40,13 @@ pub const MAX_PATH_LEN: usize = 2000;
 /// As a time limit in nanoseconds, it never ends.
 pub const NO_TIMEOUT: u64 = u64::MAX;
 
+/// What a poller reports. Only the first two can be asked for.
+pub const POLL_READABLE: u8 = 1 << 0;
+pub const POLL_WRITABLE: u8 = 1 << 1;
+pub const POLL_READ_CLOSED: u8 = 1 << 2;
+pub const POLL_WRITE_CLOSED: u8 = 1 << 3;
+pub const POLL_ERROR: u8 = 1 << 4;
+
 /// The TTL of every IP packet that FluxOS sends.
 pub const IP_TTL: u32 = 64;
 
@@ -48,6 +56,14 @@ pub const IP_TTL: u32 = 64;
 pub struct SocketAddress {
     pub ip: u32,
     pub port: u16,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct PollEvent {
+    pub token: usize,
+    /// `POLL_*`.
+    pub flags: u8,
 }
 
 /// Bytes that stay valid and unchanged for as long as the VM runs. `data` is
@@ -195,4 +211,62 @@ unsafe extern "C" {
     /// Stores the same kind of handle as `fluxos_tcp_connect`.
     pub fn fluxos_tcp_accept(listener: *mut c_void, timeout: u64, stream: *mut *mut c_void) -> i32;
     pub fn fluxos_tcp_listener_close(listener: *mut c_void);
+
+    /// Like `fluxos_tcp_connect`, but returns before the other end answers. Until then,
+    /// sending and receiving have to wait.
+    pub fn fluxos_tcp_start_connect(address: SocketAddress, stream: *mut *mut c_void) -> i32;
+    /// Whether the other end has not answered yet.
+    pub fn fluxos_tcp_is_connecting(stream: *mut c_void) -> bool;
+
+    // A poller waits for many connections and listeners at once. It reports what has
+    // become ready since the last time, and after registering what is ready already.
+
+    /// Returns a handle, which `fluxos_poller_close` must consume.
+    pub safe fn fluxos_poller_new() -> *mut c_void;
+    /// Returns how many events it has stored, 0 when the time is up.
+    pub fn fluxos_poller_wait(
+        poller: *mut c_void,
+        events: *mut PollEvent,
+        len: usize,
+        timeout: u64,
+    ) -> usize;
+    /// What is still registered stays usable, and can be registered elsewhere.
+    pub fn fluxos_poller_close(poller: *mut c_void);
+
+    /// Returns a handle, which `fluxos_waker_close` must consume.
+    pub fn fluxos_waker_new(poller: *mut c_void, token: usize) -> *mut c_void;
+    /// The poller reports `POLL_READABLE`, also if nobody waits at the moment.
+    pub fn fluxos_waker_wake(waker: *mut c_void);
+    pub fn fluxos_waker_close(waker: *mut c_void);
+
+    // These fail with `ERROR_ALREADY_EXISTS` if there is a registration, and with
+    // `ERROR_NOT_FOUND` if there is none with this poller. Closing the connection or the
+    // listener ends its registration.
+
+    pub fn fluxos_tcp_register(
+        stream: *mut c_void,
+        poller: *mut c_void,
+        token: usize,
+        interest: u8,
+    ) -> i32;
+    pub fn fluxos_tcp_reregister(
+        stream: *mut c_void,
+        poller: *mut c_void,
+        token: usize,
+        interest: u8,
+    ) -> i32;
+    pub fn fluxos_tcp_deregister(stream: *mut c_void, poller: *mut c_void) -> i32;
+    pub fn fluxos_tcp_listener_register(
+        listener: *mut c_void,
+        poller: *mut c_void,
+        token: usize,
+        interest: u8,
+    ) -> i32;
+    pub fn fluxos_tcp_listener_reregister(
+        listener: *mut c_void,
+        poller: *mut c_void,
+        token: usize,
+        interest: u8,
+    ) -> i32;
+    pub fn fluxos_tcp_listener_deregister(listener: *mut c_void, poller: *mut c_void) -> i32;
 }
