@@ -132,13 +132,11 @@ is an activity-hint bug, while clean TX state with queued RX descriptors points
 at Packet runtime progress/residency instead. Same-host Packet progress should
 rely on guest scheduler polling, runtime progress, yield boundaries, same-core
 resume, and pool wakes rather than forced-preempt signals into already-active
-lanes. The generic runtime timeshare preempt path follows Caladan's time-share
-controller shape: active LC vCPU, runnable uThread work pending
-(`runqueue_depth > 0`), current uThread elapsed past the configured quantum,
-and a generation-coalesced runtime-yield request. Packet RX/TX/timer pressure is
-already represented by the Packet congestion/progress path and must not by
-itself create app-timeshare candidates, but Packet-mode VMs remain eligible when
-they have runnable app/runtime uThreads.
+lanes. Time slices (see [Fluxion's guide](../AGENTS.md#time-slices)) apply to
+Packet-mode VMs like to all others: threads that wait for a vCPU are a reason to
+interrupt the running one, but queued frames, TX space and Packet timers are not. So a
+thread that computes without a pause can hold up the threads on its vCPU that wait for
+the network. It has to call `yield_now()` now and then.
 
 Use `just build dpdk` to build the pinned DPDK submodule for the AF_PACKET live
 path. Use `just build dpdk all` or `just build fluxion-dpdk all` to build a

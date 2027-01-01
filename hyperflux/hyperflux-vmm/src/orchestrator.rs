@@ -67,6 +67,20 @@ impl VmPriorityClass {
         !matches!((self, donor), (Self::BestEffort, Self::LatencyCritical))
     }
 
+    /// How long a thread may run while other threads of its VM wait for the vCPU, unless
+    /// the VM sets its own time slice.
+    ///
+    /// The host interrupts a thread only if another one waits. Each interrupt takes the
+    /// guest several microseconds, and how many depends on the machine. A
+    /// latency-critical VM pays for short waits. A best-effort VM gets a slice that is so
+    /// long that the interrupts take little of its time on any machine.
+    pub fn default_time_slice(self) -> Duration {
+        match self {
+            Self::LatencyCritical => Duration::from_micros(100),
+            Self::BestEffort => Duration::from_millis(1),
+        }
+    }
+
     /// Latency-critical class predicate. Centralized here so idle-distribution
     /// scoring stays in lock-step with other LC-vs-BE policy branches.
     #[inline]
@@ -312,11 +326,16 @@ impl VcpuMetrics {
     }
 
     /// An inactive vCPU can hold a thread that has to run but is in no run queue.
-    /// Report it as work that has waited for `delay_ns`, so that this vCPU gets a
-    /// core.
+    /// Report it as work that has waited for `delay_ns` and that no other vCPU can
+    /// run, so that this vCPU gets a core.
     fn count_unqueued_thread(&mut self, delay_ns: u64) {
         self.runqueue_depth += 1;
+        self.pinned_depth += 1;
         self.inactive_queue_delay_ns = self.inactive_queue_pressure_ns().max(delay_ns);
+    }
+
+    fn has_no_core(&self) -> bool {
+        !matches!(self.state, VcpuState::Active(_) | VcpuState::Activating(_))
     }
 
     /// How long the threads in this vCPU's queues have waited, while it has no core.
@@ -608,11 +627,17 @@ impl VmMetrics {
     pub fn inactive_runnable_pressure_ns(&self) -> u64 {
         self.vcpus
             .iter()
-            .filter(|v| !matches!(v.state, VcpuState::Active(_) | VcpuState::Activating(_)))
-            .filter(|v| v.runqueue_depth > 0)
+            .filter(|v| v.has_no_core())
             .map(VcpuMetrics::inactive_queue_pressure_ns)
             .max()
             .unwrap_or(0)
+    }
+
+    /// Does a thread wait on a vCPU without a core that any running vCPU could take over?
+    pub fn has_movable_work_without_core(&self) -> bool {
+        self.vcpus
+            .iter()
+            .any(|v| v.has_no_core() && v.runqueue_depth > v.pinned_depth)
     }
 
     #[inline]

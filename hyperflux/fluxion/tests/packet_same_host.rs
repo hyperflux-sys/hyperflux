@@ -105,6 +105,7 @@ fn try_create_packet_vm_with_policy(
         priority: VmPriorityClass::BestEffort,
         guaranteed_cores: 0,
         spinning_vcpus,
+        time_slice_us: None,
         allowed_cores: None,
         net: Some(VmNetConfig::packet(ip, NETMASK_U32, 0, mac)),
     })

@@ -289,6 +289,7 @@ fn create_packet_vm(socket_path: &Path, ip: u32, mac: [u8; 6]) -> usize {
             priority: VmPriorityClass::BestEffort,
             guaranteed_cores: 0,
             spinning_vcpus: 0,
+            time_slice_us: None,
             allowed_cores: None,
             net: Some(packet_vm_net_config(ip, mac)),
         },

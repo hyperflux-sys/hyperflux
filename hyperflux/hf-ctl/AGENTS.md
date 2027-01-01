@@ -22,6 +22,8 @@ Canonicalize host paths before sending them to Fluxion.
 `max_cores` is configured vCPU width, `guaranteed_cores` is the reservation floor,
 and `allowed_cores` constrains physical placement without changing width.
 `spinning_vcpus` affects voluntary guest idle yield only; forced parking still wins.
+`time_slice_us` is how long a thread may run while others of its VM wait for the vCPU; the
+class sets the default, and 0 turns the interrupts off.
 Boot returns `BootPending`; the scheduler subsequently admits the first vCPU.
 Use `schedule`/`deschedule` for benchmark operations that wait for host completion.
 

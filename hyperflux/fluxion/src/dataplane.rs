@@ -24,7 +24,7 @@ use hyperflux_vmm::kflux::{
     KFLUX_STATUS_BUSY, KFLUX_STATUS_CANCELLED, KFLUX_STATUS_OK, KFLUX_STATUS_PENDING_WAITER,
     KfluxCommand, KfluxCoreOwner, KfluxCoreSnapshot, KfluxGrantState,
 };
-use hyperflux_vmm::metrics::{StartupMode, WarmPoolHitTier};
+use hyperflux_vmm::metrics::{StartupMode, WarmPoolHitTier, vcpu_queue_delay_ns};
 #[cfg(feature = "dpdk-net")]
 use hyperflux_vmm::net_backend::GuestPacketFrame;
 use hyperflux_vmm::net_backend::PacketQueuePressureSnapshot;
@@ -310,18 +310,10 @@ fn runtime_congestion_stats_json(stats: RuntimeCongestionStats) -> serde_json::V
     field!(packet_parked_executor_busy_wake_taken);
     field!(packet_parked_executor_busy_wake_missed_core_busy);
     field!(packet_parked_executor_busy_lane_active_suppressed);
-    field!(runtime_timeshare_preempt_enabled);
-    field!(runtime_timeshare_preempt_quantum_us);
-    field!(runtime_timeshare_yield_generation_enabled);
-    field!(runtime_timeshare_preempt_candidates);
-    field!(runtime_timeshare_preempt_not_ready);
-    field!(runtime_timeshare_preempt_requests);
-    field!(runtime_timeshare_preempt_sent);
-    field!(runtime_timeshare_preempt_rate_limited);
-    field!(runtime_timeshare_preempt_outstanding);
-    field!(runtime_timeshare_preempt_completions);
-    field!(runtime_timeshare_preempt_completion_sum_ns);
-    field!(runtime_timeshare_preempt_completion_max_ns);
+    field!(time_slice_interrupts);
+    field!(time_slice_interrupt_completions);
+    field!(time_slice_interrupt_completion_sum_ns);
+    field!(time_slice_interrupt_completion_max_ns);
 
     serde_json::Value::Object(map)
 }
@@ -671,22 +663,9 @@ pub struct Dataplane {
     /// core only while the VM has no vCPU running: a running vCPU takes the
     /// arrivals, so the yielded core has nothing to wait for.
     pub packet_core_leases: FastHashMap<PacketLaneKey, PacketCoreLease>,
-    /// First host observation of pending runtime work on an active vCPU.
-    pub runtime_timeshare_work_since_tsc: HashMap<PacketLaneKey, u64>,
-    /// Last timeshare yield request sent to an active vCPU.
-    pub runtime_timeshare_preempt_last_tsc: HashMap<PacketLaneKey, u64>,
-    /// Outstanding generation-tagged time-share requests, used only for
-    /// request-to-scheduler-boundary latency accounting.
-    pub runtime_timeshare_preempt_pending: HashMap<PacketLaneKey, (u64, u64)>,
-    /// Active-uThread timesharing: when runtime work is pending and a vCPU
-    /// stays in guest code past a quantum, request a guest yield.
-    pub runtime_timeshare_preempt_enabled: bool,
-    /// Runtime timeshare quantum in microseconds.
-    pub runtime_timeshare_preempt_quantum_us: u64,
-    /// Yield-generation coalescing for runtime timeshare interrupts. HyperFlux
-    /// still delivers the accepted request through KVM, so completion latency is
-    /// tracked explicitly.
-    pub runtime_timeshare_yield_generation_enabled: bool,
+    /// The last interrupt at the end of a time slice, per vCPU, until the guest has
+    /// switched threads: the guest scheduler generation and when it was sent.
+    pub time_slice_interrupts_pending: HashMap<PacketLaneKey, (u64, u64)>,
     /// Due guest Packet timer deadlines observed by the dataplane.
     pub runtime_timer_due_observations: u64,
     /// Zero-core VM wake requests enqueued from due Packet timer deadlines.
@@ -880,9 +859,10 @@ enum StartupAdmissionCheckpoint {
 
 const PACKET_FAST_REWAKE_WINDOW_US: u64 = 50;
 const DEFAULT_PACKET_RESIDENCY_HOLD_US: u64 = 5_000;
-// Default timeshare preemption gates on the guest-published current-uThread run
-// time, not host-observed pending-work age.
-const DEFAULT_RUNTIME_TIMESHARE_PREEMPT_QUANTUM_US: u64 = 100;
+/// The shortest time slice a VM can have. The host does not look more often than this.
+const MIN_TIME_SLICE_US: u64 = 10;
+/// How long the host waits for the guest to switch threads before it interrupts again.
+const TIME_SLICE_INTERRUPT_RETRY_NS: u64 = 1_000_000;
 
 type PacketLaneKey = (VmId, usize);
 type PacketWakeKey = (VmId, Option<usize>);
@@ -947,18 +927,12 @@ pub struct RuntimeCongestionStats {
     pub packet_parked_executor_busy_wake_taken: u64,
     pub packet_parked_executor_busy_wake_missed_core_busy: u64,
     pub packet_parked_executor_busy_lane_active_suppressed: u64,
-    pub runtime_timeshare_preempt_enabled: bool,
-    pub runtime_timeshare_preempt_quantum_us: u64,
-    pub runtime_timeshare_yield_generation_enabled: bool,
-    pub runtime_timeshare_preempt_candidates: u64,
-    pub runtime_timeshare_preempt_not_ready: u64,
-    pub runtime_timeshare_preempt_requests: u64,
-    pub runtime_timeshare_preempt_sent: u64,
-    pub runtime_timeshare_preempt_rate_limited: u64,
-    pub runtime_timeshare_preempt_outstanding: u64,
-    pub runtime_timeshare_preempt_completions: u64,
-    pub runtime_timeshare_preempt_completion_sum_ns: u64,
-    pub runtime_timeshare_preempt_completion_max_ns: u64,
+    /// Interrupts sent because a thread had used up its time slice while others waited.
+    pub time_slice_interrupts: u64,
+    /// How many of them led to a thread switch, and how long that took.
+    pub time_slice_interrupt_completions: u64,
+    pub time_slice_interrupt_completion_sum_ns: u64,
+    pub time_slice_interrupt_completion_max_ns: u64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1059,14 +1033,6 @@ impl Dataplane {
                 .and_then(|value| value.parse::<u64>().ok())
                 .unwrap_or(DEFAULT_PACKET_RESIDENCY_HOLD_US),
         );
-        let runtime_timeshare_preempt_enabled = env_bool("FLUXION_RUNTIME_TIMESHARE_PREEMPT", true);
-        let runtime_timeshare_preempt_quantum_us = env_u64(
-            "FLUXION_RUNTIME_TIMESHARE_PREEMPT_QUANTUM_US",
-            DEFAULT_RUNTIME_TIMESHARE_PREEMPT_QUANTUM_US,
-        )
-        .max(1);
-        let runtime_timeshare_yield_generation_enabled =
-            env_bool("FLUXION_RUNTIME_TIMESHARE_YIELD_GEN", true);
         let tpch_alloc_profile_enabled = env_bool("HF_TPCH_ALLOC_PROFILE", false);
         let tpch_alloc_profile_every = env_u64("HF_TPCH_ALLOC_PROFILE_EVERY", 100).max(1);
         let tpch_wake_profile_enabled = env_bool("HF_TPCH_WAKE_PROFILE", false);
@@ -1124,12 +1090,7 @@ impl Dataplane {
             packet_same_core_resume_tx,
             packet_same_core_resume_rx,
             pending_network_wakes: FastHashMap::default(),
-            runtime_congestion_stats: RuntimeCongestionStats {
-                runtime_timeshare_preempt_enabled,
-                runtime_timeshare_preempt_quantum_us,
-                runtime_timeshare_yield_generation_enabled,
-                ..RuntimeCongestionStats::default()
-            },
+            runtime_congestion_stats: RuntimeCongestionStats::default(),
             last_active_core_by_vcpu: FastHashMap::default(),
             last_yield_count_by_vcpu: FastHashMap::default(),
             recent_yields: FastHashMap::default(),
@@ -1137,12 +1098,7 @@ impl Dataplane {
             packet_residency_hold,
             packet_lane_leases: FastHashMap::default(),
             packet_core_leases: FastHashMap::default(),
-            runtime_timeshare_work_since_tsc: HashMap::new(),
-            runtime_timeshare_preempt_last_tsc: HashMap::new(),
-            runtime_timeshare_preempt_pending: HashMap::new(),
-            runtime_timeshare_preempt_enabled,
-            runtime_timeshare_preempt_quantum_us,
-            runtime_timeshare_yield_generation_enabled,
+            time_slice_interrupts_pending: HashMap::new(),
             runtime_timer_due_observations: 0,
             runtime_timer_wake_enqueues: 0,
             runtime_timer_invalid_snapshots: 0,
@@ -1915,7 +1871,8 @@ impl Dataplane {
     }
 
     /// Handle a single API command.
-    fn handle_command(&mut self, cmd: ApiCommand) -> ApiResponse {
+    #[doc(hidden)]
+    pub fn handle_command(&mut self, cmd: ApiCommand) -> ApiResponse {
         self.warm_pool.collect_recycled();
         match cmd {
             ApiCommand::Create {
@@ -1927,6 +1884,7 @@ impl Dataplane {
                 priority,
                 guaranteed_cores,
                 spinning_vcpus,
+                time_slice_us,
                 allowed_cores,
                 net,
             } => self.cmd_create_with_identity(
@@ -1938,6 +1896,7 @@ impl Dataplane {
                 priority,
                 guaranteed_cores,
                 spinning_vcpus,
+                time_slice_us,
                 allowed_cores,
                 net,
             ),
@@ -2301,6 +2260,7 @@ impl Dataplane {
             priority,
             guaranteed_cores,
             spinning_vcpus,
+            None,
             allowed_cores,
             net,
         )
@@ -2317,6 +2277,7 @@ impl Dataplane {
         priority: VmPriorityClass,
         guaranteed_cores: usize,
         spinning_vcpus: usize,
+        time_slice_us: Option<u64>,
         allowed_cores: Option<String>,
         net: Option<hyperflux_vmm::VmNetConfig>,
     ) -> ApiResponse {
@@ -2381,6 +2342,10 @@ impl Dataplane {
         if let Err(message) = Self::validate_spinning_vcpus(num_vcpus, spinning_vcpus) {
             return ApiResponse::error(message);
         }
+        let time_slice = match Self::time_slice(priority, time_slice_us) {
+            Ok(time_slice) => time_slice,
+            Err(message) => return ApiResponse::error(message),
+        };
         let net = net.unwrap_or_default();
         if let Err(message) = self.validate_net_identity(&net) {
             return ApiResponse::error(message);
@@ -2451,6 +2416,7 @@ impl Dataplane {
                     // live for symmetry with the warm-error fall-through).
                     vm.reserved_cores = reserved_cores.clone();
                     vm.allowed_cores = allowed_cores.clone();
+                    vm.time_slice = time_slice;
                     vm.set_packet_same_core_resume_tx(Some(
                         self.packet_same_core_resume_tx.clone(),
                     ));
@@ -2518,6 +2484,7 @@ impl Dataplane {
                 // handled its own clone+assign.
                 vm.reserved_cores = reserved_cores;
                 vm.allowed_cores = allowed_cores;
+                vm.time_slice = time_slice;
                 vm.set_packet_same_core_resume_tx(Some(self.packet_same_core_resume_tx.clone()));
                 self.monitor.vm_created(vm.monitored());
                 self.vms.push(vm);
@@ -2707,6 +2674,22 @@ impl Dataplane {
         }
 
         Ok(VmSchedulingConfig { guaranteed_cores })
+    }
+
+    /// `None` means that the host never interrupts the threads of the VM for each other.
+    fn time_slice(
+        priority: VmPriorityClass,
+        time_slice_us: Option<u64>,
+    ) -> Result<Option<std::time::Duration>, String> {
+        match time_slice_us {
+            None => Ok(Some(priority.default_time_slice())),
+            Some(0) => Ok(None),
+            Some(us) if us < MIN_TIME_SLICE_US => Err(format!(
+                "time_slice_us ({us}) must be 0, which turns time slices off, or at least \
+                 {MIN_TIME_SLICE_US}"
+            )),
+            Some(us) => Ok(Some(std::time::Duration::from_micros(us))),
+        }
     }
 
     fn validate_spinning_vcpus(num_vcpus: usize, spinning_vcpus: usize) -> Result<(), String> {
@@ -4870,7 +4853,7 @@ impl Dataplane {
     fn collect_metrics(&mut self) -> Vec<VmMetrics> {
         let mut metrics = Vec::new();
         let host_now_tsc = host_tsc_now_fence();
-        self.observe_runtime_timeshare_preempt_completions(host_now_tsc);
+        self.observe_time_slice_interrupts(host_now_tsc);
         // Boot-transient pressure suppression. A VM
         // within its warmup grace window after status→Running is tagged
         // `is_warming_up=true`, causing `plan_reallocations` to skip elastic
@@ -4905,9 +4888,7 @@ impl Dataplane {
                 let congestion =
                     self.packet_congestion_for_vm(vm_idx, host_now_tsc, external_wake_pending);
                 metric.set_runtime_congestion(congestion);
-                if self.runtime_timeshare_preempt_enabled {
-                    self.request_app_timeshare_preempts(vm_idx, &metric, host_now_tsc);
-                }
+                self.interrupt_for_waiting_work(vm_idx, &metric, host_now_tsc);
                 self.observe_recent_yield(&metric);
                 metrics.push(metric);
             }
@@ -4996,11 +4977,7 @@ impl Dataplane {
             .retain(|(id, _), _| *id != vm_id);
         self.last_yield_count_by_vcpu
             .retain(|(id, _), _| *id != vm_id);
-        self.runtime_timeshare_work_since_tsc
-            .retain(|(id, _), _| *id != vm_id);
-        self.runtime_timeshare_preempt_last_tsc
-            .retain(|(id, _), _| *id != vm_id);
-        self.runtime_timeshare_preempt_pending
+        self.time_slice_interrupts_pending
             .retain(|(id, _), _| *id != vm_id);
     }
 
@@ -5285,257 +5262,143 @@ impl Dataplane {
         )
     }
 
-    fn runtime_timeshare_quantum_cycles(&self) -> u64 {
-        self.runtime_timeshare_preempt_quantum_us
-            .saturating_mul(self.host_tsc_khz.get())
-            .saturating_div(1_000)
-            .max(1)
-    }
-
-    fn runtime_timeshare_quantum_ns(&self) -> u64 {
-        self.runtime_timeshare_preempt_quantum_us
-            .saturating_mul(1_000)
-            .max(1)
-    }
-
-    fn runtime_current_uthread_elapsed_ns(
-        &self,
-        vm_idx: usize,
-        vcpu_id: usize,
-        host_now_tsc: u64,
-    ) -> Option<u64> {
-        let snapshot = self.vms[vm_idx]
-            .control
-            .read_runtime_yield_lane_snapshot(vcpu_id)?;
-        if !snapshot.is_running() {
-            return None;
-        }
-        let tsc_offset = self.vms[vm_idx]
-            .vm
-            .tsc_offsets()
-            .get(vcpu_id)
-            .copied()
-            .unwrap_or(0);
-        let guest_now = (host_now_tsc as i64).wrapping_sub(tsc_offset) as u64;
-        let elapsed_cycles = guest_now.saturating_sub(snapshot.current_run_start_tsc);
-        Some(tsc_to_ns(elapsed_cycles, self.host_tsc_khz.get()))
-    }
-
-    fn observe_runtime_timeshare_preempt_completions(&mut self, host_now_tsc: u64) {
-        if self.runtime_timeshare_preempt_pending.is_empty() {
-            return;
-        }
-
-        let pending: Vec<_> = self
-            .runtime_timeshare_preempt_pending
-            .iter()
-            .map(|(key, value)| (*key, *value))
-            .collect();
-        for ((vm_id, vcpu_id), (requested_generation, requested_tsc)) in pending {
-            let Some(vm_idx) = self.vms.iter().position(|vm| vm.id == vm_id) else {
-                self.runtime_timeshare_preempt_pending
-                    .remove(&(vm_id, vcpu_id));
-                continue;
-            };
-            let Some(snapshot) = self.vms[vm_idx]
-                .control
-                .read_runtime_yield_lane_snapshot(vcpu_id)
-            else {
-                self.runtime_timeshare_preempt_pending
-                    .remove(&(vm_id, vcpu_id));
-                continue;
-            };
-            if snapshot.scheduler_generation == requested_generation {
-                continue;
-            }
-
-            self.runtime_timeshare_preempt_pending
-                .remove(&(vm_id, vcpu_id));
-            let completion_ns = self.host_tsc_delta_ns(host_now_tsc, requested_tsc);
-            self.runtime_congestion_stats
-                .runtime_timeshare_preempt_completions = self
-                .runtime_congestion_stats
-                .runtime_timeshare_preempt_completions
-                .saturating_add(1);
-            self.runtime_congestion_stats
-                .runtime_timeshare_preempt_completion_sum_ns = self
-                .runtime_congestion_stats
-                .runtime_timeshare_preempt_completion_sum_ns
-                .saturating_add(completion_ns);
-            self.runtime_congestion_stats
-                .runtime_timeshare_preempt_completion_max_ns = self
-                .runtime_congestion_stats
-                .runtime_timeshare_preempt_completion_max_ns
-                .max(completion_ns);
-        }
-    }
-
-    fn send_runtime_timeshare_forced_preempt(
-        &mut self,
-        vm_idx: usize,
-        vcpu_id: usize,
-        key: PacketLaneKey,
-        requested_generation: Option<u64>,
-        host_now_tsc: u64,
-    ) {
-        let requested = if self.kflux.is_some() {
-            self.vms[vm_idx].queue_forced_preempt(vcpu_id)
-        } else {
-            self.vms[vm_idx].request_forced_preempt(vcpu_id)
-        };
-        if requested {
-            if self.kflux.is_some() {
-                let delivered = self.vms[vm_idx]
-                    .control
-                    .core_assignment(vcpu_id)
-                    .is_some_and(|core_id| {
-                        self.deliver_kflux_forced_preempt(vm_idx, vcpu_id, core_id)
-                    });
-                if !delivered {
-                    self.vms[vm_idx].clear_forced_preempt(vcpu_id);
-                    return;
-                }
-            }
-            self.runtime_timeshare_work_since_tsc
-                .insert(key, host_now_tsc);
-            self.runtime_timeshare_preempt_last_tsc
-                .insert(key, host_now_tsc);
-            if let Some(generation) = requested_generation {
-                self.runtime_timeshare_preempt_pending
-                    .insert(key, (generation, host_now_tsc));
-            }
-            self.runtime_congestion_stats.runtime_timeshare_preempt_sent = self
-                .runtime_congestion_stats
-                .runtime_timeshare_preempt_sent
-                .saturating_add(1);
-        }
-    }
-
-    fn request_runtime_timeshare_preempt(
-        &mut self,
-        vm_idx: usize,
-        vcpu_id: usize,
-        host_now_tsc: u64,
-    ) {
-        if !self.runtime_timeshare_preempt_enabled {
-            return;
-        }
-
-        self.runtime_congestion_stats
-            .runtime_timeshare_preempt_candidates = self
-            .runtime_congestion_stats
-            .runtime_timeshare_preempt_candidates
-            .saturating_add(1);
-
-        if !Self::active_preempt_ready(&self.vms[vm_idx], vcpu_id) {
-            self.runtime_congestion_stats
-                .runtime_timeshare_preempt_not_ready = self
-                .runtime_congestion_stats
-                .runtime_timeshare_preempt_not_ready
-                .saturating_add(1);
-            return;
-        }
-
-        let key = (self.vms[vm_idx].id, vcpu_id);
-        let quantum_cycles = self.runtime_timeshare_quantum_cycles();
-        if let Some(elapsed_ns) =
-            self.runtime_current_uthread_elapsed_ns(vm_idx, vcpu_id, host_now_tsc)
-        {
-            if elapsed_ns < self.runtime_timeshare_quantum_ns() {
-                self.runtime_congestion_stats
-                    .runtime_timeshare_preempt_rate_limited = self
-                    .runtime_congestion_stats
-                    .runtime_timeshare_preempt_rate_limited
-                    .saturating_add(1);
-                return;
-            }
-        } else if self.runtime_timeshare_yield_generation_enabled {
-            self.runtime_congestion_stats
-                .runtime_timeshare_preempt_not_ready = self
-                .runtime_congestion_stats
-                .runtime_timeshare_preempt_not_ready
-                .saturating_add(1);
-            return;
-        } else {
-            let since = *self
-                .runtime_timeshare_work_since_tsc
-                .entry(key)
-                .or_insert(host_now_tsc);
-            if host_now_tsc.saturating_sub(since) < quantum_cycles {
-                self.runtime_congestion_stats
-                    .runtime_timeshare_preempt_rate_limited = self
-                    .runtime_congestion_stats
-                    .runtime_timeshare_preempt_rate_limited
-                    .saturating_add(1);
-                return;
-            }
-        }
-
-        self.runtime_congestion_stats
-            .runtime_timeshare_preempt_requests = self
-            .runtime_congestion_stats
-            .runtime_timeshare_preempt_requests
-            .saturating_add(1);
-        let requested_generation = if self.runtime_timeshare_yield_generation_enabled {
-            self.vms[vm_idx]
-                .control
-                .read_runtime_yield_lane_snapshot(vcpu_id)
-                .map(|snapshot| snapshot.scheduler_generation)
-        } else {
-            None
-        };
-
-        if !self.runtime_timeshare_yield_generation_enabled
-            && self
-                .runtime_timeshare_preempt_last_tsc
-                .get(&key)
-                .is_some_and(|last| host_now_tsc.saturating_sub(*last) < quantum_cycles)
-        {
-            self.runtime_congestion_stats
-                .runtime_timeshare_preempt_rate_limited = self
-                .runtime_congestion_stats
-                .runtime_timeshare_preempt_rate_limited
-                .saturating_add(1);
-            return;
-        }
-
-        if self.runtime_timeshare_yield_generation_enabled {
-            match self.vms[vm_idx].control.request_runtime_yield(vcpu_id) {
-                Some(true) | None => {}
-                Some(false) => {
-                    self.runtime_congestion_stats
-                        .runtime_timeshare_preempt_outstanding = self
-                        .runtime_congestion_stats
-                        .runtime_timeshare_preempt_outstanding
-                        .saturating_add(1);
-                    return;
-                }
-            }
-        }
-
-        self.send_runtime_timeshare_forced_preempt(
-            vm_idx,
-            vcpu_id,
-            key,
-            requested_generation,
-            host_now_tsc,
-        );
-    }
-
-    fn request_app_timeshare_preempts(
+    /// Interrupt the threads of a VM that have used up their time slice while other work
+    /// waits that their vCPU could run instead.
+    ///
+    /// That is a ready thread on the same vCPU, one whose sleep there is over, or a
+    /// movable thread on a vCPU without a core. A vCPU takes over the last kind whenever it
+    /// looks for work, so one of them is enough for that.
+    ///
+    /// Received packets and free TX space do not count, so a thread that waits for the
+    /// network goes on only once its vCPU looks at the network again. That does not happen
+    /// while another thread computes there without a pause.
+    ///
+    /// Work that only a vCPU without a core can run needs the core itself; see
+    /// `Orchestrator::plan_reallocations`.
+    #[doc(hidden)]
+    pub fn interrupt_for_waiting_work(
         &mut self,
         vm_idx: usize,
         metric: &VmMetrics,
         host_now_tsc: u64,
     ) {
-        if !metric.priority.is_lc() {
+        let Some(time_slice) = self.vms[vm_idx].time_slice else {
             return;
-        }
+        };
+        let slice_ns = u64::try_from(time_slice.as_nanos()).unwrap_or(u64::MAX);
+        let work_without_core = metric.has_movable_work_without_core();
+        let mut interrupted = false;
+        let mut ran_longest = None;
         for vcpu in &metric.vcpus {
-            if matches!(vcpu.state, VcpuState::Active(_)) && vcpu.runqueue_depth > 0 {
-                self.request_runtime_timeshare_preempt(vm_idx, vcpu.vcpu_id, host_now_tsc);
+            // A thread that sleeps on the host does not use its core. The planner gives it
+            // to another vCPU, and an interrupt would only disturb the call.
+            if !matches!(vcpu.state, VcpuState::Active(_)) || vcpu.sleeps_on_host {
+                continue;
+            }
+            let vm = &mut self.vms[vm_idx];
+            if host_now_tsc < vm.time_slice_checks[vcpu.vcpu_id] {
+                continue;
+            }
+            let Some(lane) = vm.control.read_runtime_yield_lane_snapshot(vcpu.vcpu_id) else {
+                continue;
+            };
+            let tsc_offset = vm.vm.tsc_offsets().get(vcpu.vcpu_id).copied().unwrap_or(0);
+            let ns_since = |guest_tsc| {
+                vcpu_queue_delay_ns(guest_tsc, host_now_tsc, tsc_offset, self.host_tsc_khz.get())
+            };
+            let ran_ns = if lane.is_running() {
+                ns_since(lane.current_run_start_tsc)
+            } else {
+                0
+            };
+            let left_ns = slice_ns.saturating_sub(ran_ns);
+            if left_ns > 0 {
+                // A thread that starts later has more time left, so none is due before.
+                let left_cycles = left_ns.saturating_mul(self.host_tsc_khz.get()) / 1_000_000;
+                vm.time_slice_checks[vcpu.vcpu_id] = host_now_tsc + left_cycles;
+                continue;
+            }
+            let work_here = vcpu.runqueue_depth > 0 || ns_since(lane.sleep_deadline_tsc) > 0;
+            if !(work_here || work_without_core) || !Self::active_preempt_ready(vm, vcpu.vcpu_id) {
+                continue;
+            }
+            let candidate = (ran_ns, vcpu.vcpu_id, lane.scheduler_generation);
+            if work_here {
+                interrupted = true;
+                self.interrupt_thread(vm_idx, candidate.1, candidate.2, host_now_tsc);
+            } else {
+                ran_longest = ran_longest.max(Some(candidate));
             }
         }
+        if !interrupted && let Some((_, vcpu_id, generation)) = ran_longest {
+            self.interrupt_thread(vm_idx, vcpu_id, generation, host_now_tsc);
+        }
+    }
+
+    /// Interrupt the thread that the vCPU runs in scheduler generation `generation`,
+    /// unless that was done already and the guest is still at it.
+    fn interrupt_thread(
+        &mut self,
+        vm_idx: usize,
+        vcpu_id: usize,
+        generation: u64,
+        host_now_tsc: u64,
+    ) {
+        let key = (self.vms[vm_idx].id, vcpu_id);
+        if let Some(&(asked_generation, asked_tsc)) = self.time_slice_interrupts_pending.get(&key)
+            && asked_generation == generation
+            && self.host_tsc_delta_ns(host_now_tsc, asked_tsc) < TIME_SLICE_INTERRUPT_RETRY_NS
+        {
+            return;
+        }
+
+        let vm = &self.vms[vm_idx];
+        vm.control.request_runtime_yield(vcpu_id);
+        let sent = if self.kflux.is_some() {
+            let delivered = vm.queue_forced_preempt(vcpu_id)
+                && vm.control.core_assignment(vcpu_id).is_some_and(|core_id| {
+                    self.deliver_kflux_forced_preempt(vm_idx, vcpu_id, core_id)
+                });
+            if !delivered {
+                vm.clear_forced_preempt(vcpu_id);
+            }
+            delivered
+        } else {
+            vm.request_forced_preempt(vcpu_id)
+        };
+        if sent {
+            self.time_slice_interrupts_pending
+                .insert(key, (generation, host_now_tsc));
+            self.runtime_congestion_stats.time_slice_interrupts += 1;
+        }
+    }
+
+    fn observe_time_slice_interrupts(&mut self, host_now_tsc: u64) {
+        if self.time_slice_interrupts_pending.is_empty() {
+            return;
+        }
+        let mut pending = std::mem::take(&mut self.time_slice_interrupts_pending);
+        pending.retain(|&(vm_id, vcpu_id), &mut (generation, sent_tsc)| {
+            let lane = self
+                .vms
+                .iter()
+                .find(|vm| vm.id == vm_id)
+                .and_then(|vm| vm.control.read_runtime_yield_lane_snapshot(vcpu_id));
+            let Some(lane) = lane else {
+                return false;
+            };
+            if lane.scheduler_generation == generation {
+                return true;
+            }
+            let took_ns = self.host_tsc_delta_ns(host_now_tsc, sent_tsc);
+            let stats = &mut self.runtime_congestion_stats;
+            stats.time_slice_interrupt_completions += 1;
+            stats.time_slice_interrupt_completion_sum_ns += took_ns;
+            stats.time_slice_interrupt_completion_max_ns =
+                stats.time_slice_interrupt_completion_max_ns.max(took_ns);
+            false
+        });
+        self.time_slice_interrupts_pending = pending;
     }
 
     fn visible_packet_lane_mask(lane_count: usize) -> u64 {
@@ -5913,16 +5776,6 @@ impl Dataplane {
             None,
             host_now_tsc,
         )
-    }
-
-    #[doc(hidden)]
-    pub fn test_request_app_timeshare_preempts(
-        &mut self,
-        vm_idx: usize,
-        metric: &VmMetrics,
-        host_now_tsc: u64,
-    ) {
-        self.request_app_timeshare_preempts(vm_idx, metric, host_now_tsc);
     }
 
     fn observe_recent_yield(&mut self, metric: &VmMetrics) {

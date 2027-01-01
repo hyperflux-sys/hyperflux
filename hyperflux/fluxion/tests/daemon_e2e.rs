@@ -204,6 +204,7 @@ fn create_vm(
         priority: hyperflux_vmm::orchestrator::VmPriorityClass::BestEffort,
         guaranteed_cores: 0,
         spinning_vcpus: 0,
+        time_slice_us: None,
         allowed_cores: None,
         net: None,
     });
@@ -479,6 +480,7 @@ fn test_daemon_e2e_kflux_stop_after_dormant_wake_stays_bounded() {
         priority: hyperflux_vmm::orchestrator::VmPriorityClass::BestEffort,
         guaranteed_cores: 0,
         spinning_vcpus: 0,
+        time_slice_us: None,
         allowed_cores: None,
         net: None,
     });
@@ -561,6 +563,7 @@ fn test_daemon_e2e_metrics_after_two_vms_booted_affinity() {
         priority: hyperflux_vmm::orchestrator::VmPriorityClass::BestEffort,
         guaranteed_cores: 0,
         spinning_vcpus: 0,
+        time_slice_us: None,
         allowed_cores: None,
         net: None,
     });
@@ -577,6 +580,7 @@ fn test_daemon_e2e_metrics_after_two_vms_booted_affinity() {
         priority: hyperflux_vmm::orchestrator::VmPriorityClass::LatencyCritical,
         guaranteed_cores: 0,
         spinning_vcpus: 0,
+        time_slice_us: None,
         allowed_cores: None,
         net: None,
     });
@@ -694,6 +698,7 @@ fn test_daemon_e2e_wake_cmd_activates_dormant_vcpu() {
         priority: hyperflux_vmm::orchestrator::VmPriorityClass::BestEffort,
         guaranteed_cores: 0, // only 1 core initially
         spinning_vcpus: 0,
+        time_slice_us: None,
         allowed_cores: None,
         net: None,
     });
@@ -878,6 +883,129 @@ fn test_daemon_e2e_busy_vms_share_the_only_core_equally() {
     daemon.stop();
 }
 
+/// Two threads that never give way share the only vCPU of a best-effort VM.
+#[test]
+fn test_daemon_e2e_gives_ready_threads_a_turn() {
+    computing_threads_take_turns("movable", 1, ActuationBackend::Affinity);
+}
+
+/// A thread's sleep ends while another thread computes on the same vCPU.
+#[test]
+fn test_daemon_e2e_wakes_a_sleeper_on_a_busy_vcpu() {
+    computing_threads_take_turns("sleeper", 1, ActuationBackend::Affinity);
+}
+
+/// One of two vCPUs loses its core while its thread runs. The other vCPU has an empty
+/// queue and a thread that never gives way, but it can run both threads.
+#[test]
+fn test_daemon_e2e_gives_a_thread_without_a_core_a_turn() {
+    computing_threads_take_turns("movable", 2, ActuationBackend::Affinity);
+}
+
+/// A vCPU gives up its core while its thread sleeps. When the time is up, the other vCPU
+/// has the only core of the VM and a thread that never gives way.
+#[test]
+fn test_daemon_e2e_wakes_a_sleeper_while_its_sibling_computes() {
+    computing_threads_take_turns("sleeper-apart", 2, ActuationBackend::Affinity);
+}
+
+/// The cases above and pinned threads with kFlux, which interrupts vCPUs and moves cores
+/// differently.
+#[test]
+fn test_daemon_e2e_computing_threads_take_turns_kflux() {
+    if !kflux_integration_enabled() {
+        eprintln!("SKIP: set HF_KFLUX_INTEGRATION=1 to run kFlux daemon e2e tests");
+        return;
+    }
+    ensure_kflux_loaded_once();
+    for (threads, num_vcpus) in [
+        ("movable", 1),
+        ("sleeper", 1),
+        ("movable", 2),
+        ("sleeper-apart", 2),
+        ("pinned", 2),
+    ] {
+        computing_threads_take_turns(threads, num_vcpus, ActuationBackend::Kflux);
+    }
+}
+
+/// The guest gets a core for each vCPU at first. If it has two, it then loses one.
+fn computing_threads_take_turns(threads: &str, num_vcpus: usize, backend: ActuationBackend) {
+    init_test_tracing();
+    let cores = available_cores();
+    if cores.len() < num_vcpus {
+        eprintln!("SKIP: need at least {num_vcpus} VM-safe cores");
+        return;
+    }
+    let daemon =
+        FluxionDaemonHandle::spawn_with_actuation_backend(cores[..num_vcpus].to_vec(), backend);
+    let (vm, _vm_id, _vm_uuid) = create_vm(&daemon, "time-slice", num_vcpus, 32);
+    let resp = daemon.send_cmd(&ApiCommand::Boot {
+        vm: vm.as_str().into(),
+        elf_path: guest_app_path("time_slice_probe")
+            .to_str()
+            .unwrap()
+            .to_owned(),
+        attached_dirs: Vec::new(),
+        args: Vec::new(),
+        env: vec![("THREADS".to_owned(), threads.to_owned())],
+    });
+    assert!(resp.success, "Boot failed: {:?}", resp.message);
+
+    if num_vcpus > 1 {
+        assert!(
+            wait_until(Duration::from_secs(10), || {
+                serial_output(&daemon, &vm).contains("time_slice_probe: both threads run")
+            }),
+            "the guest did not start: {}",
+            serial_output(&daemon, &vm)
+        );
+        // A latency-critical VM takes one core, and the other vCPU goes on undisturbed.
+        let resp = daemon.send_cmd(&ApiCommand::Create {
+            name: Some("taker".to_string()),
+            uuid: None,
+            labels: Default::default(),
+            max_cores: 1,
+            memory_mb: 32,
+            priority: hyperflux_vmm::orchestrator::VmPriorityClass::LatencyCritical,
+            guaranteed_cores: 0,
+            spinning_vcpus: 0,
+            time_slice_us: None,
+            allowed_cores: None,
+            net: None,
+        });
+        assert!(resp.success, "Create failed: {:?}", resp.message);
+        let resp = daemon.send_cmd(&ApiCommand::Boot {
+            vm: "taker".into(),
+            elf_path: guest_app_path("adversarial_donor_compute")
+                .to_str()
+                .unwrap()
+                .to_owned(),
+            attached_dirs: Vec::new(),
+            args: Vec::new(),
+            env: Vec::new(),
+        });
+        assert!(resp.success, "Boot failed: {:?}", resp.message);
+    }
+
+    let finished = wait_until(Duration::from_secs(10), || {
+        serial_output(&daemon, &vm).contains("time_slice_probe: ok")
+    });
+    let metrics = daemon.send_cmd(&ApiCommand::Metrics {
+        vm: Some(vm.as_str().into()),
+    });
+    assert!(
+        finished,
+        "a thread got no turn: {}\n{:?}",
+        serial_output(&daemon, &vm),
+        metrics.data
+    );
+
+    let resp = daemon.send_cmd(&ApiCommand::Destroy { vm: vm.into() });
+    assert!(resp.success, "Destroy failed: {:?}", resp.message);
+    daemon.stop();
+}
+
 /// A latency-critical VM takes one of two cores from another VM. One vCPU of that VM
 /// runs a pinned thread and has an empty queue, the other one has movable threads. The
 /// pinned thread has to go on: nothing else can run it.
@@ -922,6 +1050,7 @@ fn test_daemon_e2e_takes_the_core_that_runs_no_pinned_thread() {
         priority: hyperflux_vmm::orchestrator::VmPriorityClass::LatencyCritical,
         guaranteed_cores: 0,
         spinning_vcpus: 0,
+        time_slice_us: None,
         allowed_cores: None,
         net: None,
     });
@@ -1048,6 +1177,7 @@ fn test_daemon_e2e_takes_a_core_during_a_wait_on_the_host() {
         guaranteed_cores: 0,
         spinning_vcpus: 0,
         allowed_cores: None,
+        time_slice_us: None,
         net: None,
     });
     assert!(resp.success, "Create failed: {:?}", resp.message);
@@ -1143,6 +1273,7 @@ fn boot_sleeper(daemon: &FluxionDaemonHandle, spinning: bool, args: &[&str]) {
         priority: hyperflux_vmm::orchestrator::VmPriorityClass::BestEffort,
         guaranteed_cores: 0,
         spinning_vcpus: spinning.into(),
+        time_slice_us: None,
         allowed_cores: None,
         net: None,
     });
@@ -1276,6 +1407,7 @@ fn test_daemon_e2e_info_reflects_state() {
         priority: hyperflux_vmm::orchestrator::VmPriorityClass::BestEffort,
         guaranteed_cores: 0,
         spinning_vcpus: 0,
+        time_slice_us: None,
         allowed_cores: None,
         net: None,
     });

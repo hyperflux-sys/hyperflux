@@ -1934,6 +1934,7 @@ fn maybe_create_and_boot(
         priority,
         guaranteed_cores,
         spinning_vcpus: effective_spinning_vcpus(vm),
+        time_slice_us: None,
         allowed_cores: None,
         net: packet_assignment.map(|assignment| {
             HostVmNetConfig::packet(
