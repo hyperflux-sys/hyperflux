@@ -27,7 +27,7 @@ unknown-registry = "deny"
 unknown-git = "deny"
 # Packages with changes for FluxOS.
 allow-git = [
-    "https://github.com/totoroyyb/mio",
-    "https://github.com/totoroyyb/socket2",
-    "https://github.com/totoroyyb/tokio",
+    "https://github.com/hyperflux-sys/mio",
+    "https://github.com/hyperflux-sys/socket2",
+    "https://github.com/hyperflux-sys/tokio",
 ]

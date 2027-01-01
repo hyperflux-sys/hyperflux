@@ -766,7 +766,7 @@ checksum = "d5848f5a9e8117cf94f2f90faac24a87ff81600ff8628c1e3deaab572e76bfa1"
 [[package]]
 name = "mio"
 version = "1.2.6"
-source = "git+https://github.com/totoroyyb/mio?rev=4cbfc8fd1c2f6a3689301276d67916f37952a7f3#4cbfc8fd1c2f6a3689301276d67916f37952a7f3"
+source = "git+https://github.com/hyperflux-sys/mio?rev=4cbfc8fd1c2f6a3689301276d67916f37952a7f3#4cbfc8fd1c2f6a3689301276d67916f37952a7f3"
 dependencies = [
  "libc",
  "wasi",
@@ -1116,7 +1116,7 @@ checksum = "b6aa7f1a21ff270100763253ce249fb77ec7838eb9cf1607f9ce5c900478484e"
 [[package]]
 name = "socket2"
 version = "0.6.7"
-source = "git+https://github.com/totoroyyb/socket2?rev=bc0ba004504691367706fa220e34be10be26e922#bc0ba004504691367706fa220e34be10be26e922"
+source = "git+https://github.com/hyperflux-sys/socket2?rev=bc0ba004504691367706fa220e34be10be26e922#bc0ba004504691367706fa220e34be10be26e922"
 dependencies = [
  "libc",
  "windows-sys",
@@ -1207,7 +1207,7 @@ checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
 [[package]]
 name = "tokio"
 version = "1.55.1"
-source = "git+https://github.com/totoroyyb/tokio?rev=94a6ba26c42d1c5561e6fc17a008b98197551824#94a6ba26c42d1c5561e6fc17a008b98197551824"
+source = "git+https://github.com/hyperflux-sys/tokio?rev=94a6ba26c42d1c5561e6fc17a008b98197551824#94a6ba26c42d1c5561e6fc17a008b98197551824"
 dependencies = [
  "bytes",
  "libc",

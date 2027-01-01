@@ -27,9 +27,9 @@ cc = "1"
 # The versions of these packages that also run on FluxOS. Keep them as in
 # `apps/agent-tools`.
 [patch.crates-io]
-mio = { git = "https://github.com/totoroyyb/mio", rev = "4cbfc8fd1c2f6a3689301276d67916f37952a7f3" }
-socket2 = { git = "https://github.com/totoroyyb/socket2", rev = "bc0ba004504691367706fa220e34be10be26e922" }
-tokio = { git = "https://github.com/totoroyyb/tokio", rev = "94a6ba26c42d1c5561e6fc17a008b98197551824" }
+mio = { git = "https://github.com/hyperflux-sys/mio", rev = "4cbfc8fd1c2f6a3689301276d67916f37952a7f3" }
+socket2 = { git = "https://github.com/hyperflux-sys/socket2", rev = "bc0ba004504691367706fa220e34be10be26e922" }
+tokio = { git = "https://github.com/hyperflux-sys/tokio", rev = "94a6ba26c42d1c5561e6fc17a008b98197551824" }
 
 [profile.dev]
 panic = "abort"
