@@ -7,9 +7,10 @@
 
 use alloc::boxed::Box;
 use core::alloc::{GlobalAlloc, Layout};
-use core::ffi::c_void;
+use core::ffi::{c_char, c_int, c_void};
 use core::mem::MaybeUninit;
 use core::num::NonZeroI32;
+use core::ptr::addr_of;
 use core::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 use core::time::Duration;
 
@@ -58,12 +59,44 @@ extern "C" fn start() -> ! {
     crate::__fluxos_entry(run_program)
 }
 
+/// Runs in the first thread, so the program's functions can use all of `std`.
 fn run_program() {
     unsafe extern "C" {
         /// In the standard library. Calls the program's `main`.
         fn fluxos_std_main() -> !;
     }
-    unsafe { fluxos_std_main() }
+    unsafe {
+        run_functions_before_main();
+        fluxos_std_main()
+    }
+}
+
+/// A function that runs before `main`, with what Linux gives it: the number of
+/// arguments, the arguments and the environment.
+type BeforeMain = unsafe extern "C" fn(c_int, *const *const c_char, *const *const c_char);
+
+/// Calls the functions that the program and its libraries registered, for example in
+/// C with `__attribute__((constructor))`.
+///
+/// # Safety
+/// Must be called once, before `main`.
+unsafe fn run_functions_before_main() {
+    unsafe extern "C" {
+        // From the linker script. The list may be empty.
+        static __fluxos_init_array_start: [BeforeMain; 0];
+        static __fluxos_init_array_end: [BeforeMain; 0];
+    }
+    /// The null pointer at the end of an empty list. A function may keep its address.
+    static NOTHING: usize = 0;
+
+    let nothing = addr_of!(NOTHING).cast();
+    let mut next = addr_of!(__fluxos_init_array_start).cast::<BeforeMain>();
+    while next < addr_of!(__fluxos_init_array_end).cast() {
+        unsafe {
+            (*next)(0, nothing, nothing);
+            next = next.add(1);
+        }
+    }
 }
 
 #[unsafe(no_mangle)]
