@@ -553,8 +553,6 @@ impl ControlPlane {
         }
 
         let block = self.get_runtime_capacity_block();
-        let (active_mask, quiesced_mask) = self.compute_runtime_capacity_masks();
-
         loop {
             let raw_generation = block.raw_generation.load(Ordering::Acquire);
             if RuntimeCapacityBlock::raw_generation_in_progress(raw_generation) {
@@ -570,6 +568,10 @@ impl ControlPlane {
                 Ordering::Acquire,
             ) {
                 Ok(_) => {
+                    // Read the states only now. Another thread can change one and
+                    // publish it while this one waits, and masks from before that
+                    // would undo its change.
+                    let (active_mask, quiesced_mask) = self.compute_runtime_capacity_masks();
                     let previous_active = block.active_mask.load(Ordering::Relaxed);
                     let previous_quiesced = block.quiesced_mask.load(Ordering::Relaxed);
 
@@ -1989,6 +1991,41 @@ mod tests {
         assert_eq!(cp.read_metrics_snapshot(1).runqueue_depth, 0);
         assert_eq!(cp.wake_any_yielded_vcpu(), Some(1));
         assert_eq!(cp.vcpu_state(1), VcpuState::Active(1));
+    }
+
+    /// The dataplane and the vCPU threads publish the masks at the same time. A guest
+    /// vCPU that finds itself missing from the active mask takes no work from others.
+    #[test]
+    fn test_runtime_capacity_keeps_changes_published_at_the_same_time() {
+        const VCPUS: usize = 4;
+        const ROUNDS: usize = 20_000;
+
+        let mut memory = AlignedMemory::new(0x100000);
+        let cp = ControlPlane::new(VCPUS, memory.as_mut_ptr());
+        let start = std::sync::Barrier::new(VCPUS);
+
+        std::thread::scope(|scope| {
+            for vcpu_id in 0..VCPUS {
+                let (cp, start) = (&cp, &start);
+                scope.spawn(move || {
+                    let bit = 1u64 << vcpu_id;
+                    start.wait();
+                    for round in 0..ROUNDS {
+                        cp.publish_wake_on_core(vcpu_id, vcpu_id).expect("wake");
+                        cp.handle_guest_status(vcpu_id, ControlStatus::Running)
+                            .expect("running");
+                        let masks = runtime_capacity(cp);
+                        assert_ne!(masks.active_mask & bit, 0, "wake {round} got lost");
+
+                        cp.handle_guest_status(vcpu_id, ControlStatus::Yield)
+                            .expect("yield");
+                        let masks = runtime_capacity(cp);
+                        assert_eq!(masks.active_mask & bit, 0, "yield {round} got lost");
+                        assert_ne!(masks.quiesced_mask & bit, 0, "yield {round} got lost");
+                    }
+                });
+            }
+        });
     }
 
     #[test]
