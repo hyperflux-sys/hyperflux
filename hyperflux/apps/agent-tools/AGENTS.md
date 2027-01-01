@@ -3,7 +3,10 @@
 Each program here runs in a VM of its own and offers tools to agents on other
 machines. `tool-server` is the part that they share: it speaks the
 [Model Context Protocol](https://modelcontextprotocol.io) over HTTP at `/mcp`, so an
-agent needs only the address of the VM.
+agent needs only the address of the VM. It is built on
+[rmcp](https://github.com/modelcontextprotocol/rust-sdk) and
+[axum](https://github.com/tokio-rs/axum). The tools are ordinary functions that block;
+they run on threads of their own, so that they do not stop the server.
 
 | Program | Tools | Built on |
 | --- | --- | --- |
@@ -22,6 +25,10 @@ rustup component add rust-src
 hyperflux/fluxos-std/build.sh
 cd hyperflux/apps/agent-tools && cargo build --release
 ```
+
+`Cargo.toml` takes `mio`, `socket2` and `tokio` from repositories with changes for FluxOS.
+These are still private, so building needs access to them. If Cargo cannot log in although
+`git` can, set `CARGO_NET_GIT_FETCH_WITH_CLI=true`.
 
 They also run on Linux, where they listen on the loopback address only. That is how
 their tests run, without a VM:
