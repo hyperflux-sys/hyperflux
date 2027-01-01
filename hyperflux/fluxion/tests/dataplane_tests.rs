@@ -362,6 +362,7 @@ fn test_dataplane_with_optional_kflux(
         orchestrator: Orchestrator::new(OrchestratorConfig::default()),
         kflux,
         vms,
+        stopped_vms: Vec::new(),
         next_vm_id: 0,
         max_vcpus_per_vm,
         vm_cores,
@@ -3419,11 +3420,12 @@ fn check_vm_goes_away_during_a_host_wait(cores: Vec<usize>, kflux: Option<Arc<Kf
     assert!(
         wait_until(Duration::from_secs(5), || {
             dataplane.cleanup_stopped_vms();
-            dataplane.vms[0].status == VmStatus::Stopped
+            dataplane.vms.is_empty()
         }),
         "states={:?}",
         vcpu_states(&dataplane.vms[0])
     );
+    dataplane.warm_pool.wait_for_recycling();
 
     // Fluxion ends. In this process, the VM is freed later.
     let users = |kflux: &Option<Arc<KfluxHandle>>| kflux.as_ref().map_or(0, Arc::strong_count);
@@ -3515,15 +3517,31 @@ fn check_vm_that_stops_itself_gives_back_its_cores(
         "unexpected output: '{}'",
         serial_text(&dataplane.vms[0])
     );
+    let part_of_vm = dataplane.vms[0].control.core_usage().clone();
+    let what_remains = |dataplane: &Dataplane| {
+        let answers = [
+            dataplane.cmd_serial_output(0),
+            dataplane.cmd_bench_metrics(0),
+        ];
+        answers.map(|answer| answer.data.expect("an answer"))
+    };
+    let before = what_remains(&dataplane);
     assert!(
         wait_until(Duration::from_secs(5), || {
             dataplane.cleanup_stopped_vms();
-            dataplane.vms[0].status == VmStatus::Stopped
+            dataplane.vms.is_empty()
         }),
         "{guest}: vCPU threads are still there: {:?}",
         describe_vm_threads(&dataplane.vms[0])
     );
-    let ending = dataplane.vms[0].info().ending;
+    assert_eq!(what_remains(&dataplane), before);
+    dataplane.warm_pool.wait_for_recycling();
+    assert_eq!(
+        Arc::strong_count(&part_of_vm),
+        1,
+        "{guest}: the VM is still in memory"
+    );
+    let ending = dataplane.stopped_vms[0].info.ending.clone();
     assert_eq!(
         ending == Some(VmEnding::Exited { status: 0 }),
         args == ["return"],
@@ -3592,6 +3610,36 @@ fn test_live_kflux_vm_that_stops_itself_gives_back_its_cores() {
             "panic_probe: other vCPU busy: true",
         );
     }
+}
+
+/// A grant finds its VM by id when it completes.
+#[test]
+fn test_vm_that_stops_stays_until_its_pending_grant_is_over() {
+    let fixture = test_vm(0, 4242);
+    let mut dataplane = test_dataplane(vec![3], vec![fixture.vm]);
+    let previous_state = (dataplane.vms[0].control)
+        .wake_on_core(0, 3)
+        .expect("stage wake");
+    dataplane.pending_grants.push(PendingGrant {
+        vm_id: 0,
+        vcpu_id: 0,
+        core_id: 3,
+        previous_state,
+        stage: PendingGrantStage::AwaitingDonor,
+        handoff: None,
+        requested_at: Instant::now(),
+    });
+    dataplane.vms[0].request_shutdown();
+
+    dataplane.cleanup_stopped_vms();
+    assert_eq!(dataplane.vms.len(), 1);
+    assert!(dataplane.stopped_vms.is_empty());
+
+    dataplane.pending_grants.clear();
+    dataplane.cleanup_stopped_vms();
+    assert!(dataplane.vms.is_empty());
+    assert_eq!(dataplane.stopped_vms.len(), 1);
+    dataplane.warm_pool.wait_for_recycling();
 }
 
 // A `cooperative-only` build cannot stop a vCPU.

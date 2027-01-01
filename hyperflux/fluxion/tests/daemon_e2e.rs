@@ -835,6 +835,9 @@ fn check_a_vm_stops_with_its_program(backend: ActuationBackend) {
         assert!(!resp.success, "a stopped VM must not reserve cores again");
         assert!(!create_vm_with_guarantee(&daemon, name, 1).success);
     }
+    let info = daemon.send_cmd(&ApiCommand::Info).data.expect("info");
+    assert_eq!(info["num_vms"], 2);
+    assert_eq!(info["stopped_vms"], 2);
 
     // To destroy a stopped VM does not take the guarantee of another one.
     assert!(create_vm_with_guarantee(&daemon, "next", 2).success);

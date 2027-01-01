@@ -94,8 +94,7 @@ pub enum VmStatus {
     Running,
     /// VM hit a host-detected fault and has been quarantined.
     Faulted,
-    /// The VM has stopped and has given back its cores and its network addresses. What is
-    /// left is for those who want to know how it went, until they destroy it.
+    /// The VM has stopped. Only [`StoppedVm`](crate::stopped_vm::StoppedVm) is left of it.
     Stopped,
 }
 
