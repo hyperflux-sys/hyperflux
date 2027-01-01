@@ -3796,10 +3796,12 @@ impl Scheduler {
                 }
                 let blocked_threads = self.blocked_threads.load(Ordering::Acquire);
                 let external_io_blocked = self.external_io_blocked_threads.load(Ordering::Acquire);
+                let sleep_ends_soon =
+                    sleep_ends_soon(self.sleepers.first_deadline(), read_tsc(), self.tsc_khz);
                 if Self::should_yield_for_external_io_waiters(
                     blocked_threads,
                     external_io_blocked,
-                    sleep_ends_soon(self.sleepers.first_deadline(), read_tsc(), self.tsc_khz),
+                    sleep_ends_soon,
                     crate::net::packet_softirq_due_before_yield(self.vcpu_id),
                 ) {
                     if crate::net::packet_idle_poll_before_yield(self.vcpu_id, self.tsc_khz) {
@@ -3824,7 +3826,7 @@ impl Scheduler {
                     continue;
                 }
                 self.write_status_fast(ControlStatus::Running);
-                if !self.sleepers.is_empty() {
+                if sleep_ends_soon {
                     core::hint::spin_loop();
                     continue;
                 }

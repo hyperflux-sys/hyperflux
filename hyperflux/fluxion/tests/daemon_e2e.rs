@@ -1131,6 +1131,84 @@ fn test_daemon_e2e_destroys_a_vm_during_a_wait_on_the_host() {
     daemon.stop();
 }
 
+/// Boots a VM with one thread that sleeps for 2 seconds, and waits until it does. A
+/// `spinning` VM keeps its core meanwhile.
+fn boot_sleeper(daemon: &FluxionDaemonHandle, spinning: bool, args: &[&str]) {
+    let resp = daemon.send_cmd(&ApiCommand::Create {
+        name: Some("sleeper".to_string()),
+        uuid: None,
+        labels: Default::default(),
+        max_cores: 1,
+        memory_mb: 32,
+        priority: hyperflux_vmm::orchestrator::VmPriorityClass::BestEffort,
+        guaranteed_cores: 0,
+        spinning_vcpus: spinning.into(),
+        allowed_cores: None,
+        net: None,
+    });
+    assert!(resp.success, "Create failed: {:?}", resp.message);
+    let resp = daemon.send_cmd(&ApiCommand::Boot {
+        vm: "sleeper".into(),
+        elf_path: guest_app_path("sleep_probe").to_str().unwrap().to_owned(),
+        attached_dirs: Vec::new(),
+        args: args.iter().map(|arg| arg.to_string()).collect(),
+        env: Vec::new(),
+    });
+    assert!(resp.success, "Boot failed: {:?}", resp.message);
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            serial_output(daemon, "sleeper").contains("sleep_probe: asleep")
+        }),
+        "the guest did not start: {}",
+        serial_output(daemon, "sleeper")
+    );
+}
+
+/// Expects that the thread wakes up, and not before now.
+fn expect_sleeper_to_wake_up(daemon: &FluxionDaemonHandle) {
+    let awake = || serial_output(daemon, "sleeper").contains("sleep_probe: ok");
+    assert!(
+        !awake(),
+        "the thread was awake before the vCPU lost its core"
+    );
+    let finished = wait_until(Duration::from_secs(30), awake);
+    let metrics = daemon.send_cmd(&ApiCommand::Metrics {
+        vm: Some("sleeper".into()),
+    });
+    assert!(
+        finished,
+        "the thread woke up too early or never: {} {:?}",
+        serial_output(daemon, "sleeper"),
+        metrics.data
+    );
+    let resp = daemon.send_cmd(&ApiCommand::Destroy {
+        vm: "sleeper".into(),
+    });
+    assert!(resp.success, "Destroy failed: {:?}", resp.message);
+}
+
+/// A VM needs no core while its threads sleep, and gets one when the time is up.
+#[test]
+fn test_daemon_e2e_a_vm_that_sleeps_gives_up_its_core() {
+    init_test_tracing();
+    let daemon = FluxionDaemonHandle::spawn(available_cores()[..1].to_vec());
+    boot_sleeper(&daemon, false, &[]);
+    let metrics = || {
+        let resp = daemon.send_cmd(&ApiCommand::Metrics {
+            vm: Some("sleeper".into()),
+        });
+        resp.data.expect("metrics data")[0].clone()
+    };
+    assert!(
+        wait_until(Duration::from_secs(1), || metrics()["active_core_count"]
+            == 0),
+        "the VM kept its core: {:#}",
+        metrics()
+    );
+    expect_sleeper_to_wake_up(&daemon);
+    daemon.stop();
+}
+
 /// A vCPU without a core cannot see that a timed wait is over, and no other vCPU
 /// runs its pinned threads. So the host has to wake it when the time is up.
 #[test]
@@ -1147,51 +1225,14 @@ fn test_daemon_e2e_sleeps_on_when_the_vcpu_loses_its_core() {
 
 fn take_the_core_from_a_sleeper(args: &[&str]) {
     init_test_tracing();
-    let probe = guest_app_path("sleep_probe");
-
     let daemon = FluxionDaemonHandle::spawn(available_cores()[..1].to_vec());
-    let (vm, _vm_id, _vm_uuid) = create_vm(&daemon, "sleeper", 1, 32);
-    let boot_resp = daemon.send_cmd(&ApiCommand::Boot {
-        vm: vm.as_str().into(),
-        elf_path: probe.to_str().unwrap().to_owned(),
-        attached_dirs: Vec::new(),
-        args: args.iter().map(|arg| arg.to_string()).collect(),
-        env: Vec::new(),
-    });
-    assert!(boot_resp.success, "Boot failed: {:?}", boot_resp.message);
-    assert!(
-        wait_until(Duration::from_secs(10), || {
-            serial_output(&daemon, &vm).contains("sleep_probe: asleep")
-        }),
-        "the guest did not start: {}",
-        serial_output(&daemon, &vm)
-    );
-
+    boot_sleeper(&daemon, true, args);
     let resp = daemon.send_cmd(&ApiCommand::Deschedule {
-        vm: vm.as_str().into(),
+        vm: "sleeper".into(),
         vcpu_id: 0,
     });
     assert!(resp.success, "Deschedule failed: {:?}", resp.message);
-    assert!(
-        !serial_output(&daemon, &vm).contains("sleep_probe: ok"),
-        "the thread was awake before the vCPU lost its core"
-    );
-
-    let finished = wait_until(Duration::from_secs(30), || {
-        serial_output(&daemon, &vm).contains("sleep_probe: ok")
-    });
-    let metrics = daemon.send_cmd(&ApiCommand::Metrics {
-        vm: Some(vm.as_str().into()),
-    });
-    assert!(
-        finished,
-        "the thread woke up too early or never: {} {:?}",
-        serial_output(&daemon, &vm),
-        metrics.data
-    );
-
-    let resp = daemon.send_cmd(&ApiCommand::Destroy { vm: vm.into() });
-    assert!(resp.success, "Destroy failed: {:?}", resp.message);
+    expect_sleeper_to_wake_up(&daemon);
     daemon.stop();
 }
 
