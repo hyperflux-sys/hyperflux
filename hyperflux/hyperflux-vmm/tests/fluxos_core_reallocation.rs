@@ -391,7 +391,6 @@ fn test_orchestrator_config_is_configurable() {
         min_hold_time: std::time::Duration::from_micros(200),
         min_cores_per_vm: 2,
         active_core_limit: 8,
-        needer_warmup_grace_ms: 2000,
         cooldown_ms: 500,
         lc_fast_reclaim_retry_cooldown_ms: 50,
         lc_fast_reclaim_burst_target_cores: 2,

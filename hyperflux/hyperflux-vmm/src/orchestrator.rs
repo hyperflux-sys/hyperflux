@@ -178,13 +178,6 @@ pub struct OrchestratorConfig {
     /// Maximum number of cores a VM can hold.
     pub active_core_limit: usize,
 
-    /// Grace period after a VM transitions to Running during which it is NOT
-    /// eligible to be selected as a needer, unless it has work and no core at all.
-    /// Suppresses boot-transient harvests that would otherwise fire on the first
-    /// policy tick after guest admit.
-    /// The default covers guest boot with a safety margin.
-    pub needer_warmup_grace_ms: u64,
-
     /// Pair-level cooldown after a completed harvest or reclaim.
     ///
     /// After a (donor_vm, recipient_vm) pair completes a core transfer,
@@ -248,7 +241,6 @@ impl Default for OrchestratorConfig {
             min_cores_per_vm: 0, // Protocol-based safety, no floor needed.
             // Host-side auto-wake detects stranded 0-core VMs.
             active_core_limit: 16,
-            needer_warmup_grace_ms: 2000,
             // 500 ms suppresses oscillation when the
             // needer's pressure dips briefly after a harvest and recovers on
             // the next tick.
@@ -433,12 +425,6 @@ pub struct VmMetrics {
     pub max_inactive_queue_delay_ns: u64,
     pub total_runqueue_depth: u32,
     pub total_yield_count: u64,
-    /// True when the VM is still within its needer-warmup grace window. Set by
-    /// `read_vm_metrics` based on the ManagedVm's Running-transition timestamp.
-    /// Orchestrator uses this to skip elastic admission beyond the guaranteed
-    /// floor while startup metrics settle; donor eligibility is still
-    /// determined by the normal pressure and reclaim-safety checks.
-    pub is_warming_up: bool,
     /// Host-side wake intent for work that is not visible in the guest
     /// runqueue metrics yet, such as a packet for a zero-core VM.
     /// This is internal policy state, not control-plane or telemetry ABI.
@@ -534,7 +520,6 @@ impl VmMetrics {
             max_inactive_queue_delay_ns,
             total_runqueue_depth,
             total_yield_count,
-            is_warming_up: false,
             startup_pending: false,
             external_wake_pending: false,
             // The first turn is the first vCPU's.
@@ -656,7 +641,6 @@ impl VmMetrics {
     ) -> bool {
         self.priority.is_lc()
             && !self.startup_pending
-            && !self.is_warming_up
             && self.active_core_count < self.num_vcpus
             && self.has_runtime_executor_work()
             && (self.runtime_grant_pressure_ns(signal) > threshold_ns
@@ -673,9 +657,6 @@ impl VmMetrics {
     pub fn needs_cores(&self, threshold_ns: u64, signal: QueueDelaySignal) -> bool {
         if self.startup_pending {
             return self.active_core_count == 0;
-        }
-        if self.is_warming_up {
-            return self.has_work_but_no_core();
         }
 
         if (self.external_wake_pending || self.runtime_congestion.has_executor_work)
@@ -694,11 +675,6 @@ impl VmMetrics {
             self.runtime_grant_pressure_ns(signal) > threshold_ns
                 || self.has_inactive_runnable_pressure(threshold_ns)
         }
-    }
-
-    /// Such a VM gets a core even during its warm-up, which only holds back extra ones.
-    fn has_work_but_no_core(&self) -> bool {
-        self.active_core_count == 0 && self.has_runtime_executor_work()
     }
 
     /// Sorts VMs of the same priority that want a core. The lowest one is next.
@@ -999,11 +975,6 @@ fn wants_more_effective(
     }
     if vm.startup_pending {
         return effective_active == 0;
-    }
-    if vm.is_warming_up {
-        let warmup_floor = vm.guaranteed_cores.min(vm.num_vcpus);
-        return effective_active < warmup_floor
-            || (effective_active == 0 && vm.has_work_but_no_core());
     }
     if (vm.external_wake_pending || vm.runtime_congestion.has_executor_work)
         && effective_active == 0
@@ -1329,7 +1300,6 @@ impl Orchestrator {
         control: &ControlPlane,
         tsc_offsets: &[i64],
         host_tsc_khz: u64,
-        is_warming_up: bool,
         startup_pending: bool,
     ) -> VmMetrics {
         let num_vcpus = control.num_vcpus();
@@ -1391,7 +1361,6 @@ impl Orchestrator {
         let mut metrics = VmMetrics::from_vcpus_with_priority_and_scheduling(
             vm_id, priority, scheduling, num_vcpus, vcpus,
         );
-        metrics.is_warming_up = is_warming_up;
         metrics.startup_pending = startup_pending;
         metrics.last_woken = control.last_woken();
         metrics.last_woken_at = control.last_woken_at();
@@ -1467,7 +1436,7 @@ impl Orchestrator {
         let mut congested = self.congested_lc_vms.borrow_mut();
         congested.retain(|vm_id| vm_metrics.iter().any(|vm| vm.vm_id == *vm_id));
         for vm in vm_metrics {
-            if !vm.priority.is_lc() || vm.is_warming_up || vm.startup_pending {
+            if !vm.priority.is_lc() || vm.startup_pending {
                 congested.remove(&vm.vm_id);
                 continue;
             }
@@ -1484,7 +1453,7 @@ impl Orchestrator {
     }
 
     fn is_lc_congested_effective(&self, vm: &VmMetrics, extra_granted: usize) -> bool {
-        if !vm.priority.is_lc() || vm.is_warming_up || vm.startup_pending {
+        if !vm.priority.is_lc() || vm.startup_pending {
             return false;
         }
         if !can_receive_with_grants(vm, extra_granted, self.config.active_core_limit) {
@@ -1501,7 +1470,7 @@ impl Orchestrator {
     }
 
     fn has_current_lc_fast_reclaim_pressure(&self, vm: &VmMetrics, extra_granted: usize) -> bool {
-        if !vm.priority.is_lc() || vm.is_warming_up || vm.startup_pending {
+        if !vm.priority.is_lc() || vm.startup_pending {
             return false;
         }
         if !can_receive_with_grants(vm, extra_granted, self.config.active_core_limit) {
@@ -1527,7 +1496,6 @@ impl Orchestrator {
     /// level is a burst the VM is losing and keeps its multi-core response.
     fn lc_grant_must_wait(&self, vm: &VmMetrics, granted_this_pass: usize) -> bool {
         vm.priority.is_lc()
-            && !vm.is_warming_up
             && !vm.startup_pending
             && (granted_this_pass > 0
                 || vm
@@ -1538,7 +1506,7 @@ impl Orchestrator {
     }
 
     fn has_current_lc_reclaim_pressure(&self, vm: &VmMetrics, extra_granted: usize) -> bool {
-        if !vm.priority.is_lc() || vm.is_warming_up || vm.startup_pending {
+        if !vm.priority.is_lc() || vm.startup_pending {
             return false;
         }
         if !can_receive_with_grants(vm, extra_granted, self.config.active_core_limit) {
@@ -2667,7 +2635,6 @@ mod tests {
                 &[tsc_offset; 2],
                 TSC_KHZ,
                 false,
-                false,
             )
         };
         let guest_now = || crate::host_tsc::host_tsc_now() - tsc_offset as u64;
@@ -2724,7 +2691,6 @@ mod tests {
                 &[0; 2],
                 1_000_000,
                 false,
-                false,
             )
         };
 
@@ -2768,7 +2734,6 @@ mod tests {
                 &control,
                 &[0; 2],
                 1_000_000,
-                false,
                 false,
             );
             (metrics.last_woken, metrics.last_woken_at)
@@ -3301,26 +3266,23 @@ mod tests {
         }
     }
 
-    /// The warm-up holds back extra cores. A VM that has just slept needs one at all.
     #[test]
-    fn a_warming_vm_with_work_and_no_core_gets_one() {
+    fn a_vm_with_work_and_no_core_gets_one() {
         let orch = Orchestrator::with_defaults();
-        let mut warming = VmMetrics::from_vcpus(1, vec![make_yielded_vcpu(0, 1_000, 1)]);
-        warming.is_warming_up = true;
+        let waiting = VmMetrics::from_vcpus(1, vec![make_yielded_vcpu(0, 1_000, 1)]);
         let plan = |vms: &[VmMetrics]| orch.plan_reallocations_with_reserved(vms, &HashMap::new());
 
         let busy = VmMetrics::from_vcpus(2, vec![make_active_vcpu(0, 4, 0, 0)]);
-        let decisions = plan(&[warming.clone(), busy]);
+        let decisions = plan(&[waiting.clone(), busy]);
         assert_eq!(decisions.len(), 1, "no free core, so one of the other VM");
         assert_eq!((decisions[0].donor_vm, decisions[0].recipient_vm), (2, 1));
 
         orch.set_free_pool([8, 9]);
-        let decisions = plan(&[warming.clone()]);
+        let decisions = plan(&[waiting]);
         assert_eq!(decisions.len(), 1, "one core is enough");
         assert!(decisions[0].from_pool);
 
-        let mut asleep = VmMetrics::from_vcpus(1, vec![make_yielded_vcpu(0, 0, 0)]);
-        asleep.is_warming_up = true;
+        let asleep = VmMetrics::from_vcpus(1, vec![make_yielded_vcpu(0, 0, 0)]);
         assert!(plan(&[asleep]).is_empty());
     }
 
@@ -4038,57 +4000,6 @@ mod tests {
             "distribute must be a no-op on an empty pool"
         );
         assert_eq!(orch.free_core_pool_len(), 0);
-    }
-
-    #[test]
-    fn test_warming_vm_can_top_up_to_guaranteed_floor() {
-        let orch = Orchestrator::new(OrchestratorConfig {
-            cooldown_ms: 0,
-            ..Default::default()
-        });
-        orch.return_core_to_pool(9);
-
-        let mut warming = c2_vm(0, VmPriorityClass::LatencyCritical, 2, 5, 4);
-        warming.is_warming_up = true;
-
-        assert!(
-            wants_more(&warming, 10_000, QueueDelaySignal::OldestReadyMax),
-            "warmup VM below its guaranteed floor may use free pool cores"
-        );
-        let decisions = orch.plan_reallocations_with_reserved(&[warming], &HashMap::new());
-        assert_eq!(decisions.len(), 1);
-        assert!(
-            decisions[0].from_pool,
-            "warmup floor top-up must not harvest from donors"
-        );
-        assert_eq!(orch.free_core_pool_len(), 0);
-    }
-
-    #[test]
-    fn test_warming_vm_does_not_consume_pool_beyond_guaranteed_floor() {
-        let orch = Orchestrator::new(OrchestratorConfig {
-            cooldown_ms: 0,
-            ..Default::default()
-        });
-        orch.return_core_to_pool(9);
-
-        let mut warming = c2_vm(0, VmPriorityClass::LatencyCritical, 1, 5, 4);
-        warming.is_warming_up = true;
-
-        assert!(
-            !wants_more(&warming, 10_000, QueueDelaySignal::OldestReadyMax),
-            "warmup VM at its guaranteed floor must not request elastic headroom"
-        );
-        let decisions = orch.plan_reallocations_with_reserved(&[warming], &HashMap::new());
-        assert!(
-            decisions.is_empty(),
-            "warmup VM must not receive a pool core beyond its floor"
-        );
-        assert_eq!(
-            orch.free_core_pool_len(),
-            1,
-            "pool core must remain available once the floor is satisfied"
-        );
     }
 
     // ───────────────────────────────────────────────────────────────

@@ -499,7 +499,6 @@ fn main() {
     //                                  Setting `0` disables the gate, so the
     //                                  policy runs on every iteration.
     //   FLUXION_GRANT_THRESHOLD_NS   — queue_delay_grant_threshold_ns (u64, ns)
-    //   FLUXION_WARMUP_GRACE_MS      — needer_warmup_grace_ms (u64, ms)
     //   FLUXION_MIN_HOLD_US          — min_hold_time (u64, microseconds)
     //   FLUXION_COOLDOWN_MS          — cooldown_ms (u64, milliseconds)
     //
@@ -508,8 +507,6 @@ fn main() {
     let poll_interval_us = env_u64_override("FLUXION_POLL_US").unwrap_or(oc_base.poll_interval_us);
     let queue_delay_grant_threshold_ns = env_u64_override("FLUXION_GRANT_THRESHOLD_NS")
         .unwrap_or(oc_base.queue_delay_grant_threshold_ns);
-    let needer_warmup_grace_ms =
-        env_u64_override("FLUXION_WARMUP_GRACE_MS").unwrap_or(oc_base.needer_warmup_grace_ms);
     let min_hold_time = env_u64_override("FLUXION_MIN_HOLD_US")
         .map(Duration::from_micros)
         .unwrap_or(oc_base.min_hold_time);
@@ -518,21 +515,18 @@ fn main() {
         active_core_limit: vm_cores.len(),
         poll_interval_us,
         queue_delay_grant_threshold_ns,
-        needer_warmup_grace_ms,
         min_hold_time,
         cooldown_ms,
         ..oc_base
     };
     if std::env::var("FLUXION_POLL_US").is_ok()
         || std::env::var("FLUXION_GRANT_THRESHOLD_NS").is_ok()
-        || std::env::var("FLUXION_WARMUP_GRACE_MS").is_ok()
         || std::env::var("FLUXION_MIN_HOLD_US").is_ok()
         || std::env::var("FLUXION_COOLDOWN_MS").is_ok()
     {
         info!(
             poll_us = orchestrator_config.poll_interval_us,
             grant_ns = orchestrator_config.queue_delay_grant_threshold_ns,
-            warmup_ms = orchestrator_config.needer_warmup_grace_ms,
             min_hold_us = orchestrator_config.min_hold_time.as_micros(),
             cooldown_ms = orchestrator_config.cooldown_ms,
             "OrchestratorConfig overridden via env vars (sweep mode)"

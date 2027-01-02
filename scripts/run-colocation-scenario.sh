@@ -1108,7 +1108,6 @@ run_one() {
     FLUXION_POLICY_TIMING \
     FLUXION_POLL_US \
     FLUXION_GRANT_THRESHOLD_NS \
-    FLUXION_WARMUP_GRACE_MS \
     FLUXION_MIN_HOLD_US \
     FLUXION_COOLDOWN_MS; do
     if [[ -n "${!env_name:-}" ]]; then

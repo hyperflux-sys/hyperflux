@@ -122,9 +122,8 @@ impl FluxionDaemonHandle {
 
     /// Like [`Self::spawn`] but overrides the [`OrchestratorConfig`] used by
     /// the dataplane. Intended for policy-sweep tests that need
-    /// to exercise non-default tunable values (e.g. reduced
-    /// `needer_warmup_grace_ms` or `queue_delay_grant_threshold_ns`) without
-    /// touching the production defaults.
+    /// to exercise non-default tunable values (e.g. a reduced
+    /// `queue_delay_grant_threshold_ns`) without touching the production defaults.
     pub fn spawn_with_config(
         vm_cores: Vec<usize>,
         orchestrator_config: OrchestratorConfig,

@@ -265,8 +265,7 @@ for fluxion_var in \
   FLUXION_PACKET_HALTED_RX_KICK \
   FLUXION_PACKET_SAME_CORE_RESUME \
   FLUXION_POLL_US \
-  FLUXION_GRANT_THRESHOLD_NS \
-  FLUXION_WARMUP_GRACE_MS
+  FLUXION_GRANT_THRESHOLD_NS
 do
   if [[ -n "${!fluxion_var:-}" ]]; then
     fluxion_env+=("${fluxion_var}=${!fluxion_var}")
