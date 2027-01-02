@@ -17,7 +17,7 @@
 //! 2. `test_e2e_idle_lc_below_floor_does_not_preempt_be_demand` — LC has
 //!    `active < guaranteed` and zero runqueue depth; guarantees do not
 //!    cause eager idle fill, so the BE VM with real runqueue demand receives
-//!    the free cores.
+//!    a free core.
 //!
 //! 3. `test_e2e_mixed_priority_reserved_affinity` — LC and BE hold disjoint
 //!    `reserved_cores` bitmaps; one pool core falls in LC's reserved set, the
@@ -163,7 +163,7 @@ fn be_with_queued_work() -> VmMetrics {
 /// - BE (vm_id=1): `vcpus_max=8, guaranteed=1`, Active on core 20 with
 ///   queue_delay=50_000 ns, `total_runqueue_depth=8`.
 ///
-/// The synthetic VMs are post-warmup so Phase 2 evaluates `score_vm_for_core`
+/// Phase 2 evaluates `score_vm_for_core`
 /// for each pool core:
 ///   LC score = `is_lc * n_cores * 2 + burst_score` = 32 + 16 = 48 (n_cores=16)
 ///   BE score = `burst_score` = 16 − 1 = 15
@@ -283,7 +283,7 @@ fn test_e2e_lc_under_ordinary_pressure_holds_the_pool_for_its_next_grant() {
 // ── Idle distribution test 2 ──────────────────────────────────────────────────
 
 /// LC with `active < guaranteed` and zero runqueue does
-/// not consume idle cores; the BE VM with real queue-delay pressure receives them.
+/// not consume idle cores; the BE VM with real queue-delay pressure receives one.
 ///
 /// Setup:
 /// - LC (vm_id=0): `guaranteed=4`, `active=3`, `runqueue_depth=0`. Below its
@@ -293,10 +293,10 @@ fn test_e2e_lc_under_ordinary_pressure_holds_the_pool_for_its_next_grant() {
 /// - Free pool = {4, 5, 6}.
 ///
 /// Phase 2 iteration:
-/// - Core 4/5/6: LC is idle and not a candidate; BE wants more and receives
-///   each pool core.
+/// - Core 4: LC is idle and not a candidate; BE wants more and receives it.
+/// - Core 5/6: BE has to wait until its first grant has had an effect.
 ///
-/// Expected outcome: LC stays at 3 Active, BE 1 → 4 Active (+3).
+/// Expected outcome: LC stays at 3 Active, BE 1 → 2 Active.
 #[test]
 fn test_e2e_idle_lc_below_floor_does_not_preempt_be_demand() {
     let orch = Orchestrator::new(cfg_no_cooldown());
@@ -359,35 +359,13 @@ fn test_e2e_idle_lc_below_floor_does_not_preempt_be_demand() {
     let decisions = orch.plan_reallocations_with_reserved(&[lc_vm, be_vm], &HashMap::new());
 
     // ── Assertions ────────────────────────────────────────────────────────────
+    assert_eq!(decisions.len(), 1, "one core at a time: {decisions:?}");
     assert_eq!(
-        decisions.len(),
-        3,
-        "expected 3 pool-activation decisions (one per pool core); got {decisions:?}"
+        (decisions[0].recipient_vm, decisions[0].from_pool),
+        (1, true),
+        "LC must receive no core without demand"
     );
-
-    let lc_decisions: Vec<_> = decisions.iter().filter(|d| d.recipient_vm == 0).collect();
-    let be_decisions: Vec<_> = decisions.iter().filter(|d| d.recipient_vm == 1).collect();
-
-    assert_eq!(
-        lc_decisions.len(),
-        0,
-        "LC must receive no core without demand; got {lc_decisions:?}"
-    );
-    assert_eq!(
-        be_decisions.len(),
-        3,
-        "BE must receive all 3 cores while LC is idle; got {be_decisions:?}"
-    );
-
-    for d in &be_decisions {
-        assert!(d.from_pool, "BE's grants must be pool activations");
-    }
-
-    assert_eq!(
-        orch.free_core_pool_len(),
-        0,
-        "free pool must be fully drained"
-    );
+    assert_eq!(orch.free_core_pool_len(), 2);
 }
 
 // ── Idle distribution test 3 ──────────────────────────────────────────────────
