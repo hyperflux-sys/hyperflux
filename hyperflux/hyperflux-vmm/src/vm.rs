@@ -412,6 +412,13 @@ pub struct Vm {
     stack_pool_clean_after_elf: bool,
 }
 
+impl Drop for Vm {
+    /// The host may still read files for the VM. That keeps its memory, but begins nothing new.
+    fn drop(&mut self) {
+        let _ = self.end_file_calls();
+    }
+}
+
 /// Marks a `Vm::run()` vCPU thread as gone and wakes the thread waiting for it.
 /// A panicking vCPU thread also requests shutdown, so the others are stopped
 /// and the panic reaches the caller.
@@ -1709,6 +1716,15 @@ mod tests {
             boot_info.flags & BOOT_INFO_FLAG_NET_REGION_HOST_INIT,
             BOOT_INFO_FLAG_NET_REGION_HOST_INIT
         );
+    }
+
+    #[test]
+    fn a_vm_that_is_gone_makes_no_more_calls_for_files() {
+        let vm = Vm::new(VmConfig::default()).unwrap();
+        let files = vm.attached_dir().clone();
+        assert!(!files.is_closed());
+        drop(vm);
+        assert!(files.is_closed());
     }
 
     #[test]

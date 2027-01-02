@@ -6529,7 +6529,7 @@ impl Dataplane {
     ///
     /// This takes only as long as they need to leave the guest or the work that they do on
     /// the host. They never wait for a disk or for another program there; see
-    /// `hyperflux_vmm::waiting_threads`.
+    /// `hyperflux_vmm::file_io`.
     fn stop_vm(&mut self, vm_idx: usize) {
         self.vms[vm_idx].request_shutdown();
         while !self.vms[vm_idx].try_reap_vcpu_threads() {
