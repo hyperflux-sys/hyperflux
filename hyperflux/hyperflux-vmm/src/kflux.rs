@@ -330,15 +330,6 @@ impl KfluxHandle {
         })
     }
 
-    /// Tell kFlux that the vCPU thread it last put on `core_id` has left.
-    ///
-    /// A thread that parks on its core does this itself. One that was moved to
-    /// another core does not, and until the next command its old core counts as busy.
-    pub fn stage_vacate(&self, core_id: usize) -> Result<KfluxCommand> {
-        // An activation drops the previous thread first, and thread 0 is nobody.
-        self.stage_activate(0, core_id)
-    }
-
     pub fn activate(&self, vcpu_tid: i32, core_id: usize) -> Result<()> {
         self.stage_activate(vcpu_tid, core_id).map(|_| ())
     }

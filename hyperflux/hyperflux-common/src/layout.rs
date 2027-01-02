@@ -56,6 +56,13 @@
 //!                     │ Guest-owned statistics (64 vCPUs × 64 B)   │ 4 KB
 //!         0x000D_7040 ├────────────────────────────────────────────┤
 //!                     │          (gap, mapped, unused)             │
+//!         0x000D_8000 ├────────────────────────────────────────────┤ ← HOST_EVENTS_BASE
+//!                     │ Events that the host raises and any vCPU   │
+//!                     │ takes, one bit each                        │ 64 B
+//!         0x000D_8040 ├────────────────────────────────────────────┤ ← FINISHED_CALLS_ADDR
+//!                     │ List of file calls that the host finished  │ 64 B
+//!         0x000D_8080 ├────────────────────────────────────────────┤
+//!                     │          (gap, mapped, unused)             │
 //!         0x000E_0000 ├────────────────────────────────────────────┤ ← ATTACHED_DIR_V1_CALL_ADDR
 //!                     │ Unused; guests of attached_dir ABI 1 have  │
 //!                     │ their request and response here            │ 4 KB
@@ -334,12 +341,20 @@ const _: () = assert!(
 const _: () = assert!(crate::control::VCPU_STATS_BASE == 0x000D_6040);
 const _: () = assert!(
     crate::control::vcpu_stats_addr(crate::control::VCPU_STATS_COUNT)
-        <= crate::attached_dir::ATTACHED_DIR_V1_CALL_ADDR
+        <= crate::host_events::HOST_EVENTS_BASE
+);
+const _: () = assert!(crate::host_events::HOST_EVENTS_BASE == 0x000D_8000);
+const _: () = assert!(
+    crate::host_events::HOST_EVENTS_BASE + size_of::<crate::host_events::HostEvents>() as u64
+        <= crate::attached_dir::FINISHED_CALLS_ADDR
 );
 const _: () = assert!(MAX_SUPPORTED_VCPUS <= crate::control::VCPU_STATS_COUNT);
 const _: () = assert!(
-    crate::attached_dir::ATTACHED_DIR_V1_CALL_ADDR
-        + size_of::<crate::attached_dir::AttachedDirCall>() as u64
+    crate::attached_dir::FINISHED_CALLS_ADDR + size_of::<crate::attached_dir::CallList>() as u64
+        <= crate::attached_dir::ATTACHED_DIR_V1_CALL_ADDR
+);
+const _: () = assert!(
+    crate::attached_dir::ATTACHED_DIR_V1_CALL_ADDR + PAGE_SIZE as u64
         <= crate::control::CONTROL_PLANE_BASE
 );
 const _: () = assert!(max_vcpus_for_default_layout() >= 64);

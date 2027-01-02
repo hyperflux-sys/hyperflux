@@ -29,6 +29,13 @@ early boot derives vCPU identity from the initial stack.
   without a wake that was meant for this wait, for example when the vCPU loses its core.
   So code that waits looks at what it waits for, or at the clock, and parks again, as
   `time::sleep` does.
+- Every vCPU takes the events of the whole VM (`host_events.rs`) in its scheduler loop and
+  when it is interrupted. So a thread that waits for the host, for example for a file, does
+  not depend on the vCPU on which it began to wait, and the vCPU reports nothing when it
+  yields: the host knows its own events.
+- A file call (`attached_dir::Call`) is on the stack of its thread and belongs to the host
+  until `wake_finished_calls` has marked it as finished. The thread may not leave before,
+  whatever it sees in the response.
 - Any wait uses up `park_permit`, also when the wake was meant for another one. A wake
   that has to outlast other waits needs a flag of its own. That is why an unpark also
   sets `unparked`, which only `thread::park` and its variants clear.

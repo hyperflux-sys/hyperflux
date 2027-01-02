@@ -18,6 +18,7 @@ mod fs;
 mod futex;
 mod global_heap;
 pub mod hint;
+mod host_events;
 mod interrupts;
 pub mod log;
 mod mem;

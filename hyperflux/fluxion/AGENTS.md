@@ -24,7 +24,7 @@ also enter scheduler-owned wake handling.
   have parked. Repeatedly abort kFlux waiters and signal threads until then.
 - A VM that stops by itself (the program ended, panic, KVM shutdown, vCPU error) ends
   only one vCPU thread. `cleanup_stopped_vms()` ends the others from the slow pass
-  without waiting for them; each keeps its core until it is gone or sleeps in the host.
+  without waiting for them; each keeps its core until it is gone.
 - Then it is freed like a destroyed VM. Until `destroy`, a `StoppedVm` keeps what the
   commands show of it: its name, output, metrics, network counters and `VmInfo::ending`.
   A VM that faulted keeps its memory until `destroy`.
@@ -37,8 +37,9 @@ also enter scheduler-owned wake handling.
 - Destroy takes a VM off its cores on the dataplane thread, then hands the VM to the
   warm pool's recycler thread with `WarmPool::retire()`. Freeing a VM or cleaning
   its shell there would stop scheduling and packet forwarding for every other VM.
-  So would waiting for a thread that sleeps in a system call, which nobody can end:
-  it loses its core, and the recycler keeps the VM until the call is over.
+  To take it off, the dataplane waits until the vCPU threads have ended. That is short
+  only because none of them sleeps in a system call, for example for a disk; see
+  [the VMM guide](../hyperflux-vmm/AGENTS.md).
 - The recycler runs full `Vm::reset()` before pool reuse and drops a shell if the
   reset or the pre-warm fails. A warm shell cannot carry tenant state into another VM.
 - Pre-warm runs a vCPU on the control core. Never activate a vCPU through kFlux on
@@ -48,16 +49,15 @@ also enter scheduler-owned wake handling.
   preemption, capture the donor's processed generation and TID before publishing
   a recipient. Signal that exact owner and never retarget after `ESTALE`. If the
   donor still has the core by its state then, signal the donor's own thread: it slept
-  in the host, so kFlux started the recipient, and now both share the core.
+  for a moment in the host, for example for a lock, so kFlux started the recipient, and
+  now both share the core.
   Affinity fallback uses TID signals.
 - A handoff is pending until it completes: `actuate()` stages the recipient
   and returns, and `poll_pending_grants()` keeps asking the donor for the
   core, then stops its vCPU after `PARK_DEADLINE`. Never hand the core back to the
   donor. A command that must report the outcome polls with `wait_for_handoffs()`.
-- A donor that sleeps in the host leaves at once: `drive_release()` neither asks its
-  guest nor interrupts it. Its thread moves to the control core, where it only finds
-  out that it has no core and sleeps again, so do not unpin it. kFlux does not see it
-  leave, so a release without a recipient calls `stage_vacate()`.
+- The threads that wait for files run on cores that Fluxion does not manage, or on those
+  of the VMs if there are no others; never on the control, dataplane or telemetry core.
 - `guaranteed_cores` reserves a floor; `max_cores` is VM width; `spinning_vcpus`
   controls guest voluntary idle yield. `allowed_cores` constrains physical placement.
   Live core-set updates reassign reservations before committing and re-home
@@ -67,8 +67,8 @@ also enter scheduler-owned wake handling.
 
 `interrupt_for_waiting_work()` interrupts a thread that has used up the time slice of its
 VM while other work waits that its vCPU could run: a ready thread or an ended sleep on the
-same vCPU, network work in the lanes that it handles, or a movable thread on a vCPU without
-a core. This rule holds for both classes; only the default slice differs.
+same vCPU, network work in the lanes that it handles, a movable thread on a vCPU without
+a core, or an event that the host has raised, such as the end of a file read. This rule holds for both classes; only the default slice differs.
 [The benchmark](../../bench/time-slice/README.md) explains the trade-off and measures it,
 because the cost depends on the machine.
 

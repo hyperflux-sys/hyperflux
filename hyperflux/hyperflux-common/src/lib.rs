@@ -6,6 +6,7 @@ pub mod attached_dir;
 pub mod bench_stats;
 pub mod cache;
 pub mod control;
+pub mod host_events;
 pub mod layout;
 pub mod metrics;
 pub mod net;

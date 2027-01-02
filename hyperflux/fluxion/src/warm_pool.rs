@@ -9,7 +9,8 @@
 
 use std::os::unix::thread::JoinHandleExt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Barrier, Condvar, Mutex, OnceLock, mpsc};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Barrier, Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -667,9 +668,6 @@ impl WarmPoolConfig {
     }
 }
 
-/// How often to look whether the last system call of a destroyed VM is over.
-const SYSTEM_CALL_POLL_INTERVAL: Duration = Duration::from_millis(10);
-
 /// Work for the recycler thread.
 enum RecycleJob {
     /// Take the shell out of a stopped VM, free the rest, recycle the shell.
@@ -695,8 +693,8 @@ unsafe impl Send for OwnedShell {}
 /// A stopped VM on its way to the recycler thread.
 struct OwnedVm(Box<ManagedVm>);
 
-// SAFETY: as for `OwnedShell`. `WarmPool::retire` takes only stopped VMs. A vCPU thread
-// that is left can run at the same time, as it does while the dataplane has the VM.
+// SAFETY: as for `OwnedShell`. `WarmPool::retire` takes only stopped VMs, whose vCPU
+// threads have ended or are parked.
 unsafe impl Send for OwnedVm {}
 
 /// Thread that cleans up after destroyed VMs.
@@ -705,10 +703,6 @@ unsafe impl Send for OwnedVm {}
 /// and freeing a KVM VM takes tens of milliseconds. The dataplane thread
 /// schedules every VM and forwards their packets, so it only hands stopped VMs
 /// over and takes finished shells back.
-///
-/// A vCPU thread of such a VM can still be in a system call, for example because a disk
-/// does not answer. No other thread can end that call. The VM stays here until the call
-/// is over, while the recycler goes on with other work.
 struct Recycler {
     jobs: Option<mpsc::Sender<RecycleJob>>,
     /// One result per `Retire` or `Recycle` job; `None` if no shell is left.
@@ -732,71 +726,41 @@ impl Recycler {
                 {
                     warn!(%error, core, "cannot place warm pool recycler");
                 }
-                let retire = |mut vm: Box<ManagedVm>| {
-                    let shell = vm.take_warm_shell().map(|(mut shell, served_size)| {
-                        shell.warm_watermark = served_size;
-                        shell
-                    });
-                    drop(vm);
-                    let shell = shell.and_then(|shell| {
-                        recycle_shell(shell, host_tsc_khz, housekeeping_core, &thread_stop)
-                    });
-                    let _ = done_tx.send(shell.map(OwnedShell));
-                };
-                let mut in_system_call: Vec<Box<ManagedVm>> = Vec::new();
+                // For some of them, the host still reads a file. If a disk or a server does not
+                // answer, that can take any time, and nothing else waits for it.
+                let mut shells: Vec<WarmVmShell> = Vec::new();
                 loop {
-                    let job = if in_system_call.is_empty() {
-                        job_rx.recv().map_err(mpsc::RecvTimeoutError::from)
+                    let job = if shells.is_empty() {
+                        job_rx.recv().map_err(RecvTimeoutError::from)
                     } else {
-                        job_rx.recv_timeout(SYSTEM_CALL_POLL_INTERVAL)
-                    };
-                    for mut vm in std::mem::take(&mut in_system_call) {
-                        if vm.try_reap_vcpu_threads() {
-                            info!(
-                                vm_id = vm.id,
-                                "the last system call of a destroyed VM is over"
-                            );
-                            retire(vm);
-                        } else {
-                            vm.nudge_shutdown();
-                            in_system_call.push(vm);
-                        }
-                    }
-                    let job = match job {
-                        Ok(job) => job,
-                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        job_rx.recv_timeout(Duration::from_millis(10))
                     };
                     match job {
-                        RecycleJob::Retire(OwnedVm(mut vm)) => {
-                            if vm.try_reap_vcpu_threads() {
-                                retire(vm);
+                        Ok(RecycleJob::Retire(OwnedVm(mut vm))) => {
+                            let shell = vm.take_warm_shell();
+                            // Before this tells anybody that it is done.
+                            drop(vm);
+                            if let Some((mut shell, served_size)) = shell {
+                                shell.warm_watermark = served_size;
+                                shells.push(shell);
                             } else {
-                                warn!(
-                                    vm_id = vm.id,
-                                    "a destroyed VM is still in a system call; its memory stays in \
-                                     use until that is over"
-                                );
-                                in_system_call.push(vm);
+                                let _ = done_tx.send(None);
                             }
                         }
-                        RecycleJob::Recycle(OwnedShell(shell)) => {
-                            let shell =
-                                recycle_shell(shell, host_tsc_khz, housekeeping_core, &thread_stop);
-                            let _ = done_tx.send(shell.map(OwnedShell));
-                        }
-                        RecycleJob::Discard(shell) => drop(shell),
+                        Ok(RecycleJob::Recycle(OwnedShell(shell))) => shells.push(shell),
+                        Ok(RecycleJob::Discard(shell)) => drop(shell),
                         #[cfg(any(test, feature = "testing"))]
-                        RecycleJob::Hold(release) => {
+                        Ok(RecycleJob::Hold(release)) => {
                             let _ = release.recv();
                         }
+                        Err(RecvTimeoutError::Timeout) => {}
+                        Err(RecvTimeoutError::Disconnected) => break,
                     }
-                }
-                // Fluxion ends and does not wait for these. In a process that lives on, their
-                // memory is free when the calls are over.
-                if !in_system_call.is_empty() {
-                    let left: Vec<_> = in_system_call.into_iter().map(OwnedVm).collect();
-                    std::thread::spawn(move || drop(left));
+                    for shell in shells.extract_if(.., |shell| shell.vm.end_file_calls()) {
+                        let shell =
+                            recycle_shell(shell, host_tsc_khz, housekeeping_core, &thread_stop);
+                        let _ = done_tx.send(shell.map(OwnedShell));
+                    }
                 }
             })
             .expect("failed to spawn warm pool recycler thread");
@@ -1101,11 +1065,10 @@ impl WarmPool {
         None
     }
 
-    /// Clean up a VM that has stopped and needs no core any more.
+    /// Clean up a VM that has stopped and whose vCPU threads have ended.
     ///
-    /// The recycler thread frees the VM, once no vCPU thread is left in a system call. If
-    /// the VM came from the pool, its shell becomes available again once it is scrubbed and
-    /// re-warmed.
+    /// The recycler thread frees the VM. If the VM came from the pool, its shell becomes
+    /// available again once it is scrubbed and re-warmed.
     pub fn retire(&mut self, vm: ManagedVm) {
         assert_eq!(vm.status, VmStatus::Stopped, "only a stopped VM can retire");
         if self

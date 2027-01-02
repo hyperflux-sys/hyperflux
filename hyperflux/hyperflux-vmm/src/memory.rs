@@ -3,19 +3,35 @@ use hyperflux_common::{
 };
 use hyperflux_common::{PAGE_PRESENT, PAGE_PS, PAGE_RW};
 
+use std::sync::Arc;
+
 use crate::{Error, Result};
+
+/// The memory of a guest. It stays where it is until the last reference goes, so the kernel
+/// can still write to it when the VM is gone already.
+pub struct GuestMemory {
+    address: *mut u8,
+    size: u64,
+}
+
+// SAFETY: this only owns the memory. How threads use it at the same time is up to those who
+// access it through the address.
+unsafe impl Send for GuestMemory {}
+unsafe impl Sync for GuestMemory {}
 
 pub struct MemoryRegion {
     pub guest_phys_addr: u64,
     pub memory_size: u64,
+    /// Inside `memory`.
     pub host_addr: *mut u8,
     slot: u32,
+    memory: Arc<GuestMemory>,
 }
 
-impl MemoryRegion {
-    pub fn new(guest_phys_addr: u64, memory_size: u64, slot: u32) -> Result<Self> {
+impl GuestMemory {
+    fn allocate(memory_size: u64) -> Result<Self> {
         #[cfg(feature = "lazy-mem")]
-        let host_addr = {
+        let address = {
             // SAFETY: mmap(MAP_ANONYMOUS | MAP_PRIVATE) returns zero-filled, page-aligned
             // memory. Pages are lazily committed on first access by the kernel.
             let ptr = unsafe {
@@ -49,7 +65,7 @@ impl MemoryRegion {
         };
 
         #[cfg(not(feature = "lazy-mem"))]
-        let host_addr = {
+        let address = {
             let layout = std::alloc::Layout::from_size_align(memory_size as usize, PAGE_SIZE)
                 .map_err(|e| Error::MemoryAllocation(e.to_string()))?;
             // SAFETY: We're allocating page-aligned memory for the guest.
@@ -62,11 +78,38 @@ impl MemoryRegion {
         };
 
         Ok(Self {
+            address,
+            size: memory_size,
+        })
+    }
+
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+
+    /// Where the guest's memory at `offset` is on the host.
+    pub fn at(&self, offset: u64) -> *mut u8 {
+        assert!(offset <= self.size);
+        // SAFETY: the address is inside the memory, or right after it.
+        unsafe { self.address.add(offset as usize) }
+    }
+}
+
+impl MemoryRegion {
+    pub fn new(guest_phys_addr: u64, memory_size: u64, slot: u32) -> Result<Self> {
+        let memory = Arc::new(GuestMemory::allocate(memory_size)?);
+        Ok(Self {
             guest_phys_addr,
             memory_size,
-            host_addr,
+            host_addr: memory.at(0),
             slot,
+            memory,
         })
+    }
+
+    /// For those who use the memory after the region may be gone.
+    pub fn shared(&self) -> Arc<GuestMemory> {
+        self.memory.clone()
     }
 
     pub fn slot(&self) -> u32 {
@@ -202,28 +245,20 @@ impl MemoryRegion {
     }
 }
 
-impl Drop for MemoryRegion {
+impl Drop for GuestMemory {
     fn drop(&mut self) {
-        if !self.host_addr.is_null() {
-            #[cfg(feature = "lazy-mem")]
-            {
-                // SAFETY: Memory was allocated with mmap using this size.
-                unsafe {
-                    libc::munmap(
-                        self.host_addr as *mut libc::c_void,
-                        self.memory_size as usize,
-                    );
-                }
-            }
+        #[cfg(feature = "lazy-mem")]
+        // SAFETY: Memory was allocated with mmap using this size.
+        unsafe {
+            libc::munmap(self.address as *mut libc::c_void, self.size as usize);
+        }
 
-            #[cfg(not(feature = "lazy-mem"))]
-            {
-                let layout =
-                    std::alloc::Layout::from_size_align(self.memory_size as usize, PAGE_SIZE)
-                        .expect("layout was valid at allocation");
-                // SAFETY: Memory was allocated with alloc_zeroed using this layout.
-                unsafe { std::alloc::dealloc(self.host_addr, layout) };
-            }
+        #[cfg(not(feature = "lazy-mem"))]
+        {
+            let layout = std::alloc::Layout::from_size_align(self.size as usize, PAGE_SIZE)
+                .expect("layout was valid at allocation");
+            // SAFETY: Memory was allocated with alloc_zeroed using this layout.
+            unsafe { std::alloc::dealloc(self.address, layout) };
         }
     }
 }

@@ -2,7 +2,7 @@
 //!
 //! These tests exercise multi-op sequences and larger data paths that are too
 //! involved for the inline unit block. A real VM is NOT booted; instead, a
-//! 32 MB `Vec<u8>` is used as fake guest memory — `handle_doorbell` writes
+//! piece of host memory is used as fake guest memory — `handle_doorbell` writes
 //! read data directly into it just as it would into real guest-physical memory.
 //!
 //! ## Test inventory

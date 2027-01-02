@@ -268,9 +268,6 @@ pub struct VcpuMetrics {
     pub vcpu_id: usize,
     pub state: VcpuState,
     pub core_id: Option<usize>,
-    /// Its thread sleeps on the host, for example until a disk answers. Meanwhile the
-    /// vCPU does not use its core.
-    pub sleeps_on_host: bool,
     pub runqueue_depth: u32,
     /// Threads that only this vCPU can run, also one that runs now.
     pub pinned_depth: u32,
@@ -290,31 +287,11 @@ pub struct VcpuMetrics {
 impl VcpuMetrics {
     /// The vCPU with the lowest cost is the best one to take a core from.
     ///
-    /// One that sleeps on the host does not use its core. Other vCPUs of the VM take
-    /// over the movable threads of the one that loses its core. Its pinned ones wait
-    /// until it gets a core again, so one of these costs more than any number of movable
-    /// ones.
-    fn parking_cost(&self) -> (bool, u32, u32) {
-        (!self.sleeps_on_host, self.pinned_depth, self.runqueue_depth)
-    }
-
-    /// Queued threads that another vCPU could run now. While this vCPU runs a pinned
-    /// thread, the result can be one too low.
-    fn movable_depth(&self) -> u32 {
-        self.runqueue_depth.saturating_sub(self.pinned_depth)
-    }
-
-    /// Count only the threads that another vCPU could run now.
-    ///
-    /// A detached vCPU gets no core before its wait on the host ends. A core for its
-    /// pinned threads would go to an empty vCPU, again and again.
-    fn count_only_movable_threads(&mut self) {
-        self.runqueue_depth = self.movable_depth();
-        if self.runqueue_depth == 0 {
-            self.queue_delay_ns = 0;
-            self.inactive_queue_delay_ns = 0;
-            self.queue_delay_ns_oldest = 0;
-        }
+    /// Other vCPUs of the VM take over the movable threads of the one that loses its core.
+    /// Its pinned ones wait until it gets a core again, so one of these costs more than any
+    /// number of movable ones.
+    fn parking_cost(&self) -> (u32, u32) {
+        (self.pinned_depth, self.runqueue_depth)
     }
 
     /// An inactive vCPU can hold a thread that has to run but is in no run queue.
@@ -323,6 +300,13 @@ impl VcpuMetrics {
     fn count_unqueued_thread(&mut self, delay_ns: u64) {
         self.runqueue_depth += 1;
         self.pinned_depth += 1;
+        self.inactive_queue_delay_ns = self.inactive_queue_pressure_ns().max(delay_ns);
+    }
+
+    /// Events wait in the VM for a vCPU to take them, and each can make a thread ready.
+    /// Report that as work that any vCPU can do and that has waited for `delay_ns`.
+    fn count_waiting_events(&mut self, delay_ns: u64) {
+        self.runqueue_depth += 1;
         self.inactive_queue_delay_ns = self.inactive_queue_pressure_ns().max(delay_ns);
     }
 
@@ -1338,7 +1322,6 @@ impl Orchestrator {
                 vcpu_id: i,
                 state,
                 core_id,
-                sleeps_on_host: control.sleeps_on_host(i),
                 runqueue_depth,
                 pinned_depth,
                 queue_delay_ns,
@@ -1349,8 +1332,6 @@ impl Orchestrator {
             if state == VcpuState::Stopped {
                 // The thread that ran when the host stopped the vCPU.
                 vcpu.count_unqueued_thread(control.stopped_for(i).as_nanos() as u64);
-            } else if state == VcpuState::Detached {
-                vcpu.count_only_movable_threads();
             } else if state.needs_explicit_wake() {
                 // The threads that sleep there, once the first one's time is up.
                 let overdue_ns = crate::metrics::vcpu_queue_delay_ns(
@@ -1364,6 +1345,24 @@ impl Orchestrator {
                 }
             }
             vcpus.push(vcpu);
+        }
+        if let Some(since) = control.host_events().waiting_since() {
+            // The next vCPU that looks for work takes them. One that computes does not, so
+            // this counts like a ready thread that no vCPU with a core has. A vCPU that has
+            // run before is faster.
+            let first = |can_take: fn(VcpuState) -> bool| {
+                (0..num_vcpus)
+                    .map(|i| (control.last_woken() + i) % num_vcpus)
+                    .find(|&i| can_take(vcpus[i].state))
+            };
+            let taker = first(VcpuState::needs_explicit_wake)
+                .or_else(|| first(|state| state == VcpuState::Dormant));
+            if let Some(taker) = taker {
+                // These are times of the host, so there is no offset.
+                let waited_ns =
+                    crate::metrics::vcpu_queue_delay_ns(since, host_now_tsc, 0, host_tsc_khz);
+                vcpus[taker].count_waiting_events(waited_ns);
+            }
         }
 
         let mut metrics = VmMetrics::from_vcpus_with_priority_and_scheduling(
@@ -1905,10 +1904,7 @@ impl Orchestrator {
         decisions: &mut Vec<ReallocationDecision>,
     ) {
         for vm in vm_metrics {
-            let Some(turn) = self
-                .unused_core_turn(vm, allowed_by_vm)
-                .or_else(|| self.due_turn(vm, allowed_by_vm))
-            else {
+            let Some(turn) = self.due_turn(vm, allowed_by_vm) else {
                 continue;
             };
             // One change at a time. The next pass sees what this one has led to.
@@ -1929,22 +1925,6 @@ impl Orchestrator {
         }
     }
 
-    /// Give the core of a vCPU that sleeps on the host to one that can use it, also for
-    /// threads that wait behind the sleeping one.
-    fn unused_core_turn(
-        &self,
-        vm: &VmMetrics,
-        allowed_by_vm: &HashMap<usize, &FixedBitSet>,
-    ) -> Option<ReallocationDecision> {
-        let (donor, core_id) = vm
-            .vcpus_with_core(allowed_by_vm)
-            .find(|(v, _)| v.sleeps_on_host)?;
-        let recipient = vm.vcpu(vm.pick_dormant_vcpu()?)?;
-        (recipient.runqueue_depth > 0 || donor.movable_depth() > 0).then(|| {
-            ReallocationDecision::turn(vm.vm_id, donor.vcpu_id, recipient.vcpu_id, core_id)
-        })
-    }
-
     /// If the turn of a vCPU is due, give it the core that a sibling has had the longest.
     fn due_turn(
         &self,
@@ -1954,8 +1934,7 @@ impl Orchestrator {
         let recipient = vm
             .vcpu(vm.pick_dormant_vcpu()?)
             .filter(|v| v.turn_is_due())?;
-        // A stopped vCPU can hold a lock that the running ones wait for. Or it is back
-        // from a wait on the host, during which the others had the core.
+        // A stopped vCPU can hold a lock that the running ones wait for.
         let min_turn = if recipient.state == VcpuState::Stopped {
             self.config.min_hold_time
         } else {
@@ -2333,10 +2312,6 @@ impl Orchestrator {
         let mut donor_taken: HashMap<usize, HashSet<usize>> = HashMap::new();
         let mut harvest_granted_by_vm: HashMap<usize, usize> = HashMap::new();
         for needer in &needers {
-            // It has a core that it does not use, and gets that one instead.
-            if self.unused_core_turn(needer, allowed_by_vm).is_some() {
-                continue;
-            }
             loop {
                 let granted = consumed_dormant
                     .get(&needer.vm_id)
@@ -2551,7 +2526,6 @@ mod tests {
             vcpu_id: id,
             state: VcpuState::Active(core),
             core_id: Some(core),
-            sleeps_on_host: false,
             runqueue_depth: depth,
             pinned_depth: 0,
             queue_delay_ns: queue_delay,
@@ -2574,7 +2548,6 @@ mod tests {
             inactive_queue_delay_ns: 0,
             yield_count: 0,
             queue_delay_ns_oldest: 0,
-            sleeps_on_host: false,
         }
     }
 
@@ -2589,7 +2562,6 @@ mod tests {
             inactive_queue_delay_ns: inactive_delay,
             yield_count: 1,
             queue_delay_ns_oldest: inactive_delay,
-            sleeps_on_host: false,
         }
     }
 
@@ -2687,63 +2659,73 @@ mod tests {
         assert!(!metrics().has_stranded_work(), "nothing sleeps there");
     }
 
-    /// Another vCPU can take over movable threads from one that lost its core during a
-    /// wait on the host. A core for the pinned ones would find nothing to run.
+    /// What the host has announced is work for the VM, and a single vCPU takes all of it.
     #[test]
-    fn a_detached_vcpu_asks_for_a_core_for_its_movable_threads_only() {
+    fn a_vcpu_is_woken_for_events() {
         #[repr(C, align(4096))]
         #[derive(Clone)]
         struct Page([u8; 4096]);
         let mut memory = vec![Page([0; 4096]); 256];
-        let base: *mut u8 = memory.as_mut_ptr().cast();
-        let control = ControlPlane::new(2, base);
-        control.publish_wake_on_core(0, 3).unwrap();
-        let publish_queues = |depth, pinned_depth| {
-            let block = base
-                .wrapping_add(hyperflux_common::CONTROL_PLANE_BASE as usize)
-                .cast::<hyperflux_common::VcpuControlBlock>();
-            // SAFETY: the block of vCPU 0 is inside `memory`, and nothing else uses it now.
-            unsafe {
-                (*block).runqueue_depth = depth;
-                (*block).pinned_depth = pinned_depth;
-                (*block).queue_delay_ns = 50_000;
-            }
-        };
-        let orchestrator = Orchestrator::new(OrchestratorConfig::default());
+        let control = ControlPlane::new(3, memory.as_mut_ptr().cast());
+        let orchestrator = Orchestrator::new(OrchestratorConfig {
+            min_hold_time: Duration::from_secs(3600),
+            ..Default::default()
+        });
         let metrics = || {
             orchestrator.read_vm_metrics(
                 1,
                 VmPriorityClass::BestEffort,
                 VmSchedulingConfig::default(),
                 &control,
-                &[0; 2],
+                &[5_000; 3],
                 1_000_000,
                 false,
             )
         };
+        let set_status = |vcpu_id, status| {
+            control.handle_guest_status(vcpu_id, status).unwrap();
+        };
+        // vCPU 2 has never run.
+        for vcpu_id in 0..2 {
+            control.activate_on_core(vcpu_id, vcpu_id);
+            set_status(vcpu_id, ControlStatus::Running);
+        }
+        let events = control.host_events();
+        let raise = |event| events.raise(event, crate::host_tsc::host_tsc_now());
 
-        let has_core = control.host_wait(0, || {
-            assert!(!metrics().vcpus[0].sleeps_on_host);
-            std::thread::sleep(Duration::from_micros(50));
-            assert!(metrics().vcpus[0].sleeps_on_host);
-            assert!(control.detach_during_host_wait(0, 3));
-            publish_queues(2, 2);
-            assert!(!metrics().has_stranded_work());
-            assert_eq!(metrics().inactive_runnable_pressure_ns(), 0);
-            publish_queues(3, 2);
-            assert!(metrics().has_stranded_work());
-            assert_eq!(metrics().pick_dormant_vcpu(), Some(1), "0 is in its wait");
-        });
-        assert!(!has_core);
-
-        // From now on this vCPU can get a core itself, so all of its threads count, also
-        // the one that waited. How long the wait took does not matter.
-        publish_queues(0, 0);
-        assert!(control.stop_vcpu(0));
+        raise(7);
+        assert!(metrics().has_movable_work_without_core());
+        assert_eq!(
+            metrics().pick_dormant_vcpu(),
+            Some(2),
+            "both others may compute"
+        );
+        set_status(0, ControlStatus::Yield);
+        assert!(metrics().has_movable_work_without_core());
+        set_status(1, ControlStatus::Yield);
+        raise(8);
         assert!(metrics().has_stranded_work());
-        assert_eq!(metrics().pick_dormant_vcpu(), Some(0));
+        assert_eq!(metrics().total_runqueue_depth, 1, "one vCPU is enough");
+        assert_eq!(
+            metrics().pick_dormant_vcpu(),
+            Some(1),
+            "the last one that ran"
+        );
         std::thread::sleep(Duration::from_micros(50));
-        assert!(metrics().inactive_runnable_pressure_ns() >= 50_000);
+        assert!(metrics().inactive_runnable_pressure_ns() > 0);
+
+        // Once that one has a core, no other gets one before it has looked for work.
+        let gets_a_free_core = || {
+            orchestrator.set_free_pool([5]);
+            let decisions = orchestrator.plan_reallocations(&[metrics()]);
+            decisions.iter().any(|d| d.from_pool)
+        };
+        assert!(gets_a_free_core());
+        control.publish_wake_on_core(1, 1).unwrap();
+        assert!(!gets_a_free_core());
+
+        assert_eq!(events.take(), 1 << 7 | 1 << 8);
+        assert!(!metrics().has_stranded_work());
     }
 
     #[test]
@@ -3021,54 +3003,6 @@ mod tests {
         assert_eq!(decisions.len(), 1);
         assert!(decisions[0].from_pool);
         assert_eq!(decisions[0].core_id, 9);
-    }
-
-    #[test]
-    fn a_core_that_sleeps_on_the_host_goes_to_a_vcpu_that_can_use_it() {
-        let mut orch = Orchestrator::with_defaults();
-        hold(&mut orch, 0, 4, Duration::ZERO);
-        hold(&mut orch, 1, 5, Duration::ZERO);
-        let busy = make_active_vcpu(0, 4, 0, 0);
-        let mut asleep = make_active_vcpu(1, 5, 0, 0);
-        asleep.sleeps_on_host = true;
-
-        // Neither the time that work has waited nor that the core was held matters.
-        let waiting = make_yielded_vcpu(2, 0, 1);
-        let vcpus = [busy, asleep, waiting];
-        assert_eq!(plan_one_vm(&orch, &vcpus), Some((1, 2, 5)));
-        let idle = make_yielded_vcpu(2, 0, 0);
-        assert_eq!(plan_one_vm(&orch, &[busy, asleep, idle]), None);
-
-        // An idle vCPU can take over what is queued behind the sleeping thread.
-        asleep.runqueue_depth = 2;
-        asleep.pinned_depth = 1;
-        assert_eq!(plan_one_vm(&orch, &[busy, asleep, idle]), Some((1, 2, 5)));
-        asleep.pinned_depth = 2;
-        assert_eq!(plan_one_vm(&orch, &[busy, asleep, idle]), None);
-    }
-
-    #[test]
-    fn a_vm_uses_its_own_cores_before_it_takes_one_from_another_vm() {
-        let mut asleep = make_active_vcpu(0, 4, 0, 0);
-        let plan = |asleep: VcpuMetrics| {
-            let orch = Orchestrator::with_defaults();
-            let needer = VmMetrics::from_vcpus_with_priority(
-                1,
-                VmPriorityClass::LatencyCritical,
-                vec![asleep, make_yielded_vcpu(1, 50_000, 1)],
-            );
-            let mut sleeping_donor = make_active_vcpu(1, 6, 50_000, 3);
-            sleeping_donor.sleeps_on_host = true;
-            let donor =
-                VmMetrics::from_vcpus(2, vec![make_active_vcpu(0, 5, 0, 0), sleeping_donor]);
-            let decisions =
-                orch.plan_reallocations_with_reserved(&[needer, donor], &HashMap::new());
-            assert_eq!(decisions.len(), 1, "{decisions:?}");
-            (decisions[0].donor_vm, decisions[0].core_id)
-        };
-        assert_eq!(plan(asleep), (2, 6), "the core that is not in use");
-        asleep.sleeps_on_host = true;
-        assert_eq!(plan(asleep), (1, 4));
     }
 
     /// More vCPUs than cores, and no guest thread ever gives way.
@@ -3652,7 +3586,6 @@ mod tests {
             vcpu_id: id,
             state: VcpuState::Active(core),
             core_id: Some(core),
-            sleeps_on_host: false,
             runqueue_depth: depth,
             pinned_depth: 0,
             queue_delay_ns: 0,
@@ -3695,7 +3628,6 @@ mod tests {
                 // — this test asserts the host aggregation ignores them
                 // entirely, regardless of value.
                 queue_delay_ns_oldest: 9_999,
-                sleeps_on_host: false,
             },
         ];
         let metrics = VmMetrics::from_vcpus(0, vcpus);
@@ -3784,7 +3716,6 @@ mod tests {
             inactive_queue_delay_ns: 0,
             yield_count: 0,
             queue_delay_ns_oldest: 0,
-            sleeps_on_host: false,
         }];
         let metrics = VmMetrics::from_vcpus(0, vcpus);
 
@@ -3808,7 +3739,6 @@ mod tests {
                 inactive_queue_delay_ns: 50_000,
                 yield_count: 0,
                 queue_delay_ns_oldest: 0,
-                sleeps_on_host: false,
             },
             make_dormant_vcpu(1),
         ];

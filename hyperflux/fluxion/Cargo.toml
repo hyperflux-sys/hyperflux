@@ -21,7 +21,7 @@ lazy-mem = ["hyperflux-vmm/lazy-mem"]
 # daemon handle (`fluxion::testing::FluxionDaemonHandle`). Used by
 # integration tests in tests/ and by the scenario runner in
 # `eval/scenarios/`. Never enabled in production builds.
-testing = ["dep:tempfile"]
+testing = ["dep:tempfile", "hyperflux-vmm/testing"]
 # Also run the tests with guests that use the Rust standard library. Building it needs
 # the sources of the library: `rustup component add rust-src`.
 std-guests = ["hyperflux-vmm/std-guests"]

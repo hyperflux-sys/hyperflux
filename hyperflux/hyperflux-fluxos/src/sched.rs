@@ -3263,9 +3263,10 @@ impl Scheduler {
         polls_with_nothing_ready
     }
 
-    /// Queues the threads whose sleep is over and those whose packets have arrived. Nobody
-    /// notices either while a thread computes.
+    /// Queues the threads whose sleep is over, those whose packets have arrived, and those
+    /// that waited for the host. Nobody notices any of this while a thread computes.
     fn queue_what_became_ready(&mut self) {
+        crate::host_events::wake_waiting_threads();
         let _ = self.service_timeouts();
         // The network worker would wake the threads only once it runs, and then they would
         // queue behind the interrupted one. If the host wants the core back, it should not
@@ -3637,6 +3638,7 @@ impl Scheduler {
             self.mark_resident();
             self.handle_control_plane();
             self.answer_stack_request();
+            crate::host_events::wake_waiting_threads();
             let _ = self.service_timeouts();
             crate::net::packet_softirq_ensure_lane_worker(self.vcpu_id);
             if crate::net::packet_softirq_needed(self.vcpu_id) {

@@ -72,9 +72,7 @@ pub struct InteractiveVm {
 impl InteractiveVm {
     fn forced_preempt_delivery_is_coherent(control: &ControlPlane, vcpu_id: usize) -> bool {
         match control.vcpu_state(vcpu_id) {
-            VcpuState::Parking(_) | VcpuState::Detached => {
-                control.check_command(vcpu_id) == ControlCommand::ParkRequest
-            }
+            VcpuState::Parking(_) => control.check_command(vcpu_id) == ControlCommand::ParkRequest,
             VcpuState::Active(_) => {
                 control.check_command(vcpu_id) == ControlCommand::None
                     && control.check_status(vcpu_id) == ControlStatus::Running

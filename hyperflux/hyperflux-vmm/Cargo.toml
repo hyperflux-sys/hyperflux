@@ -30,6 +30,8 @@ guest-pte-diag = []
 # Build the guests in `fluxos-std/guests` and the Rust standard library that they
 # need, for `tests/fluxos_std.rs`. Needs `rustup component add rust-src`.
 std-guests = []
+# Let tests hold up file reads, as if a disk did not answer.
+testing = []
 
 [dependencies]
 hyperflux-common = { path = "../hyperflux-common" }

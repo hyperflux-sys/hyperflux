@@ -12,12 +12,19 @@ reclaim-safe; only guest `ParkAck` followed by host `Parked` leaves all its work
 A guest that does not park in time is taken out of `KVM_RUN` by its own host thread
 (`Stopped`). Its core can be given away, but the thread it was running is frozen with
 it and may hold locks, so policy reports it as waiting work and wakes it first.
-While a vCPU's thread sleeps in the host, for example until a disk answers, nothing uses
-its core, so the host can take it at once (`Detached`). When the wait ends, the thread
-makes the vCPU `Stopped` and waits for a core. No work for a guest may run on a core
-that its VM does not have, in the guest or in the host. So a handler of a guest call
-gets a `HostCall`: put each system call that can sleep, and only that, in `wait()`, and
-call `step()` between the parts of long work. The thread can lose its core only there.
+No work for a guest may run on a core that its VM does not have, in the guest or in the
+host. So the handler of a guest call gets a `HostCall` and calls `step()` between the
+parts of long work. The thread can lose its core only there.
+A vCPU thread must not make a system call that can sleep, such as one for a disk. Its
+core would be idle meanwhile, and the end of the call would wake the thread without a
+decision of the scheduler. `waiting_threads.rs` has threads for such calls. At the end
+they raise an event in the VM's `HostEvents` and wake nobody. A running vCPU takes the
+event; if there is none, or all compute, the planner sees a waiting event as work that any
+vCPU can do.
+Such a call writes its data and its response straight into the memory of the guest, and can
+outlive the VM. So it holds a reference to that memory (`GuestMemory`), and a VM whose memory
+is to be used again first asks `AttachedDirState::close()` whether any call is still under
+way. If so, Fluxion's recycler keeps the VM until the call has ended.
 `Activating(core)` reserves placement until the backend completes the wake.
 The dataplane and the vCPU's own thread both change this state, so every transition
 is a compare-exchange from the state it was decided on. A plain store can erase a

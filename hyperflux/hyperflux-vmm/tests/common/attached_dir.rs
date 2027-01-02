@@ -1,22 +1,28 @@
-//! Calls the host side of `attached_dir` like a guest, without a VM: a `Vec<u8>` is the
-//! guest memory.
+//! Calls the host side of `attached_dir` like a guest, without a VM.
 
 use std::fs;
+use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 use hyperflux_common::attached_dir::{
-    AttachedDirCall, AttachedDirError, AttachedDirRequest, AttachedDirResponse, OP_CLOSE, OP_OPEN,
-    OP_OPEN_DIR, OP_READ,
+    AttachedDirCall, AttachedDirError, AttachedDirRequest, AttachedDirResponse, CallList,
+    CallState, FILES_EVENT, FINISHED_CALLS_ADDR, MAX_PATH_LEN, OP_CLOSE, OP_OPEN, OP_OPEN_DIR,
+    OP_READ,
 };
+use hyperflux_common::host_events::{HOST_EVENTS_BASE, HostEvents};
 use hyperflux_common::layout::{net_region_base, stack_pd_boundary};
+use hyperflux_vmm::memory::MemoryRegion;
 use hyperflux_vmm::{AttachedDirSpec, AttachedDirState, HostCall, OnFixedCore};
 
 /// Fake guest memory.
 pub const MEM_SIZE: u64 = 0x2000_0000;
 
-/// Where the tests put their calls.
-pub const CALL_ADDR: usize = 0x1000;
+/// Where the tests put their calls, and the paths in them.
+pub const CALL_ADDR: u64 = 0x1000;
+const PATH_ADDR: u64 = 0x2000;
 
 pub fn heap_start() -> u64 {
     stack_pd_boundary(MEM_SIZE)
@@ -71,21 +77,46 @@ impl From<AttachedDirResponse> for Resp {
     }
 }
 
-/// Thin wrapper that holds the fake guest memory and an `AttachedDirState`
-/// whose `guest_mem_base` points into `scratch`.
-///
-/// # Safety invariant
-/// `scratch` must not be moved while `state` is alive. `Vec` never moves its
-/// heap buffer unless you push/insert past capacity; we never do that here.
+/// A request, and the path that it refers to.
+#[derive(Clone)]
+pub struct Request {
+    request: AttachedDirRequest,
+    path: Vec<u8>,
+}
+
+impl Request {
+    pub fn new(op_kind: u8) -> Self {
+        Self {
+            request: AttachedDirRequest::new(op_kind),
+            path: Vec::new(),
+        }
+    }
+}
+
+impl Deref for Request {
+    type Target = AttachedDirRequest;
+
+    fn deref(&self) -> &AttachedDirRequest {
+        &self.request
+    }
+}
+
+impl DerefMut for Request {
+    fn deref_mut(&mut self) -> &mut AttachedDirRequest {
+        &mut self.request
+    }
+}
+
+/// Thin wrapper that holds the fake guest memory and an `AttachedDirState` that uses it.
 pub struct Harness {
-    pub scratch: Vec<u8>,
+    pub scratch: MemoryRegion,
     pub state: Arc<AttachedDirState>,
 }
 
 impl Harness {
     pub fn new(specs: &[AttachedDirSpec]) -> Self {
-        let mut scratch = vec![0u8; MEM_SIZE as usize];
-        let state = AttachedDirState::new(specs, scratch.as_mut_ptr(), MEM_SIZE)
+        let scratch = MemoryRegion::new(0, MEM_SIZE, 0).expect("memory");
+        let state = AttachedDirState::new(specs, scratch.shared(), MEM_SIZE)
             .expect("AttachedDirState::new");
         Self { scratch, state }
     }
@@ -97,60 +128,97 @@ impl Harness {
         }])
     }
 
-    /// Puts `req` into fake guest memory, fires the doorbell, and returns the response.
-    pub fn call(&mut self, req: AttachedDirRequest) -> AttachedDirResponse {
-        self.call_with(req, &mut OnFixedCore)
+    /// Makes a call like a guest: if the host has to wait, this waits for the end.
+    pub fn call(&mut self, req: Request) -> AttachedDirResponse {
+        let response = self.ring(req, &mut OnFixedCore);
+        match CallState::from_u8(response.state) {
+            CallState::Done => response,
+            CallState::Pending => self.finished(),
+            CallState::Busy => panic!("no other call is under way"),
+        }
     }
 
-    pub fn call_with(
-        &mut self,
-        req: AttachedDirRequest,
-        host_call: &mut dyn HostCall,
-    ) -> AttachedDirResponse {
-        let call = self.scratch[CALL_ADDR..].as_mut_ptr() as *mut AttachedDirCall;
-        // SAFETY: the call is inside `scratch`.
-        unsafe { (&raw mut (*call).request).write_unaligned(req) };
+    /// Waits until the host has finished the call of the last `ring`.
+    pub fn finished(&mut self) -> AttachedDirResponse {
+        // SAFETY: the addresses are inside `scratch`, and the host uses what is there only
+        // through atomics.
+        let (events, finished, call) = unsafe {
+            let memory = self.scratch.as_slice().as_ptr();
+            (
+                &*memory.add(HOST_EVENTS_BASE as usize).cast::<HostEvents>(),
+                &*memory.add(FINISHED_CALLS_ADDR as usize).cast::<CallList>(),
+                &*memory.add(CALL_ADDR as usize).cast::<AttachedDirCall>(),
+            )
+        };
+        let started = Instant::now();
+        loop {
+            match events.take() {
+                0 => assert!(started.elapsed() < Duration::from_secs(10), "no event"),
+                taken => break assert_eq!(taken, 1 << FILES_EVENT),
+            }
+            std::thread::yield_now();
+        }
+        assert_eq!(finished.take(), CALL_ADDR);
+        assert_eq!(call.next.load(Ordering::Relaxed), 0, "no other call");
+        call.response.clone()
+    }
+
+    /// Puts `req` into fake guest memory, fires the doorbell once, and returns the response.
+    pub fn ring(&mut self, req: Request, host_call: &mut dyn HostCall) -> AttachedDirResponse {
+        let Request { mut request, path } = req;
+        if !path.is_empty() {
+            self.scratch.write_at(PATH_ADDR, &path).unwrap();
+            request.path = PATH_ADDR;
+        }
+        let mut new_call = AttachedDirCall::new(request.op_kind);
+        new_call.request = request;
+        let memory = self.scratch.as_mut_slice().as_mut_ptr();
+        // SAFETY: the address is inside `scratch`, and a multiple of 64.
+        let call = unsafe { memory.add(CALL_ADDR as usize).cast::<AttachedDirCall>() };
+        unsafe { call.write(new_call) };
         self.state
             .handle_doorbell(&(CALL_ADDR as u32).to_le_bytes(), host_call);
-        unsafe { (&raw const (*call).response).read_unaligned() }
+        unsafe { (&raw const (*call).response).read_volatile() }
     }
 
-    pub fn issue(&mut self, req: AttachedDirRequest) -> Resp {
+    pub fn issue(&mut self, req: Request) -> Resp {
         self.call(req).into()
     }
 
     /// Read `len` bytes from the fake guest memory at `gpa` (post-OP_READ).
     pub fn guest_slice(&self, gpa: u64, len: usize) -> &[u8] {
-        &self.scratch[gpa as usize..gpa as usize + len]
+        &self.scratch.as_slice()[gpa as usize..gpa as usize + len]
     }
 }
 
-pub fn req_path(op_kind: u8, dir_handle: u8, path: &str) -> AttachedDirRequest {
-    let mut request = AttachedDirRequest::new(op_kind);
+pub fn req_path(op_kind: u8, dir_handle: u8, path: &str) -> Request {
+    assert!(path.len() <= MAX_PATH_LEN + 1);
+    let mut request = Request::new(op_kind);
     request.dir_handle = dir_handle;
-    request.set_path(path.as_bytes()).unwrap();
+    request.path_len = path.len() as u16;
+    request.path = path.into();
     request
 }
 
-pub fn req_open_dir(label: &str) -> AttachedDirRequest {
+pub fn req_open_dir(label: &str) -> Request {
     req_path(OP_OPEN_DIR, 0, label)
 }
 
-pub fn req_open(dir_handle: u8, path: &str) -> AttachedDirRequest {
+pub fn req_open(dir_handle: u8, path: &str) -> Request {
     req_path(OP_OPEN, dir_handle, path)
 }
 
-pub fn req_read(file_handle: u32, offset: u64, len: u64, gpa: u64) -> AttachedDirRequest {
-    let mut request = AttachedDirRequest::new(OP_READ);
+pub fn req_read(file_handle: u32, offset: u64, len: u64, gpa: u64) -> Request {
+    let mut request = Request::new(OP_READ);
     request.file_handle = file_handle;
     request.offset = offset;
-    request.len = len;
-    request.guest_dst_gpa = gpa;
+    request.len = len as u32;
+    request.buffer = gpa;
     request
 }
 
-pub fn req_close(file_handle: u32) -> AttachedDirRequest {
-    let mut request = AttachedDirRequest::new(OP_CLOSE);
+pub fn req_close(file_handle: u32) -> Request {
+    let mut request = Request::new(OP_CLOSE);
     request.file_handle = file_handle;
     request
 }
