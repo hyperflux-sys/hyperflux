@@ -13,28 +13,29 @@
 //! The threads here never run guest code, and they decide nothing about cores.
 
 use std::collections::{HashMap, VecDeque};
-use std::fs::File;
-use std::io::{self, Write};
-use std::os::fd::{AsRawFd, FromRawFd, RawFd};
+use std::io;
+use std::os::fd::{AsRawFd, RawFd};
 use std::sync::atomic::{AtomicBool, Ordering, fence};
 use std::sync::{Arc, OnceLock, mpsc};
 
 use io_uring::types::{Fd, OpenHow};
 use io_uring::{EnterFlags, IoUring, Probe, opcode, squeue};
 use slab::Slab;
+use vmm_sys_util::eventfd::EventFd;
 
 use crate::waiting_threads;
 
 /// How many jobs of a VM the kernel works on at a time. The others wait for their turn, so a VM
-/// that reads a lot delays the next read of another one only by these.
+/// that reads a lot delays the next read of another one only by these. The driver also does not
+/// take more new ones from one VM before it looks after the others.
 const MAX_RUNNING_PER_VM: usize = 32;
 
 /// The most that the driver tells the kernel at once. There can be more jobs.
 const RING_SIZE: u32 = 256;
 const COMPLETIONS_SIZE: u32 = 4096;
 
-/// How many new jobs the driver takes in a round.
-const MAX_NEW_JOBS: usize = 256;
+/// How many messages the driver takes in a round.
+const MAX_NEW_MESSAGES: usize = 256;
 
 /// The kernel opens a file whose name is not in memory with a thread of its own, which sleeps.
 /// The default limit depends on the number of CPUs, and a slow disk could use it up.
@@ -83,14 +84,46 @@ pub(crate) struct Read {
     pub(crate) buffer: *mut [u8],
 }
 
+/// Where a VM leaves jobs for the driver.
+pub(crate) trait JobSource: Send {
+    /// A number for the VM, the same as for its jobs.
+    fn vm(&self) -> usize;
+
+    /// Takes the next job. This may not wait.
+    fn next(&mut self) -> NextJob;
+
+    /// Whether there will be no more.
+    fn has_ended(&self) -> bool;
+}
+
+pub(crate) enum NextJob {
+    Job(Box<dyn Job>),
+    /// There was one, but nothing was left to do.
+    Done,
+    None,
+}
+
 /// Has other threads do `job`. This never waits for them.
 pub(crate) fn run(job: Box<dyn Job>) {
-    // A test that holds up the disk does so with the threads that wait.
-    let use_ring = !waiting_threads::test_gate_is_on() && job.next().is_some();
-    match driver().filter(|_| use_ring) {
-        Some(driver) => driver.add(job),
+    match driver().filter(|_| next_part(&*job).is_some()) {
+        Some(driver) => driver.send(Message::Job(job)),
         None => run_in_thread(job),
     }
+}
+
+/// Has the driver do the jobs of `source` whenever somebody writes to `bell`, and until somebody
+/// does so after the source has ended. Fails if there is no driver.
+pub(crate) fn watch(source: Box<dyn JobSource>, bell: EventFd) -> io::Result<()> {
+    let driver = driver().ok_or(io::ErrorKind::Unsupported)?;
+    driver.send(Message::Source(source, bell));
+    Ok(())
+}
+
+/// What the kernel has to do next for the job.
+fn next_part(job: &dyn Job) -> Option<Work> {
+    // A test that holds up the disk does so with the threads that wait.
+    job.next()
+        .filter(|_| !waiting_threads::test_disk_is_held_up())
 }
 
 /// Has a thread that may sleep do the rest of `job`.
@@ -146,15 +179,20 @@ fn file_cores() -> libc::cpu_set_t {
 
 /// How other threads reach the driver.
 struct DriverHandle {
-    new_jobs: mpsc::Sender<Box<dyn Job>>,
-    bell: Arc<Bell>,
+    messages: mpsc::Sender<Message>,
+    wake: Arc<Wake>,
 }
 
-/// Wakes the driver.
-struct Bell {
-    /// Whether the driver sleeps or is about to. Otherwise it looks for new jobs by itself.
+enum Message {
+    Job(Box<dyn Job>),
+    Source(Box<dyn JobSource>, EventFd),
+}
+
+/// Wakes the driver when it has a message.
+struct Wake {
+    /// Whether the driver sleeps or is about to. Otherwise it looks for messages by itself.
     needed: AtomicBool,
-    eventfd: File,
+    eventfd: EventFd,
 }
 
 /// Returns nothing if the host has no io_uring that we can use.
@@ -171,23 +209,18 @@ fn driver() -> Option<&'static DriverHandle> {
 }
 
 fn start_driver() -> io::Result<DriverHandle> {
-    // SAFETY: the call uses no memory.
-    let eventfd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC) };
-    if eventfd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let bell = Arc::new(Bell {
+    let eventfd = EventFd::new(libc::EFD_CLOEXEC)?;
+    let for_driver = eventfd.try_clone()?;
+    let wake = Arc::new(Wake {
         needed: AtomicBool::new(false),
-        // SAFETY: the kernel just returned it, and nothing else owns it.
-        eventfd: unsafe { File::from_raw_fd(eventfd) },
+        eventfd,
     });
-    let handle = |new_jobs| DriverHandle {
-        new_jobs,
-        bell: bell.clone(),
-    };
-    let (new_jobs, jobs) = mpsc::channel();
+    let (sender, messages) = mpsc::channel();
     let (started, result) = mpsc::channel();
-    let bell = bell.clone();
+    let handle = DriverHandle {
+        messages: sender,
+        wake: wake.clone(),
+    };
     std::thread::Builder::new()
         .name("hf-files".into())
         .spawn(move || {
@@ -196,7 +229,7 @@ fn start_driver() -> io::Result<DriverHandle> {
             match new_ring() {
                 Ok(ring) => {
                     let _ = started.send(Ok(()));
-                    Driver::new(ring, jobs, bell).run();
+                    Driver::new(ring, messages, wake).run(for_driver);
                 }
                 Err(error) => {
                     let _ = started.send(Err(error));
@@ -204,7 +237,7 @@ fn start_driver() -> io::Result<DriverHandle> {
             }
         })?;
     result.recv().map_err(io::Error::other)??;
-    Ok(handle(new_jobs))
+    Ok(handle)
 }
 
 fn new_ring() -> io::Result<IoUring> {
@@ -235,46 +268,29 @@ fn new_ring() -> io::Result<IoUring> {
 }
 
 impl DriverHandle {
-    fn add(&self, job: Box<dyn Job>) {
+    fn send(&self, message: Message) {
         // The driver never ends.
-        let _ = self.new_jobs.send(job);
-        self.bell.ring();
-    }
-}
-
-impl Bell {
-    /// Wakes the driver if it would not see what the caller did before.
-    fn ring(&self) {
-        // Either the driver sees that, or this sees that the driver is about to sleep.
+        let _ = self.messages.send(message);
+        // Either the driver sees the message, or this sees that the driver is about to sleep.
         fence(Ordering::SeqCst);
-        if self.needed.load(Ordering::Relaxed) && self.needed.swap(false, Ordering::Relaxed) {
-            let _ = (&self.eventfd).write(&1_u64.to_ne_bytes());
+        let needed = &self.wake.needed;
+        if needed.load(Ordering::Relaxed) && needed.swap(false, Ordering::Relaxed) {
+            let _ = self.wake.eventfd.write(1);
         }
-    }
-
-    /// Call this before the last look for something to do.
-    fn will_be_needed(&self) {
-        self.needed.store(true, Ordering::Relaxed);
-        fence(Ordering::SeqCst);
-    }
-
-    fn is_not_needed(&self) {
-        self.needed.store(false, Ordering::Relaxed);
     }
 }
 
 struct Driver {
     ring: IoUring,
-    new_jobs: mpsc::Receiver<Box<dyn Job>>,
-    bell: Arc<Bell>,
-    /// Where the kernel writes when the bell rings.
-    bell_count: Box<u64>,
-    /// The jobs that the kernel works on. It knows them by their numbers here.
+    messages: mpsc::Receiver<Message>,
+    wake: Arc<Wake>,
+    /// The jobs that the kernel works on.
     running: Slab<Running>,
+    bells: Slab<Bell>,
     vms: HashMap<usize, VmJobs>,
     /// The VMs that may have jobs to start, each of them once.
     ready: VecDeque<usize>,
-    /// Numbers of jobs and results that the kernel has returned.
+    /// What the kernel has completed: `user_data` and result.
     completed: VecDeque<(u64, i32)>,
 }
 
@@ -285,32 +301,44 @@ struct Running {
     _how: Option<Box<OpenHow>>,
 }
 
+/// An eventfd to which others write when there is something to do.
+struct Bell {
+    eventfd: EventFd,
+    /// The kernel writes to it.
+    count: Box<u64>,
+    /// The one without a source is for messages.
+    source: Option<Box<dyn JobSource>>,
+}
+
 #[derive(Default)]
 struct VmJobs {
     running: usize,
     waiting: VecDeque<Box<dyn Job>>,
+    /// The bell of the VM, if its source may have jobs.
+    rung: Option<usize>,
     /// Whether the VM is in `Driver::ready`.
     is_ready: bool,
 }
 
-/// Stands for the bell where others have the number of a job.
-const BELL: u64 = u64::MAX;
+/// In `user_data`, this stands for a bell, and the rest is its number. Otherwise it is the
+/// number of a running job.
+const BELL: u64 = 1 << 63;
 
 impl Driver {
-    fn new(ring: IoUring, new_jobs: mpsc::Receiver<Box<dyn Job>>, bell: Arc<Bell>) -> Self {
+    fn new(ring: IoUring, messages: mpsc::Receiver<Message>, wake: Arc<Wake>) -> Self {
         Self {
             ring,
-            new_jobs,
-            bell,
-            bell_count: Box::new(0),
+            messages,
+            wake,
             running: Slab::new(),
+            bells: Slab::new(),
             vms: HashMap::new(),
             ready: VecDeque::new(),
             completed: VecDeque::new(),
         }
     }
 
-    fn run(mut self) -> ! {
+    fn run(mut self, eventfd: EventFd) -> ! {
         /// The kernel could still write to the memory of jobs that are gone.
         struct AbortOnPanic;
         impl Drop for AbortOnPanic {
@@ -320,39 +348,50 @@ impl Driver {
         }
         let _abort_on_panic = AbortOnPanic;
 
-        self.listen_to_bell();
+        self.add_bell(eventfd, None);
         // Each step of a round does only what was there when the step began. The kernel can
         // complete a read while it takes it, so otherwise one step could go on forever.
         loop {
             for _ in 0..self.completed.len() {
-                let (number, result) = self.completed.pop_front().expect("counted");
-                self.complete(number, result);
+                let (what, result) = self.completed.pop_front().expect("counted");
+                if what & BELL != 0 {
+                    self.rang((what & !BELL) as usize);
+                } else {
+                    self.complete(what as usize, result);
+                }
             }
-            for _ in 0..MAX_NEW_JOBS {
-                let Ok(job) = self.new_jobs.try_recv() else {
+            for _ in 0..MAX_NEW_MESSAGES {
+                let Ok(message) = self.messages.try_recv() else {
                     break;
                 };
-                self.add(job);
+                self.receive(message);
             }
             for _ in 0..self.ready.len() {
                 let vm = self.ready.pop_front().expect("counted");
                 self.start_jobs_of(vm);
             }
 
-            self.bell.will_be_needed();
-            if let Ok(job) = self.new_jobs.try_recv() {
-                self.add(job);
+            self.wake.needed.store(true, Ordering::Relaxed);
+            // See `DriverHandle::send`.
+            fence(Ordering::SeqCst);
+            if let Ok(message) = self.messages.try_recv() {
+                self.receive(message);
             }
             let nothing_to_do = self.completed.is_empty() && self.ready.is_empty();
             self.tell_kernel(nothing_to_do);
-            self.bell.is_not_needed();
+            self.wake.needed.store(false, Ordering::Relaxed);
         }
     }
 
-    fn add(&mut self, job: Box<dyn Job>) {
-        let vm = job.vm();
-        self.vms.entry(vm).or_default().waiting.push_back(job);
-        self.mark_ready(vm);
+    fn receive(&mut self, message: Message) {
+        match message {
+            Message::Job(job) => {
+                let vm = job.vm();
+                self.vms.entry(vm).or_default().waiting.push_back(job);
+                self.mark_ready(vm);
+            }
+            Message::Source(source, eventfd) => self.add_bell(eventfd, Some(source)),
+        }
     }
 
     fn mark_ready(&mut self, vm: usize) {
@@ -363,20 +402,45 @@ impl Driver {
         }
     }
 
-    /// Starts as many jobs of the VM as it may have.
+    /// Starts as many jobs of the VM as it may have. If it has more after that many, they have
+    /// their turn after the other VMs.
     fn start_jobs_of(&mut self, vm: usize) {
-        while let Some(jobs) = self.vms.get_mut(&vm)
-            && jobs.running < MAX_RUNNING_PER_VM
-            && let Some(job) = jobs.waiting.pop_front()
-        {
-            jobs.running += 1;
-            self.start_part(vm, job);
-        }
-        if let Some(jobs) = self.vms.get_mut(&vm) {
-            jobs.is_ready = false;
-            if jobs.running == 0 {
-                self.vms.remove(&vm);
+        let mut may_have_more = true;
+        for _ in 0..MAX_RUNNING_PER_VM {
+            let Some(jobs) = self.vms.get_mut(&vm) else {
+                return;
+            };
+            if jobs.running == MAX_RUNNING_PER_VM {
+                break;
             }
+            let source = jobs.rung.and_then(|bell| self.bells[bell].source.as_mut());
+            let next = match (jobs.waiting.pop_front(), source) {
+                (Some(job), _) => NextJob::Job(job),
+                (None, Some(source)) => source.next(),
+                (None, None) => NextJob::None,
+            };
+            match next {
+                NextJob::Job(job) => {
+                    jobs.running += 1;
+                    self.start_part(vm, job);
+                }
+                NextJob::Done => {}
+                NextJob::None => {
+                    jobs.rung = None;
+                    may_have_more = false;
+                    break;
+                }
+            }
+        }
+        let Some(jobs) = self.vms.get_mut(&vm) else {
+            return;
+        };
+        jobs.is_ready = false;
+        // If it has as many as it may have, the next one that ends makes it ready again.
+        if may_have_more && jobs.running < MAX_RUNNING_PER_VM {
+            self.mark_ready(vm);
+        } else if jobs.running == 0 {
+            self.vms.remove(&vm);
         }
     }
 
@@ -386,7 +450,7 @@ impl Driver {
             drop(job);
             return self.ended(vm);
         }
-        let Some(work) = job.next() else {
+        let Some(work) = next_part(&*job) else {
             run_in_thread(job);
             return self.ended(vm);
         };
@@ -419,11 +483,8 @@ impl Driver {
         unsafe { self.submit(&entry.user_data(number)) };
     }
 
-    fn complete(&mut self, number: u64, result: i32) {
-        if number == BELL {
-            return self.listen_to_bell();
-        }
-        let Running { job, vm, _how } = self.running.remove(number as usize);
+    fn complete(&mut self, number: usize, result: i32) {
+        let Running { job, vm, _how } = self.running.remove(number);
         let result = match usize::try_from(result) {
             Ok(value) => Ok(value),
             Err(_) => Err(io::Error::from_raw_os_error(-result)),
@@ -441,13 +502,38 @@ impl Driver {
         self.mark_ready(vm);
     }
 
-    fn listen_to_bell(&mut self) {
-        let count: *mut u64 = &mut *self.bell_count;
-        let eventfd = Fd(self.bell.eventfd.as_raw_fd());
-        let read = opcode::Read::new(eventfd, count.cast(), size_of::<u64>() as u32);
-        // SAFETY: the count and the file stay as long as the driver, which never ends, and there
-        // is one such read at a time.
-        unsafe { self.submit(&read.build().user_data(BELL)) };
+    fn add_bell(&mut self, eventfd: EventFd, source: Option<Box<dyn JobSource>>) {
+        let bell = self.bells.insert(Bell {
+            eventfd,
+            count: Box::new(0),
+            source,
+        });
+        self.listen_to(bell);
+    }
+
+    fn listen_to(&mut self, number: usize) {
+        let bell = &mut self.bells[number];
+        let count: *mut u64 = &mut *bell.count;
+        let eventfd = Fd(bell.eventfd.as_raw_fd());
+        let read = opcode::Read::new(eventfd, count.cast(), size_of::<u64>() as u32).build();
+        // SAFETY: the count and the file stay until this is completed, see `rang`.
+        unsafe { self.submit(&read.user_data(BELL | number as u64)) };
+    }
+
+    /// The kernel has read from the eventfd of this bell, and does nothing with it now.
+    fn rang(&mut self, number: usize) {
+        let Some(source) = &self.bells[number].source else {
+            return self.listen_to(number);
+        };
+        let vm = source.vm();
+        let has_ended = source.has_ended();
+        if has_ended {
+            self.bells.remove(number);
+        } else {
+            self.listen_to(number);
+        }
+        self.vms.entry(vm).or_default().rung = (!has_ended).then_some(number);
+        self.mark_ready(vm);
     }
 
     /// # Safety
@@ -487,7 +573,9 @@ impl Driver {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::fd::OwnedFd;
+    use std::fs::File;
+    use std::io::Write;
+    use std::os::fd::{FromRawFd, OwnedFd};
     use std::sync::mpsc::Sender;
     use std::time::Duration;
 

@@ -18,6 +18,9 @@
 //! At the end, the job writes the response to the guest's memory and raises [`FILES_EVENT`].
 //! It wakes no vCPU: who gets a core is for the scheduler to decide.
 //!
+//! A guest that knows that a call has to wait can leave it to the driver from the start: see
+//! [`NewCalls`].
+//!
 //! ## Concurrency invariants
 //!
 //! - `attachments` is immutable after `AttachedDirState::new` returns; shared
@@ -38,24 +41,26 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use hyperflux_common::attached_dir::{
     ANY_DIR, ATTACHED_DIR_ABI_VERSION, ATTACHED_DIR_OLD_ERROR_OFFSET, ATTACHED_DIR_V1_CALL_ADDR,
     AttachedDirCall, AttachedDirError, AttachedDirRequest, AttachedDirResponse, CallList,
     CallState, FILES_EVENT, FINISHED_CALLS_ADDR, FileKind, MAX_ATTACHED_DIRS, MAX_CHUNK_SIZE,
     MAX_FILE_HANDLES_PER_VM, MAX_LABEL_LEN, MAX_PATH_LEN, MAX_PENDING_CALLS, MIN_LIST_LEN,
-    NO_HANDLE, OP_CLOSE, OP_FSTAT, OP_LIST, OP_LSTAT, OP_OPEN, OP_OPEN_DIR, OP_OPEN_LIST, OP_READ,
-    OP_RESOLVE, OP_STAT,
+    NEW_CALLS_ADDR, NEW_CALLS_PORT, NO_HANDLE, OP_CLOSE, OP_FSTAT, OP_LIST, OP_LSTAT, OP_OPEN,
+    OP_OPEN_DIR, OP_OPEN_LIST, OP_READ, OP_RESOLVE, OP_STAT,
 };
 use hyperflux_common::host_events::{HOST_EVENTS_BASE, HostEvents};
 use hyperflux_common::layout::{net_region_base, stack_pd_boundary};
 
 use io_uring::types::OpenHow;
+use kvm_ioctls::{IoEventAddress, NoDatamatch, VmFd};
 use slab::Slab;
+use vmm_sys_util::eventfd::EventFd;
 
-use crate::file_io::{self, Job, Read, Work};
+use crate::file_io::{self, Job, JobSource, NextJob, Read, Work};
 use crate::host_call::{HostCall, OnFixedCore};
 use crate::host_tsc::host_tsc_now;
 use crate::memory::GuestMemory;
@@ -232,17 +237,46 @@ struct Buffer {
     len: usize,
 }
 
-/// A call that the host finishes after the vCPU has gone on. Until then it keeps the memory of
-/// the guest.
+/// A call that the host finishes after the vCPU has gone on.
+struct PendingCall {
+    operation: Operation,
+    answer: Answer,
+}
+
+/// The answer to a call for which the guest waits. Until then this keeps the memory of the
+/// guest.
 ///
 /// The guest gets an answer in any case, also if nobody does the rest of the work.
-struct PendingCall {
+struct Answer {
     /// `drop` takes it.
     state: ManuallyDrop<Arc<AttachedDirState>>,
     address: u64,
-    operation: Operation,
     response: AttachedDirResponse,
 }
+
+/// The calls that the guest leaves to the driver, see [`NEW_CALLS_ADDR`].
+///
+/// When the guest writes to [`NEW_CALLS_PORT`], the kernel writes to an eventfd and lets the
+/// vCPU go on at once. So its thread does not run for a call that it could not answer.
+struct NewCalls {
+    state: Weak<AttachedDirState>,
+    /// The next one of those that the driver has taken off the list, or 0.
+    next: u64,
+    /// How many can follow at most, if no call is there twice.
+    left: u64,
+}
+
+/// The eventfd to which the kernel writes when the guest writes to [`NEW_CALLS_PORT`].
+struct Doorbell {
+    vm: Weak<VmFd>,
+    eventfd: EventFd,
+}
+
+const NEW_CALLS: IoEventAddress = IoEventAddress::Pio(NEW_CALLS_PORT as u64);
+
+/// After this many answers for which the guest had to wait, it gets a [`Doorbell`]. Most VMs
+/// never need one, and it takes longer to make than all of these calls.
+const WAITS_BEFORE_DOORBELL: u32 = 16;
 
 /// Where a path of the guest starts.
 enum Place {
@@ -261,10 +295,16 @@ pub struct AttachedDirState {
     attachments: Vec<AttachmentEntry>,
     /// The files and directories that the guest has open, by their handles.
     open_files: Mutex<Slab<Arc<OpenFile>>>,
-    /// How often the guest has rung.
+    /// How often a vCPU has left the guest for a call.
     calls: AtomicU64,
-    /// The number of [`PendingCall`]s, and [`CLOSED`].
+    /// How many calls the guest has left to the driver.
+    new_calls: AtomicU64,
+    /// The number of [`Answer`]s that the guest waits for, and [`CLOSED`].
     pending: AtomicUsize,
+    /// How many answers the guest has waited for.
+    waits: AtomicU32,
+    doorbell: OnceLock<Doorbell>,
+    vm: Weak<VmFd>,
     memory: Arc<GuestMemory>,
     guest_mem_size: u64,
     guest_heap_end: u64,
@@ -284,10 +324,11 @@ impl AttachedDirState {
         guest_mem_size: u64,
     ) -> io::Result<Arc<Self>> {
         let heap_end = net_region_base(guest_mem_size);
-        Self::new_with_heap_end(specs, memory, guest_mem_size, heap_end)
+        Self::for_vm(Weak::new(), specs, memory, guest_mem_size, heap_end)
     }
 
-    pub fn new_with_heap_end(
+    pub(crate) fn for_vm(
+        vm: Weak<VmFd>,
         specs: &[AttachedDirSpec],
         memory: Arc<GuestMemory>,
         guest_mem_size: u64,
@@ -313,7 +354,11 @@ impl AttachedDirState {
             attachments,
             open_files: Mutex::new(Slab::new()),
             calls: AtomicU64::new(0),
+            new_calls: AtomicU64::new(0),
             pending: AtomicUsize::new(0),
+            waits: AtomicU32::new(0),
+            doorbell: OnceLock::new(),
+            vm,
             memory,
             guest_mem_size,
             guest_heap_end,
@@ -326,6 +371,10 @@ impl AttachedDirState {
     #[must_use]
     pub fn close(&self) -> bool {
         self.pending.fetch_or(CLOSED, Ordering::AcqRel) & !CLOSED == 0
+    }
+
+    fn end_pending(&self) {
+        self.pending.fetch_sub(1, Ordering::AcqRel);
     }
 
     pub(crate) fn is_closed(&self) -> bool {
@@ -362,13 +411,7 @@ impl AttachedDirState {
             return;
         }
 
-        if request.abi_version != ATTACHED_DIR_ABI_VERSION {
-            return self.answer(address, failed(AttachedDirError::InvalidArgument));
-        }
-        for handle in request.close {
-            self.close_file(handle);
-        }
-        let mut operation = match self.operation(&request) {
+        let mut operation = match self.start(&request) {
             Ok(ControlFlow::Continue(operation)) => operation,
             Ok(ControlFlow::Break(response)) => return self.answer(address, response),
             Err(error) => return self.answer(address, failed(error)),
@@ -378,6 +421,18 @@ impl AttachedDirState {
             Err(Failure::Error(error)) => self.answer(address, failed(error)),
             Err(Failure::WouldWait) => self.wait_elsewhere(address, operation),
         }
+    }
+
+    /// Does what every call wants. Returns the response if nothing is left to do.
+    fn start(
+        &self,
+        request: &AttachedDirRequest,
+    ) -> Result<ControlFlow<AttachedDirResponse, Operation>, AttachedDirError> {
+        if request.abi_version != ATTACHED_DIR_ABI_VERSION {
+            return Err(AttachedDirError::InvalidArgument);
+        }
+        self.close_files(request);
+        self.operation(request)
     }
 
     /// Writes the response to the call at `address`, which has been checked.
@@ -403,11 +458,25 @@ impl AttachedDirState {
         // From here on, the call belongs to whoever has this.
         self.answer(address, in_state(CallState::Pending));
         file_io::run(Box::new(PendingCall {
-            state: ManuallyDrop::new(self.clone()),
-            address,
             operation,
-            response: failed(AttachedDirError::HostIoError),
+            answer: Answer::new(self.clone(), address),
         }));
+    }
+
+    /// Lets the guest leave calls to the driver. The kernel waits for all vCPUs to do that.
+    fn make_doorbell(self: &Arc<Self>) -> io::Result<()> {
+        let Some(vm) = self.vm.upgrade().filter(|_| !self.is_closed()) else {
+            return Ok(());
+        };
+        let eventfd = EventFd::new(libc::EFD_CLOEXEC)?;
+        let for_driver = eventfd.try_clone()?;
+        vm.register_ioevent(&eventfd, &NEW_CALLS, NoDatamatch)?;
+        let vm = self.vm.clone();
+        let doorbell = Doorbell { vm, eventfd };
+        file_io::watch(Box::new(NewCalls::of(self)), for_driver)?;
+        // From here on, the guest hears of it.
+        let _ = self.doorbell.set(doorbell);
+        Ok(())
     }
 
     // ── What the guest asks for ─────────────────────────────────────────────
@@ -488,7 +557,7 @@ impl AttachedDirState {
         wait: Wait,
         host_call: &mut dyn HostCall,
     ) -> OpResult {
-        if wait == Wait::Never && waiting_threads::test_gate_is_on() {
+        if wait == Wait::Never && waiting_threads::test_disk_is_slow() {
             return Err(Failure::WouldWait);
         }
         if let Step::LookUp { dir, path, flags } = &operation.next {
@@ -631,6 +700,13 @@ impl AttachedDirState {
     }
 
     /// Closes a file or a directory of the guest, if it has one with this handle.
+    /// Closes those that the guest has sent along.
+    fn close_files(&self, request: &AttachedDirRequest) {
+        for handle in request.close {
+            self.close_file(handle);
+        }
+    }
+
     fn close_file(&self, handle: u32) {
         if handle == NO_HANDLE {
             return;
@@ -776,6 +852,11 @@ impl AttachedDirState {
     /// How many calls the guest has made.
     pub fn calls(&self) -> u64 {
         self.calls.load(Ordering::Relaxed)
+    }
+
+    /// How many calls the guest has left to the driver, for which no vCPU had to wait.
+    pub fn new_calls(&self) -> u64 {
+        self.new_calls.load(Ordering::Relaxed)
     }
 
     /// Labels in attachment order. Returned by-value because `OwnedFd` is
@@ -1029,7 +1110,7 @@ impl OpenFile {
 // SAFETY: the call has the path, the files, and the memory of the guest.
 unsafe impl Job for PendingCall {
     fn vm(&self) -> usize {
-        Arc::as_ptr(&self.state).addr()
+        Arc::as_ptr(&self.answer.state).addr()
     }
 
     /// Only what is on a local filesystem goes through io_uring. On others, already finding out
@@ -1037,7 +1118,7 @@ unsafe impl Job for PendingCall {
     fn next(&self) -> Option<Work> {
         match &self.operation.next {
             Step::LookUp { dir, path, flags } => {
-                let dir = &self.state.attachments[*dir];
+                let dir = &self.answer.state.attachments[*dir];
                 dir.local.then(|| Work::Open {
                     directory: dir.dirfd.as_raw_fd(),
                     path: path.as_ptr(),
@@ -1045,7 +1126,8 @@ unsafe impl Job for PendingCall {
                 })
             }
             Step::Read { file, .. } if file.is_local() => {
-                self.operation.next_read(&self.state.memory).map(Work::Read)
+                let memory = &self.answer.state.memory;
+                self.operation.next_read(memory).map(Work::Read)
             }
             // io_uring has no operation for it.
             Step::Read { .. } | Step::Describe(_) | Step::List { .. } => None,
@@ -1058,8 +1140,8 @@ unsafe impl Job for PendingCall {
                 // SAFETY: the kernel just returned it, and nothing else owns it.
                 let file = unsafe { File::from_raw_fd(fd as RawFd) };
                 let found = FoundFile { file, local: true };
-                let dir = &self.state.attachments[*dir];
-                let (state, operation) = (&self.state, &mut self.operation);
+                let dir = &self.answer.state.attachments[*dir];
+                let (state, operation) = (&self.answer.state, &mut self.operation);
                 match state.found(operation, dir, found, Wait::Never) {
                     Ok(ControlFlow::Continue(())) => None,
                     Ok(ControlFlow::Break(response)) => Some(Ok(response)),
@@ -1082,40 +1164,52 @@ unsafe impl Job for PendingCall {
                 None
             }
             Some(result) => {
-                self.finish(result);
+                self.answer.give(result);
                 None
             }
         }
     }
 
     fn finish_in_thread(mut self: Box<Self>) {
-        let (state, operation) = (&self.state, &mut self.operation);
+        let (state, operation) = (&self.answer.state, &mut self.operation);
         let result = state.go_on(operation, Wait::Allowed, &mut OnFixedCore);
-        self.finish(result);
+        self.answer.give(result);
     }
 
     fn is_over(&self) -> bool {
-        self.state.is_closed()
+        self.answer.state.is_closed()
     }
 }
 
-impl PendingCall {
-    fn finish(mut self, result: OpResult) {
+impl Answer {
+    /// `address` has been checked, and the call counts as pending.
+    fn new(state: Arc<AttachedDirState>, address: u64) -> Self {
+        Self {
+            state: ManuallyDrop::new(state),
+            address,
+            response: failed(AttachedDirError::HostIoError),
+        }
+    }
+
+    fn give(mut self, result: OpResult) {
         self.response = match result {
             Ok(response) => response,
             Err(Failure::Error(error)) => failed(error),
-            Err(Failure::WouldWait) => unreachable!("this thread may wait"),
+            Err(Failure::WouldWait) => unreachable!("somebody has to wait"),
         };
     }
 }
 
-impl Drop for PendingCall {
+impl Drop for Answer {
     fn drop(&mut self) {
         // SAFETY: nothing uses it afterwards.
         let state = unsafe { ManuallyDrop::take(&mut self.state) };
         let mut response = self.response.clone();
-        // The guest may look only now whether the call was answered at once.
-        response.state = CallState::Pending as u8;
+        if response.state != CallState::Busy as u8 {
+            // The guest may look only now whether the call was answered at once.
+            response.state = CallState::Pending as u8;
+        }
+        response.takes_new_calls = state.doorbell.get().is_some().into();
         state.answer(self.address, response);
         let call = state.memory.at(self.address).cast::<AttachedDirCall>();
         // SAFETY: all three are inside the memory of the guest and aligned, and both sides use
@@ -1136,13 +1230,116 @@ impl Drop for PendingCall {
                 }
             }
         }
-        // After that, the memory can belong to another VM.
-        state.pending.fetch_sub(1, Ordering::AcqRel);
-        // If the VM is gone, this was the last one to use its memory. To free it takes long, and
-        // others may wait for the current thread.
-        if let Some(state) = Arc::into_inner(state) {
-            let _ = waiting_threads::run(move || drop(state));
+        if state.waits.fetch_add(1, Ordering::Relaxed) + 1 == WAITS_BEFORE_DOORBELL {
+            let state = state.clone();
+            let _ = waiting_threads::run(move || {
+                if let Err(error) = state.make_doorbell() {
+                    tracing::debug!(%error, "the guest cannot leave file calls to the driver");
+                }
+                release(state);
+            });
         }
+        state.end_pending();
+        release(state);
+    }
+}
+
+/// Drops a reference. If the VM is gone and this was the last one, freeing its memory takes
+/// long, and others may wait for the current thread.
+fn release(state: Arc<AttachedDirState>) {
+    if let Some(state) = Arc::into_inner(state) {
+        let _ = waiting_threads::run(move || drop(state));
+    }
+}
+
+impl NewCalls {
+    fn of(state: &Arc<AttachedDirState>) -> Self {
+        Self {
+            state: Arc::downgrade(state),
+            next: 0,
+            left: 0,
+        }
+    }
+
+    /// Takes the address of the next call, which has been checked. The guest can have written
+    /// anything there.
+    fn take(&mut self, state: &AttachedDirState) -> Option<u64> {
+        let memory = &state.memory;
+        if self.next == 0 || self.left == 0 {
+            // SAFETY: the list is inside the memory of the guest and aligned, and both sides
+            // use it only through atomics.
+            self.next = unsafe { &*memory.at(NEW_CALLS_ADDR).cast::<CallList>() }.take();
+            self.left = memory.size() / size_of::<AttachedDirCall>() as u64;
+        }
+        let address = std::mem::take(&mut self.next);
+        let aligned = address.is_multiple_of(align_of::<AttachedDirCall>() as u64);
+        if address == 0 || !aligned {
+            return None;
+        }
+        let call = state.guest_bytes(address, size_of::<AttachedDirCall>())?;
+        // SAFETY: as above.
+        self.next = unsafe { &(*call.cast::<AttachedDirCall>()).next }.load(Ordering::Relaxed);
+        self.left -= 1;
+        Some(address)
+    }
+}
+
+impl JobSource for NewCalls {
+    fn vm(&self) -> usize {
+        self.state.as_ptr().addr()
+    }
+
+    fn next(&mut self) -> NextJob {
+        let Some(state) = self.state.upgrade() else {
+            return NextJob::None;
+        };
+        // After `close`, the memory can belong to another VM. So this looks at it only while the
+        // call counts as pending.
+        let before = state.pending.fetch_add(1, Ordering::AcqRel);
+        let address = match before & CLOSED {
+            0 => self.take(&state),
+            _ => None,
+        };
+        let Some(address) = address else {
+            state.end_pending();
+            release(state);
+            return NextJob::None;
+        };
+        state.new_calls.fetch_add(1, Ordering::Relaxed);
+        let call = state.memory.at(address).cast::<AttachedDirRequest>();
+        // SAFETY: the guest can change the request at any time, so it is copied once and only
+        // the copy is used.
+        let request = unsafe { call.read_volatile() };
+        let answer = Answer::new(state, address);
+        if before >= MAX_PENDING_CALLS {
+            answer.state.close_files(&request);
+            answer.give(Ok(in_state(CallState::Busy)));
+            return NextJob::Done;
+        }
+        let result = match answer.state.start(&request) {
+            Ok(ControlFlow::Continue(operation)) => {
+                return NextJob::Job(Box::new(PendingCall { operation, answer }));
+            }
+            Ok(ControlFlow::Break(response)) => Ok(response),
+            Err(error) => Err(error.into()),
+        };
+        answer.give(result);
+        NextJob::Done
+    }
+
+    fn has_ended(&self) -> bool {
+        self.state.strong_count() == 0
+    }
+}
+
+impl Drop for Doorbell {
+    fn drop(&mut self) {
+        // Another run of the same VM can need one too.
+        if let Some(vm) = self.vm.upgrade() {
+            let _ = vm.unregister_ioevent(&self.eventfd, &NEW_CALLS, NoDatamatch);
+        }
+        // The driver stops listening to it.
+        let _ = self.eventfd.write(1);
     }
 }
 
@@ -1596,11 +1793,40 @@ mod tests {
         fn pending(&self, operation: Operation) -> Box<PendingCall> {
             self.state.pending.fetch_add(1, Ordering::AcqRel);
             Box::new(PendingCall {
-                state: ManuallyDrop::new(self.state.clone()),
-                address: Self::address(0),
                 operation,
-                response: failed(AttachedDirError::HostIoError),
+                answer: Answer::new(self.state.clone(), Self::address(0)),
             })
+        }
+
+        /// Puts a call on the list for the driver. Tells whether the list was empty.
+        fn leave(&self, number: usize, request: AttachedDirRequest) -> bool {
+            let mut call = AttachedDirCall::new(request.op_kind);
+            call.request = request;
+            let address = Self::address(number);
+            let place = self.memory.at(address).cast::<AttachedDirCall>();
+            // SAFETY: both addresses are inside the memory.
+            unsafe {
+                place.write(call);
+                self.new_calls().push(address, &(*place).next).unwrap()
+            }
+        }
+
+        fn new_calls(&self) -> &CallList {
+            // SAFETY: the address is inside the memory, and both sides use only atomics.
+            unsafe { &*self.memory.at(NEW_CALLS_ADDR).cast() }
+        }
+
+        /// Has the driver look at the list when somebody writes to the eventfd.
+        fn watch_new_calls(&self) -> Option<EventFd> {
+            let eventfd = EventFd::new(0).unwrap();
+            let source = Box::new(NewCalls::of(&self.state));
+            match file_io::watch(source, eventfd.try_clone().unwrap()) {
+                Ok(()) => Some(eventfd),
+                Err(error) => {
+                    eprintln!("SKIP: this host has no io_uring: {error}");
+                    None
+                }
+            }
         }
 
         fn response(&self, number: usize) -> AttachedDirResponse {
@@ -1843,6 +2069,136 @@ mod tests {
         read.offset = content.len() as u64;
         check(read, 4096, Ok, b"");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_driver_answers_all_calls_on_the_list() {
+        let guest = Guest::new();
+        let Some(bell) = guest.watch_new_calls() else {
+            return;
+        };
+        // The driver looks at the list while others come, and has to leave some for later.
+        const CALLS: usize = 1000;
+        for number in 0..CALLS {
+            let request = match number % 3 {
+                0 => guest.with_path(OP_STAT, "/data/Cargo.toml"),
+                1 => AttachedDirRequest::new(OP_CLOSE),
+                _ => AttachedDirRequest::new(u8::MAX),
+            };
+            if guest.leave(number, request) {
+                bell.write(1).unwrap();
+            }
+        }
+        assert!(guest.wait_for(CALLS).into_iter().eq(0..CALLS));
+        for number in 0..CALLS {
+            let expected = match number % 3 {
+                2 => AttachedDirError::InvalidOpKind,
+                _ => AttachedDirError::Ok,
+            };
+            assert_eq!(guest.response(number).error, expected as u32, "{number}");
+        }
+        assert_eq!(guest.state.new_calls(), CALLS as u64);
+    }
+
+    #[test]
+    fn there_can_be_too_many_calls_on_the_list() {
+        let guest = Guest::new();
+        let Some(bell) = guest.watch_new_calls() else {
+            return;
+        };
+        if guest.ring(0, guest.with_path(OP_OPEN, "/data/Cargo.toml")) == CallState::Pending {
+            guest.wait_for(1);
+        }
+        let file = guest.response(0).handle;
+        let open_files = || guest.state.open_files.lock().unwrap().len();
+        assert_eq!(open_files(), 1);
+
+        let disk = waiting_threads::SlowDisk::new();
+        let calls = MAX_PENDING_CALLS + 10;
+        for number in 0..calls {
+            let mut request = guest.with_path(OP_STAT, "/data/Cargo.toml");
+            if number == 0 {
+                request.close[0] = file;
+            }
+            guest.leave(number, request);
+        }
+        bell.write(1).unwrap();
+        // The last ones come first.
+        assert!(guest.wait_for(10).into_iter().eq(0..10));
+        // The guest does not ask again to close it.
+        assert_eq!(open_files(), 0);
+        drop(disk);
+        assert!(guest.wait_for(MAX_PENDING_CALLS).into_iter().eq(10..calls));
+        for number in 0..calls {
+            let expected = match number {
+                0..10 => CallState::Busy,
+                _ => CallState::Pending,
+            };
+            let state = CallState::from_u8(guest.response(number).state);
+            assert_eq!(state, expected, "{number}");
+        }
+    }
+
+    /// The memory belongs to the guest, so the list can have anything on it.
+    #[test]
+    fn a_broken_list_harms_only_its_guest() {
+        let [broken, good] = [Guest::new(), Guest::new()];
+        let (Some(bell), Some(good_bell)) = (broken.watch_new_calls(), good.watch_new_calls())
+        else {
+            return;
+        };
+        for address in [
+            1,
+            0x1008,
+            broken.memory.size() - 64,
+            1 << 40,
+            u64::MAX - 127,
+        ] {
+            broken
+                .new_calls()
+                .push(address, &AtomicU64::new(0))
+                .unwrap();
+            bell.write(1).unwrap();
+        }
+        // This one comes after itself.
+        broken.leave(0, AttachedDirRequest::new(OP_CLOSE));
+        let call = broken
+            .memory
+            .at(Guest::address(0))
+            .cast::<AttachedDirCall>();
+        // SAFETY: the address is inside the memory, and both sides use only atomics.
+        unsafe { (*call).next.store(Guest::address(0), Ordering::Relaxed) };
+        bell.write(1).unwrap();
+
+        for number in 0..100 {
+            good.leave(number, AttachedDirRequest::new(OP_CLOSE));
+            good_bell.write(1).unwrap();
+            assert_eq!(good.wait_for(1), [number]);
+        }
+    }
+
+    #[test]
+    fn the_driver_does_not_keep_a_vm_that_has_ended() {
+        let guest = Guest::new();
+        let Some(bell) = guest.watch_new_calls() else {
+            return;
+        };
+        assert!(guest.state.close());
+        // This could already be a call of the next VM with this memory.
+        guest.leave(0, AttachedDirRequest::new(OP_CLOSE));
+        bell.write(1).unwrap();
+        let source = NewCalls::of(&guest.state);
+        let memory = Arc::downgrade(&guest.memory);
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(guest.new_calls().take(), Guest::address(0));
+        drop(guest);
+        bell.write(1).unwrap();
+        let started = Instant::now();
+        while memory.strong_count() > 0 {
+            assert!(started.elapsed() < SOON, "the memory is still there");
+            std::thread::yield_now();
+        }
+        assert!(source.has_ended());
     }
 
     /// Otherwise a thread of the guest would wait forever.

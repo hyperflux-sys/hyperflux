@@ -10,6 +10,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use goblin::elf::{Elf, sym::STB_GLOBAL};
 use hyperflux_vmm::control::TransitionError;
+use hyperflux_vmm::waiting_threads::SlowDisk;
 use hyperflux_vmm::{AttachedDirSpec, ShutdownReason, VcpuState, Vm, VmConfig, VmOutput};
 
 mod common;
@@ -88,16 +89,20 @@ fn config_for_checks(num_vcpus: usize) -> VmConfig {
 
 fn config_with_files(num_vcpus: usize, args: &[&str]) -> VmConfig {
     VmConfig {
-        attached_dirs: ["files", "other"]
-            .into_iter()
-            .zip(&*FILES)
-            .map(|(label, host_path)| AttachedDirSpec {
-                label: label.to_string(),
-                host_path: host_path.clone(),
-            })
-            .collect(),
+        attached_dirs: attached(&FILES),
         ..config(num_vcpus, args)
     }
+}
+
+fn attached(files: &[PathBuf; 2]) -> Vec<AttachedDirSpec> {
+    ["files", "other"]
+        .into_iter()
+        .zip(files)
+        .map(|(label, host_path)| AttachedDirSpec {
+            label: label.to_string(),
+            host_path: host_path.clone(),
+        })
+        .collect()
 }
 
 fn run(name: &str, config: VmConfig) -> VmOutput {
@@ -118,10 +123,10 @@ fn run_vm(program: &[u8], config: VmConfig) -> (VmOutput, Vm) {
     (vm.run().expect("run the VM"), vm)
 }
 
-fn run_checks(num_vcpus: usize) {
+fn run_checks(config: VmConfig) {
     let now = || SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
     let before = now();
-    let output = run("checks", config_for_checks(num_vcpus));
+    let output = run("checks", config);
     let after = now();
     let text = &output.serial_output;
     assert!(
@@ -162,12 +167,44 @@ fn run_checks(num_vcpus: usize) {
 
 #[test]
 fn std_checks_pass_on_1_vcpu() {
-    run_checks(1);
+    run_checks(config_for_checks(1));
 }
 
 #[test]
 fn std_checks_pass_on_4_vcpus() {
-    run_checks(4);
+    run_checks(config_for_checks(4));
+}
+
+/// Nothing is in the memory of the host, so each call has to wait.
+#[test]
+fn std_checks_pass_with_a_slow_disk() {
+    // The driver only reads from local filesystems, and the one with the sources may be another.
+    let root = std::env::temp_dir().join(format!("fluxos-std-{}", std::process::id()));
+    let files = make_files(&root).expect("make the files for the guest");
+    let disk = SlowDisk::that_answers();
+    for num_vcpus in [1, 4] {
+        run_checks(VmConfig {
+            attached_dirs: attached(&files),
+            ..config_for_checks(num_vcpus)
+        });
+    }
+
+    // The other threads can run while one reads, so FluxOS leaves reads to the driver.
+    for num_vcpus in [1, 4] {
+        let config = VmConfig {
+            attached_dirs: attached(&files),
+            ..config_with_files(num_vcpus, &["many-threads"])
+        };
+        let (output, vm) = run_vm(&load_std_guest_binary("file_calls"), config);
+        assert!(
+            matches!(output.shutdown_reason, ShutdownReason::Halted),
+            "{}",
+            output.serial_output
+        );
+        assert!(vm.attached_dir().new_calls() > 0);
+    }
+    drop(disk);
+    fs::remove_dir_all(&root).unwrap();
 }
 
 /// Leaving the VM costs more than what the host then does for a small file. So a program gets
@@ -182,7 +219,7 @@ fn std_programs_rarely_leave_the_vm_for_files() {
             "{arg} printed:\n{}",
             output.serial_output
         );
-        vm.attached_dir().calls()
+        vm.attached_dir().calls() + vm.attached_dir().new_calls()
     };
     // FluxOS asks again if the program was slow, for example because the machine is busy.
     let few = |calls: u64| calls + calls / 5;

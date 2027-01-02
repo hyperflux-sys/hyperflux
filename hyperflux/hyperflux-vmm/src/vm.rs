@@ -398,7 +398,7 @@ pub struct VmOutput {
 
 pub struct Vm {
     _kvm_ctx: KvmContext,
-    _vm_fd: VmFd,
+    _vm_fd: Arc<VmFd>,
     pub vcpus: Vec<VCpu>,
     /// Before `memory`, which it uses, so that it is dropped first.
     attached_dir: Arc<AttachedDirState>,
@@ -727,13 +727,8 @@ impl Vm {
         )));
         Self::prefault_packet_net_region(&mut memory, &config)?;
         startup_create_trace.after_net_backend_tsc = host_tsc_now();
-        let attached_dir = AttachedDirState::new_with_heap_end(
-            &config.attached_dirs,
-            memory.shared(),
-            config.memory_size,
-            config.net_region_layout().base,
-        )
-        .map_err(|e| Error::InvalidConfig(format!("failed to open attached directory: {e}")))?;
+        let vm_fd = Arc::new(vm_fd);
+        let attached_dir = Self::open_attached_dirs(&vm_fd, &memory, &config)?;
         startup_create_trace.after_attached_dir_tsc = host_tsc_now();
 
         Ok(Self {
@@ -1203,13 +1198,7 @@ impl Vm {
         )));
         Self::prefault_packet_net_region(&mut self.memory, &new_config)?;
         new_config.validate_attached_dirs()?;
-        self.attached_dir = AttachedDirState::new_with_heap_end(
-            &new_config.attached_dirs,
-            self.memory.shared(),
-            new_config.memory_size,
-            new_config.net_region_layout().base,
-        )
-        .map_err(|e| Error::InvalidConfig(format!("failed to open attached directory: {e}")))?;
+        self.attached_dir = Self::open_attached_dirs(&self._vm_fd, &self.memory, &new_config)?;
 
         // Re-init metrics blocks zeroed by MADV_DONTNEED (tsc_offsets persist from creation)
         for i in 0..new_config.num_vcpus.min(self.tsc_offsets.len()) {
@@ -1269,13 +1258,7 @@ impl Vm {
         )));
         Self::prefault_packet_net_region(&mut self.memory, &new_config)?;
         new_config.validate_attached_dirs()?;
-        self.attached_dir = AttachedDirState::new_with_heap_end(
-            &new_config.attached_dirs,
-            self.memory.shared(),
-            new_config.memory_size,
-            new_config.net_region_layout().base,
-        )
-        .map_err(|e| Error::InvalidConfig(format!("failed to open attached directory: {e}")))?;
+        self.attached_dir = Self::open_attached_dirs(&self._vm_fd, &self.memory, &new_config)?;
 
         for i in 0..new_config.num_vcpus.min(self.tsc_offsets.len()) {
             crate::metrics::init_metrics_block(
@@ -1350,6 +1333,21 @@ impl Vm {
         self.net.clone()
     }
 
+    fn open_attached_dirs(
+        vm_fd: &Arc<VmFd>,
+        memory: &MemoryRegion,
+        config: &VmConfig,
+    ) -> Result<Arc<AttachedDirState>> {
+        AttachedDirState::for_vm(
+            Arc::downgrade(vm_fd),
+            &config.attached_dirs,
+            memory.shared(),
+            config.memory_size,
+            config.net_region_layout().base,
+        )
+        .map_err(|e| Error::InvalidConfig(format!("failed to open attached directory: {e}")))
+    }
+
     /// Access the per-VM `attached_dir` subsystem state (for tests + telemetry).
     pub fn attached_dir(&self) -> &Arc<AttachedDirState> {
         &self.attached_dir
@@ -1368,13 +1366,7 @@ impl Vm {
     pub fn set_attached_dirs(&mut self, specs: Vec<AttachedDirSpec>) -> Result<()> {
         self.config.attached_dirs = specs;
         self.config.validate_attached_dirs()?;
-        self.attached_dir = AttachedDirState::new_with_heap_end(
-            &self.config.attached_dirs,
-            self.memory.shared(),
-            self.config.memory_size,
-            self.config.net_region_layout().base,
-        )
-        .map_err(|e| Error::InvalidConfig(format!("failed to open attached directory: {e}")))?;
+        self.attached_dir = Self::open_attached_dirs(&self._vm_fd, &self.memory, &self.config)?;
         Ok(())
     }
 

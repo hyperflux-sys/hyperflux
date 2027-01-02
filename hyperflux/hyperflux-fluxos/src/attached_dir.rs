@@ -19,10 +19,12 @@ use core::time::Duration;
 use hyperflux_common::MAX_SUPPORTED_MEMORY;
 use hyperflux_common::attached_dir::{
     ATTACHED_DIR_PORT, AttachedDirCall, AttachedDirResponse, CallList, CallState,
-    FINISHED_CALLS_ADDR, MAX_CHUNK_SIZE, MAX_CLOSES_PER_CALL, NO_HANDLE, OP_OPEN_DIR,
+    FINISHED_CALLS_ADDR, MAX_CHUNK_SIZE, MAX_CLOSES_PER_CALL, NEW_CALLS_ADDR, NEW_CALLS_PORT,
+    NO_HANDLE, OP_OPEN_DIR, OP_READ,
 };
 
-use crate::file::{File, add_files_to_close};
+use crate::file::{File, add_files_to_close, next_read_will_wait, read_has_waited};
+use crate::percpu::{preempt_disable, preempt_enable};
 use crate::thread::Thread;
 use crate::wait_list::ThreadRef;
 
@@ -90,30 +92,45 @@ impl<'a> Call<'a> {
     /// to another vCPU between any two instructions.
     pub(crate) fn make(mut self) -> Result<AttachedDirResponse, AttachedDirError> {
         add_files_to_close(&mut self.call.request.close);
-        loop {
-            ring(&mut self.call);
-            // The host has closed them in any case, and can use the numbers for other files.
-            self.call.request.close = [NO_HANDLE; MAX_CLOSES_PER_CALL];
-            match CallState::from_u8(self.call.response.state) {
-                CallState::Done => break,
-                CallState::Pending => {
-                    wait_until_finished(&self.call.guest_data);
-                    break;
-                }
-                // That many calls are under way that one will be over soon.
-                CallState::Busy => wait_a_moment(),
+        let is_read = self.call.request.op_kind == OP_READ;
+        let response = loop {
+            let expected = is_read && is_better_left_to_host();
+            if expected {
+                leave_to_host(&mut self.call);
+            } else {
+                ring(&mut self.call);
             }
-        }
-        // SAFETY: the host has written it, maybe after the compiler could see a write last.
-        let response = unsafe { (&raw const self.call.response).read_volatile() };
+            let waits = expected || self.response().state == CallState::Pending as u8;
+            if waits {
+                wait_until_finished(&self.call.guest_data);
+            }
+            let response = self.response();
+            if response.state != CallState::Busy as u8 {
+                if is_read && !expected {
+                    read_has_waited(waits && response.takes_new_calls != 0);
+                }
+                break response;
+            }
+            // The host has closed them, and can use the numbers for other files.
+            self.call.request.close = [NO_HANDLE; MAX_CLOSES_PER_CALL];
+            self.call.guest_data = AtomicU64::new(0);
+            // That many calls are under way that one will be over soon.
+            wait_a_moment();
+        };
         match AttachedDirError::from_u32(response.error) {
             AttachedDirError::Ok => Ok(response),
             error => Err(error),
         }
     }
+
+    fn response(&self) -> AttachedDirResponse {
+        // SAFETY: it is initialized. The host may have written it after the compiler could see
+        // a write last.
+        unsafe { (&raw const self.call.response).read_volatile() }
+    }
 }
 
-/// Lets the host handle `call`.
+/// Lets the host handle `call`, as far as that is possible without waiting.
 fn ring(call: &mut AttachedDirCall) {
     const _: () = assert!(MAX_SUPPORTED_MEMORY <= 1 << 32);
     let address = &raw mut *call as usize as u32;
@@ -127,6 +144,49 @@ fn ring(call: &mut AttachedDirCall) {
             options(nostack, preserves_flags),
         );
     }
+}
+
+fn new_calls() -> &'static CallList {
+    // SAFETY: both sides use the list only through atomics, and nothing else is there.
+    unsafe { &*(NEW_CALLS_ADDR as *const CallList) }
+}
+
+/// Whether a read should go to the host with [`leave_to_host`].
+///
+/// Usually [`ring`] is better. Even if the read has to wait for a disk, the host starts that
+/// while it has the vCPU, so the thread gets its data sooner, and the one driver of the host has
+/// less to do. But a vCPU that has other threads to run loses time. So this is for a read that
+/// will have to wait, if there are such threads, and the driver is not behind already.
+fn is_better_left_to_host() -> bool {
+    can_sleep()
+        && crate::sched::others_are_ready()
+        && new_calls().is_empty()
+        && next_read_will_wait()
+}
+
+/// Lets the host handle `call` while this vCPU goes on. The current thread then has to wait for
+/// the end, also if the host has everything in memory.
+fn leave_to_host(call: &mut AttachedDirCall) {
+    let address = &raw mut *call as u64;
+    // Once the call is on the list, others rely on this thread to tell the host.
+    preempt_disable();
+    let was_empty = loop {
+        if let Some(was_empty) = new_calls().push(address, &call.next) {
+            break was_empty;
+        }
+    };
+    if was_empty {
+        // SAFETY: the host reads and writes the same as in `ring`.
+        unsafe {
+            core::arch::asm!(
+                "out dx, al",
+                in("dx") NEW_CALLS_PORT,
+                in("al") 0_u8,
+                options(nostack, preserves_flags),
+            );
+        }
+    }
+    preempt_enable();
 }
 
 fn wait_a_moment() {

@@ -42,8 +42,9 @@ maximum-tail helper.
   is taken, so no wake can get lost, and raising one never wakes a vCPU by itself. What an
   event announces must be visible before the bit. The time in the block is only for the
   planner; the guest can change it, as it can the other times that it reports.
-- A `CallList` links file calls that are all in guest memory. The host only writes to it and
-  never follows a link that it wrote earlier, because the guest can change every one.
+- A `CallList` links file calls that are all in guest memory, and the guest can change every
+  link at any time. The host never follows one that it wrote itself. It checks each that the
+  guest wrote, and stops after as many as there can be.
 - Stack-clean and host-initialized-net BootInfo flags are one-time proofs consumed
   before app execution. Guest-mutable metadata cannot prove cleanliness on reentry.
 - Guest probes contain raw guest TSC, normalized later by the host. Named startup

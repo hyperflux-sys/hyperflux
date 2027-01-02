@@ -12,6 +12,11 @@
 //! [`FINISHED_CALLS_ADDR`] and raises [`FILES_EVENT`] in [`crate::host_events`]. Until
 //! then, the call, its path and its buffer have to stay where they are.
 //!
+//! If a guest expects that a call has to wait anyway, its vCPU can go on sooner. The guest puts
+//! the call on the list at [`NEW_CALLS_ADDR`], and if that was empty, it writes anything to
+//! [`NEW_CALLS_PORT`]. Then it waits like above. The host tells in
+//! [`AttachedDirResponse::takes_new_calls`] when this is possible.
+//!
 //! Ringing costs a guest more than the work for a small file. So an answer also has what the
 //! guest will probably ask next: the content of a small file comes with its handle, the
 //! entries of a directory come at once, and the host says when they end.
@@ -31,6 +36,9 @@ use crate::host_events::HOST_EVENTS_BASE;
 /// PIO port for the attached_dir doorbell (guest → host).
 pub const ATTACHED_DIR_PORT: u16 = 0x540;
 
+/// PIO port that tells the host to look at the list at [`NEW_CALLS_ADDR`].
+pub const NEW_CALLS_PORT: u16 = 0x550;
+
 /// Shared ABI version for the `attached_dir` wire format.
 ///
 /// The host rejects requests whose `abi_version` field differs from this value
@@ -49,6 +57,9 @@ pub const ATTACHED_DIR_OLD_ERROR_OFFSET: u64 = 2048 + 4;
 /// Where the host puts the calls that it has finished after the vCPU went on, as a
 /// [`CallList`].
 pub const FINISHED_CALLS_ADDR: u64 = HOST_EVENTS_BASE + 64;
+
+/// Where the guest puts calls that the host has not seen yet, as a [`CallList`].
+pub const NEW_CALLS_ADDR: u64 = FINISHED_CALLS_ADDR + 64;
 
 /// The number of the event in [`crate::host_events`] that announces finished calls.
 pub const FILES_EVENT: usize = 0;
@@ -364,7 +375,9 @@ pub struct AttachedDirResponse {
     pub kind: u8,
     /// Whether nothing comes after the data: 1 or 0.
     pub at_end: u8,
-    pub _reserved: u8,
+    /// Whether the guest can use the list at [`NEW_CALLS_ADDR`] from now on: 1 or 0. Only in
+    /// answers that the guest had to wait for.
+    pub takes_new_calls: u8,
     pub handle: u32,
     /// The number of bytes that the host has written to the buffer.
     pub len: u32,
@@ -382,7 +395,7 @@ impl AttachedDirResponse {
             state: CallState::Done as u8,
             kind: 0,
             at_end: 0,
-            _reserved: 0,
+            takes_new_calls: 0,
             handle: NO_HANDLE,
             len: 0,
             file_size: 0,
@@ -452,9 +465,14 @@ impl CallList {
         None
     }
 
+    /// Whether the other side has taken all calls.
+    pub fn is_empty(&self) -> bool {
+        self.0.load(Ordering::Relaxed) == 0
+    }
+
     /// Takes all calls: the address of the last one, or 0. Cheap if there are none.
     pub fn take(&self) -> u64 {
-        if self.0.load(Ordering::Relaxed) == 0 {
+        if self.is_empty() {
             return 0;
         }
         self.0.swap(0, Ordering::Acquire)
@@ -489,6 +507,7 @@ const _: () = {
     assert!(offset_of!(AttachedDirResponse, state) == 4);
     assert!(offset_of!(AttachedDirResponse, kind) == 5);
     assert!(offset_of!(AttachedDirResponse, at_end) == 6);
+    assert!(offset_of!(AttachedDirResponse, takes_new_calls) == 7);
     assert!(offset_of!(AttachedDirResponse, handle) == 8);
     assert!(offset_of!(AttachedDirResponse, len) == 12);
     assert!(offset_of!(AttachedDirResponse, file_size) == 16);

@@ -3996,6 +3996,14 @@ pub(crate) fn current_thread_can_park() -> bool {
         && Scheduler::rsp_in_thread_stack(current, Scheduler::current_rsp())
 }
 
+/// Whether this vCPU probably has another thread to run, without taking a lock.
+pub(crate) fn others_are_ready() -> bool {
+    crate::percpu::preempt_disable();
+    let (ready, _) = get_percpu().scheduler.movable_run_queue.sample();
+    crate::percpu::preempt_enable();
+    ready > 0
+}
+
 pub fn yield_now() {
     crate::interrupts::local_irq_disable();
     get_percpu().scheduler.yield_current();

@@ -61,7 +61,9 @@
 //!                     │ takes, one bit each                        │ 64 B
 //!         0x000D_8040 ├────────────────────────────────────────────┤ ← FINISHED_CALLS_ADDR
 //!                     │ List of file calls that the host finished  │ 64 B
-//!         0x000D_8080 ├────────────────────────────────────────────┤
+//!         0x000D_8080 ├────────────────────────────────────────────┤ ← NEW_CALLS_ADDR
+//!                     │ List of file calls for the host            │ 64 B
+//!         0x000D_80C0 ├────────────────────────────────────────────┤
 //!                     │          (gap, mapped, unused)             │
 //!         0x000E_0000 ├────────────────────────────────────────────┤ ← ATTACHED_DIR_V1_CALL_ADDR
 //!                     │ Unused; guests of attached_dir ABI 1 have  │
@@ -350,7 +352,7 @@ const _: () = assert!(
 );
 const _: () = assert!(MAX_SUPPORTED_VCPUS <= crate::control::VCPU_STATS_COUNT);
 const _: () = assert!(
-    crate::attached_dir::FINISHED_CALLS_ADDR + size_of::<crate::attached_dir::CallList>() as u64
+    crate::attached_dir::NEW_CALLS_ADDR + size_of::<crate::attached_dir::CallList>() as u64
         <= crate::attached_dir::ATTACHED_DIR_V1_CALL_ADDR
 );
 const _: () = assert!(
