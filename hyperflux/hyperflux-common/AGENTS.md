@@ -12,6 +12,8 @@ versions, and limits; update both sides of an ABI change together.
 | `src/vmem.rs` | Page-table entries and flags |
 | `src/control.rs` | Commands, status, metrics, capacity/deadline/progress blocks |
 | `src/net.rs` | Packet descriptors, lane rings, releases, network layout |
+| `src/attached_dir.rs` | Calls for files of the host, and their states |
+| `src/host_events.rs` | How the host announces that something a thread waits for has happened |
 | `src/telemetry.rs` | Harvest, workload, and allocation records |
 
 The supported vCPU admission cap is `MAX_SUPPORTED_VCPUS`, not the larger
@@ -36,6 +38,12 @@ maximum-tail helper.
   in-progress writers instead of spinning without bound.
 - `RuntimeProgressLaneBlock` directs Packet work to the mapped scheduler lane.
   RX, TX-space, and timer sequences describe runtime progress, not runnable app work.
+- In `HostEvents`, the host sets bits and any vCPU takes all of them. A bit stays until it
+  is taken, so no wake can get lost, and raising one never wakes a vCPU by itself. What an
+  event announces must be visible before the bit. The time in the block is only for the
+  planner; the guest can change it, as it can the other times that it reports.
+- A `CallList` links file calls that are all in guest memory. The host only writes to it and
+  never follows a link that it wrote earlier, because the guest can change every one.
 - Stack-clean and host-initialized-net BootInfo flags are one-time proofs consumed
   before app execution. Guest-mutable metadata cannot prove cleanliness on reentry.
 - Guest probes contain raw guest TSC, normalized later by the host. Named startup

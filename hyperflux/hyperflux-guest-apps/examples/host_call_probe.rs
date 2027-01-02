@@ -1,7 +1,8 @@
 //! One thread opens and reads a file again and again and checks what it gets. Another one
-//! computes.
+//! computes, unless the argument `only-read` is there.
 //!
-//! To open and to read is a call to the host, so tests can take a core away during one.
+//! To open and to read is a call to the host, so tests can take a core away during one, or
+//! let the host wait.
 //! Each thread reports about every 10 ms that it goes on.
 
 #![no_std]
@@ -12,6 +13,7 @@ extern crate alloc;
 use alloc::vec;
 use core::time::Duration;
 
+use hyperflux_fluxos::fluxos::runtime;
 use hyperflux_fluxos::time::Instant;
 use hyperflux_fluxos::{AttachedDirExt, hint, open_attached_dir, serial_println, spawn, yield_now};
 
@@ -41,7 +43,9 @@ fn main() {
     assert_eq!(file.read(&mut expected), Ok(size));
     drop(file);
 
-    spawn(compute).expect("spawn the other thread");
+    if !runtime::args().any(|arg| arg == "only-read") {
+        spawn(compute).expect("spawn the other thread");
+    }
     let mut data = vec![0; size];
     let mut reported = Instant::now();
     loop {

@@ -21,7 +21,6 @@ fn active(id: usize, core: usize, delay_ns: u64, depth: u32) -> VcpuMetrics {
         inactive_queue_delay_ns: delay_ns,
         yield_count: 0,
         queue_delay_ns_oldest: delay_ns,
-        sleeps_on_host: false,
     }
 }
 
@@ -519,7 +518,6 @@ fn test_zero_core_vm_can_be_reactivated() {
                 inactive_queue_delay_ns: 60_000,
                 yield_count: 10,
                 queue_delay_ns_oldest: 0,
-                sleeps_on_host: false,
             },
             dormant(1),
         ],
@@ -581,7 +579,6 @@ fn test_zero_core_vm_stranded_signal_makes_it_a_needer() {
                 inactive_queue_delay_ns: 42_000,
                 yield_count: 10,
                 queue_delay_ns_oldest: 0,
-                sleeps_on_host: false,
             },
             dormant(1),
         ],

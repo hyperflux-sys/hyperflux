@@ -400,11 +400,12 @@ pub struct Vm {
     _kvm_ctx: KvmContext,
     _vm_fd: VmFd,
     pub vcpus: Vec<VCpu>,
+    /// Before `memory`, which it uses, so that it is dropped first.
+    attached_dir: Arc<AttachedDirState>,
     memory: MemoryRegion,
     config: VmConfig,
     pub control: ControlPlane,
     net: Arc<Mutex<NetBackend>>,
-    attached_dir: Arc<AttachedDirState>,
     tsc_offsets: Vec<i64>,
     startup_create_trace: StartupCreateTrace,
     last_elf_load_trace: StartupElfLoadTrace,
@@ -721,7 +722,7 @@ impl Vm {
         startup_create_trace.after_net_backend_tsc = host_tsc_now();
         let attached_dir = AttachedDirState::new_with_heap_end(
             &config.attached_dirs,
-            memory.host_addr,
+            memory.shared(),
             config.memory_size,
             config.net_region_layout().base,
         )
@@ -963,18 +964,19 @@ impl Vm {
                     };
                     let vcpu_id = vcpu.id();
                     // Without Fluxion, nobody else wakes a yielded vCPU when the time of
-                    // a thread that sleeps there is up.
+                    // a thread that sleeps there is up, or when the host raises an event.
                     let wait_for_wake = |observed_seq| {
-                        let sleeper_is_due = || {
+                        let has_to_wake = || {
                             let guest_now =
                                 (host_tsc_now() as i64).wrapping_sub(tsc_offsets[vcpu_id]) as u64;
                             control.vcpu_state(vcpu_id) == VcpuState::Yielded
-                                && control.read_sleep_deadline(vcpu_id) <= guest_now
+                                && (control.read_sleep_deadline(vcpu_id) <= guest_now
+                                    || control.host_events().waiting_since().is_some())
                         };
                         control.wait_for_wake_completion(vcpu_id, observed_seq, || {
-                            shutdown.load(Ordering::Acquire) || sleeper_is_due()
+                            shutdown.load(Ordering::Acquire) || has_to_wake()
                         });
-                        if sleeper_is_due() {
+                        if has_to_wake() {
                             let _ = control.publish_wake_on_core(vcpu_id, vcpu_id);
                         }
                     };
@@ -1168,6 +1170,8 @@ impl Vm {
         new_config.validate_spinning_vcpus()?;
         new_config.validate_dynamic_net_layout(stack_pd_boundary(new_config.memory_size))?;
 
+        self.check_file_calls_have_ended()?;
+
         // Reset all guest-visible bytes from the prior VM run.
         self.memory.reset_region(0, self.memory.memory_size)?;
 
@@ -1194,7 +1198,7 @@ impl Vm {
         new_config.validate_attached_dirs()?;
         self.attached_dir = AttachedDirState::new_with_heap_end(
             &new_config.attached_dirs,
-            self.memory.host_addr,
+            self.memory.shared(),
             new_config.memory_size,
             new_config.net_region_layout().base,
         )
@@ -1235,6 +1239,7 @@ impl Vm {
                     .to_string(),
             ));
         }
+        self.check_file_calls_have_ended()?;
         let net_layout = new_config.net_region_layout();
         self.memory.reset_region(net_layout.base, net_layout.size)?;
 
@@ -1259,7 +1264,7 @@ impl Vm {
         new_config.validate_attached_dirs()?;
         self.attached_dir = AttachedDirState::new_with_heap_end(
             &new_config.attached_dirs,
-            self.memory.host_addr,
+            self.memory.shared(),
             new_config.memory_size,
             new_config.net_region_layout().base,
         )
@@ -1277,6 +1282,21 @@ impl Vm {
         self.config = new_config;
         self.stack_pool_clean_after_elf = true;
         Ok(())
+    }
+
+    /// Lets the VM make no more calls for files. Returns whether all earlier ones have ended.
+    /// Before that, a reset fails: the host could write into the memory of the next run.
+    pub fn end_file_calls(&self) -> bool {
+        self.attached_dir.close()
+    }
+
+    fn check_file_calls_have_ended(&self) -> Result<()> {
+        if self.end_file_calls() {
+            return Ok(());
+        }
+        Err(Error::MemoryAllocation(
+            "the host still reads a file into the memory of the VM".into(),
+        ))
     }
 
     /// Expose the KVM VM file descriptor for external vCPU creation.
@@ -1343,7 +1363,7 @@ impl Vm {
         self.config.validate_attached_dirs()?;
         self.attached_dir = AttachedDirState::new_with_heap_end(
             &self.config.attached_dirs,
-            self.memory.host_addr,
+            self.memory.shared(),
             self.config.memory_size,
             self.config.net_region_layout().base,
         )

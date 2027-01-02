@@ -12,11 +12,11 @@ use core::mem::MaybeUninit;
 use core::ops::Range;
 
 use hyperflux_common::attached_dir::{
-    ANY_DIR, AttachedDirCall, AttachedDirError, AttachedDirResponse, MAX_CHUNK_SIZE, OP_FSTAT,
-    OP_LIST, OP_LSTAT, OP_OPEN, OP_OPEN_LIST, OP_READ, OP_RESOLVE, OP_STAT,
+    ANY_DIR, AttachedDirError, AttachedDirResponse, OP_FSTAT, OP_LIST, OP_LSTAT, OP_OPEN,
+    OP_OPEN_LIST, OP_READ, OP_RESOLVE, OP_STAT,
 };
 
-use crate::attached_dir::{self, call_host};
+use crate::attached_dir::{self, Call};
 use crate::page_pool::PAGE_ALLOCATOR;
 
 /// The numbers are those in `abi.rs` of the standard library.
@@ -71,8 +71,8 @@ pub struct Metadata {
     kind: u8,
 }
 
-impl From<&AttachedDirResponse> for Metadata {
-    fn from(response: &AttachedDirResponse) -> Self {
+impl From<AttachedDirResponse> for Metadata {
+    fn from(response: AttachedDirResponse) -> Self {
         Self {
             size: response.file_size,
             modified: response.modified_ns,
@@ -85,12 +85,12 @@ impl From<&AttachedDirResponse> for Metadata {
 pub type Handle = u32;
 
 pub fn open(path: &[u8]) -> Result<Handle> {
-    Ok(call_with_path(OP_OPEN, path)?.response.value as Handle)
+    Ok(call_with_path(OP_OPEN, path)?.make()?.value as Handle)
 }
 
 /// Opens a directory for `read_dir`.
 pub fn open_dir(path: &[u8]) -> Result<Handle> {
-    Ok(call_with_path(OP_OPEN_LIST, path)?.response.value as Handle)
+    Ok(call_with_path(OP_OPEN_LIST, path)?.make()?.value as Handle)
 }
 
 pub fn close(handle: Handle) {
@@ -99,61 +99,42 @@ pub fn close(handle: Handle) {
 
 /// Returns 0 at the end of the file. Can read less than there is.
 pub fn read_at(handle: Handle, buffer: &mut [MaybeUninit<u8>], offset: u64) -> Result<usize> {
-    call_for_data(OP_READ, handle, buffer, offset)
+    call_for_data(buffer, || {
+        Ok(Call::new(OP_READ).file(handle).offset(offset))
+    })
 }
 
 /// Fills `buffer` with the next entries, in the format of `OP_LIST`. Returns 0 at the
 /// end.
 pub fn read_dir(handle: Handle, buffer: &mut [MaybeUninit<u8>]) -> Result<usize> {
-    call_for_data(OP_LIST, handle, buffer, 0)
+    call_for_data(buffer, || Ok(Call::new(OP_LIST).file(handle)))
 }
 
 pub fn metadata(path: &[u8], follow_symlink: bool) -> Result<Metadata> {
     let op_kind = if follow_symlink { OP_STAT } else { OP_LSTAT };
-    Ok(Metadata::from(&call_with_path(op_kind, path)?.response))
+    Ok(call_with_path(op_kind, path)?.make()?.into())
 }
 
 pub fn file_metadata(handle: Handle) -> Result<Metadata> {
-    let mut call = AttachedDirCall::new(OP_FSTAT);
-    call.request.file_handle = handle;
-    call_host(&mut call, &mut [])?;
-    Ok(Metadata::from(&call.response))
+    Ok(Call::new(OP_FSTAT).file(handle).make()?.into())
 }
 
 /// Writes the path without symlinks, `.` and `..` to `buffer`. Returns its length.
-pub fn canonicalize(path: &[u8], buffer: &mut [u8]) -> Result<usize> {
-    let call = call_with_path(OP_RESOLVE, path)?;
-    let path = call.response.path()?;
-    buffer
-        .get_mut(..path.len())
-        .ok_or(Error::NameTooLong)?
-        .copy_from_slice(path);
-    Ok(path.len())
+pub fn canonicalize(path: &[u8], buffer: &mut [MaybeUninit<u8>]) -> Result<usize> {
+    call_for_data(buffer, || call_with_path(OP_RESOLVE, path))
 }
 
-fn call_with_path(op_kind: u8, path: &[u8]) -> Result<AttachedDirCall> {
+fn call_with_path(op_kind: u8, path: &[u8]) -> Result<Call<'_>> {
     if path.is_empty() {
         return Err(Error::NotFound);
     }
-    let mut call = AttachedDirCall::new(op_kind);
-    call.request.dir_handle = ANY_DIR;
-    let start = usize::from(path[0] != b'/');
-    call.request.path_bytes[0] = b'/';
-    call.request
-        .path_bytes
-        .get_mut(start..start + path.len())
-        .ok_or(Error::NameTooLong)?
-        .copy_from_slice(path);
-    call.request.path_len = (start + path.len()) as u16;
-    call_host(&mut call, &mut [])?;
-    Ok(call)
+    Ok(Call::new(op_kind).path(ANY_DIR, path)?)
 }
 
-fn call_for_data(
-    op_kind: u8,
-    handle: Handle,
-    buffer: &mut [MaybeUninit<u8>],
-    offset: u64,
+/// Has the host fill `buffer` and returns how many bytes it has written.
+fn call_for_data<'a>(
+    buffer: &'a mut [MaybeUninit<u8>],
+    call: impl FnOnce() -> Result<Call<'a>>,
 ) -> Result<usize> {
     /// Enough for what programs have on a stack.
     const COPY_SIZE: usize = 64 * 1024;
@@ -161,20 +142,14 @@ fn call_for_data(
     if buffer.is_empty() {
         return Ok(0);
     }
-    if !is_on_heap(buffer.as_ptr_range()) {
-        // The host writes only to the heap.
-        let mut copy = Box::new_uninit_slice(buffer.len().min(COPY_SIZE));
-        let len = call_for_data(op_kind, handle, &mut copy, offset)?;
-        buffer[..len].copy_from_slice(&copy[..len]);
-        return Ok(len);
+    if is_on_heap(buffer.as_ptr_range()) {
+        return Ok(call()?.buffer(buffer).make()?.value as usize);
     }
-
-    let mut call = AttachedDirCall::new(op_kind);
-    call.request.file_handle = handle;
-    call.request.offset = offset;
-    let len = buffer.len().min(MAX_CHUNK_SIZE);
-    call_host(&mut call, &mut buffer[..len])?;
-    Ok(call.response.value as usize)
+    // The host writes only to the heap.
+    let mut copy = Box::new_uninit_slice(buffer.len().min(COPY_SIZE));
+    let len = call()?.buffer(&mut copy).make()?.value as usize;
+    buffer[..len].copy_from_slice(&copy[..len]);
+    Ok(len)
 }
 
 fn is_on_heap(range: Range<*const MaybeUninit<u8>>) -> bool {

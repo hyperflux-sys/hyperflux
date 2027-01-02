@@ -34,6 +34,7 @@ use fluxion::control::{ApiCommand, VmSelector};
 use fluxion::dataplane::ActuationBackend;
 use fluxion::managed_vm::ManagedVm;
 use fluxion::testing::FluxionDaemonHandle;
+use hyperflux_vmm::waiting_threads::SlowDisk;
 
 use guests::guest_app_path;
 
@@ -1220,10 +1221,13 @@ fn test_daemon_e2e_takes_the_core_that_runs_no_pinned_thread() {
     daemon.stop();
 }
 
-/// Boots a VM with one thread that reads a file all the time and one that computes. Keep
-/// the directory as long as the VM.
-#[cfg(not(feature = "cooperative-only"))]
-fn boot_reader(daemon: &FluxionDaemonHandle, num_vcpus: usize) -> (String, tempfile::TempDir) {
+/// Boots a VM with one thread that reads a file all the time and, without the argument
+/// `only-read`, one that computes. Keep the directory as long as the VM.
+fn boot_reader(
+    daemon: &FluxionDaemonHandle,
+    num_vcpus: usize,
+    args: &[&str],
+) -> (String, tempfile::TempDir) {
     let (vm, _vm_id, _vm_uuid) = create_vm(daemon, "reader", num_vcpus, 32);
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("data"), b"a file").unwrap();
@@ -1237,7 +1241,7 @@ fn boot_reader(daemon: &FluxionDaemonHandle, num_vcpus: usize) -> (String, tempf
             label: "files".to_owned(),
             host_path: dir.path().to_owned(),
         }],
-        args: Vec::new(),
+        args: args.iter().map(|&arg| arg.to_owned()).collect(),
         env: Vec::new(),
     });
     assert!(resp.success, "Boot failed: {:?}", resp.message);
@@ -1246,7 +1250,6 @@ fn boot_reader(daemon: &FluxionDaemonHandle, num_vcpus: usize) -> (String, tempf
 }
 
 /// Expects a thread of the VM to go on.
-#[cfg(not(feature = "cooperative-only"))]
 fn expect_reader_to_print(daemon: &FluxionDaemonHandle, vm: &str, what: &str) {
     let line = format!("host_call_probe: {what}");
     let count = || serial_output(daemon, vm).matches(&line).count();
@@ -1258,118 +1261,72 @@ fn expect_reader_to_print(daemon: &FluxionDaemonHandle, vm: &str, what: &str) {
     assert!(goes_on, "nothing {what}: {:?}", metrics.data);
 }
 
-/// One thread waits on the host. The other one gets the only core for that time, although
-/// it is on another vCPU, and never gives it back by itself.
-#[cfg(not(feature = "cooperative-only"))]
+/// A VM needs no core while all it does is to wait for a file. When the file is there, Fluxion
+/// gives it one again.
 #[test]
-fn test_daemon_e2e_a_vm_computes_during_a_wait_on_the_host() {
+fn test_daemon_e2e_a_vm_has_no_core_while_it_waits_for_a_file() {
     init_test_tracing();
-    let cores = available_cores();
-    if cores.len() < 2 {
-        eprintln!("SKIP: a VM with 2 vCPUs needs 2 VM-safe cores");
-        return;
-    }
-    let daemon = FluxionDaemonHandle::spawn(cores[..2].to_vec());
-    let (vm, _files) = boot_reader(&daemon, 2);
-    let resp = daemon.send_cmd(&ApiCommand::SetCoreSet {
-        vm: vm.as_str().into(),
-        allowed_cores: Some(cores[0].to_string()),
-    });
-    assert!(resp.success, "SetCoreSet failed: {:?}", resp.message);
+    let daemon = FluxionDaemonHandle::spawn(available_cores()[..1].to_vec());
+    let (vm, _files) = boot_reader(&daemon, 1, &["only-read"]);
     for _ in 0..3 {
-        ManagedVm::test_configure_host_wait_gate(true);
-        assert!(ManagedVm::test_wait_for_host_wait_gate_entry(
-            Duration::from_secs(5)
-        ));
-        expect_reader_to_print(&daemon, &vm, "computed");
-        ManagedVm::test_configure_host_wait_gate(false);
+        let disk = SlowDisk::new();
+        let has_no_core = || {
+            let metrics = daemon.send_cmd(&ApiCommand::Metrics {
+                vm: Some(vm.as_str().into()),
+            });
+            metrics.data.unwrap().to_string().contains("Yielded")
+        };
+        assert!(disk.wait_for_calls(1, Duration::from_secs(5)));
+        assert!(wait_until(Duration::from_secs(5), has_no_core));
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(has_no_core(), "nothing has happened");
+        drop(disk);
         expect_reader_to_print(&daemon, &vm, "read");
     }
-    let info = daemon.send_cmd(&ApiCommand::Info).data.expect("info data");
-    assert_ne!(info["host_wait_core_releases"], 0, "{info}");
-
     let resp = daemon.send_cmd(&ApiCommand::Destroy { vm: vm.into() });
     assert!(resp.success, "Destroy failed: {:?}", resp.message);
     daemon.stop();
 }
 
-/// A VM loses its only core while the host waits for a file that it asked for. The other
-/// VM gets the core at once, and the first one goes on when a core is free again.
-#[cfg(not(feature = "cooperative-only"))]
+/// The only vCPU goes on with another thread while one waits for a file, and the thread that
+/// waited gets its turn afterwards.
 #[test]
-fn test_daemon_e2e_takes_a_core_during_a_wait_on_the_host() {
+fn test_daemon_e2e_a_vm_computes_while_it_waits_for_a_file() {
     init_test_tracing();
     let daemon = FluxionDaemonHandle::spawn(available_cores()[..1].to_vec());
-    let (reader, _files) = boot_reader(&daemon, 1);
-
-    ManagedVm::test_configure_host_wait_gate(true);
-    assert!(ManagedVm::test_wait_for_host_wait_gate_entry(
-        Duration::from_secs(5)
-    ));
-    let resp = daemon.send_cmd(&ApiCommand::Create {
-        name: Some("taker".to_string()),
-        uuid: None,
-        labels: Default::default(),
-        max_cores: 1,
-        memory_mb: 32,
-        priority: hyperflux_vmm::orchestrator::VmPriorityClass::LatencyCritical,
-        guaranteed_cores: 0,
-        spinning_vcpus: 0,
-        allowed_cores: None,
-        time_slice_us: None,
-        net: None,
-    });
-    assert!(resp.success, "Create failed: {:?}", resp.message);
-    let resp = daemon.send_cmd(&ApiCommand::Boot {
-        vm: "taker".into(),
-        elf_path: guest_app_path("adversarial_donor_compute")
-            .to_str()
-            .unwrap()
-            .to_owned(),
-        attached_dirs: Vec::new(),
-        args: Vec::new(),
-        env: Vec::new(),
-    });
-    assert!(resp.success, "Boot failed: {:?}", resp.message);
-    let taken = wait_until(Duration::from_secs(10), || {
-        !serial_output(&daemon, "taker").is_empty()
-    });
-    ManagedVm::test_configure_host_wait_gate(false);
-    assert!(taken, "the latency-critical VM got no core during the wait");
-    let info = daemon.send_cmd(&ApiCommand::Info).data.expect("info data");
-    assert_ne!(info["host_wait_core_releases"], 0, "{info}");
-
-    let resp = daemon.send_cmd(&ApiCommand::Destroy { vm: "taker".into() });
-    assert!(resp.success, "Destroy failed: {:?}", resp.message);
-    expect_reader_to_print(&daemon, &reader, "read");
-
-    let resp = daemon.send_cmd(&ApiCommand::Destroy { vm: reader.into() });
+    let (vm, _files) = boot_reader(&daemon, 1, &[]);
+    for _ in 0..3 {
+        let disk = SlowDisk::new();
+        assert!(disk.wait_for_calls(1, Duration::from_secs(5)));
+        expect_reader_to_print(&daemon, &vm, "computed");
+        drop(disk);
+        expect_reader_to_print(&daemon, &vm, "read");
+    }
+    let resp = daemon.send_cmd(&ApiCommand::Destroy { vm: vm.into() });
     assert!(resp.success, "Destroy failed: {:?}", resp.message);
     daemon.stop();
 }
 
 /// A disk that does not answer must not keep Fluxion from anything else. The VM is gone at
-/// once for everyone but the disk, and another one runs on its core.
-#[cfg(not(feature = "cooperative-only"))]
+/// once, and another one runs on its core. The memory of the first is used again once the disk
+/// has answered.
 #[test]
-fn test_daemon_e2e_destroys_a_vm_during_a_wait_on_the_host() {
+fn test_daemon_e2e_destroys_a_vm_that_waits_for_a_file() {
     init_test_tracing();
     let daemon = FluxionDaemonHandle::spawn(available_cores()[..1].to_vec());
-    let recycling = || {
+    let count = |name| {
         let info = daemon.send_cmd(&ApiCommand::Info).data.expect("info data");
-        info["recycling_vms"].as_u64().expect("a count")
+        info[name].as_u64().expect("a count")
     };
+    let recycling = || count("recycling_vms");
+    let ready = count("warm_pool_ready");
+    assert!(ready > 0);
     for _ in 0..3 {
-        // The second one has the same name, and maybe the same shell.
-        let (reader, _files) = boot_reader(&daemon, 1);
-        assert!(wait_until(Duration::from_secs(10), || recycling() == 0));
-        ManagedVm::test_configure_host_wait_gate(true);
-        assert!(ManagedVm::test_wait_for_host_wait_gate_entry(
-            Duration::from_secs(5)
-        ));
+        let (reader, _files) = boot_reader(&daemon, 1, &[]);
+        let disk = SlowDisk::new();
+        assert!(disk.wait_for_calls(1, Duration::from_secs(5)));
         let resp = daemon.send_cmd(&ApiCommand::Destroy { vm: reader.into() });
         assert!(resp.success, "Destroy failed: {:?}", resp.message);
-        assert_eq!(recycling(), 1, "its thread still waits");
 
         let (next, _vm_id, _vm_uuid) = create_vm(&daemon, "next", 1, 32);
         let resp = daemon.send_cmd(&ApiCommand::Boot {
@@ -1387,15 +1344,12 @@ fn test_daemon_e2e_destroys_a_vm_during_a_wait_on_the_host() {
             !serial_output(&daemon, &next).is_empty()
         });
         assert!(runs, "the next VM got no core");
-        assert_eq!(recycling(), 1);
-
-        ManagedVm::test_configure_host_wait_gate(false);
-        assert!(
-            wait_until(Duration::from_secs(10), || recycling() == 0),
-            "the VM is still in memory after the wait"
-        );
+        assert_eq!(recycling(), 1, "the host still reads into its memory");
+        drop(disk);
         let resp = daemon.send_cmd(&ApiCommand::Destroy { vm: next.into() });
         assert!(resp.success, "Destroy failed: {:?}", resp.message);
+        let all_are_back = || recycling() == 0 && count("warm_pool_ready") == ready;
+        assert!(wait_until(Duration::from_secs(10), all_are_back));
     }
     daemon.stop();
 }

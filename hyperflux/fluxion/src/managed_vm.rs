@@ -312,9 +312,6 @@ static PRE_PARK_GATE: TestGate = TestGate::new();
 /// Before a vCPU's thread looks at what the host asked of it and enters the guest.
 #[cfg(any(test, feature = "testing"))]
 static PRE_KVM_RUN_GATE: TestGate = TestGate::new();
-/// In a wait on the host, like one for the disk.
-#[cfg(any(test, feature = "testing"))]
-static HOST_WAIT_GATE: TestGate = TestGate::new();
 
 #[cfg(any(test, feature = "testing"))]
 impl TestGate {
@@ -431,15 +428,6 @@ impl PreemptibleCall<'_> {
 }
 
 impl HostCall for PreemptibleCall<'_> {
-    fn wait(&mut self, system_call: &mut dyn FnMut()) -> io::Result<()> {
-        let has_core = self.control.host_wait(self.vcpu_id, || {
-            #[cfg(any(test, feature = "testing"))]
-            HOST_WAIT_GATE.pass();
-            system_call();
-        });
-        if has_core { self.go_on() } else { self.pause() }
-    }
-
     fn step(&mut self) -> io::Result<()> {
         // The guest cannot park before the call is done. So this does not wait until the
         // host asks for a stop.
@@ -2393,8 +2381,7 @@ impl ManagedVm {
             | VcpuState::Activating(_)
             | VcpuState::Parked
             | VcpuState::Yielded
-            | VcpuState::Stopped
-            | VcpuState::Detached => false,
+            | VcpuState::Stopped => false,
         }
     }
 
@@ -2935,19 +2922,6 @@ impl ManagedVm {
         self.set_status(VmStatus::Faulted);
     }
 
-    /// Whether this VM, which shuts down, needs no core any more.
-    ///
-    /// Its vCPU threads have ended, except those in a system call that lost their core
-    /// during it. These can only end after that call, which can take any time. The VM must
-    /// stay in memory until [`Self::try_reap_vcpu_threads`] succeeds.
-    pub(crate) fn has_left_its_cores(&self) -> bool {
-        let num_threads = self.vcpu_handles.len().max(self.persistent_threads.len());
-        (0..num_threads).all(|vcpu_id| {
-            self.vcpu_thread_has_ended(vcpu_id)
-                || self.control.vcpu_state(vcpu_id) == VcpuState::Detached
-        })
-    }
-
     /// Record that the VM has stopped.
     pub(crate) fn mark_stopped(&mut self) {
         self.set_status(VmStatus::Stopped);
@@ -3089,24 +3063,6 @@ impl ManagedVm {
     #[doc(hidden)]
     pub fn test_take_stop(&self, vcpu_id: usize) -> bool {
         self.forced_preemption.take_stop(vcpu_id)
-    }
-
-    #[cfg(any(test, feature = "testing"))]
-    #[doc(hidden)]
-    pub fn test_configure_host_wait_gate(enabled: bool) {
-        HOST_WAIT_GATE.configure(enabled);
-    }
-
-    #[cfg(any(test, feature = "testing"))]
-    #[doc(hidden)]
-    pub fn test_wait_for_host_wait_gate_entry(timeout: Duration) -> bool {
-        HOST_WAIT_GATE.wait_for_entry(timeout)
-    }
-
-    #[cfg(any(test, feature = "testing"))]
-    #[doc(hidden)]
-    pub fn test_release_host_wait_gate() {
-        HOST_WAIT_GATE.release();
     }
 
     #[cfg(any(test, feature = "testing"))]
@@ -3441,9 +3397,7 @@ mod tests {
             forced_preemption: &forced_preemption,
             wait_for_wake: &mut wait_for_wake,
         };
-        let long_wait = Duration::from_millis(1);
 
-        call.wait(&mut || std::thread::sleep(long_wait)).unwrap();
         call.step().unwrap();
         forced_preemption.request(0);
         call.step().unwrap();
@@ -3461,20 +3415,9 @@ mod tests {
         call.step().unwrap();
         assert_eq!(pauses.get(), 2, "a request counts once");
 
-        let mut lose_core = || {
-            std::thread::sleep(long_wait);
-            assert!(control.detach_during_host_wait(0, 4));
-        };
-        call.wait(&mut lose_core).unwrap();
-        assert_eq!(pauses.get(), 3);
-        assert_eq!(control.vcpu_state(0), VcpuState::Active(4));
-
         shutdown.store(true, Ordering::Release);
         assert!(call.step().is_err(), "a VM that ends does not finish it");
-        assert!(call.wait(&mut || ()).is_err());
-        assert_eq!(pauses.get(), 3);
-        assert!(call.wait(&mut lose_core).is_err());
-        assert_eq!(control.vcpu_state(0), VcpuState::Stopped);
+        assert_eq!(pauses.get(), 2);
     }
 
     #[test]

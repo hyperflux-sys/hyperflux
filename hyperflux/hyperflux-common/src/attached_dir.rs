@@ -2,15 +2,25 @@
 //!
 //! The guest fills the request of an [`AttachedDirCall`] anywhere in its memory
 //! and writes the 32-bit physical address of the call to [`ATTACHED_DIR_PORT`].
-//! The host carries out the operation in the vCPU thread that left the VM, and
-//! writes the response before the vCPU goes on. Every thread brings its own
-//! call, so operations of different vCPUs run at the same time.
+//! Every thread brings its own call, so operations of different threads run at the
+//! same time.
+//!
+//! The vCPU never waits for a disk. If the host has everything in memory, the
+//! response is there when the vCPU goes on ([`CallState::Done`]). Otherwise the
+//! answer is [`CallState::Pending`], and the vCPU can run other threads. When the
+//! host has finished the call, it puts it on the [`CallList`] at
+//! [`FINISHED_CALLS_ADDR`] and raises [`FILES_EVENT`] in [`crate::host_events`]. Until
+//! then, the call, its path and its buffer have to stay where they are.
 //!
 //! Directories are read-only. A path never leads out of an attached directory,
 //! not through `..` and not through a symlink.
 //!
 //! **ABI stability.** Changing an offset, a number, or what an operation does
 //! requires a new [`ATTACHED_DIR_ABI_VERSION`].
+
+use core::sync::atomic::{AtomicU64, Ordering};
+
+use crate::host_events::HOST_EVENTS_BASE;
 
 // ── Constants ──────────────────────────────────────────────────────────
 
@@ -21,12 +31,23 @@ pub const ATTACHED_DIR_PORT: u16 = 0x540;
 ///
 /// The host rejects requests whose `abi_version` field differs from this value
 /// with `AttachedDirError::InvalidArgument`. Orthogonal to `CONTROL_PLANE_ABI_VERSION`.
-pub const ATTACHED_DIR_ABI_VERSION: u32 = 2;
+pub const ATTACHED_DIR_ABI_VERSION: u32 = 4;
 
 /// Where guests built for ABI version 1 have their only call. They ring with one
 /// byte instead of an address. The host answers them with an error; without an
 /// answer they would take the zeros at this address for success.
 pub const ATTACHED_DIR_V1_CALL_ADDR: u64 = 0x000E_0000;
+
+/// Where guests built for ABI versions 1 to 3 look for the error, counted from the
+/// address of their call.
+pub const ATTACHED_DIR_OLD_ERROR_OFFSET: u64 = 2048 + 4;
+
+/// Where the host puts the calls that it has finished after the vCPU went on, as a
+/// [`CallList`].
+pub const FINISHED_CALLS_ADDR: u64 = HOST_EVENTS_BASE + 64;
+
+/// The number of the event in [`crate::host_events`] that announces finished calls.
+pub const FILES_EVENT: usize = 0;
 
 // ── Capacity limits ────────────────────────────────────────────
 
@@ -48,6 +69,9 @@ pub const MAX_PATH_LEN: usize = 2000;
 /// VMEXIT handler duration at ~1–2 ms on typical host RAM bandwidth.
 pub const MAX_CHUNK_SIZE: usize = 16 * 1024 * 1024;
 
+/// Maximum number of calls of a VM that are [`CallState::Pending`] at a time.
+pub const MAX_PENDING_CALLS: usize = 256;
+
 /// The smallest buffer for `OP_LIST`: what the kernel of the host needs for an entry
 /// whose name has 255 bytes, rounded up to a multiple of 8. A longer name, which only
 /// few filesystems have, fails with `InvalidArgument` if the buffer is too small.
@@ -55,12 +79,15 @@ pub const MIN_LIST_LEN: usize = 280;
 
 // ── Operation codes ────────────────────────────────────────────────────
 //
-// `path` stands for the first `path_len` bytes of `path_bytes`. It may have any
-// byte except NUL. An operation with a path takes it in one of two forms:
+// `path` stands for the `path_len` bytes at this address. They may be anything except
+// NUL. An operation with a path takes it in one of two forms:
 //
 // - `dir_handle` from `OP_OPEN_DIR`: `/PATH` in that directory
-// - `dir_handle` = `ANY_DIR`: `/LABEL/PATH`. The directory `/` holds the attached
-//   directories under their labels.
+// - `dir_handle` = `ANY_DIR`: `/LABEL/PATH`, or the same without the first slash. The
+//   directory `/` holds the attached directories under their labels.
+//
+// An operation that returns data writes it to the `len` bytes at `buffer`, which must be
+// in the guest's heap. `value` is the number of bytes that it has written.
 
 /// A `dir_handle` that leaves it to the path to name the attached directory.
 pub const ANY_DIR: u8 = u8::MAX;
@@ -75,10 +102,10 @@ pub const OP_OPEN_DIR: u8 = 1;
 /// `value` is its `file_handle`; `kind`, `file_size` and `modified_ns` are set.
 pub const OP_OPEN: u8 = 2;
 
-/// Reads up to `len` (≤ `MAX_CHUNK_SIZE`) bytes at `offset` from `file_handle` to
-/// `guest_dst_gpa`, which must be in the guest's heap.
+/// Reads up to `len` (≤ `MAX_CHUNK_SIZE`) bytes at `offset` from `file_handle` to `buffer`.
 ///
-/// `value` is the number of bytes read, 0 at the end of the file.
+/// `value` is 0 only at the end of the file. It can be less than `len` before the end, if
+/// the host has the next bytes not in memory.
 pub const OP_READ: u8 = 3;
 
 /// Closes `file_handle`, which is a file or a directory.
@@ -96,18 +123,44 @@ pub const OP_FSTAT: u8 = 7;
 /// Opens the directory `path` for `OP_LIST`. `value` is its `file_handle`.
 pub const OP_OPEN_LIST: u8 = 8;
 
-/// Writes the next entries of the directory `file_handle` to `guest_dst_gpa`, at
-/// most `len` (≥ `MIN_LIST_LEN`) bytes.
+/// Writes the next entries of the directory `file_handle` to `buffer`, at most `len`
+/// (≥ `MIN_LIST_LEN`) bytes.
 ///
-/// `value` is the number of bytes written, 0 at the end of the directory. An entry
-/// has the [`FileKind`] (1 byte), the length of the name (2 bytes, little-endian),
-/// and the name. `.` and `..` are left out.
+/// `value` is 0 at the end of the directory. An entry has the [`FileKind`] (1 byte), the
+/// length of the name (2 bytes, little-endian), and the name. `.` and `..` are left out.
 pub const OP_LIST: u8 = 9;
 
-/// Resolves all symlinks, `.` and `..` of `path`, which must exist.
-///
-/// The response has the result as `/LABEL/PATH`.
+/// Resolves all symlinks, `.` and `..` of `path`, which must exist, and writes the result to
+/// `buffer` as `/LABEL/PATH`.
 pub const OP_RESOLVE: u8 = 10;
+
+// ── Call states ────────────────────────────────────────────────
+
+/// How far the host is with a call when the vCPU goes on after ringing. It does not change
+/// when the host finishes the call later.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum CallState {
+    /// The response is complete.
+    Done = 0,
+    /// The host waits for something. It will finish the call later and then put it on the
+    /// list of finished calls.
+    Pending = 1,
+    /// The host would have to wait, but `MAX_PENDING_CALLS` calls of the VM already do. It
+    /// has not begun with this one. The guest can ring again later.
+    Busy = 2,
+}
+
+impl CallState {
+    #[inline]
+    pub fn from_u8(value: u8) -> Self {
+        match value {
+            1 => Self::Pending,
+            2 => Self::Busy,
+            _ => Self::Done,
+        }
+    }
+}
 
 // ── File kinds ─────────────────────────────────────────────────
 
@@ -158,7 +211,7 @@ pub enum AttachedDirError {
     HostOutOfFds = 5,
     /// An argument (ABI version, op kind, length, etc.) was invalid.
     InvalidArgument = 6,
-    /// The path is empty, has a NUL, or does not start with `/`.
+    /// The path is empty, has a NUL, or has to start with `/` and does not.
     InvalidPath = 7,
     /// The path exceeds `MAX_PATH_LEN`, or a name in it what the host allows.
     PathTooLong = 8,
@@ -172,7 +225,7 @@ pub enum AttachedDirError {
     HandleTableFull = 12,
     /// The guest-supplied buffer is too small for the requested operation.
     BufferTooSmall = 13,
-    /// `guest_dst_gpa` is outside the valid heap region, or `gpa + len` overflows.
+    /// The buffer is not in the heap, or the path not in the memory of the guest.
     InvalidGpa = 14,
     /// No directories are attached to this VM (`attached_dirs` is empty).
     NotConfigured = 15,
@@ -236,7 +289,7 @@ pub struct AttachedDir {
 // ── Calls ──────────────────────────────────────────────────────────────
 
 /// What the guest asks for. Fields that the operation does not use are zero.
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 #[repr(C)]
 pub struct AttachedDirRequest {
     /// Must equal `ATTACHED_DIR_ABI_VERSION`.
@@ -244,15 +297,16 @@ pub struct AttachedDirRequest {
     /// An `OP_*`.
     pub op_kind: u8,
     pub dir_handle: u8,
-    /// Number of valid bytes in `path_bytes`.
     pub path_len: u16,
+    /// Address of the path.
+    pub path: u64,
     pub file_handle: u32,
-    pub _reserved: u32,
+    /// Size of the buffer.
+    pub len: u32,
+    /// Address of the buffer.
+    pub buffer: u64,
     pub offset: u64,
-    pub len: u64,
-    pub guest_dst_gpa: u64,
-    pub _reserved2: u64,
-    pub path_bytes: [u8; MAX_PATH_LEN],
+    pub _reserved: [u64; 3],
 }
 
 impl AttachedDirRequest {
@@ -263,97 +317,59 @@ impl AttachedDirRequest {
             op_kind,
             dir_handle: 0,
             path_len: 0,
+            path: 0,
             file_handle: 0,
-            _reserved: 0,
-            offset: 0,
             len: 0,
-            guest_dst_gpa: 0,
-            _reserved2: 0,
-            path_bytes: [0; MAX_PATH_LEN],
+            buffer: 0,
+            offset: 0,
+            _reserved: [0; 3],
         }
     }
-
-    pub fn set_path(&mut self, path: &[u8]) -> Result<(), AttachedDirError> {
-        self.path_len = store_path(path, &mut self.path_bytes)?;
-        Ok(())
-    }
-
-    /// Fails if `path_len` is more than there can be.
-    pub fn path(&self) -> Result<&[u8], AttachedDirError> {
-        stored_path(&self.path_bytes, self.path_len)
-    }
-}
-
-fn store_path(path: &[u8], bytes: &mut [u8; MAX_PATH_LEN]) -> Result<u16, AttachedDirError> {
-    bytes
-        .get_mut(..path.len())
-        .ok_or(AttachedDirError::PathTooLong)?
-        .copy_from_slice(path);
-    Ok(path.len() as u16)
-}
-
-fn stored_path(bytes: &[u8; MAX_PATH_LEN], len: u16) -> Result<&[u8], AttachedDirError> {
-    bytes
-        .get(..len as usize)
-        .ok_or(AttachedDirError::PathTooLong)
 }
 
 /// What the host answers. Fields that the operation does not set are zero.
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 #[repr(C)]
 pub struct AttachedDirResponse {
-    /// Always the host's `ATTACHED_DIR_ABI_VERSION`.
-    pub abi_version: u32,
     /// Error code; 0 = success. Cast via `AttachedDirError::from_u32`.
     pub error: u32,
+    /// A [`CallState`].
+    pub state: u8,
+    /// A [`FileKind`].
+    pub kind: u8,
+    pub _reserved: u16,
     /// A handle or a number of bytes; see the operation.
     pub value: u64,
     /// Size of a regular file in bytes.
     pub file_size: u64,
     /// Time of the last change in nanoseconds since 1970, 0 if it was earlier.
     pub modified_ns: u64,
-    /// A [`FileKind`].
-    pub kind: u8,
-    pub _reserved: u8,
-    /// Number of valid bytes in `path_bytes`.
-    pub path_len: u16,
-    pub _reserved2: [u32; 3],
-    pub path_bytes: [u8; MAX_PATH_LEN],
 }
 
 impl AttachedDirResponse {
     #[inline]
     pub const fn new(error: AttachedDirError, value: u64) -> Self {
         Self {
-            abi_version: ATTACHED_DIR_ABI_VERSION,
             error: error as u32,
+            state: CallState::Done as u8,
+            kind: 0,
+            _reserved: 0,
             value,
             file_size: 0,
             modified_ns: 0,
-            kind: 0,
-            _reserved: 0,
-            path_len: 0,
-            _reserved2: [0; 3],
-            path_bytes: [0; MAX_PATH_LEN],
         }
-    }
-
-    pub fn set_path(&mut self, path: &[u8]) -> Result<(), AttachedDirError> {
-        self.path_len = store_path(path, &mut self.path_bytes)?;
-        Ok(())
-    }
-
-    /// Fails if `path_len` is more than there can be.
-    pub fn path(&self) -> Result<&[u8], AttachedDirError> {
-        stored_path(&self.path_bytes, self.path_len)
     }
 }
 
 /// One operation. The guest rings with the address of this.
-#[repr(C)]
+#[repr(C, align(64))]
 pub struct AttachedDirCall {
     pub request: AttachedDirRequest,
     pub response: AttachedDirResponse,
+    /// The next call on a [`CallList`].
+    pub next: AtomicU64,
+    /// For the guest. The host never touches it.
+    pub guest_data: AtomicU64,
 }
 
 impl AttachedDirCall {
@@ -363,7 +379,61 @@ impl AttachedDirCall {
         Self {
             request: AttachedDirRequest::new(op_kind),
             response: AttachedDirResponse::new(AttachedDirError::HostIoError, 0),
+            next: AtomicU64::new(0),
+            guest_data: AtomicU64::new(0),
         }
+    }
+}
+
+// ── Lists of calls ─────────────────────────────────────────────────────
+
+/// Calls that one side hands to the other. Anybody can add one at any time, and the other
+/// side takes all at once, so nobody waits for anybody.
+///
+/// It is the address of the call that came last, and each call has the address of the one
+/// before it in `next`. 0 ends the list.
+#[repr(transparent)]
+pub struct CallList(AtomicU64);
+
+impl CallList {
+    pub const fn new() -> Self {
+        Self(AtomicU64::new(0))
+    }
+
+    /// Adds the call at `address`, whose field `next` is `next`. Tells whether the list was
+    /// empty, so that the other side may not know of it yet.
+    ///
+    /// Returns nothing if the list has changed again and again meanwhile. Those who only add
+    /// and take calls cannot do that, but a guest can, to keep the host busy.
+    pub fn push(&self, address: u64, next: &AtomicU64) -> Option<bool> {
+        const ATTEMPTS: usize = 1000;
+        let mut last = self.0.load(Ordering::Relaxed);
+        for _ in 0..ATTEMPTS {
+            next.store(last, Ordering::Relaxed);
+            // Whoever takes the list also sees everything written to the call before.
+            match self
+                .0
+                .compare_exchange_weak(last, address, Ordering::Release, Ordering::Relaxed)
+            {
+                Ok(_) => return Some(last == 0),
+                Err(now) => last = now,
+            }
+        }
+        None
+    }
+
+    /// Takes all calls: the address of the last one, or 0. Cheap if there are none.
+    pub fn take(&self) -> u64 {
+        if self.0.load(Ordering::Relaxed) == 0 {
+            return 0;
+        }
+        self.0.swap(0, Ordering::Acquire)
+    }
+}
+
+impl Default for CallList {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -372,31 +442,30 @@ impl AttachedDirCall {
 const _: () = {
     use core::mem::{offset_of, size_of};
 
-    assert!(size_of::<AttachedDirRequest>() == 2048);
+    assert!(size_of::<AttachedDirRequest>() == 64);
     assert!(offset_of!(AttachedDirRequest, abi_version) == 0);
     assert!(offset_of!(AttachedDirRequest, op_kind) == 4);
     assert!(offset_of!(AttachedDirRequest, dir_handle) == 5);
     assert!(offset_of!(AttachedDirRequest, path_len) == 6);
-    assert!(offset_of!(AttachedDirRequest, file_handle) == 8);
-    assert!(offset_of!(AttachedDirRequest, offset) == 16);
-    assert!(offset_of!(AttachedDirRequest, len) == 24);
-    assert!(offset_of!(AttachedDirRequest, guest_dst_gpa) == 32);
-    assert!(offset_of!(AttachedDirRequest, path_bytes) == 48);
+    assert!(offset_of!(AttachedDirRequest, path) == 8);
+    assert!(offset_of!(AttachedDirRequest, file_handle) == 16);
+    assert!(offset_of!(AttachedDirRequest, len) == 20);
+    assert!(offset_of!(AttachedDirRequest, buffer) == 24);
+    assert!(offset_of!(AttachedDirRequest, offset) == 32);
 
-    assert!(size_of::<AttachedDirResponse>() == 2048);
-    assert!(offset_of!(AttachedDirResponse, abi_version) == 0);
-    assert!(offset_of!(AttachedDirResponse, error) == 4);
+    assert!(size_of::<AttachedDirResponse>() == 32);
+    assert!(offset_of!(AttachedDirResponse, error) == 0);
+    assert!(offset_of!(AttachedDirResponse, state) == 4);
+    assert!(offset_of!(AttachedDirResponse, kind) == 5);
     assert!(offset_of!(AttachedDirResponse, value) == 8);
     assert!(offset_of!(AttachedDirResponse, file_size) == 16);
     assert!(offset_of!(AttachedDirResponse, modified_ns) == 24);
-    assert!(offset_of!(AttachedDirResponse, kind) == 32);
-    assert!(offset_of!(AttachedDirResponse, path_len) == 34);
-    assert!(offset_of!(AttachedDirResponse, path_bytes) == 48);
 
-    // Guests of ABI version 1 also have their response 2048 bytes after the
-    // request, and the error at the same place in it.
-    assert!(size_of::<AttachedDirCall>() == 4096);
-    assert!(offset_of!(AttachedDirCall, response) == 2048);
+    // The guest writes one cache line and the host the other.
+    assert!(size_of::<AttachedDirCall>() == 128);
+    assert!(offset_of!(AttachedDirCall, response) == 64);
+    assert!(offset_of!(AttachedDirCall, next) == 96);
+    assert!(offset_of!(AttachedDirCall, guest_data) == 104);
 };
 
 // ── Tests ────────────────────────────────────────────────────────────────────
@@ -427,16 +496,17 @@ mod tests {
     }
 
     #[test]
-    fn test_path_that_does_not_fit_is_an_error() {
-        let mut request = AttachedDirRequest::new(OP_STAT);
-        assert!(request.set_path(&[b'a'; MAX_PATH_LEN]).is_ok());
-        assert_eq!(request.path().unwrap().len(), MAX_PATH_LEN);
-        assert_eq!(
-            request.set_path(&[b'a'; MAX_PATH_LEN + 1]),
-            Err(AttachedDirError::PathTooLong)
-        );
-        // A guest can claim any length.
-        request.path_len = MAX_PATH_LEN as u16 + 1;
-        assert_eq!(request.path(), Err(AttachedDirError::PathTooLong));
+    fn a_list_gives_all_calls_to_whoever_takes_it() {
+        let list = CallList::new();
+        assert_eq!(list.take(), 0);
+        let links: [AtomicU64; 3] = [const { AtomicU64::new(7) }; 3];
+        let was_empty: [_; 3] =
+            core::array::from_fn(|i| list.push(0x1000 * (i as u64 + 1), &links[i]));
+        assert_eq!(was_empty, [Some(true), Some(false), Some(false)]);
+        assert_eq!(list.take(), 0x3000);
+        let links = links.map(|next| next.into_inner());
+        assert_eq!(links, [0, 0x1000, 0x2000]);
+        assert_eq!(list.take(), 0);
+        assert_eq!(list.push(0x1000, &AtomicU64::new(0)), Some(true));
     }
 }

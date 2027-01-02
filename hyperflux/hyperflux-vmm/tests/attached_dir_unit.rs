@@ -9,7 +9,7 @@
 //! `AttachedDirState::handle_doorbell`: every operation, its errors, what paths can
 //! reach, the limits of guest memory, and the table of open files.
 //!
-//! No real VM boot. All tests use a `Vec<u8>` as fake "guest memory".
+//! No real VM boot. All tests use fake "guest memory".
 
 use std::fs;
 use std::io;
@@ -17,22 +17,32 @@ use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 
 use hyperflux_common::attached_dir::{
-    ANY_DIR, ATTACHED_DIR_ABI_VERSION, ATTACHED_DIR_V1_CALL_ADDR, AttachedDirError,
-    AttachedDirRequest, FileKind, MAX_FILE_HANDLES_PER_VM, MIN_LIST_LEN, OP_FSTAT, OP_LIST,
-    OP_LSTAT, OP_OPEN, OP_OPEN_DIR, OP_OPEN_LIST, OP_RESOLVE, OP_STAT,
+    ANY_DIR, ATTACHED_DIR_ABI_VERSION, ATTACHED_DIR_V1_CALL_ADDR, AttachedDirCall,
+    AttachedDirError, CallState, FileKind, MAX_CHUNK_SIZE, MAX_FILE_HANDLES_PER_VM, MAX_PATH_LEN,
+    MIN_LIST_LEN, OP_FSTAT, OP_LIST, OP_LSTAT, OP_OPEN, OP_OPEN_DIR, OP_OPEN_LIST, OP_RESOLVE,
+    OP_STAT,
 };
 use hyperflux_vmm::{AttachedDirSpec, HostCall, OnFixedCore};
 
 mod common;
 use common::attached_dir::{
-    Harness, MEM_SIZE, Resp, TempDir, heap_end, heap_start, req_close, req_open, req_open_dir,
-    req_path, req_read,
+    CALL_ADDR, Harness, MEM_SIZE, Request, Resp, TempDir, heap_end, heap_start, req_close,
+    req_open, req_open_dir, req_path, req_read,
 };
 
 /// Build a request with a custom ABI version and op_kind, all other fields zero.
-fn req_raw(abi_version: u32, op_kind: u8) -> AttachedDirRequest {
-    let mut request = AttachedDirRequest::new(op_kind);
+fn req_raw(abi_version: u32, op_kind: u8) -> Request {
+    let mut request = Request::new(op_kind);
     request.abi_version = abi_version;
+    request
+}
+
+/// A request for a path that starts with the label. If the operation returns data, it goes to
+/// the start of the heap.
+fn req_any_path(op_kind: u8, path: &str) -> Request {
+    let mut request = req_path(op_kind, ANY_DIR, path);
+    request.buffer = heap_start();
+    request.len = 4096;
     request
 }
 
@@ -44,12 +54,12 @@ fn harness_with_dir(dir: &TempDir) -> Harness {
 impl Harness {
     /// Like `issue`, for a path that starts with the label.
     fn issue_path(&mut self, op_kind: u8, path: &str) -> Resp {
-        self.issue(req_path(op_kind, ANY_DIR, path))
+        self.issue(req_any_path(op_kind, path))
     }
 
     /// The kind of `path`, or the error.
     fn kind(&mut self, op_kind: u8, path: &str) -> Result<FileKind, AttachedDirError> {
-        let response = self.call(req_path(op_kind, ANY_DIR, path));
+        let response = self.call(req_any_path(op_kind, path));
         match AttachedDirError::from_u32(response.error) {
             AttachedDirError::Ok => Ok(FileKind::from_u8(response.kind)),
             error => Err(error),
@@ -89,10 +99,11 @@ impl Harness {
     }
 
     fn resolve(&mut self, path: &str) -> Result<String, AttachedDirError> {
-        let response = self.call(req_path(OP_RESOLVE, ANY_DIR, path));
-        match AttachedDirError::from_u32(response.error) {
+        let response = self.issue_path(OP_RESOLVE, path);
+        match response.error {
             AttachedDirError::Ok => {
-                Ok(String::from_utf8(response.path().unwrap().to_vec()).unwrap())
+                let resolved = self.guest_slice(heap_start(), response.value as usize);
+                Ok(String::from_utf8(resolved.to_vec()).unwrap())
             }
             error => Err(error),
         }
@@ -499,6 +510,8 @@ fn test_paths_that_start_with_the_label() {
         "//data//file",
         "/./data/./file",
         "/../data/file",
+        "data/file",
+        "../data/file",
     ] {
         let r = h.issue_path(OP_OPEN, path);
         assert_eq!((r.error, r.file_size), (AttachedDirError::Ok, 5), "{path}");
@@ -509,7 +522,7 @@ fn test_paths_that_start_with_the_label() {
             AttachedDirError::NotFound
         );
     }
-    for path in ["/", "/data", "/data/", "/other/."] {
+    for path in ["/", ".", "/data", "data", "/data/", "/other/."] {
         assert_eq!(
             h.issue_path(OP_OPEN, path).error,
             AttachedDirError::IsDirectory
@@ -622,8 +635,8 @@ fn test_list() {
 #[test]
 fn test_list_in_many_steps() {
     let d = TempDir::new("list-many");
-    // Names of up to the maximum length, more than the host reads at once.
-    let mut names: Vec<_> = (0..1000)
+    // Names of up to the maximum length, more than the host returns at once.
+    let mut names: Vec<_> = (0..3000)
         .map(|i| format!("{i:04}{}", "x".repeat(i % 252)))
         .collect();
     for name in &names {
@@ -693,80 +706,91 @@ fn test_resolve() {
 
 // ── The doorbell ─────────────────────────────────────────────────────────────
 
+/// Such a guest would take the zeros at the place of the error for success.
 #[test]
-fn test_guest_of_abi_version_1_gets_an_error() {
-    let d = TempDir::new("abi-1");
-    let h = harness_with_dir(&d);
-    let call = ATTACHED_DIR_V1_CALL_ADDR as usize;
-    // SAFETY: the address is inside `scratch`.
-    unsafe {
-        let request = h.scratch.as_ptr().add(call).cast_mut();
-        request.write(1); // abi_version
-        request.add(4).write(OP_OPEN_DIR);
+fn test_guests_of_old_abi_versions_get_an_error() {
+    let d = TempDir::new("old-abi");
+    for version in 1..=3u32 {
+        let mut h = harness_with_dir(&d);
+        let (call, doorbell) = match version {
+            1 => (ATTACHED_DIR_V1_CALL_ADDR, vec![0]),
+            // These have it on a stack, and only a multiple of 8.
+            _ => (0x3008, 0x3008u32.to_le_bytes().to_vec()),
+        };
+        h.scratch.write_at(call, &version.to_le_bytes()).unwrap();
+        h.scratch.write_at(call + 4, &[OP_OPEN_DIR]).unwrap();
+        h.state.handle_doorbell(&doorbell, &mut OnFixedCore);
+        assert_eq!(
+            h.guest_slice(call + 2048 + 4, 4),
+            (AttachedDirError::InvalidArgument as u32).to_le_bytes(),
+            "version {version}"
+        );
     }
-    h.state.handle_doorbell(&[0], &mut OnFixedCore);
-    let error = h.guest_slice(ATTACHED_DIR_V1_CALL_ADDR + 2048 + 4, 4);
-    assert_eq!(
-        error,
-        (AttachedDirError::InvalidArgument as u32).to_le_bytes()
+}
+
+#[test]
+fn test_what_cannot_be_a_call_is_ignored() {
+    let d = TempDir::new("no-call");
+    let mut h = harness_with_dir(&d);
+    let version = ATTACHED_DIR_ABI_VERSION.to_le_bytes();
+    let misplaced = CALL_ADDR + 8;
+    h.scratch.write_at(misplaced, &version).unwrap();
+    for address in [
+        MEM_SIZE as u32 - size_of::<AttachedDirCall>() as u32 + 1,
+        MEM_SIZE as u32,
+        u32::MAX,
+        misplaced as u32,
+    ] {
+        h.state
+            .handle_doorbell(&address.to_le_bytes(), &mut OnFixedCore);
+    }
+    assert!(
+        h.guest_slice(misplaced + 4, 4096)
+            .iter()
+            .all(|&byte| byte == 0)
     );
 }
 
 #[test]
-fn test_call_outside_guest_memory_is_ignored() {
-    let h = Harness::new(&[]);
-    for addr in [MEM_SIZE as u32 - 4095, MEM_SIZE as u32, u32::MAX] {
-        h.state
-            .handle_doorbell(&addr.to_le_bytes(), &mut OnFixedCore);
+fn test_path_has_to_be_in_guest_memory() {
+    let d = TempDir::new("path-address");
+    let mut h = harness_with_dir(&d);
+    let mut request = Request::new(OP_STAT);
+    request.dir_handle = ANY_DIR;
+    for (address, len, error) in [
+        (MEM_SIZE - 4, 5, AttachedDirError::InvalidGpa),
+        (u64::MAX - 1, 5, AttachedDirError::InvalidGpa),
+        (
+            0x2000,
+            MAX_PATH_LEN as u16 + 1,
+            AttachedDirError::PathTooLong,
+        ),
+        (0x2000, 0, AttachedDirError::InvalidPath),
+        (MEM_SIZE - 5, 5, AttachedDirError::NotFound),
+    ] {
+        (*request).path = address;
+        request.path_len = len;
+        assert_eq!(h.issue(request.clone()).error, error, "{address:#x} {len}");
     }
 }
 
-// ── Calls that lose their core ───────────────────────────────────────────────
+// ── Calls that take long ─────────────────────────────────────────────────────
 
-/// Counts how often the vCPU could lose its core, and checks that nothing is copied to the
-/// guest during a wait.
-struct Interruptions {
-    destination: *const [u8],
-    waits: usize,
-    steps: usize,
-    /// After this many waits and steps, the VM shuts down.
+/// Counts how often the vCPU could lose its core.
+struct Steps {
+    count: usize,
+    /// After this many, the VM shuts down.
     until_shutdown: usize,
 }
 
-impl Interruptions {
-    fn new(h: &Harness, len: usize) -> Self {
-        Self {
-            destination: h.guest_slice(heap_start(), len),
-            waits: 0,
-            steps: 0,
-            until_shutdown: usize::MAX,
-        }
-    }
-
-    fn check_shutdown(&self) -> io::Result<()> {
-        let count = self.waits + self.steps;
-        if count <= self.until_shutdown {
+impl HostCall for Steps {
+    fn step(&mut self) -> io::Result<()> {
+        self.count += 1;
+        if self.count <= self.until_shutdown {
             return Ok(());
         }
-        assert_eq!(count, self.until_shutdown + 1, "the call has to end");
+        assert_eq!(self.count, self.until_shutdown + 1, "the call has to end");
         Err(io::Error::other("the VM shuts down"))
-    }
-}
-
-impl HostCall for Interruptions {
-    fn wait(&mut self, system_call: &mut dyn FnMut()) -> io::Result<()> {
-        // SAFETY: the memory lives as long as the harness, and only the call writes to it.
-        let copied = || unsafe { &*self.destination }.to_vec();
-        let before = copied();
-        system_call();
-        assert!(copied() == before, "a copy needs a core of the VM");
-        self.waits += 1;
-        self.check_shutdown()
-    }
-
-    fn step(&mut self) -> io::Result<()> {
-        self.steps += 1;
-        self.check_shutdown()
     }
 }
 
@@ -780,28 +804,101 @@ fn write_cold_file(path: &Path, content: &[u8]) {
 }
 
 #[test]
-fn test_a_long_read_gives_the_core_up_only_between_copies() {
-    let d = TempDir::new("long-read");
+fn test_a_read_does_not_wait_for_the_disk() {
+    let d = TempDir::new("cold-read");
     let content: Vec<u8> = (0..1_000_003u32).flat_map(u32::to_le_bytes).collect();
     write_cold_file(&d.path().join("f.bin"), &content);
     let mut h = harness_with_dir(&d);
     let file = h.issue_path(OP_OPEN, "/data/f.bin").value as u32;
 
-    for offset in [0, 4097] {
-        let len = content.len() + 1;
-        let mut call = Interruptions::new(&h, len);
-        let request = req_read(file, offset, len as u64, heap_start());
-        let read = Resp::from(h.call_with(request, &mut call));
-        let expected = &content[offset as usize..];
-        assert_eq!(read.error, AttachedDirError::Ok);
-        assert_eq!(read.value as usize, expected.len(), "it ends with the file");
-        assert!(h.guest_slice(heap_start(), expected.len()) == expected);
-        assert!(call.steps > 1, "{} steps", call.steps);
-        assert!(offset != 0 || call.waits > 0, "the file was in memory");
+    let whole = |offset: usize| {
+        let len = content.len() as u64 + 1;
+        req_read(file, offset as u64, len, heap_start())
+    };
+    let read = h.ring(whole(4097), &mut OnFixedCore);
+    assert_eq!(
+        CallState::from_u8(read.state),
+        CallState::Pending,
+        "the file was in memory"
+    );
+    let read = Resp::from(h.finished());
+    assert_eq!(read.error, AttachedDirError::Ok);
+    assert_eq!(read.value as usize, content.len() - 4097);
+    assert!(h.guest_slice(heap_start(), read.value as usize) == &content[4097..]);
+
+    // Now it is in memory, except for the start, and a call is answered at once.
+    assert_eq!(h.issue(req_read(file, 0, 1, heap_start())).value, 1);
+    let request = whole(0);
+    let mut steps = Steps {
+        count: 0,
+        until_shutdown: usize::MAX,
+    };
+    let read = h.ring(request.clone(), &mut steps);
+    assert_eq!(CallState::from_u8(read.state), CallState::Done);
+    assert_eq!(read.value as usize, content.len());
+    assert!(steps.count > 1, "{} steps", steps.count);
+
+    for until_shutdown in 0..steps.count {
+        let mut steps = Steps {
+            count: 0,
+            until_shutdown,
+        };
+        let read = Resp::from(h.ring(request.clone(), &mut steps));
+        assert_eq!(read.error, AttachedDirError::HostIoError);
     }
 }
 
-/// The kernel cannot put the content of such a file into a pipe.
+/// What is in the memory of the host needs no other thread. Otherwise the many small calls of
+/// a program would each cost the time that it takes to wake one.
+#[test]
+fn test_what_is_in_memory_is_answered_at_once() {
+    let d = TempDir::new("warm");
+    fs::write(d.path().join("f.bin"), b"content").unwrap();
+    // SAFETY: zero is valid for every field, and the call only writes to it.
+    let filesystem = unsafe {
+        let mut filesystem: libc::statfs = std::mem::zeroed();
+        let dir = fs::File::open(d.path()).unwrap();
+        assert_eq!(libc::fstatfs(dir.as_raw_fd(), &mut filesystem), 0);
+        filesystem
+    };
+    if ![
+        libc::EXT4_SUPER_MAGIC,
+        libc::XFS_SUPER_MAGIC,
+        libc::TMPFS_MAGIC,
+    ]
+    .contains(&filesystem.f_type)
+    {
+        eprintln!(
+            "SKIP: {} is on another kind of filesystem",
+            d.path().display()
+        );
+        return;
+    }
+    let mut h = harness_with_dir(&d);
+    let mut at_once = |request| {
+        let response = h.ring(request, &mut OnFixedCore);
+        assert_eq!(CallState::from_u8(response.state), CallState::Done);
+        let response = Resp::from(response);
+        assert_eq!(response.error, AttachedDirError::Ok);
+        response.value as u32
+    };
+    at_once(req_any_path(OP_STAT, "/data/f.bin"));
+    at_once(req_any_path(OP_RESOLVE, "/data/f.bin"));
+    let file = at_once(req_any_path(OP_OPEN, "/data/f.bin"));
+    assert_eq!(at_once(req_read(file, 0, 100, heap_start())), 7);
+    assert_eq!(at_once(req_read(file, 7, 100, heap_start())), 0);
+    at_once(req_close(file));
+    let directory = at_once(req_any_path(OP_OPEN_LIST, "/data"));
+    let mut list = req_read(directory, 0, 4096, heap_start());
+    list.op_kind = OP_LIST;
+    // This one waits, because the kernel cannot tell whether it would.
+    assert_eq!(h.issue(list.clone()).value, 1 + 2 + "f.bin".len() as u64);
+    let end = h.ring(list, &mut OnFixedCore);
+    assert_eq!(CallState::from_u8(end.state), CallState::Done);
+    assert_eq!(end.value, 0);
+}
+
+/// The kernel does not say whether a read of such a file would wait.
 #[test]
 fn test_reads_a_file_that_is_not_in_the_page_cache() {
     let directory = Path::new("/sys/kernel/security");
@@ -820,35 +917,11 @@ fn test_reads_a_file_that_is_not_in_the_page_cache() {
 }
 
 #[test]
-fn test_a_call_ends_when_the_vm_shuts_down() {
-    let d = TempDir::new("shutdown");
-    write_cold_file(&d.path().join("f.bin"), &[7; 300 * 1024]);
-    let mut h = harness_with_dir(&d);
-    let file = h.issue_path(OP_OPEN, "/data/f.bin").value as u32;
-    let directory = h.issue_path(OP_OPEN_LIST, "/data").value as u32;
-
-    let mut list = AttachedDirRequest::new(OP_LIST);
-    list.file_handle = directory;
-    list.guest_dst_gpa = heap_start();
-    list.len = MIN_LIST_LEN as u64;
-    for request in [
-        req_path(OP_STAT, ANY_DIR, "/data/f.bin"),
-        req_path(OP_RESOLVE, ANY_DIR, "/data/f.bin"),
-        req_path(OP_OPEN, ANY_DIR, "/data/f.bin"),
-        req_read(file, 0, 300 * 1024, heap_start()),
-        list,
-        req_close(file),
-    ] {
-        for until_shutdown in 0.. {
-            let mut call = Interruptions::new(&h, 300 * 1024);
-            call.until_shutdown = until_shutdown;
-            let response = Resp::from(h.call_with(request.clone(), &mut call));
-            if call.waits + call.steps <= until_shutdown {
-                break;
-            }
-            assert_eq!(response.error, AttachedDirError::HostIoError);
-        }
-    }
+fn test_read_checks_its_length() {
+    let (_d, mut h, file) = gpa_harness_with_file();
+    let too_long = req_read(file, 0, MAX_CHUNK_SIZE as u64 + 1, heap_start());
+    assert_eq!(h.issue(too_long).error, AttachedDirError::InvalidArgument);
+    assert_eq!(h.issue(req_read(file, 0, 0, heap_start())).value, 0);
 }
 
 // ── Handle-table capacity ────────────────────────────────────────────────────

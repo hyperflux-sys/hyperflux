@@ -357,7 +357,7 @@ unsafe extern "C" fn fluxos_path_metadata(
 unsafe extern "C" fn fluxos_path_canonicalize(
     path: *const u8,
     len: usize,
-    buffer: *mut u8,
+    buffer: *mut MaybeUninit<u8>,
     buffer_len: usize,
 ) -> i32 {
     let path = unsafe { core::slice::from_raw_parts(path, len) };

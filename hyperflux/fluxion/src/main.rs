@@ -392,6 +392,18 @@ fn main() {
     vm_cores.retain(|&core| core != telemetry_core);
     info!(vm_cores = ?vm_cores, "Cores available for VMs");
 
+    // The threads that wait for files must not delay Fluxion's own. They use cores that
+    // Fluxion does not manage, or else those of the VMs; they only run for moments.
+    let mut file_cores = online_cores.clone();
+    file_cores.retain(|core| {
+        ![ctrl_core, dp_core, telemetry_core].contains(core) && !vm_cores.contains(core)
+    });
+    if file_cores.is_empty() {
+        file_cores.clone_from(&vm_cores);
+    }
+    info!(?file_cores, "Cores for threads that wait for files");
+    hyperflux_vmm::waiting_threads::set_cores(file_cores);
+
     // 5. Initialize the DPDK backend, if external networking is requested
     #[cfg(feature = "dpdk-net")]
     let dpdk_backend = match (

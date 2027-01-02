@@ -13,6 +13,7 @@ pub mod orchestrator;
 pub mod regs;
 pub mod vcpu;
 pub mod vm;
+pub mod waiting_threads;
 
 pub use attached_dir::{
     AttachedDirConfigError, AttachedDirSpec, AttachedDirState, validate_attached_dirs,

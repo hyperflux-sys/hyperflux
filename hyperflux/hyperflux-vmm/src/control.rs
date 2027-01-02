@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering, 
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use hyperflux_common::host_events::{HOST_EVENTS_BASE, HostEvents};
 use hyperflux_common::{
     CONTROL_BLOCK_SIZE, CONTROL_PLANE_ABI_VERSION, CONTROL_PLANE_BASE, ControlCommand,
     ControlStatus, GuestSignal, PACKET_TIMER_DEADLINE_ABI_VERSION, PACKET_TIMER_DEADLINE_BASE,
@@ -27,12 +28,9 @@ pub const DEFAULT_PARK_ACK_TIMEOUT: Duration = Duration::from_micros(1_000);
 //
 // Each vCPU's lifecycle state is stored in an AtomicU64:
 //   bits  0-7:  state discriminant
-//   bits 8-62:  core_id (only meaningful for Active/Activating/Parking)
-//   bit  63:    the vCPU's thread waits for something on the host
+//   bits 8-63:  core_id (only meaningful for Active/Activating/Parking)
 //
-// This enables fully lock-free reads and writes on per-vCPU state. The last bit is not
-// part of the state, but it is in the same word: whether the host takes the core during
-// a wait or the wait ends first is then one compare-exchange.
+// This enables fully lock-free reads and writes on per-vCPU state.
 
 const STATE_DORMANT: u64 = 0;
 const STATE_ACTIVE: u64 = 1;
@@ -41,13 +39,6 @@ const STATE_PARKED: u64 = 3;
 const STATE_YIELDED: u64 = 4;
 const STATE_ACTIVATING: u64 = 5;
 const STATE_STOPPED: u64 = 6;
-const STATE_DETACHED: u64 = 7;
-
-const HOST_WAIT: u64 = 1 << 63;
-
-/// A thread that has been in a wait for this long sleeps. Shorter ones are often system
-/// calls that found everything in memory: they end sooner than the host can act.
-const LONG_HOST_WAIT: Duration = Duration::from_micros(20);
 
 #[inline(always)]
 fn pack_state(discriminant: u64, core_id: usize) -> u64 {
@@ -56,7 +47,7 @@ fn pack_state(discriminant: u64, core_id: usize) -> u64 {
 
 #[inline(always)]
 fn unpack_state(val: u64) -> (u64, usize) {
-    (val & 0xFF, ((val & !HOST_WAIT) >> 8) as usize)
+    (val & 0xFF, (val >> 8) as usize)
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
@@ -79,10 +70,6 @@ pub enum VcpuState {
     /// The thread it was running is frozen with it, along with any lock that
     /// thread holds, so only waking this vCPU lets that work continue.
     Stopped,
-    /// The host took the core while the vCPU's thread waited for something on the host,
-    /// such as a disk. When the wait is over, the thread changes this to `Stopped`. No
-    /// wake is possible before.
-    Detached,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -137,7 +124,6 @@ impl VcpuState {
             STATE_PARKED => VcpuState::Parked,
             STATE_YIELDED => VcpuState::Yielded,
             STATE_STOPPED => VcpuState::Stopped,
-            STATE_DETACHED => VcpuState::Detached,
             _ => VcpuState::Dormant, // defensive fallback
         }
     }
@@ -152,7 +138,6 @@ impl VcpuState {
             VcpuState::Parked => pack_state(STATE_PARKED, 0),
             VcpuState::Yielded => pack_state(STATE_YIELDED, 0),
             VcpuState::Stopped => pack_state(STATE_STOPPED, 0),
-            VcpuState::Detached => pack_state(STATE_DETACHED, 0),
         }
     }
 
@@ -239,21 +224,13 @@ pub struct ControlPlane {
     last_woken: AtomicUsize,
     /// When that was, as a value of the host's TSC. 0 means never.
     last_woken_at: AtomicU64,
-    host_times: Vec<HostTimes>,
-    /// The epoch of `host_times`.
+    /// Raw pointer to the events in VM memory.
+    host_events: *const HostEvents,
+    /// When each vCPU was stopped, in nanoseconds since `created`.
+    stopped_at: Vec<AtomicU64>,
     created: Instant,
     /// Number of vCPUs managed.
     num_vcpus: usize,
-}
-
-/// When something last happened to a vCPU, in nanoseconds since the control plane was
-/// created.
-#[derive(Default)]
-struct HostTimes {
-    /// Its thread began to wait on the host.
-    wait_began: AtomicU64,
-    /// It was stopped.
-    stopped: AtomicU64,
 }
 
 struct WakeCompletionWaiter {
@@ -278,6 +255,7 @@ impl ControlPlane {
         let runtime_yield_region =
             unsafe { memory_base.add(RUNTIME_YIELD_BASE as usize) as *mut RuntimeYieldBlock };
         let vcpu_stats = unsafe { memory_base.add(VCPU_STATS_BASE as usize) as *mut VcpuStats };
+        let host_events = unsafe { memory_base.add(HOST_EVENTS_BASE as usize) as *mut HostEvents };
 
         for i in 0..num_vcpus {
             let block = unsafe {
@@ -292,6 +270,7 @@ impl ControlPlane {
             *runtime_progress_region = RuntimeProgressBlock::new();
             *runtime_progress_lane_region = RuntimeProgressLaneBlock::new();
             *runtime_yield_region = RuntimeYieldBlock::new();
+            *host_events = HostEvents::new();
         }
 
         let vcpu_states: Vec<AtomicU64> = (0..num_vcpus)
@@ -325,7 +304,8 @@ impl ControlPlane {
             vcpu_stats,
             last_woken: AtomicUsize::new(num_vcpus.saturating_sub(1)),
             last_woken_at: AtomicU64::new(0),
-            host_times: (0..num_vcpus).map(|_| HostTimes::default()).collect(),
+            host_events,
+            stopped_at: (0..num_vcpus).map(|_| AtomicU64::new(0)).collect(),
             created: Instant::now(),
             num_vcpus,
         }
@@ -350,7 +330,8 @@ impl ControlPlane {
             vcpu_stats: std::ptr::null_mut(),
             last_woken: AtomicUsize::new(0),
             last_woken_at: AtomicU64::new(0),
-            host_times: Vec::new(),
+            host_events: std::ptr::null(),
+            stopped_at: Vec::new(),
             created: Instant::now(),
             num_vcpus: 0,
         }
@@ -398,6 +379,9 @@ impl ControlPlane {
             unsafe {
                 *self.runtime_yield_region = RuntimeYieldBlock::new();
             }
+        }
+        if !self.host_events.is_null() {
+            unsafe { *self.host_events.cast_mut() = HostEvents::new() };
         }
         self.refresh_runtime_capacity();
     }
@@ -524,7 +508,7 @@ impl ControlPlane {
         for vcpu_id in 0..self.num_vcpus.min(64) {
             match self.vcpu_state(vcpu_id) {
                 VcpuState::Active(_) | VcpuState::Parking(_) => active_mask |= 1u64 << vcpu_id,
-                VcpuState::Activating(_) | VcpuState::Detached => {}
+                VcpuState::Activating(_) => {}
                 VcpuState::Parked | VcpuState::Yielded | VcpuState::Stopped => {
                     quiesced_mask |= 1u64 << vcpu_id
                 }
@@ -719,24 +703,13 @@ impl ControlPlane {
     /// which the thread sleeps until it is woken. On failure, read the state
     /// again and decide again.
     fn compare_exchange_state(&self, vcpu_id: usize, current: VcpuState, next: VcpuState) -> bool {
-        self.compare_exchange_state_if(vcpu_id, current, next, |_in_host_wait| true)
-    }
-
-    /// Like [`Self::compare_exchange_state`], but only if `allowed` accepts whether
-    /// the vCPU's thread waits on the host at that moment. The mark itself stays.
-    fn compare_exchange_state_if(
-        &self,
-        vcpu_id: usize,
-        current: VcpuState,
-        next: VcpuState,
-        allowed: impl Fn(bool) -> bool,
-    ) -> bool {
         let updated = self.vcpu_states[vcpu_id]
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |word| {
-                let host_wait = word & HOST_WAIT;
-                (VcpuState::from_packed(word) == current && allowed(host_wait != 0))
-                    .then(|| next.to_packed() | host_wait)
-            })
+            .compare_exchange(
+                current.to_packed(),
+                next.to_packed(),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
             .is_ok();
         if updated {
             self.core_usage
@@ -744,50 +717,6 @@ impl ControlPlane {
             self.refresh_runtime_capacity();
         }
         updated
-    }
-
-    /// Wait for something on the host, such as a disk, on the vCPU's own thread.
-    ///
-    /// The VM keeps the core, but the host can give it to another vCPU meanwhile; see
-    /// [`Self::detach_during_host_wait`]. Returns whether the vCPU still has its core.
-    /// If not, its thread has to call [`Self::stop_vcpu`] and wait to be woken before it
-    /// does anything else: it is on a core of the host now. So `wait` should contain the
-    /// system call that can sleep, and not the work before or after it.
-    #[must_use]
-    pub fn host_wait(&self, vcpu_id: usize, wait: impl FnOnce()) -> bool {
-        self.host_times[vcpu_id]
-            .wait_began
-            .store(self.now(), Ordering::Relaxed);
-        let word = &self.vcpu_states[vcpu_id];
-        word.fetch_or(HOST_WAIT, Ordering::AcqRel);
-        wait();
-        let word = word.fetch_and(!HOST_WAIT, Ordering::AcqRel);
-        VcpuState::from_packed(word) != VcpuState::Detached
-    }
-
-    /// Whether the vCPU's thread sleeps on the host, so that its core is not in use.
-    pub fn sleeps_on_host(&self, vcpu_id: usize) -> bool {
-        if self.vcpu_states[vcpu_id].load(Ordering::Acquire) & HOST_WAIT == 0 {
-            return false;
-        }
-        // If another wait has begun since, this is the time of that one, so too late.
-        let began = self.host_times[vcpu_id].wait_began.load(Ordering::Relaxed);
-        self.now().saturating_sub(began) >= LONG_HOST_WAIT.as_nanos() as u64
-    }
-
-    /// Take the core from a vCPU whose thread waits on the host.
-    ///
-    /// Fails if the wait has ended, or if the vCPU is not on `core_id`. On success, the
-    /// core is free for another vCPU, and the caller has to move the thread off it.
-    pub fn detach_during_host_wait(&self, vcpu_id: usize, core_id: usize) -> bool {
-        let current = self.vcpu_state(vcpu_id);
-        current.running_core() == Some(core_id)
-            && self.compare_exchange_state_if(
-                vcpu_id,
-                current,
-                VcpuState::Detached,
-                |in_host_wait| in_host_wait,
-            )
     }
 
     fn now(&self) -> u64 {
@@ -961,25 +890,20 @@ impl ControlPlane {
     }
 
     /// Record that a vCPU stands still outside the guest, because its core did not come
-    /// back in time or was taken during a wait on the host. Called by the vCPU's own
-    /// thread between two `KVM_RUN` calls, so no guest code runs afterwards until it is
-    /// woken.
+    /// back in time. Called by the vCPU's own thread between two `KVM_RUN` calls, so no
+    /// guest code runs afterwards until it is woken.
     ///
     /// Fails if the vCPU left its core by itself first.
     pub fn stop_vcpu(&self, vcpu_id: usize) -> bool {
         let current = self.vcpu_state(vcpu_id);
-        self.host_times[vcpu_id]
-            .stopped
-            .store(self.now(), Ordering::Relaxed);
-        matches!(
-            current,
-            VcpuState::Active(_) | VcpuState::Parking(_) | VcpuState::Detached
-        ) && self.compare_exchange_state(vcpu_id, current, VcpuState::Stopped)
+        self.stopped_at[vcpu_id].store(self.now(), Ordering::Relaxed);
+        matches!(current, VcpuState::Active(_) | VcpuState::Parking(_))
+            && self.compare_exchange_state(vcpu_id, current, VcpuState::Stopped)
     }
 
     /// How long a `Stopped` vCPU has been ready to go on.
     pub fn stopped_for(&self, vcpu_id: usize) -> Duration {
-        let stopped = self.host_times[vcpu_id].stopped.load(Ordering::Relaxed);
+        let stopped = self.stopped_at[vcpu_id].load(Ordering::Relaxed);
         Duration::from_nanos(self.now().saturating_sub(stopped))
     }
 
@@ -1191,6 +1115,12 @@ impl ControlPlane {
     pub fn read_sleep_deadline(&self, vcpu_id: usize) -> u64 {
         self.read_runtime_yield_lane_snapshot(vcpu_id)
             .map_or(SLEEP_DEADLINE_NONE, |lane| lane.sleep_deadline_tsc)
+    }
+
+    /// The events of this VM.
+    pub fn host_events(&self) -> &HostEvents {
+        // SAFETY: as for `vcpu_stats`.
+        unsafe { &*self.host_events }
     }
 
     /// Stands in for the guest in tests.
@@ -1447,7 +1377,7 @@ impl ControlPlane {
                     return Some(BackendGrantCompletion::SelfQuiesced);
                 }
                 VcpuState::Stopped => return Some(BackendGrantCompletion::SelfQuiesced),
-                VcpuState::Dormant | VcpuState::Parking(_) | VcpuState::Detached => return None,
+                VcpuState::Dormant | VcpuState::Parking(_) => return None,
             }
         }
     }
@@ -1476,8 +1406,7 @@ impl ControlPlane {
                 | VcpuState::Yielded
                 | VcpuState::Stopped
                 | VcpuState::Dormant
-                | VcpuState::Parking(_)
-                | VcpuState::Detached => {
+                | VcpuState::Parking(_) => {
                     return false;
                 }
             }
@@ -2375,86 +2304,6 @@ mod tests {
         cp.handle_guest_status(0, ControlStatus::ParkAck).unwrap();
         assert!(!cp.stop_vcpu(0));
         assert_eq!(cp.vcpu_state(0), VcpuState::Parked);
-    }
-
-    #[test]
-    fn the_host_can_take_a_core_while_the_thread_sleeps() {
-        let mut memory = AlignedMemory::new(0x100000);
-        let cp = ControlPlane::new(1, memory.as_mut_ptr());
-        running_vcpu(&cp, 3);
-        assert!(!cp.detach_during_host_wait(0, 3), "the guest runs");
-
-        let has_core = cp.host_wait(0, || {
-            assert!(!cp.sleeps_on_host(0), "the call can end soon");
-            std::thread::sleep(LONG_HOST_WAIT);
-            assert!(cp.sleeps_on_host(0));
-            assert!(!cp.detach_during_host_wait(0, 4), "not its core");
-            assert_eq!(cp.vcpu_state(0), VcpuState::Active(3));
-            assert!(cp.detach_during_host_wait(0, 3));
-            assert_eq!(cp.vcpu_state(0), VcpuState::Detached);
-            assert_eq!(cp.core_assignment(0), None);
-            assert!(cp.wake_on_core(0, 5).is_err(), "nothing to go on with");
-        });
-        assert!(!has_core);
-        assert!(!cp.sleeps_on_host(0));
-
-        // The thread goes on when the vCPU gets a core, wherever that is.
-        assert!(cp.wake_on_core(0, 5).is_err(), "its thread has yet to stop");
-        assert!(cp.stop_vcpu(0));
-        assert!(cp.stopped_for(0) < cp.created.elapsed());
-        assert_eq!(cp.publish_wake_on_core(0, 5), Ok(VcpuState::Stopped));
-        assert_eq!(cp.vcpu_state(0), VcpuState::Active(5));
-        assert!(cp.host_wait(0, || {}), "nobody took the core");
-    }
-
-    #[test]
-    fn a_wait_on_the_host_lasts_through_other_state_changes() {
-        let mut memory = AlignedMemory::new(0x100000);
-        let cp = ControlPlane::new(1, memory.as_mut_ptr());
-        // Under kFlux the guest can run before the host has noticed the grant.
-        cp.wake_on_core(0, 3).unwrap();
-        let has_core = cp.host_wait(0, || {
-            assert_eq!(cp.vcpu_state(0), VcpuState::Activating(3));
-            assert!(!cp.detach_during_host_wait(0, 3), "it may not run yet");
-            assert!(cp.complete_backend_wake(0));
-            assert_eq!(cp.vcpu_state(0), VcpuState::Active(3));
-            assert_eq!(cp.core_assignment(0), Some(3));
-            std::thread::sleep(LONG_HOST_WAIT);
-            assert!(cp.sleeps_on_host(0));
-        });
-        assert!(has_core);
-        assert!(!cp.sleeps_on_host(0));
-        assert_eq!(cp.vcpu_state(0), VcpuState::Active(3));
-    }
-
-    /// Either the host takes the core during the wait, and then the thread knows it
-    /// afterwards, or the wait ends first and the core stays.
-    #[test]
-    fn the_end_of_a_wait_races_with_the_loss_of_the_core() {
-        let mut memory = AlignedMemory::new(0x100000);
-        let cp = ControlPlane::new(1, memory.as_mut_ptr());
-        running_vcpu(&cp, 3);
-        let mut taken = 0;
-        for _ in 0..1_000 {
-            let started = AtomicBool::new(false);
-            let (has_core, detached) = std::thread::scope(|scope| {
-                let vcpu =
-                    scope.spawn(|| cp.host_wait(0, || started.store(true, Ordering::Release)));
-                while !started.load(Ordering::Acquire) {
-                    std::hint::spin_loop();
-                }
-                let detached = cp.detach_during_host_wait(0, 3);
-                (vcpu.join().unwrap(), detached)
-            });
-            assert_eq!(has_core, !detached);
-            if detached {
-                taken += 1;
-                assert!(cp.stop_vcpu(0));
-                cp.publish_wake_on_core(0, 3).unwrap();
-            }
-            assert_eq!(cp.vcpu_state(0), VcpuState::Active(3));
-        }
-        eprintln!("the host took the core in {taken} of 1000 waits");
     }
 
     #[test]
