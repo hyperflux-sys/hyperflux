@@ -42,6 +42,7 @@ pub struct PerVcpu {
     pub(crate) join_state_tcache_local: TcacheLocal<JoinState>,
     pub(crate) stack_tcache_local: TcacheLocal<StackTcacheNode>,
     pub(crate) thread_tcache_local: TcacheLocal<Thread>,
+    pub(crate) files: crate::file::VcpuFiles,
 }
 
 impl PerVcpu {
@@ -63,6 +64,7 @@ impl PerVcpu {
             join_state_tcache_local: TcacheLocal::new(),
             stack_tcache_local: TcacheLocal::new(),
             thread_tcache_local: TcacheLocal::new(),
+            files: crate::file::VcpuFiles::new(),
         }
     }
 }

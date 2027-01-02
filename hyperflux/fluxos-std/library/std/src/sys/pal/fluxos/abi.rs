@@ -34,6 +34,9 @@ pub const KIND_FILE: u8 = 1;
 pub const KIND_DIRECTORY: u8 = 2;
 pub const KIND_SYMLINK: u8 = 3;
 
+/// Stands for no directory.
+pub const NO_DIRECTORY: u32 = u32::MAX;
+
 /// A buffer of this size holds any path that FluxOS returns.
 pub const MAX_PATH_LEN: usize = 2000;
 
@@ -142,20 +145,32 @@ unsafe extern "C" {
     // does not start with a slash is relative to the root. Buffers can be
     // uninitialized.
 
-    /// Returns a handle for the regular file. `fluxos_close` must consume it.
-    pub fn fluxos_file_open(path: *const u8, len: usize) -> i32;
-    /// Returns the number of bytes read, 0 at the end of the file.
-    pub fn fluxos_file_read(file: u32, buffer: *mut u8, len: usize, offset: u64) -> i32;
-    pub fn fluxos_file_metadata(file: u32, metadata: *mut Metadata) -> i32;
+    /// Stores a handle for the regular file, which `fluxos_file_close` must consume. Several
+    /// threads can use it at once.
+    pub fn fluxos_file_open(path: *const u8, len: usize, file: *mut *mut c_void) -> i32;
+    /// Returns the number of bytes read. That is 0 only at the end of the file, and can be
+    /// less than `len` before.
+    pub fn fluxos_file_read(file: *mut c_void, buffer: *mut u8, len: usize, offset: u64) -> i32;
+    pub fn fluxos_file_metadata(file: *mut c_void, metadata: *mut Metadata) -> i32;
+    pub fn fluxos_file_close(file: *mut c_void);
 
-    /// Returns a handle for the directory. `fluxos_close` must consume it.
-    pub fn fluxos_dir_open(path: *const u8, len: usize) -> i32;
-    /// Fills the buffer, of at least 280 bytes, with the next entries. Returns how many
-    /// bytes they have, 0 at the end. An entry has one of `KIND_*` (1 byte), the length
-    /// of the name (2 bytes, little-endian), and the name.
-    pub fn fluxos_dir_read(directory: u32, buffer: *mut u8, len: usize) -> i32;
-
-    pub safe fn fluxos_close(handle: u32);
+    /// Fills the buffer, which is on the heap and has at least 280 bytes, with entries of the
+    /// directory. Returns how many bytes they have. An entry has one of `KIND_*` (1 byte),
+    /// the length of the name (2 bytes, little-endian), and the name.
+    ///
+    /// Stores a handle for the other entries, which `fluxos_dir_close` must consume. If there
+    /// are none, it stores `NO_DIRECTORY`, and nothing is left to close.
+    pub fn fluxos_dir_open(
+        path: *const u8,
+        path_len: usize,
+        buffer: *mut u8,
+        len: usize,
+        directory: *mut u32,
+    ) -> i32;
+    /// Like `fluxos_dir_open`, with the entries after those. Changes the handle to
+    /// `NO_DIRECTORY` at the end.
+    pub fn fluxos_dir_read(directory: *mut u32, buffer: *mut u8, len: usize) -> i32;
+    pub safe fn fluxos_dir_close(directory: u32);
 
     pub fn fluxos_path_metadata(
         path: *const u8,
@@ -163,7 +178,8 @@ unsafe extern "C" {
         follow_symlink: bool,
         metadata: *mut Metadata,
     ) -> i32;
-    /// Stores the path without symlinks, `.` and `..`, and returns its length.
+    /// Stores the path without symlinks, `.` and `..`, and returns its length. The buffer is on
+    /// the heap.
     pub fn fluxos_path_canonicalize(
         path: *const u8,
         len: usize,

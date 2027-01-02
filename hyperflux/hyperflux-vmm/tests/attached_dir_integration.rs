@@ -73,7 +73,7 @@ fn verify_pattern(data: &[u8], file_offset: u64) {
 fn open_file(h: &mut Harness, label: &str, path: &str) -> (u8, u32, u64) {
     let r_dir = h.issue(req_open_dir(label));
     assert_eq!(r_dir.error, AttachedDirError::Ok, "OP_OPEN_DIR failed");
-    let dir_h = r_dir.value as u8;
+    let dir_h = r_dir.handle as u8;
 
     let r_file = h.issue(req_open(dir_h, path));
     assert_eq!(
@@ -82,7 +82,7 @@ fn open_file(h: &mut Harness, label: &str, path: &str) -> (u8, u32, u64) {
         "OP_OPEN({path}) failed: {:?}",
         r_file.error
     );
-    (dir_h, r_file.value as u32, r_file.file_size)
+    (dir_h, r_file.handle, r_file.file_size)
 }
 
 // ── Test: three-file smoke (1 B, 4 KiB, 20 MiB) ────────────────────────────
@@ -113,7 +113,7 @@ fn test_smoke_three_files() {
             let chunk = remaining.min(MAX_CHUNK_SIZE as u64);
             let r = h.issue(req_read(fh, read_total, chunk, gpa));
             assert_eq!(r.error, AttachedDirError::Ok);
-            let got = r.value;
+            let got = r.len;
             assert!(got > 0, "should read >0 bytes before EOF");
 
             verify_pattern(h.guest_slice(gpa, got as usize), read_total);
@@ -126,7 +126,7 @@ fn test_smoke_three_files() {
 
         // Confirm EOF
         let r_eof = h.issue(req_read(fh, read_total, 1, gpa));
-        assert_eq!(r_eof.value, 0, "read past end should return 0 bytes");
+        assert_eq!(r_eof.len, 0, "read past end should return 0 bytes");
 
         h.issue(req_close(fh));
     }
@@ -152,18 +152,18 @@ fn test_smoke_seek_and_partial_read() {
 
     // Read from offset 0 for 256 bytes
     let r1 = h.issue(req_read(fh, 0, 256, gpa));
-    assert_eq!(r1.value, 256);
+    assert_eq!(r1.len, 256);
     verify_pattern(h.guest_slice(gpa, 256), 0);
 
     // Seek forward to offset 4096 (guest-local — just use that offset in the next OP_READ)
     let r2 = h.issue(req_read(fh, 4096, 512, gpa));
-    assert_eq!(r2.value, 512);
+    assert_eq!(r2.len, 512);
     verify_pattern(h.guest_slice(gpa, 512), 4096);
 
     // Read from end of file (partial): offset 8000, 200 bytes
     let r3 = h.issue(req_read(fh, 8000, 200, gpa));
     assert_eq!(
-        r3.value, 192,
+        r3.len, 192,
         "only 192 bytes available from offset 8000 in an 8192-byte file"
     );
     verify_pattern(h.guest_slice(gpa, 192), 8000);
@@ -180,14 +180,14 @@ fn test_smoke_close_and_reopen() {
     write_pattern_file(&d.path().join("x.bin"), size);
 
     let mut h = Harness::with_dir("data", &d);
-    let dir_h = h.issue(req_open_dir("data")).value as u8;
+    let dir_h = h.issue(req_open_dir("data")).handle as u8;
     let gpa = heap_start();
 
     // First open: read 256 bytes
     let r1 = h.issue(req_open(dir_h, "/x.bin"));
-    let fh1 = r1.value as u32;
+    let fh1 = r1.handle;
     let r = h.issue(req_read(fh1, 0, 256, gpa));
-    assert_eq!(r.value, 256);
+    assert_eq!(r.len, 256);
     verify_pattern(h.guest_slice(gpa, 256), 0);
 
     // Close
@@ -195,9 +195,9 @@ fn test_smoke_close_and_reopen() {
 
     // Re-open: position starts at 0 again
     let r2 = h.issue(req_open(dir_h, "/x.bin"));
-    let fh2 = r2.value as u32;
+    let fh2 = r2.handle;
     let r = h.issue(req_read(fh2, 0, 256, gpa));
-    assert_eq!(r.value, 256);
+    assert_eq!(r.len, 256);
     verify_pattern(h.guest_slice(gpa, 256), 0);
 
     h.issue(req_close(fh2));
@@ -229,7 +229,7 @@ fn test_smoke_230mb_byte_match() {
 
     // ── Set up harness and open the file ─────────────────────────────────────
     let mut h = Harness::with_dir("data", &d);
-    let dir_h = h.issue(req_open_dir("data")).value as u8;
+    let dir_h = h.issue(req_open_dir("data")).handle as u8;
     let r_open = h.issue(req_open(dir_h, "/large.bin"));
     assert_eq!(
         r_open.error,
@@ -237,7 +237,7 @@ fn test_smoke_230mb_byte_match() {
         "OP_OPEN large.bin failed"
     );
     assert_eq!(r_open.file_size, FILE_SIZE as u64, "file_size must match");
-    let fh = r_open.value as u32;
+    let fh = r_open.handle;
 
     // GPA we reuse for every chunk — must fit within the 20 MiB heap window.
     // CHUNK (16 MiB) < heap_end - heap_start (20 MiB) ✓
@@ -263,7 +263,7 @@ fn test_smoke_230mb_byte_match() {
             "OP_READ at offset {file_offset} failed: {:?}",
             r.error
         );
-        let got = r.value;
+        let got = r.len;
         assert!(
             got > 0,
             "OP_READ at offset {file_offset} returned 0 bytes (EOF too early)"
@@ -283,7 +283,7 @@ fn test_smoke_230mb_byte_match() {
     // Confirm EOF
     let r_eof = h.issue(req_read(fh, FILE_SIZE as u64, 1, gpa));
     assert_eq!(
-        r_eof.value, 0,
+        r_eof.len, 0,
         "read past end of 230 MiB file should return 0 bytes"
     );
 

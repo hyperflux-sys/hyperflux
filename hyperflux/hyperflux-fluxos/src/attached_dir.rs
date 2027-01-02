@@ -19,9 +19,10 @@ use core::time::Duration;
 use hyperflux_common::MAX_SUPPORTED_MEMORY;
 use hyperflux_common::attached_dir::{
     ATTACHED_DIR_PORT, AttachedDirCall, AttachedDirResponse, CallList, CallState,
-    FINISHED_CALLS_ADDR, MAX_CHUNK_SIZE, OP_CLOSE, OP_OPEN, OP_OPEN_DIR, OP_READ,
+    FINISHED_CALLS_ADDR, MAX_CHUNK_SIZE, MAX_CLOSES_PER_CALL, NO_HANDLE, OP_OPEN_DIR,
 };
 
+use crate::file::{File, add_files_to_close};
 use crate::thread::Thread;
 use crate::wait_list::ThreadRef;
 
@@ -67,6 +68,12 @@ impl<'a> Call<'a> {
         self
     }
 
+    /// Also closes this file or directory.
+    pub(crate) fn closing(mut self, handle: u32) -> Self {
+        self.call.request.close[0] = handle;
+        self
+    }
+
     /// Uses at most `MAX_CHUNK_SIZE` bytes of `buffer`.
     pub(crate) fn buffer(mut self, buffer: &'a mut [MaybeUninit<u8>]) -> Self {
         self.call.request.buffer = buffer.as_mut_ptr() as u64;
@@ -82,8 +89,11 @@ impl<'a> Call<'a> {
     /// Every call is on the stack of its thread, so threads need no lock, and one can move
     /// to another vCPU between any two instructions.
     pub(crate) fn make(mut self) -> Result<AttachedDirResponse, AttachedDirError> {
+        add_files_to_close(&mut self.call.request.close);
         loop {
             ring(&mut self.call);
+            // The host has closed them in any case, and can use the numbers for other files.
+            self.call.request.close = [NO_HANDLE; MAX_CLOSES_PER_CALL];
             match CallState::from_u8(self.call.response.state) {
                 CallState::Done => break,
                 CallState::Pending => {
@@ -187,11 +197,6 @@ pub(crate) fn wake_finished_calls() {
     }
 }
 
-pub(crate) fn close(handle: u32) {
-    // It fails only for a handle that is not open.
-    let _ = Call::new(OP_CLOSE).file(handle).make();
-}
-
 // ── Entry point ──────────────────────────────────────────────────────────────
 
 /// Resolve `label` to an immortal [`AttachedDir`] handle (`OP_OPEN_DIR`).
@@ -216,7 +221,7 @@ pub fn open_attached_dir(label: &str) -> Result<AttachedDir, AttachedDirError> {
         error => error,
     })?;
     Ok(AttachedDir {
-        idx: response.value as u8,
+        idx: response.handle as u8,
     })
 }
 
@@ -241,11 +246,9 @@ pub trait AttachedDirExt {
 
 impl AttachedDirExt for AttachedDir {
     fn open(&self, path: &str) -> Result<AttachedFile, AttachedDirError> {
-        let response = Call::new(OP_OPEN).path(self.idx, path.as_bytes())?.make()?;
         Ok(AttachedFile {
-            handle: response.value as u32,
+            file: File::open(self.idx, path.as_bytes())?,
             pos: 0,
-            size: response.file_size,
             _marker: PhantomData,
         })
     }
@@ -259,18 +262,17 @@ impl AttachedDirExt for AttachedDir {
 /// - **`!Send + !Sync`**: enforced via `PhantomData<*const ()>`.
 ///   Exactly one uThread may own a file at a time; cross-uThread transfer
 ///   needs its own synchronization, which this API does not provide.
-/// - **`Drop`**: fires `OP_CLOSE` to release the host-side file descriptor.
+/// - **`Drop`**: closes the file on the host, at the latest with the next calls.
 pub struct AttachedFile {
-    handle: u32,
+    file: File,
     pos: u64,
-    size: u64,
     /// Makes `AttachedFile` `!Send` and `!Sync`.
     _marker: PhantomData<*const ()>,
 }
 
 impl AttachedFile {
-    /// Read bytes from the file into `buf`, which must be on the heap, starting at
-    /// the current position.
+    /// Read bytes from the file into `buf`, starting at the current position. With a large
+    /// `buf` on the heap, the host writes to it directly.
     ///
     /// Returns less than the size of `buf` only at the end of the file. `self.pos` is
     /// advanced by the number of bytes read.
@@ -279,8 +281,7 @@ impl AttachedFile {
         let buf = unsafe { &mut *(&raw mut *buf as *mut [MaybeUninit<u8>]) };
         let mut total = 0;
         while total < buf.len() {
-            let call = Call::new(OP_READ).file(self.handle).offset(self.pos);
-            let got = call.buffer(&mut buf[total..]).make()?.value as usize;
+            let got = self.file.read_at(&mut buf[total..], self.pos)?;
             if got == 0 {
                 break;
             }
@@ -305,13 +306,6 @@ impl AttachedFile {
     /// File size as recorded at open time (guest-local).
     #[inline]
     pub fn size(&self) -> u64 {
-        self.size
-    }
-}
-
-impl Drop for AttachedFile {
-    /// Release the host-side file handle via `OP_CLOSE`.
-    fn drop(&mut self) {
-        close(self.handle);
+        self.file.size_at_open()
     }
 }

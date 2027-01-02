@@ -19,6 +19,8 @@ hyperflux_fluxos::accept_unsupported!(
 );
 
 const BIG_SIZE: u64 = (20 << 20) + 123;
+/// FluxOS gets such a file as a whole when a program opens it.
+const SMALL_SIZE: u64 = 50_000;
 
 fn big_byte(position: u64) -> u8 {
     (position % 251) as u8
@@ -71,6 +73,48 @@ pub fn seeking() {
         kind_of(file.seek(SeekFrom::Current(-(BIG_SIZE as i64) - 11))),
         ErrorKind::InvalidInput
     );
+}
+
+/// Whatever FluxOS keeps of a file between two reads, each gets what is at its position.
+pub fn reads_of_any_size() {
+    let mut state = 1_u64;
+    let mut random = |below: u64| {
+        // xorshift64
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state % below
+    };
+    let mut on_stack = [0; 3000];
+    let mut on_heap = vec![0; 200_000];
+    for (path, size) in [("/files/big", BIG_SIZE), ("/files/small", SMALL_SIZE)] {
+        let mut file = File::open(path).unwrap();
+        let mut position = 0;
+        for _ in 0..3000 {
+            match random(8) {
+                // Most programs read on.
+                0..5 => {}
+                5 => position = random(size + 10),
+                6 => position = position.saturating_sub(random(100_000)),
+                _ => position += random(100_000),
+            }
+            file.seek(SeekFrom::Start(position)).unwrap();
+            let buffer = match random(3) {
+                0 => &mut on_stack[..random(3000) as usize + 1],
+                1 => &mut on_heap[..random(10_000) as usize + 1],
+                _ => &mut on_heap[..random(200_000) as usize + 1],
+            };
+            let read = file.read(buffer).unwrap();
+            assert_eq!(read == 0, position >= size, "at {position} of {path}");
+            assert!(
+                (position..)
+                    .zip(&buffer[..read])
+                    .all(|(i, &b)| b == big_byte(i))
+            );
+            position += read as u64;
+            assert!(read == 0 || position <= size);
+        }
+    }
 }
 
 pub fn metadata() {
@@ -134,7 +178,9 @@ pub fn directories() {
         assert_eq!(entry.metadata().unwrap().file_type(), file_type);
         assert_eq!(entry.path(), Path::new("/files").join(entry.file_name()));
         match entry.file_name().to_str().unwrap() {
-            "hello" | "empty" | "big" | "naïve [name]" => assert!(file_type.is_file()),
+            "hello" | "empty" | "big" | "small" | "growing" | "naïve [name]" => {
+                assert!(file_type.is_file())
+            }
             "deep" | "none" | "many" => assert!(file_type.is_dir()),
             _ => assert!(file_type.is_symlink(), "{entry:?}"),
         }
@@ -186,7 +232,8 @@ pub fn file_errors() {
             Err(error) => break error,
         }
     };
-    assert_eq!(open.len(), 256);
+    // Each vCPU can have a few that it has not told the host to close yet.
+    assert!((1000..=1024).contains(&open.len()), "{}", open.len());
     // The library has no `ErrorKind` for it.
     assert!(error.to_string().starts_with("too many open files"));
 }

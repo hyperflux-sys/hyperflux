@@ -25,6 +25,9 @@ Such a call writes its data and its response straight into the memory of the gue
 outlive the VM. So it holds a reference to that memory (`GuestMemory`), and a VM whose memory
 is to be used again first asks `AttachedDirState::close()` whether any call is still under
 way. If so, Fluxion's recycler keeps the VM until the call has ended.
+For a small file, leaving the VM costs the guest more than all that the host does. So an
+answer brings what the guest will probably ask next, and a new operation should do so too:
+see `OP_OPEN` and `OP_OPEN_LIST`. `AttachedDirState::calls()` counts the calls for tests.
 `Activating(core)` reserves placement until the backend completes the wake.
 The dataplane and the vCPU's own thread both change this state, so every transition
 is a compare-exchange from the state it was decided on. A plain store can erase a

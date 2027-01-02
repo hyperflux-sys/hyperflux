@@ -107,9 +107,18 @@ out of an attached directory, also through a symlink, fails with
 `ErrorKind::PermissionDenied`, even if it leads into another one. A directory cannot be
 opened as a file, not even to ask for its metadata.
 
-Files of the host can change while the guest reads them, like on a network filesystem.
-Every read leaves the VM, so read in large pieces, and do not ask for metadata that
-`read_dir` has already given.
+Files of the host can change while the guest reads them, like on a network filesystem. What a
+program reads, and the size that it gets, can be what an earlier read or the opening of the file
+has brought, if that ended less than a millisecond ago.
+
+Leaving the VM takes longer than reading a small file on the host, so FluxOS does it rarely:
+
+- A file of up to 64 KB takes one call: opening it brings the content, the metadata and the
+  end. A directory with up to 16 KB of names takes one call too.
+- A program that reads a larger file in small pieces, one after the other, gets them from
+  pieces of 64 KB. With a buffer of more than 32 KB on the heap, the host writes straight to
+  that buffer, which is best for large files.
+- Each `fs::metadata` is a call. Do not ask for what `read_dir` has already given.
 
 ## Network
 

@@ -36,6 +36,11 @@ early boot derives vCPU identity from the initial stack.
 - A file call (`attached_dir::Call`) is on the stack of its thread and belongs to the host
   until `wake_finished_calls` has marked it as finished. The thread may not leave before,
   whatever it sees in the response.
+- `file.rs` keeps what a call has brought beyond what the program wanted, until a millisecond
+  after the call, because others can change the file. One thread at a time has access to it.
+  The others do not wait, they ask the host.
+- Each vCPU has a list of small files that the program has closed. The next call of that vCPU
+  takes them along, whatever it is for.
 - Any wait uses up `park_permit`, also when the wake was meant for another one. A wake
   that has to outlast other waits needs a flag of its own. That is why an unpark also
   sets `unparked`, which only `thread::park` and its variants clear.
@@ -166,9 +171,9 @@ feature none of it is in a guest, and that must stay so: put new code, fields of
   After a vCPU has run a thread, a panic outside of threads uses that thread's variables.
 - `main` returning, or `exit`, ends the VM like returning from `entry!(main)` does, after
   the functions that are registered to run then. The host gets the exit status.
-- Of the code for `std`, only `src/fs.rs` and the text of one error in the library know
-  that files come from attached directories. Keep it so: another filesystem is to take
-  their place.
+- Of the code for `std`, only `src/fs.rs`, with the `File` from `src/file.rs`, and the text
+  of one error in the library know that files come from attached directories. Keep it so:
+  another filesystem is to take their place.
 - All threads have stacks of one size (`FLUXOS_THREAD_STACK_KB`). The library refuses to
   start a thread that asks for more.
 

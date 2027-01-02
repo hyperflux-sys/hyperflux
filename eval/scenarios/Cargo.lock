@@ -475,6 +475,7 @@ dependencies = [
  "kvm-ioctls",
  "libc",
  "serde",
+ "slab",
  "thiserror",
  "toml",
  "tracing",
