@@ -57,6 +57,7 @@ fn main() {
         ("packages with random numbers", random::packages),
         ("reading files", files::reading),
         ("seeking in files", files::seeking),
+        ("reads of any size", files::reads_of_any_size),
         ("metadata of files", files::metadata),
         ("symlinks", files::symlinks),
         ("directories", files::directories),

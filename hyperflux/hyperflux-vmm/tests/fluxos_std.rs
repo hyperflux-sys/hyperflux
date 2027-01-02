@@ -2,6 +2,7 @@
 //! `fluxos-std/guests`; the feature `std-guests` builds them.
 
 use std::fs;
+use std::io::Write;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
@@ -9,9 +10,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use goblin::elf::{Elf, sym::STB_GLOBAL};
 use hyperflux_vmm::control::TransitionError;
-use hyperflux_vmm::{AttachedDirSpec, ShutdownReason, VcpuState, VmConfig, VmOutput};
+use hyperflux_vmm::{AttachedDirSpec, ShutdownReason, VcpuState, Vm, VmConfig, VmOutput};
 
 mod common;
+use common::attached_dir::allow_many_files;
 use common::interactive::InteractiveVm;
 use common::{
     build_vm, init_tracing, load_avx2_guest_binary, load_guest_app_binary, load_std_guest_binary,
@@ -58,7 +60,9 @@ fn make_files(root: &Path) -> std::io::Result<[PathBuf; 2]> {
     fs::write(files.join("deep/er/file"), "deep")?;
     fs::write(other.join("hello"), "other")?;
     let big: Vec<u8> = (0..(20 << 20) + 123).map(|i| (i % 251) as u8).collect();
+    fs::write(files.join("small"), &big[..50_000])?;
     fs::write(files.join("big"), big)?;
+    fs::write(files.join("growing"), "")?;
     for number in 0..3000 {
         let name = format!("a file with number {number}");
         fs::write(files.join("many").join(&name), &name)?;
@@ -72,10 +76,18 @@ fn make_files(root: &Path) -> std::io::Result<[PathBuf; 2]> {
 
 /// What the guest `checks` expects.
 fn config_for_checks(num_vcpus: usize) -> VmConfig {
+    // It also finds out how many files it can open.
+    allow_many_files();
     VmConfig {
         env: [("GREETING", "hello world"), ("EMPTY", "")]
             .map(|(name, value)| (name.to_string(), value.to_string()))
             .to_vec(),
+        ..config_with_files(num_vcpus, &["first", "two words"])
+    }
+}
+
+fn config_with_files(num_vcpus: usize, args: &[&str]) -> VmConfig {
+    VmConfig {
         attached_dirs: ["files", "other"]
             .into_iter()
             .zip(&*FILES)
@@ -84,7 +96,7 @@ fn config_for_checks(num_vcpus: usize) -> VmConfig {
                 host_path: host_path.clone(),
             })
             .collect(),
-        ..config(num_vcpus, &["first", "two words"])
+        ..config(num_vcpus, args)
     }
 }
 
@@ -93,13 +105,17 @@ fn run(name: &str, config: VmConfig) -> VmOutput {
 }
 
 fn run_program(program: &[u8], config: VmConfig) -> VmOutput {
+    run_vm(program, config).0
+}
+
+fn run_vm(program: &[u8], config: VmConfig) -> (VmOutput, Vm) {
     init_tracing();
     let num_vcpus = config.num_vcpus;
     let mut vm = build_vm(program, config);
     for vcpu in 0..num_vcpus {
         vm.activate_on_core(vcpu, vcpu);
     }
-    vm.run().expect("run the VM")
+    (vm.run().expect("run the VM"), vm)
 }
 
 fn run_checks(num_vcpus: usize) {
@@ -152,6 +168,66 @@ fn std_checks_pass_on_1_vcpu() {
 #[test]
 fn std_checks_pass_on_4_vcpus() {
     run_checks(4);
+}
+
+/// Leaving the VM costs more than what the host then does for a small file. So a program gets
+/// what it will probably ask next with the answer to what it has asked.
+#[test]
+fn std_programs_rarely_leave_the_vm_for_files() {
+    let program = load_std_guest_binary("file_calls");
+    let calls = |arg| {
+        let (output, vm) = run_vm(&program, config_with_files(1, &[arg]));
+        assert!(
+            matches!(output.shutdown_reason, ShutdownReason::Halted),
+            "{arg} printed:\n{}",
+            output.serial_output
+        );
+        vm.attached_dir().calls()
+    };
+    // FluxOS asks again if the program was slow, for example because the machine is busy.
+    let few = |calls: u64| calls + calls / 5;
+    assert!((100..=few(100)).contains(&calls("whole-files")));
+    assert!((100..=few(100)).contains(&calls("directories")));
+    // 20 MB in pieces of 64 KB, although the program asks for 8 KB.
+    assert!((300..=1000).contains(&calls("small-pieces")));
+
+    // There are no more files open than FluxOS has memory for what comes with them.
+    allow_many_files();
+    assert!((1000..=5000).contains(&calls("many-open-files")));
+    // Each call can close four of them.
+    assert!((1000..=few(1250)).contains(&calls("closed-together")));
+}
+
+/// A program sees what the host writes to a file that it has open, also after it has been at
+/// its end.
+#[test]
+fn std_programs_see_a_file_grow() {
+    init_tracing();
+    let path = FILES[0].join("growing");
+    fs::write(&path, "start").unwrap();
+    let vm = InteractiveVm::boot_with_active_vcpus_and_config(
+        &load_std_guest_binary("file_calls"),
+        config_with_files(1, &["follow"]),
+        &[(0, 0)],
+    );
+    let mut content = "start".to_string();
+    for part in ["", " more", " and the end"] {
+        content.push_str(part);
+        // Writing all of it again would make the file empty for a moment.
+        let mut file = fs::File::options().append(true).open(&path).unwrap();
+        file.write_all(part.as_bytes()).unwrap();
+        let line = format!("content: {content}\n");
+        let printed = vm.wait_until(Duration::from_secs(10), |vm| {
+            // It gives up its core when it has nothing to do or waits for the disk.
+            if vm.control.vcpu_state(0) == VcpuState::Yielded {
+                vm.publish_wake(0, 0);
+            }
+            vm.serial_text().contains(&line)
+        });
+        assert!(printed, "no '{content}' in:\n{}", vm.serial_text());
+    }
+    let output = vm.finish();
+    assert!(!output.contains("PANIC"), "the guest crashed:\n{output}");
 }
 
 /// A poller also works without a network, for programs that only use its wakers.

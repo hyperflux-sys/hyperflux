@@ -32,6 +32,17 @@ pub fn heap_end() -> u64 {
     net_region_base(MEM_SIZE)
 }
 
+/// Lets this process have as many files open as the system allows, like the daemon does.
+pub fn allow_many_files() {
+    // SAFETY: both calls only use `limit`.
+    unsafe {
+        let mut limit: libc::rlimit = std::mem::zeroed();
+        assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit), 0);
+        limit.rlim_cur = limit.rlim_max;
+        assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &limit), 0);
+    }
+}
+
 /// A directory that is deleted at the end of the test.
 pub struct TempDir(PathBuf);
 
@@ -63,7 +74,9 @@ impl Drop for TempDir {
 #[derive(Debug)]
 pub struct Resp {
     pub error: AttachedDirError,
-    pub value: u64,
+    pub handle: u32,
+    pub len: u64,
+    pub at_end: bool,
     pub file_size: u64,
 }
 
@@ -71,7 +84,9 @@ impl From<AttachedDirResponse> for Resp {
     fn from(response: AttachedDirResponse) -> Self {
         Self {
             error: AttachedDirError::from_u32(response.error),
-            value: response.value,
+            handle: response.handle,
+            len: response.len.into(),
+            at_end: response.at_end != 0,
             file_size: response.file_size,
         }
     }
@@ -219,6 +234,6 @@ pub fn req_read(file_handle: u32, offset: u64, len: u64, gpa: u64) -> Request {
 
 pub fn req_close(file_handle: u32) -> Request {
     let mut request = Request::new(OP_CLOSE);
-    request.file_handle = file_handle;
+    request.close[0] = file_handle;
     request
 }

@@ -23,7 +23,7 @@
 //!
 //! - `attachments` is immutable after `AttachedDirState::new` returns; shared
 //!   via `Arc` across threads without a lock.
-//! - The `file_handles` mutex is held **only** to change or look up a slot, never during a
+//! - The `open_files` mutex is held **only** to change or look up a slot, never during a
 //!   system call. It is per VM.
 //!   A read holds a reference to the file, so a close at the same time cannot give the file
 //!   descriptor to another file before the read ends.
@@ -38,7 +38,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use hyperflux_common::attached_dir::{
@@ -46,11 +46,13 @@ use hyperflux_common::attached_dir::{
     AttachedDirCall, AttachedDirError, AttachedDirRequest, AttachedDirResponse, CallList,
     CallState, FILES_EVENT, FINISHED_CALLS_ADDR, FileKind, MAX_ATTACHED_DIRS, MAX_CHUNK_SIZE,
     MAX_FILE_HANDLES_PER_VM, MAX_LABEL_LEN, MAX_PATH_LEN, MAX_PENDING_CALLS, MIN_LIST_LEN,
-    OP_CLOSE, OP_FSTAT, OP_LIST, OP_LSTAT, OP_OPEN, OP_OPEN_DIR, OP_OPEN_LIST, OP_READ, OP_RESOLVE,
-    OP_STAT,
+    NO_HANDLE, OP_CLOSE, OP_FSTAT, OP_LIST, OP_LSTAT, OP_OPEN, OP_OPEN_DIR, OP_OPEN_LIST, OP_READ,
+    OP_RESOLVE, OP_STAT,
 };
 use hyperflux_common::host_events::{HOST_EVENTS_BASE, HostEvents};
 use hyperflux_common::layout::{net_region_base, stack_pd_boundary};
+
+use slab::Slab;
 
 use crate::host_call::{HostCall, OnFixedCore};
 use crate::host_tsc::host_tsc_now;
@@ -148,16 +150,8 @@ struct AttachmentEntry {
 /// What a file handle of the guest stands for.
 enum OpenFile {
     File(FoundFile),
-    Directory {
-        found: FoundFile,
-        /// Whether all entries have been read, so that the last call for them needs no wait.
-        ended: AtomicBool,
-    },
-    /// The directory that holds the attached directories.
-    Root {
-        /// Whether the guest has read the entries, which it does at once.
-        listed: AtomicBool,
-    },
+    /// The kernel keeps track of the entries that the guest has not got yet.
+    Directory(FoundFile),
 }
 
 struct FoundFile {
@@ -197,6 +191,8 @@ struct Operation {
     op_kind: u8,
     /// For the data that the guest gets.
     buffer: Buffer,
+    /// What the steps before have found out.
+    response: AttachedDirResponse,
     next: Step,
 }
 
@@ -218,7 +214,11 @@ enum Step {
         /// This many bytes are in the buffer.
         done: usize,
     },
-    List(Arc<OpenFile>),
+    List {
+        directory: Arc<OpenFile>,
+        /// `NO_HANDLE` if the guest does not know the directory yet.
+        handle: u32,
+    },
 }
 
 /// A part of the guest's heap.
@@ -253,7 +253,10 @@ enum Place {
 /// hypercalls without borrowing `&mut self` on the VM.
 pub struct AttachedDirState {
     attachments: Vec<AttachmentEntry>,
-    file_handles: Mutex<Vec<Option<Arc<OpenFile>>>>,
+    /// The files and directories that the guest has open, by their handles.
+    open_files: Mutex<Slab<Arc<OpenFile>>>,
+    /// How often the guest has rung.
+    calls: AtomicU64,
     /// The number of [`PendingCall`]s, and [`CLOSED`].
     pending: AtomicUsize,
     memory: Arc<GuestMemory>,
@@ -302,7 +305,8 @@ impl AttachedDirState {
         }
         Ok(Arc::new(Self {
             attachments,
-            file_handles: Mutex::new(Vec::new()),
+            open_files: Mutex::new(Slab::new()),
+            calls: AtomicU64::new(0),
             pending: AtomicUsize::new(0),
             memory,
             guest_mem_size,
@@ -324,6 +328,7 @@ impl AttachedDirState {
     /// This is the single entry point invoked from the IoOut dispatch arms. A guest
     /// that rings with the address of something that cannot be a call gets no response.
     pub fn handle_doorbell(self: &Arc<Self>, doorbell: &[u8], host_call: &mut dyn HostCall) {
+        self.calls.fetch_add(1, Ordering::Relaxed);
         let address = match <[u8; 4]>::try_from(doorbell) {
             Ok(address) => u64::from(u32::from_le_bytes(address)),
             Err(_) => ATTACHED_DIR_V1_CALL_ADDR,
@@ -347,6 +352,12 @@ impl AttachedDirState {
             return;
         }
 
+        if request.abi_version != ATTACHED_DIR_ABI_VERSION {
+            return self.answer(address, failed(AttachedDirError::InvalidArgument));
+        }
+        for handle in request.close {
+            self.close_file(handle);
+        }
         let mut operation = match self.operation(&request) {
             Ok(ControlFlow::Continue(operation)) => operation,
             Ok(ControlFlow::Break(response)) => return self.answer(address, response),
@@ -372,7 +383,12 @@ impl AttachedDirState {
         // Here and in `close`, each side changes the same value, so one of them sees the other.
         if self.pending.fetch_add(1, Ordering::AcqRel) >= MAX_PENDING_CALLS {
             self.pending.fetch_sub(1, Ordering::AcqRel);
-            return self.answer(address, in_state(CallState::Busy));
+            let response = match operation.op_kind {
+                // The file is open already. The guest can read it later.
+                OP_OPEN if operation.response.handle != NO_HANDLE => operation.response,
+                _ => in_state(CallState::Busy),
+            };
+            return self.answer(address, response);
         }
         // From here on, the call belongs to whoever has this.
         self.answer(address, in_state(CallState::Pending));
@@ -401,17 +417,18 @@ impl AttachedDirState {
         &self,
         req: &AttachedDirRequest,
     ) -> Result<ControlFlow<AttachedDirResponse, Operation>, AttachedDirError> {
-        if req.abi_version != ATTACHED_DIR_ABI_VERSION {
-            return Err(AttachedDirError::InvalidArgument);
+        let buffer = match req.op_kind {
+            OP_READ | OP_LIST | OP_OPEN_LIST | OP_RESOLVE => self.buffer(req)?,
+            OP_OPEN if req.len > 0 => self.buffer(req)?,
+            _ => Buffer { address: 0, len: 0 },
+        };
+        if matches!(req.op_kind, OP_LIST | OP_OPEN_LIST) && buffer.len < MIN_LIST_LEN {
+            return Err(AttachedDirError::BufferTooSmall);
         }
-        let mut buffer = Buffer { address: 0, len: 0 };
         let next = match req.op_kind {
             OP_OPEN_DIR => return self.find_label(req).map(ControlFlow::Break),
-            OP_CLOSE => return self.close_handle(req).map(ControlFlow::Break),
+            OP_CLOSE => return Ok(ControlFlow::Break(success())),
             OP_OPEN | OP_STAT | OP_LSTAT | OP_OPEN_LIST | OP_RESOLVE => {
-                if req.op_kind == OP_RESOLVE {
-                    buffer = self.buffer(req)?;
-                }
                 let path = self.path(req)?;
                 match self.place(req, &path)? {
                     Place::Root => {
@@ -430,27 +447,21 @@ impl AttachedDirState {
                 }
             }
             OP_FSTAT => Step::Describe(self.file_of(req)?),
-            OP_READ => {
-                buffer = self.buffer(req)?;
-                let (file, offset) = (self.file_of(req)?, req.offset);
-                Step::Read {
-                    file,
-                    offset,
-                    done: 0,
-                }
-            }
-            OP_LIST => {
-                buffer = self.buffer(req)?;
-                if buffer.len < MIN_LIST_LEN {
-                    return Err(AttachedDirError::BufferTooSmall);
-                }
-                Step::List(self.file_of(req)?)
-            }
+            OP_READ => Step::Read {
+                file: self.file_of(req)?,
+                offset: req.offset,
+                done: 0,
+            },
+            OP_LIST => Step::List {
+                directory: self.file_of(req)?,
+                handle: req.file_handle,
+            },
             _ => return Err(AttachedDirError::InvalidOpKind),
         };
         Ok(ControlFlow::Continue(Operation {
             op_kind: req.op_kind,
             buffer,
+            response: success(),
             next,
         }))
     }
@@ -466,42 +477,72 @@ impl AttachedDirState {
         if wait == Wait::Never && waiting_threads::test_gate_is_on() {
             return Err(Failure::WouldWait);
         }
-        let buffer = operation.buffer;
-        match &mut operation.next {
-            Step::LookUp { dir, path, flags } => {
-                let dir = &self.attachments[*dir];
-                let found = open_beneath(dir, path, *flags, wait)?;
-                self.found(operation.op_kind, dir, found, buffer, wait)
+        if let Step::LookUp { dir, path, flags } = &operation.next {
+            let dir = &self.attachments[*dir];
+            let found = open_beneath(dir, path, *flags, wait)?;
+            if let ControlFlow::Break(response) = self.found(operation, dir, found, wait)? {
+                return Ok(response);
             }
-            Step::Describe(file) => file.describe(wait),
-            Step::Read { file, offset, done } => {
-                self.read(file, *offset, done, buffer, wait, host_call)
-            }
-            Step::List(directory) => self.list(directory, buffer, wait),
         }
+        let Operation {
+            op_kind,
+            buffer,
+            response,
+            next,
+        } = operation;
+        match next {
+            Step::LookUp { .. } => unreachable!("the path has been looked up"),
+            Step::Describe(file) => return file.describe(wait),
+            Step::Read { file, offset, done } => {
+                match self.read(file, *offset, done, *buffer, wait, host_call) {
+                    Ok(at_end) => {
+                        response.len = *done as u32;
+                        response.at_end = at_end.into();
+                    }
+                    // The guest has its file. It gets the error when it reads.
+                    Err(Failure::Error(_)) if *op_kind == OP_OPEN => {}
+                    Err(failure) => return Err(failure),
+                }
+            }
+            Step::List { directory, handle } => {
+                *response = self.list(directory, *handle, *buffer, wait)?;
+            }
+        }
+        Ok(response.clone())
     }
 
-    /// Carries out an operation with a path, when the path has led to `found`.
+    /// Goes on with an operation with a path, when the path has led to `found`: returns the
+    /// response, or sets the next step.
     fn found(
         &self,
-        op_kind: u8,
+        operation: &mut Operation,
         dir: &AttachmentEntry,
         found: FoundFile,
-        buffer: Buffer,
         wait: Wait,
-    ) -> OpResult {
-        match op_kind {
+    ) -> Result<ControlFlow<AttachedDirResponse>, Failure> {
+        match operation.op_kind {
             OP_OPEN => {
                 let (file, metadata) = open_regular(&found)?;
                 let local = found.local;
+                let file = Arc::new(OpenFile::File(FoundFile { file, local }));
                 let mut response = describe(&metadata);
-                response.value = self.allocate_handle(OpenFile::File(FoundFile { file, local }))?;
-                Ok(response)
+                response.handle = self.add_file(file.clone())?;
+                let capacity = operation.buffer.len;
+                if capacity == 0 || metadata.len() > capacity as u64 {
+                    return Ok(ControlFlow::Break(response));
+                }
+                operation.response = response;
+                operation.next = Step::Read {
+                    file,
+                    offset: 0,
+                    done: 0,
+                };
             }
             OP_OPEN_LIST => {
-                let ended = AtomicBool::new(false);
-                let handle = self.allocate_handle(OpenFile::Directory { found, ended })?;
-                Ok(success(handle))
+                operation.next = Step::List {
+                    directory: Arc::new(OpenFile::Directory(found)),
+                    handle: NO_HANDLE,
+                };
             }
             OP_RESOLVE => {
                 let inside = path_beneath(dir, &found.file, wait)?;
@@ -510,10 +551,12 @@ impl AttachedDirState {
                     resolved.push(b'/');
                     resolved.extend(inside.as_os_str().as_bytes());
                 }
-                Ok(self.copy_to_guest(buffer, &resolved)?)
+                let response = self.copy_to_guest(operation.buffer, &resolved)?;
+                return Ok(ControlFlow::Break(response));
             }
-            _ => Ok(describe(&found.file.metadata()?)),
+            _ => return Ok(ControlFlow::Break(describe(&found.file.metadata()?))),
         }
+        Ok(ControlFlow::Continue(()))
     }
 
     /// Carries out an operation whose path leads to the directory of all attached ones.
@@ -524,16 +567,24 @@ impl AttachedDirState {
     ) -> Result<AttachedDirResponse, AttachedDirError> {
         match op_kind {
             OP_OPEN => Err(AttachedDirError::IsDirectory),
-            OP_OPEN_LIST => self
-                .allocate_handle(OpenFile::Root {
-                    listed: AtomicBool::new(false),
-                })
-                .map(success),
+            OP_OPEN_LIST => {
+                // Even the smallest buffer has room for all of them.
+                const _: () = assert!(MAX_ATTACHED_DIRS * (3 + MAX_LABEL_LEN) <= MIN_LIST_LEN);
+                let labels = self.attachments.iter().map(|dir| dir.label.as_bytes());
+                let entries: Vec<u8> = labels
+                    .flat_map(|label| entry(FileKind::Directory, label))
+                    .collect();
+                let mut response = self.copy_to_guest(buffer, &entries)?;
+                response.at_end = 1;
+                Ok(response)
+            }
             OP_RESOLVE => self.copy_to_guest(buffer, b"/"),
             _ => Ok(describe_root()),
         }
     }
 
+    /// Fills the rest of the buffer, which has `done` bytes. Tells whether the file is known to
+    /// end there.
     fn read(
         &self,
         open_file: &OpenFile,
@@ -542,7 +593,7 @@ impl AttachedDirState {
         buffer: Buffer,
         wait: Wait,
         host_call: &mut dyn HostCall,
-    ) -> OpResult {
+    ) -> Result<bool, Failure> {
         let OpenFile::File(found) = open_file else {
             return Err(AttachedDirError::IsDirectory.into());
         };
@@ -551,44 +602,48 @@ impl AttachedDirState {
                 self.memory.at(buffer.address + *done as u64),
                 (buffer.len - *done).min(READ_STEP),
             );
-            let offset = offset.saturating_add(*done as u64);
+            // No file is that large. To the kernel, -1 would be the current position.
+            let Ok(offset) = i64::try_from(offset.saturating_add(*done as u64)) else {
+                return Ok(true);
+            };
             // SAFETY: this part of the buffer is in the memory of the guest.
             match unsafe { read_at(&found.file, offset, rest, wait) } {
-                Ok(0) => break,
+                Ok(0) => return Ok(true),
                 Ok(read) => *done += read,
                 // The data is not in memory. On some filesystems, this always fails.
                 Err(_) if wait == Wait::Never => return Err(Failure::WouldWait),
-                Err(_) if *done > 0 => break,
+                Err(_) if *done > 0 => return Ok(false),
                 Err(error) => return Err(error.into()),
             }
             if *done < buffer.len {
                 host_call.step()?;
             }
         }
-        Ok(success(*done as u64))
+        // To ask for the size never waits, and unlike one more read it does not make the kernel
+        // fetch what comes next.
+        let end = offset.saturating_add(*done as u64);
+        Ok(found.local && found.file.metadata()?.len() <= end)
     }
 
-    fn list(&self, open_file: &OpenFile, buffer: Buffer, wait: Wait) -> OpResult {
-        match open_file {
-            OpenFile::File(_) => Err(AttachedDirError::NotDirectory.into()),
-            OpenFile::Root { listed } if listed.swap(true, Ordering::Relaxed) => Ok(success(0)),
-            OpenFile::Root { .. } => {
-                // Even the smallest buffer has room for all of them.
-                const _: () = assert!(MAX_ATTACHED_DIRS * (3 + MAX_LABEL_LEN) <= MIN_LIST_LEN);
-                let labels = self.attachments.iter().map(|dir| dir.label.as_bytes());
-                let entries: Vec<u8> = labels
-                    .flat_map(|label| entry(FileKind::Directory, label))
-                    .collect();
-                Ok(self.copy_to_guest(buffer, &entries)?)
-            }
-            OpenFile::Directory { ended, .. } if ended.load(Ordering::Relaxed) => Ok(success(0)),
-            // No system call reads a directory only if that needs no wait.
-            OpenFile::Directory { .. } if wait == Wait::Never => Err(Failure::WouldWait),
-            OpenFile::Directory { found, ended } => {
-                let entries = read_entries(&found.file, buffer.len.min(MAX_LIST_LEN), ended)?;
-                Ok(self.copy_to_guest(buffer, &entries)?)
-            }
+    /// Writes the next entries of the directory to the buffer. Only at the end of them, the
+    /// guest has no handle afterwards.
+    fn list(&self, open_file: &Arc<OpenFile>, handle: u32, buffer: Buffer, wait: Wait) -> OpResult {
+        let OpenFile::Directory(found) = &**open_file else {
+            return Err(AttachedDirError::NotDirectory.into());
+        };
+        // No system call reads a directory only if that needs no wait.
+        if wait == Wait::Never {
+            return Err(Failure::WouldWait);
         }
+        let (entries, at_end) = read_entries(&found.file, buffer.len.min(MAX_LIST_LEN))?;
+        let mut response = self.copy_to_guest(buffer, &entries)?;
+        response.at_end = at_end.into();
+        match handle {
+            _ if at_end => self.close_file(handle),
+            NO_HANDLE => response.handle = self.add_file(open_file.clone())?,
+            _ => response.handle = handle,
+        }
+        Ok(response)
     }
 
     fn find_label(
@@ -603,27 +658,38 @@ impl AttachedDirState {
             return Err(AttachedDirError::InvalidLabel);
         }
         let index = self.index_of(&label);
-        let index = index.ok_or(AttachedDirError::LabelNotFound)?;
-        Ok(success(index as u64))
+        let mut response = success();
+        response.handle = index.ok_or(AttachedDirError::LabelNotFound)? as u32;
+        Ok(response)
     }
 
-    fn close_handle(
-        &self,
-        req: &AttachedDirRequest,
-    ) -> Result<AttachedDirResponse, AttachedDirError> {
-        let file = self
-            .file_handles
-            .lock()
-            .unwrap()
-            .get_mut(req.file_handle as usize)
-            .and_then(Option::take)
-            .ok_or(AttachedDirError::InvalidHandle)?;
+    /// Closes a file or a directory of the guest, if it has one with this handle.
+    fn close_file(&self, handle: u32) {
+        if handle == NO_HANDLE {
+            return;
+        }
+        let file = self.open_files.lock().unwrap().try_remove(handle as usize);
         // `close(2)` runs when the last reference to the file goes. The guest need not wait for
         // that.
-        if file.is_slow_to_close() {
+        if let Some(file) = file
+            && file.is_slow_to_close()
+        {
             let _ = waiting_threads::run(move || drop(file));
         }
-        Ok(success(0))
+    }
+
+    fn add_file(&self, file: Arc<OpenFile>) -> Result<u32, AttachedDirError> {
+        let mut files = self.open_files.lock().unwrap();
+        if files.len() == MAX_FILE_HANDLES_PER_VM {
+            return Err(AttachedDirError::HandleTableFull);
+        }
+        Ok(files.insert(file) as u32)
+    }
+
+    fn file_of(&self, req: &AttachedDirRequest) -> Result<Arc<OpenFile>, AttachedDirError> {
+        let files = self.open_files.lock().unwrap();
+        let file = files.get(req.file_handle as usize).cloned();
+        file.ok_or(AttachedDirError::InvalidHandle)
     }
 
     // ── What a request refers to ────────────────────────────────────────────
@@ -728,34 +794,9 @@ impl AttachedDirState {
         // SAFETY: the buffer is in the memory of the guest. The guest can use it at the same
         // time, so no reference to it is made.
         unsafe { destination.copy_from_nonoverlapping(bytes.as_ptr(), bytes.len()) };
-        Ok(success(bytes.len() as u64))
-    }
-
-    // ── Handle-table primitives ─────────────────────────────────────
-
-    fn file_of(&self, req: &AttachedDirRequest) -> Result<Arc<OpenFile>, AttachedDirError> {
-        let files = self.file_handles.lock().unwrap();
-        let slot = files.get(req.file_handle as usize);
-        slot.cloned()
-            .flatten()
-            .ok_or(AttachedDirError::InvalidHandle)
-    }
-
-    fn allocate_handle(&self, file: OpenFile) -> Result<u64, AttachedDirError> {
-        let file = Some(Arc::new(file));
-        let mut files = self.file_handles.lock().unwrap();
-        let index = match files.iter().position(Option::is_none) {
-            Some(index) => {
-                files[index] = file;
-                index
-            }
-            None if files.len() < MAX_FILE_HANDLES_PER_VM => {
-                files.push(file);
-                files.len() - 1
-            }
-            None => return Err(AttachedDirError::HandleTableFull),
-        };
-        Ok(index as u64)
+        let mut response = success();
+        response.len = bytes.len() as u32;
+        Ok(response)
     }
 
     // ── Inspection helpers (for tests / debug) ─────────────────────────────
@@ -763,6 +804,11 @@ impl AttachedDirState {
     /// Number of attached directories. Used by smoke tests.
     pub fn attachment_count(&self) -> usize {
         self.attachments.len()
+    }
+
+    /// How many calls the guest has made.
+    pub fn calls(&self) -> u64 {
+        self.calls.load(Ordering::Relaxed)
     }
 
     /// Labels in attachment order. Returned by-value because `OwnedFd` is
@@ -793,16 +839,16 @@ fn open_dirfd(path: &Path) -> io::Result<OwnedFd> {
 
 type OpResult = Result<AttachedDirResponse, Failure>;
 
-fn success(value: u64) -> AttachedDirResponse {
-    AttachedDirResponse::new(AttachedDirError::Ok, value)
+fn success() -> AttachedDirResponse {
+    failed(AttachedDirError::Ok)
 }
 
 fn failed(error: AttachedDirError) -> AttachedDirResponse {
-    AttachedDirResponse::new(error, 0)
+    AttachedDirResponse::new(error)
 }
 
 fn in_state(state: CallState) -> AttachedDirResponse {
-    let mut response = success(0);
+    let mut response = success();
     response.state = state as u8;
     response
 }
@@ -935,33 +981,20 @@ fn is_local(filesystem: &libc::statfs) -> bool {
 }
 
 impl OpenFile {
-    fn is_local(&self) -> bool {
-        match self {
-            Self::Root { .. } => true,
-            Self::File(found) | Self::Directory { found, .. } => found.local,
-        }
-    }
-
     fn is_slow_to_close(&self) -> bool {
-        match self {
-            Self::Root { .. } => false,
-            Self::File(found) | Self::Directory { found, .. } => {
-                // If a file was deleted while it was open, the kernel frees its space on the
-                // disk when nobody has it open any more.
-                let is_deleted = || found.file.metadata().is_ok_and(|file| file.nlink() == 0);
-                !found.local || is_deleted()
-            }
-        }
+        let (Self::File(found) | Self::Directory(found)) = self;
+        // If a file was deleted while it was open, the kernel frees its space on the disk when
+        // nobody has it open any more.
+        let is_deleted = || found.file.metadata().is_ok_and(|file| file.nlink() == 0);
+        !found.local || is_deleted()
     }
 
     fn describe(&self, wait: Wait) -> OpResult {
-        match self {
-            Self::Root { .. } => Ok(describe_root()),
-            _ if wait == Wait::Never && !self.is_local() => Err(Failure::WouldWait),
-            Self::File(found) | Self::Directory { found, .. } => {
-                Ok(describe(&found.file.metadata()?))
-            }
+        let (Self::File(found) | Self::Directory(found)) = self;
+        if wait == Wait::Never && !found.local {
+            return Err(Failure::WouldWait);
         }
+        Ok(describe(&found.file.metadata()?))
     }
 }
 
@@ -1031,7 +1064,7 @@ fn open_regular(found: &FoundFile) -> Result<(File, Metadata), Failure> {
 /// `destination` must be memory that the kernel may write to.
 unsafe fn read_at(
     file: &File,
-    offset: u64,
+    offset: i64,
     destination: *mut [u8],
     wait: Wait,
 ) -> io::Result<usize> {
@@ -1048,10 +1081,7 @@ unsafe fn read_at(
     };
     repeat(wait, || {
         // SAFETY: the caller guarantees it.
-        unsafe {
-            let offset = offset as libc::off_t;
-            libc::preadv2(file.as_raw_fd(), &part, 1, offset, flags) as libc::c_long
-        }
+        unsafe { libc::preadv2(file.as_raw_fd(), &part, 1, offset, flags) as libc::c_long }
     })
 }
 
@@ -1072,7 +1102,7 @@ fn describe(metadata: &Metadata) -> AttachedDirResponse {
     let modified_ns =
         i128::from(metadata.mtime()) * 1_000_000_000 + i128::from(metadata.mtime_nsec());
 
-    let mut response = success(0);
+    let mut response = success();
     response.kind = kind_of(metadata) as u8;
     if metadata.is_file() {
         response.file_size = metadata.len();
@@ -1082,12 +1112,12 @@ fn describe(metadata: &Metadata) -> AttachedDirResponse {
 }
 
 fn describe_root() -> AttachedDirResponse {
-    let mut response = success(0);
+    let mut response = success();
     response.kind = FileKind::Directory as u8;
     response
 }
 
-/// An entry in the format of `OP_LIST`. No filesystem has names of 64 KB.
+/// An entry in the format of `OP_OPEN_LIST`. No filesystem has names of 64 KB.
 fn entry(kind: FileKind, name: &[u8]) -> Vec<u8> {
     let mut entry = vec![kind as u8];
     entry.extend((name.len() as u16).to_le_bytes());
@@ -1099,9 +1129,9 @@ fn entry(kind: FileKind, name: &[u8]) -> Vec<u8> {
 /// own for them, and a guest can have many calls at a time.
 const MAX_LIST_LEN: usize = 256 * 1024;
 
-/// Reads the next entries of `directory`, at most `capacity` bytes of them, and sets `ended`
-/// if there are no more. This can wait.
-fn read_entries(directory: &File, capacity: usize, ended: &AtomicBool) -> io::Result<Vec<u8>> {
+/// Reads the next entries of `directory`, at most `capacity` bytes of them, and tells whether
+/// these are the last ones. This can wait.
+fn read_entries(directory: &File, capacity: usize) -> io::Result<(Vec<u8>, bool)> {
     // Offsets in `struct linux_dirent64`.
     const RECORD_LEN: usize = 16;
     const TYPE: usize = 18;
@@ -1124,10 +1154,7 @@ fn read_entries(directory: &File, capacity: usize, ended: &AtomicBool) -> io::Re
             )
         });
         let len = match read {
-            Ok(0) => {
-                ended.store(true, Ordering::Relaxed);
-                break;
-            }
+            Ok(0) => return Ok((entries, true)),
             Ok(len) => len,
             // The next call fails again, or has room for a very long name.
             Err(_) if !entries.is_empty() => break,
@@ -1163,7 +1190,7 @@ fn read_entries(directory: &File, capacity: usize, ended: &AtomicBool) -> io::Re
             entries.extend(entry(kind, name.to_bytes()));
         }
     }
-    Ok(entries)
+    Ok((entries, false))
 }
 
 /// Where `file` is in `dir`, without symlinks.

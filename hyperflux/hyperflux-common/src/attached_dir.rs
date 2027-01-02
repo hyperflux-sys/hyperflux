@@ -12,6 +12,10 @@
 //! [`FINISHED_CALLS_ADDR`] and raises [`FILES_EVENT`] in [`crate::host_events`]. Until
 //! then, the call, its path and its buffer have to stay where they are.
 //!
+//! Ringing costs a guest more than the work for a small file. So an answer also has what the
+//! guest will probably ask next: the content of a small file comes with its handle, the
+//! entries of a directory come at once, and the host says when they end.
+//!
 //! Directories are read-only. A path never leads out of an attached directory,
 //! not through `..` and not through a symlink.
 //!
@@ -31,7 +35,7 @@ pub const ATTACHED_DIR_PORT: u16 = 0x540;
 ///
 /// The host rejects requests whose `abi_version` field differs from this value
 /// with `AttachedDirError::InvalidArgument`. Orthogonal to `CONTROL_PLANE_ABI_VERSION`.
-pub const ATTACHED_DIR_ABI_VERSION: u32 = 4;
+pub const ATTACHED_DIR_ABI_VERSION: u32 = 5;
 
 /// Where guests built for ABI version 1 have their only call. They ring with one
 /// byte instead of an address. The host answers them with an error; without an
@@ -55,7 +59,10 @@ pub const FILES_EVENT: usize = 0;
 pub const MAX_ATTACHED_DIRS: usize = 4;
 
 /// Maximum number of files and directories that a VM has open at a time.
-pub const MAX_FILE_HANDLES_PER_VM: usize = 256;
+pub const MAX_FILE_HANDLES_PER_VM: usize = 1024;
+
+/// How many files a guest can close with a call.
+pub const MAX_CLOSES_PER_CALL: usize = 4;
 
 /// Maximum attached-directory label length in bytes (1–32, ASCII `[a-zA-Z0-9_-]`).
 pub const MAX_LABEL_LEN: usize = 32;
@@ -63,7 +70,7 @@ pub const MAX_LABEL_LEN: usize = 32;
 /// Maximum path length in bytes.
 pub const MAX_PATH_LEN: usize = 2000;
 
-/// Maximum bytes per single `OP_READ` or `OP_LIST` (16 MiB).
+/// Maximum size of a buffer (16 MiB).
 ///
 /// Reads larger than this are split by the guest-side library. Keeps the
 /// VMEXIT handler duration at ~1–2 ms on typical host RAM bandwidth.
@@ -72,7 +79,7 @@ pub const MAX_CHUNK_SIZE: usize = 16 * 1024 * 1024;
 /// Maximum number of calls of a VM that are [`CallState::Pending`] at a time.
 pub const MAX_PENDING_CALLS: usize = 256;
 
-/// The smallest buffer for `OP_LIST`: what the kernel of the host needs for an entry
+/// The smallest buffer for the entries of a directory: what the kernel of the host needs for an entry
 /// whose name has 255 bytes, rounded up to a multiple of 8. A longer name, which only
 /// few filesystems have, fails with `InvalidArgument` if the buffer is too small.
 pub const MIN_LIST_LEN: usize = 280;
@@ -87,28 +94,36 @@ pub const MIN_LIST_LEN: usize = 280;
 //   directory `/` holds the attached directories under their labels.
 //
 // An operation that returns data writes it to the `len` bytes at `buffer`, which must be
-// in the guest's heap. `value` is the number of bytes that it has written.
+// in the guest's heap. `len` of the response is the number of bytes that it has written.
+//
+// Every operation first closes the handles in `close`, also if it then fails or is
+// `CallState::Busy`.
 
 /// A `dir_handle` that leaves it to the path to name the attached directory.
 pub const ANY_DIR: u8 = u8::MAX;
 
+/// Stands for no file or directory.
+pub const NO_HANDLE: u32 = u32::MAX;
+
 /// Finds an attached directory. `path` is its label.
 ///
-/// `value` is its `dir_handle`, which stays the same as long as the VM lives.
+/// `handle` is its `dir_handle`, which stays the same as long as the VM lives.
 pub const OP_OPEN_DIR: u8 = 1;
 
 /// Opens the regular file `path`.
 ///
-/// `value` is its `file_handle`; `kind`, `file_size` and `modified_ns` are set.
+/// `handle` is its `file_handle`; `kind`, `file_size` and `modified_ns` are set. If a file of
+/// this size fits into `buffer`, the operation also does what `OP_READ` at offset 0 does.
+/// Otherwise, or if the host cannot read it, `len` is 0 and `at_end` is not set.
 pub const OP_OPEN: u8 = 2;
 
 /// Reads up to `len` (≤ `MAX_CHUNK_SIZE`) bytes at `offset` from `file_handle` to `buffer`.
 ///
-/// `value` is 0 only at the end of the file. It can be less than `len` before the end, if
-/// the host has the next bytes not in memory.
+/// `len` can be smaller than asked for before the end of the file, but only at the end it is
+/// 0. `at_end` is set if the host knows that the file ends after these bytes.
 pub const OP_READ: u8 = 3;
 
-/// Closes `file_handle`, which is a file or a directory.
+/// Does nothing but close the handles in `close`.
 pub const OP_CLOSE: u8 = 4;
 
 /// Describes `path`, following symlinks: `kind`, `file_size`, `modified_ns`.
@@ -120,14 +135,19 @@ pub const OP_LSTAT: u8 = 6;
 /// Like `OP_STAT`, for the open file `file_handle`.
 pub const OP_FSTAT: u8 = 7;
 
-/// Opens the directory `path` for `OP_LIST`. `value` is its `file_handle`.
+/// Opens the directory `path` and writes its first entries to `buffer`, which has at least
+/// `MIN_LIST_LEN` bytes.
+///
+/// `at_end` is set if these are all. Otherwise `handle` is the `file_handle` for `OP_LIST`.
+///
+/// An entry has the [`FileKind`] (1 byte), the length of the name (2 bytes, little-endian),
+/// and the name. `.` and `..` are left out.
 pub const OP_OPEN_LIST: u8 = 8;
 
-/// Writes the next entries of the directory `file_handle` to `buffer`, at most `len`
-/// (≥ `MIN_LIST_LEN`) bytes.
+/// Writes the next entries of the directory `file_handle` to `buffer`, like `OP_OPEN_LIST`.
 ///
-/// `value` is 0 at the end of the directory. An entry has the [`FileKind`] (1 byte), the
-/// length of the name (2 bytes, little-endian), and the name. `.` and `..` are left out.
+/// `at_end` is set if these are the last ones. There can be none. The host has then closed the
+/// directory.
 pub const OP_LIST: u8 = 9;
 
 /// Resolves all symlinks, `.` and `..` of `path`, which must exist, and writes the result to
@@ -288,7 +308,8 @@ pub struct AttachedDir {
 
 // ── Calls ──────────────────────────────────────────────────────────────
 
-/// What the guest asks for. Fields that the operation does not use are zero.
+/// What the guest asks for. Fields that the operation does not use have the value from
+/// [`AttachedDirRequest::new`].
 #[derive(Debug, Clone)]
 #[repr(C)]
 pub struct AttachedDirRequest {
@@ -306,7 +327,9 @@ pub struct AttachedDirRequest {
     /// Address of the buffer.
     pub buffer: u64,
     pub offset: u64,
-    pub _reserved: [u64; 3],
+    /// Files and directories that the guest does not need any more, or [`NO_HANDLE`].
+    pub close: [u32; MAX_CLOSES_PER_CALL],
+    pub _reserved: u64,
 }
 
 impl AttachedDirRequest {
@@ -322,12 +345,14 @@ impl AttachedDirRequest {
             len: 0,
             buffer: 0,
             offset: 0,
-            _reserved: [0; 3],
+            close: [NO_HANDLE; MAX_CLOSES_PER_CALL],
+            _reserved: 0,
         }
     }
 }
 
-/// What the host answers. Fields that the operation does not set are zero.
+/// What the host answers. Fields that the operation does not set have the value from
+/// [`AttachedDirResponse::new`].
 #[derive(Debug, Clone)]
 #[repr(C)]
 pub struct AttachedDirResponse {
@@ -337,9 +362,12 @@ pub struct AttachedDirResponse {
     pub state: u8,
     /// A [`FileKind`].
     pub kind: u8,
-    pub _reserved: u16,
-    /// A handle or a number of bytes; see the operation.
-    pub value: u64,
+    /// Whether nothing comes after the data: 1 or 0.
+    pub at_end: u8,
+    pub _reserved: u8,
+    pub handle: u32,
+    /// The number of bytes that the host has written to the buffer.
+    pub len: u32,
     /// Size of a regular file in bytes.
     pub file_size: u64,
     /// Time of the last change in nanoseconds since 1970, 0 if it was earlier.
@@ -348,13 +376,15 @@ pub struct AttachedDirResponse {
 
 impl AttachedDirResponse {
     #[inline]
-    pub const fn new(error: AttachedDirError, value: u64) -> Self {
+    pub const fn new(error: AttachedDirError) -> Self {
         Self {
             error: error as u32,
             state: CallState::Done as u8,
             kind: 0,
+            at_end: 0,
             _reserved: 0,
-            value,
+            handle: NO_HANDLE,
+            len: 0,
             file_size: 0,
             modified_ns: 0,
         }
@@ -378,7 +408,7 @@ impl AttachedDirCall {
     pub const fn new(op_kind: u8) -> Self {
         Self {
             request: AttachedDirRequest::new(op_kind),
-            response: AttachedDirResponse::new(AttachedDirError::HostIoError, 0),
+            response: AttachedDirResponse::new(AttachedDirError::HostIoError),
             next: AtomicU64::new(0),
             guest_data: AtomicU64::new(0),
         }
@@ -452,12 +482,15 @@ const _: () = {
     assert!(offset_of!(AttachedDirRequest, len) == 20);
     assert!(offset_of!(AttachedDirRequest, buffer) == 24);
     assert!(offset_of!(AttachedDirRequest, offset) == 32);
+    assert!(offset_of!(AttachedDirRequest, close) == 40);
 
     assert!(size_of::<AttachedDirResponse>() == 32);
     assert!(offset_of!(AttachedDirResponse, error) == 0);
     assert!(offset_of!(AttachedDirResponse, state) == 4);
     assert!(offset_of!(AttachedDirResponse, kind) == 5);
-    assert!(offset_of!(AttachedDirResponse, value) == 8);
+    assert!(offset_of!(AttachedDirResponse, at_end) == 6);
+    assert!(offset_of!(AttachedDirResponse, handle) == 8);
+    assert!(offset_of!(AttachedDirResponse, len) == 12);
     assert!(offset_of!(AttachedDirResponse, file_size) == 16);
     assert!(offset_of!(AttachedDirResponse, modified_ns) == 24);
 

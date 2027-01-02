@@ -1,7 +1,7 @@
 //! Files are read-only: every change fails with `ErrorKind::ReadOnlyFilesystem`, as
 //! on any system for a filesystem that is mounted like this.
 
-use crate::ffi::OsString;
+use crate::ffi::{OsString, c_void};
 use crate::fmt;
 use crate::fs::TryLockError;
 use crate::io::{self, BorrowedCursor, IoSlice, IoSliceMut, SeekFrom};
@@ -20,17 +20,23 @@ fn path_bytes(path: &Path) -> &[u8] {
     path.as_os_str().as_encoded_bytes()
 }
 
-/// An open file or directory.
+// Files
+
+/// An open file.
 #[derive(Debug)]
-struct Handle(u32);
+struct Handle(*mut c_void);
+
+// SAFETY: FluxOS lets all threads use it at once.
+unsafe impl Send for Handle {}
+// SAFETY: as above.
+unsafe impl Sync for Handle {}
 
 impl Drop for Handle {
     fn drop(&mut self) {
-        abi::fluxos_close(self.0);
+        // SAFETY: nobody uses it any more.
+        unsafe { abi::fluxos_file_close(self.0) }
     }
 }
-
-// Files
 
 #[derive(Debug)]
 pub struct File {
@@ -47,8 +53,9 @@ impl File {
             return Err(io::Error::from_raw_os_error(abi::ERROR_INVALID_INPUT));
         }
         let path = path_bytes(path);
+        let mut handle = crate::ptr::null_mut();
         // SAFETY: the pointer and the length are those of a slice.
-        let handle = cvt(unsafe { abi::fluxos_file_open(path.as_ptr(), path.len()) })?;
+        cvt(unsafe { abi::fluxos_file_open(path.as_ptr(), path.len(), &mut handle) })?;
         Ok(File {
             handle: Handle(handle),
             position: AtomicU64::new(0),
@@ -366,8 +373,8 @@ pub fn readlink(_path: &Path) -> io::Result<PathBuf> {
 
 pub struct ReadDir {
     root: Arc<PathBuf>,
-    /// `None` after the last entry.
-    handle: Option<Handle>,
+    /// Has the entries after those in `buffer`, or is `NO_DIRECTORY`.
+    rest: u32,
     buffer: Vec<u8>,
     /// Where the next entry starts in `buffer`.
     next: usize,
@@ -376,30 +383,49 @@ pub struct ReadDir {
 const READ_DIR_BUFFER_SIZE: usize = 16 * 1024;
 
 pub fn readdir(path: &Path) -> io::Result<ReadDir> {
-    let root = Arc::new(path.to_path_buf());
+    let mut directory = ReadDir {
+        root: Arc::new(path.to_path_buf()),
+        rest: abi::NO_DIRECTORY,
+        buffer: Vec::with_capacity(READ_DIR_BUFFER_SIZE),
+        next: 0,
+    };
     let path = path_bytes(path);
     // SAFETY: the pointer and the length are those of a slice.
-    let handle = cvt(unsafe { abi::fluxos_dir_open(path.as_ptr(), path.len()) })?;
-    Ok(ReadDir {
-        root,
-        handle: Some(Handle(handle)),
-        buffer: Vec::new(),
-        next: 0,
-    })
+    directory.fill_buffer(|rest, buffer, len| unsafe {
+        abi::fluxos_dir_open(path.as_ptr(), path.len(), buffer, len, rest)
+    })?;
+    Ok(directory)
 }
 
 impl ReadDir {
-    fn fill_buffer(&mut self, handle: &Handle) -> io::Result<()> {
+    /// `fill` gets `rest` and the buffer, and returns how many bytes it has written.
+    fn fill_buffer(
+        &mut self,
+        fill: impl FnOnce(&mut u32, *mut u8, usize) -> i32,
+    ) -> io::Result<()> {
         self.next = 0;
         self.buffer.clear();
-        self.buffer.reserve_exact(READ_DIR_BUFFER_SIZE);
-        // SAFETY: the capacity can be written, and FluxOS has written what it returns.
-        unsafe {
-            let (buffer, capacity) = (self.buffer.as_mut_ptr(), self.buffer.capacity());
-            let len = cvt(abi::fluxos_dir_read(handle.0, buffer, capacity))?;
-            self.buffer.set_len(len as usize);
-        }
+        let len = cvt(fill(
+            &mut self.rest,
+            self.buffer.as_mut_ptr(),
+            self.buffer.capacity(),
+        ))?;
+        // SAFETY: FluxOS has written what it returns.
+        unsafe { self.buffer.set_len(len as usize) };
         Ok(())
+    }
+
+    fn close(&mut self) {
+        if self.rest != abi::NO_DIRECTORY {
+            abi::fluxos_dir_close(self.rest);
+            self.rest = abi::NO_DIRECTORY;
+        }
+    }
+}
+
+impl Drop for ReadDir {
+    fn drop(&mut self) {
+        self.close();
     }
 }
 
@@ -407,17 +433,19 @@ impl Iterator for ReadDir {
     type Item = io::Result<DirEntry>;
 
     fn next(&mut self) -> Option<io::Result<DirEntry>> {
-        if self.next == self.buffer.len() {
-            // Dropping the handle on an error keeps a loop that skips errors from
-            // running forever.
-            let handle = self.handle.take()?;
-            if let Err(error) = self.fill_buffer(&handle) {
-                return Some(Err(error));
-            }
-            if self.buffer.is_empty() {
+        while self.next == self.buffer.len() {
+            if self.rest == abi::NO_DIRECTORY {
                 return None;
             }
-            self.handle = Some(handle);
+            // SAFETY: the buffer can be written.
+            let filled = self.fill_buffer(|rest, buffer, len| unsafe {
+                abi::fluxos_dir_read(rest, buffer, len)
+            });
+            if let Err(error) = filled {
+                // Otherwise a loop that skips errors would run forever.
+                self.close();
+                return Some(Err(error));
+            }
         }
 
         let entry = &self.buffer[self.next..];

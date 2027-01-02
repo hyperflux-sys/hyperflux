@@ -294,49 +294,79 @@ fn value_or_error(result: Result<usize, fs::Error>) -> i32 {
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn fluxos_file_open(path: *const u8, len: usize) -> i32 {
+unsafe extern "C" fn fluxos_file_open(
+    path: *const u8,
+    len: usize,
+    file: *mut *mut fs::File,
+) -> i32 {
     let path = unsafe { core::slice::from_raw_parts(path, len) };
-    value_or_error(fs::open(path).map(|handle| handle as usize))
+    value_or_error(fs::open(path).map(|opened| {
+        unsafe { file.write(Box::into_raw(Box::new(opened))) };
+        0
+    }))
 }
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn fluxos_file_read(
-    file: u32,
+    file: *const fs::File,
     buffer: *mut MaybeUninit<u8>,
     len: usize,
     offset: u64,
 ) -> i32 {
     let buffer = unsafe { core::slice::from_raw_parts_mut(buffer, len) };
-    value_or_error(fs::read_at(file, buffer, offset))
+    value_or_error(fs::read_at(unsafe { &*file }, buffer, offset))
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn fluxos_file_metadata(file: u32, metadata: *mut fs::Metadata) -> i32 {
-    value_or_error(fs::file_metadata(file).map(|result| {
+unsafe extern "C" fn fluxos_file_metadata(
+    file: *const fs::File,
+    metadata: *mut fs::Metadata,
+) -> i32 {
+    value_or_error(fs::file_metadata(unsafe { &*file }).map(|result| {
         unsafe { metadata.write(result) };
         0
     }))
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn fluxos_dir_open(path: *const u8, len: usize) -> i32 {
-    let path = unsafe { core::slice::from_raw_parts(path, len) };
-    value_or_error(fs::open_dir(path).map(|handle| handle as usize))
+unsafe extern "C" fn fluxos_file_close(file: *mut fs::File) {
+    drop(unsafe { Box::from_raw(file) });
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn fluxos_dir_open(
+    path: *const u8,
+    path_len: usize,
+    buffer: *mut MaybeUninit<u8>,
+    len: usize,
+    directory: *mut fs::Directory,
+) -> i32 {
+    let path = unsafe { core::slice::from_raw_parts(path, path_len) };
+    let buffer = unsafe { core::slice::from_raw_parts_mut(buffer, len) };
+    value_or_error(fs::open_dir(path, buffer).map(|entries| {
+        unsafe { directory.write(entries.directory) };
+        entries.len
+    }))
 }
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn fluxos_dir_read(
-    directory: u32,
+    directory: *mut fs::Directory,
     buffer: *mut MaybeUninit<u8>,
     len: usize,
 ) -> i32 {
     let buffer = unsafe { core::slice::from_raw_parts_mut(buffer, len) };
-    value_or_error(fs::read_dir(directory, buffer))
+    value_or_error(
+        fs::read_dir(unsafe { directory.read() }, buffer).map(|entries| {
+            unsafe { directory.write(entries.directory) };
+            entries.len
+        }),
+    )
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn fluxos_close(handle: u32) {
-    fs::close(handle);
+extern "C" fn fluxos_dir_close(directory: fs::Directory) {
+    fs::close_dir(directory);
 }
 
 #[unsafe(no_mangle)]

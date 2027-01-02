@@ -11,6 +11,7 @@ mod stack_pool;
 pub mod serial;
 mod context;
 mod ending;
+mod file;
 pub mod fluxos;
 #[cfg(feature = "std")]
 mod fs;
