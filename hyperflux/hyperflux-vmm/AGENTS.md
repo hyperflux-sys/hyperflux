@@ -17,10 +17,10 @@ host. So the handler of a guest call gets a `HostCall` and calls `step()` betwee
 parts of long work. The thread can lose its core only there.
 A vCPU thread must not make a system call that can sleep, such as one for a disk. Its
 core would be idle meanwhile, and the end of the call would wake the thread without a
-decision of the scheduler. `waiting_threads.rs` has threads for such calls. At the end
-they raise an event in the VM's `HostEvents` and wake nobody. A running vCPU takes the
-event; if there is none, or all compute, the planner sees a waiting event as work that any
-vCPU can do.
+decision of the scheduler. Other threads finish such calls: see
+[how VMs read files](docs/file-io.md). At the end they raise an event in the VM's
+`HostEvents` and wake nobody. A running vCPU takes the event; if there is none, or all
+compute, the planner sees a waiting event as work that any vCPU can do.
 Such a call writes its data and its response straight into the memory of the guest, and can
 outlive the VM. So it holds a reference to that memory (`GuestMemory`), and a VM whose memory
 is to be used again first asks `AttachedDirState::close()` whether any call is still under

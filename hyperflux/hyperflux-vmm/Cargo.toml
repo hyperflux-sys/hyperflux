@@ -47,6 +47,7 @@ serde = { version = "1", features = ["derive"] }
 # fluxion's per-VM `reserved_cores` bitmap for cheap set-intersection.
 fixedbitset.workspace = true
 slab = "0.4"
+io-uring = "0.7"
 
 [dev-dependencies]
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

@@ -1,26 +1,17 @@
-//! Threads that wait for the host, for example until a disk answers, so that no vCPU thread
-//! has to.
-//!
-//! A vCPU thread may not sleep in a system call: meanwhile it would keep a core that it does
-//! not use, and afterwards it would run without anybody having given it a core. The threads
-//! here only make such calls and announce the end. They never run guest code, and they
-//! decide nothing about cores.
+//! Threads that sleep in system calls, for the work on files that needs that; see `file_io`.
 //!
 //! A new thread starts only if all others are at work, so one call that hangs delays no
 //! other. Threads without work go away after a while.
 
 use std::collections::VecDeque;
 use std::io;
-use std::sync::{Condvar, Mutex, OnceLock};
+use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
 type Job = Box<dyn FnOnce() + Send>;
 
 /// How long a thread without work stays.
 const KEEP_IDLE: Duration = Duration::from_secs(10);
-
-/// The cores that the threads may use. Any, if nobody has said it.
-static CORES: OnceLock<Vec<usize>> = OnceLock::new();
 
 static JOBS: Mutex<Jobs> = Mutex::new(Jobs {
     queue: VecDeque::new(),
@@ -32,12 +23,6 @@ struct Jobs {
     /// Never more than there are idle threads.
     queue: VecDeque<Job>,
     idle_threads: usize,
-}
-
-/// Sets the cores on which these threads may run. Call it before the first VM starts; only
-/// the first call counts.
-pub fn set_cores(cores: Vec<usize>) {
-    let _ = CORES.set(cores);
 }
 
 /// Has another thread do `job`, which may sleep and may not panic. Fails if the host can
@@ -55,7 +40,7 @@ pub(crate) fn run(job: impl FnOnce() + Send + 'static) -> io::Result<()> {
     std::thread::Builder::new()
         .name("hf-waiting".into())
         .spawn(move || {
-            leave_core_of_vcpu();
+            crate::file_io::leave_core_of_vcpu();
             work(job);
         })
         .map(drop)
@@ -72,26 +57,6 @@ fn work(first: Job) {
             .unwrap();
         jobs.idle_threads -= 1;
         next = jobs.queue.pop_front();
-    }
-}
-
-/// A new thread may run only where the one that started it may, here on the one core of a
-/// vCPU.
-fn leave_core_of_vcpu() {
-    // SAFETY: zero is an empty set, and the calls only use `set`.
-    unsafe {
-        let mut set: libc::cpu_set_t = std::mem::zeroed();
-        match CORES.get() {
-            Some(cores) => cores.iter().for_each(|&core| libc::CPU_SET(core, &mut set)),
-            // Those that the main thread may use.
-            None => {
-                libc::sched_getaffinity(libc::getpid(), size_of_val(&set), &mut set);
-            }
-        }
-        if libc::sched_setaffinity(0, size_of_val(&set), &set) != 0 {
-            let error = io::Error::last_os_error();
-            tracing::warn!(%error, "a thread that waits for files stays on the core of a vCPU");
-        }
     }
 }
 

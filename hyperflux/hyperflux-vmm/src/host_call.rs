@@ -9,7 +9,7 @@ use std::io;
 /// has a core again. So a handler never works on a core that its VM does not have.
 ///
 /// A handler may not make system calls that can sleep: nobody else could use the core then.
-/// Such calls belong to other threads; see `waiting_threads`.
+/// Such calls belong to other threads; see `file_io`.
 pub trait HostCall {
     /// Call this between the parts of long work. If the host wants the core back, the
     /// work pauses here.

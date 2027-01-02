@@ -56,8 +56,9 @@ also enter scheduler-owned wake handling.
   and returns, and `poll_pending_grants()` keeps asking the donor for the
   core, then stops its vCPU after `PARK_DEADLINE`. Never hand the core back to the
   donor. A command that must report the outcome polls with `wait_for_handoffs()`.
-- The threads that wait for files run on cores that Fluxion does not manage, or on those
-  of the VMs if there are no others; never on the control, dataplane or telemetry core.
+- The threads that read files for VMs run on the control core, or on the one from
+  `--io-core`, which no VM gets; never on the dataplane core. See
+  [how VMs read files](../hyperflux-vmm/docs/file-io.md).
 - `guaranteed_cores` reserves a floor; `max_cores` is VM width; `spinning_vcpus`
   controls guest voluntary idle yield. `allowed_cores` constrains physical placement.
   Live core-set updates reassign reservations before committing and re-home

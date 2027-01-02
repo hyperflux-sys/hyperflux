@@ -55,6 +55,13 @@ struct Cli {
     #[arg(long, requires = "telemetry_output")]
     telemetry_core: Option<usize>,
 
+    /// Core for the threads that read files for VMs. They are pinned to it,
+    /// and it is never given to a VM. Must differ from the dataplane core.
+    /// Use this if VMs read a lot that is not in the memory of the host.
+    /// Default: the control core.
+    #[arg(long)]
+    io_core: Option<usize>,
+
     /// Comma-separated list or range of cores available for VMs.
     /// Example: "0-7" or "2,4,6,8". Default: all cores except control/dataplane.
     #[arg(long)]
@@ -376,33 +383,27 @@ fn main() {
 
     info!(ctrl_core, dp_core, "Core assignment");
 
-    let telemetry_core = cli.telemetry_core.unwrap_or(ctrl_core);
-    if cli.telemetry_core.is_some()
-        && (telemetry_core == dp_core || !topo.cpus.contains_key(&telemetry_core))
-    {
-        eprintln!(
-            "fluxion: --telemetry-core {telemetry_core} must be an online core other than the dataplane \
-             core ({dp_core})"
-        );
-        std::process::exit(2);
-    }
+    // A core for other threads of Fluxion. They would delay the dataplane.
+    let other_core = |option, chosen: Option<usize>| match chosen {
+        Some(core) if core == dp_core || !topo.cpus.contains_key(&core) => {
+            eprintln!(
+                "fluxion: {option} {core} must be an online core other than the dataplane \
+                 core ({dp_core})"
+            );
+            std::process::exit(2);
+        }
+        chosen => chosen.unwrap_or(ctrl_core),
+    };
+    let telemetry_core = other_core("--telemetry-core", cli.telemetry_core);
+    let io_core = other_core("--io-core", cli.io_core);
 
-    // 4. Compute VM-available cores (everything except ctrl + dp + telemetry)
+    // 4. Compute VM-available cores (everything except those of Fluxion)
     let mut vm_cores = topo.vm_cores(ctrl_core, dp_core, allowed_cores.as_deref());
-    vm_cores.retain(|&core| core != telemetry_core);
+    vm_cores.retain(|&core| core != telemetry_core && core != io_core);
     info!(vm_cores = ?vm_cores, "Cores available for VMs");
 
-    // The threads that wait for files must not delay Fluxion's own. They use cores that
-    // Fluxion does not manage, or else those of the VMs; they only run for moments.
-    let mut file_cores = online_cores.clone();
-    file_cores.retain(|core| {
-        ![ctrl_core, dp_core, telemetry_core].contains(core) && !vm_cores.contains(core)
-    });
-    if file_cores.is_empty() {
-        file_cores.clone_from(&vm_cores);
-    }
-    info!(?file_cores, "Cores for threads that wait for files");
-    hyperflux_vmm::waiting_threads::set_cores(file_cores);
+    info!(io_core, "Core for reading files");
+    hyperflux_vmm::file_io::start(vec![io_core]);
 
     // 5. Initialize the DPDK backend, if external networking is requested
     #[cfg(feature = "dpdk-net")]
