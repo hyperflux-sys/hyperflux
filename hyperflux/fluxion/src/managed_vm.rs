@@ -563,13 +563,6 @@ pub struct ManagedVm {
     shutdown_started_at: Option<Instant>,
     last_shutdown_nudge: Option<Instant>,
     shutdown_nudges: u32,
-    /// Host wall-clock instant at which this VM most recently transitioned to
-    /// `VmStatus::Running`. Used by the orchestrator's needer-warmup grace
-    /// filter to suppress boot-transient harvests.
-    /// `None` when the VM is not currently Running (Created / Stopped / Faulted,
-    /// or a warm-pool shell that has been released). The orchestrator treats
-    /// `None` as "still warming up" (safe default).
-    pub(crate) running_since: Option<Instant>,
     /// Physical cores reserved for this VM's `guaranteed_cores` floor.
     ///
     /// Populated at attach time by the dataplane via
@@ -931,7 +924,6 @@ impl ManagedVm {
             shutdown_started_at: None,
             last_shutdown_nudge: None,
             shutdown_nudges: 0,
-            running_since: None,
             // Empty bitmap by default; the dataplane overwrites this at
             // attach time via `Orchestrator::acquire_reserved_cores`. Pre-sized to `RESERVED_CORES_CAPACITY` so the attach
             // path can `insert` without a grow.
@@ -1043,7 +1035,6 @@ impl ManagedVm {
             shutdown_started_at: None,
             last_shutdown_nudge: None,
             shutdown_nudges: 0,
-            running_since: None,
             // Attach-time reservation is orchestrator-driven;
             // warm reattaches start with an empty set just like cold ones.
             reserved_cores: FixedBitSet::with_capacity(RESERVED_CORES_CAPACITY),
@@ -1302,17 +1293,12 @@ impl ManagedVm {
         self.startup_timestamps.guest_admit_tsc = guest_admit_tsc;
 
         if guest_admit_tsc == 0 {
-            self.running_since = None;
             self.set_status(VmStatus::BootPending);
             info!(
                 vm_id = self.id,
                 "VM boot armed; waiting for scheduler admission"
             );
         } else {
-            // Record the Running-transition wall-clock instant BEFORE flipping
-            // the status so that a reader observing `VmStatus::Running` never
-            // sees a stale/None `running_since`.
-            self.running_since = Some(Instant::now());
             self.set_status(VmStatus::Running);
             info!(vm_id = self.id, "VM booted successfully");
         }
@@ -1834,7 +1820,6 @@ impl ManagedVm {
         self.startup_timestamps
             .scheduler_admission_trace
             .admitted_tsc = admitted_tsc;
-        self.running_since = Some(Instant::now());
         self.set_status(VmStatus::Running);
         info!(vm_id = self.id, "VM admitted by scheduler");
     }
@@ -2948,10 +2933,6 @@ impl ManagedVm {
     pub fn mark_faulted(&mut self, fault: VmFaultInfo) {
         self.fault = Some(fault);
         self.set_status(VmStatus::Faulted);
-        // A faulted VM is no longer eligible for needer-warmup accounting.
-        // Clearing here also keeps the invariant "running_since is Some iff
-        // status == Running".
-        self.running_since = None;
     }
 
     /// Whether this VM, which shuts down, needs no core any more.
@@ -2970,8 +2951,6 @@ impl ManagedVm {
     /// Record that the VM has stopped.
     pub(crate) fn mark_stopped(&mut self) {
         self.set_status(VmStatus::Stopped);
-        // Some only while the VM runs. A VM that starts again gets a new warm-up.
-        self.running_since = None;
     }
 
     /// Stop the VM and wait until all its vCPU threads have ended.

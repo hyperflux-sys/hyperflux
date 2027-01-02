@@ -26,7 +26,7 @@ SIBLING_CPUS=[]
 # helper CPU runs the guest peer on one host and stays idle on two.
 LAYOUT=dict(control=0,dataplane=1,workload=list(range(2,10)),helper=10,orchestrator=12)
 CORES=LAYOUT
-POLICY={'FLUXION_POLL_US':'10','FLUXION_MIN_HOLD_US':'100','FLUXION_COOLDOWN_MS':'500','FLUXION_GRANT_THRESHOLD_NS':'10000','FLUXION_WARMUP_GRACE_MS':'2000'}
+POLICY={'FLUXION_POLL_US':'10','FLUXION_MIN_HOLD_US':'100','FLUXION_COOLDOWN_MS':'500','FLUXION_GRANT_THRESHOLD_NS':'10000'}
 
 def save(path, obj): path.write_text(json.dumps(obj,indent=2)+'\n')
 def command(args): return subprocess.check_output(args,cwd=ROOT,text=True).strip()

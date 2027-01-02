@@ -726,7 +726,7 @@ fn test_daemon_e2e_wake_cmd_activates_dormant_vcpu() {
     });
     let msg = wake_resp.message.as_deref().unwrap_or("");
     assert!(
-        wake_resp.success || msg.contains("active"),
+        wake_resp.success || msg.contains("from state Activ"),
         "Wake returned unexpected error: {:?}",
         wake_resp.message
     );

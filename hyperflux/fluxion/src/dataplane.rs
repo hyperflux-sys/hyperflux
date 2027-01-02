@@ -1436,7 +1436,6 @@ impl Dataplane {
                 vm_id = metric.vm_id,
                 priority = %metric.priority,
                 startup_pending = metric.startup_pending,
-                warming = metric.is_warming_up,
                 guaranteed = metric.guaranteed_cores,
                 active = metric.active_core_count,
                 num_vcpus = metric.num_vcpus,
@@ -3321,21 +3320,9 @@ impl Dataplane {
         };
 
         let mut all_metrics = Vec::new();
-        let warmup_grace =
-            std::time::Duration::from_millis(self.orchestrator.config().needer_warmup_grace_ms);
         for vm in target_vms {
             if vm.is_schedulable() {
-                // VMs still inside the warmup grace
-                // window are tagged so plan_reallocations skips elastic
-                // admission beyond the guaranteed floor while startup metrics
-                // settle. `unwrap_or(true)` safely treats a VM with no
-                // running_since timestamp as warming up.
                 let startup_pending = vm.status == VmStatus::BootPending;
-                let is_warming_up = !startup_pending
-                    && vm
-                        .running_since
-                        .map(|t| t.elapsed() < warmup_grace)
-                        .unwrap_or(true);
                 let mut metrics = self.orchestrator.read_vm_metrics(
                     vm.id,
                     vm.priority,
@@ -3343,7 +3330,6 @@ impl Dataplane {
                     &vm.control,
                     vm.vm.tsc_offsets(),
                     self.host_tsc_khz.get(),
-                    is_warming_up,
                     startup_pending,
                 );
                 metrics.external_wake_pending = self.pending_network_wake_for_vm(vm.id);
@@ -4926,25 +4912,10 @@ impl Dataplane {
         let mut metrics = Vec::new();
         let host_now_tsc = host_tsc_now_fence();
         self.observe_time_slice_interrupts(host_now_tsc);
-        // Boot-transient pressure suppression. A VM
-        // within its warmup grace window after status→Running is tagged
-        // `is_warming_up=true`, causing `plan_reallocations` to skip elastic
-        // admission beyond the guaranteed floor while startup metrics settle.
-        // Donor eligibility stays governed by the normal pressure and
-        // reclaim-safety checks.
-        let warmup_grace =
-            std::time::Duration::from_millis(self.orchestrator.config().needer_warmup_grace_ms);
         for vm_idx in 0..self.vms.len() {
             let vm_id = self.vms[vm_idx].id;
             if self.vms[vm_idx].is_schedulable() {
-                // `unwrap_or(true)` safely treats a VM without a
-                // running_since timestamp as still warming up.
                 let startup_pending = self.vms[vm_idx].status == VmStatus::BootPending;
-                let is_warming_up = !startup_pending
-                    && self.vms[vm_idx]
-                        .running_since
-                        .map(|t| t.elapsed() < warmup_grace)
-                        .unwrap_or(true);
                 let mut metric = self.orchestrator.read_vm_metrics(
                     vm_id,
                     self.vms[vm_idx].priority,
@@ -4952,7 +4923,6 @@ impl Dataplane {
                     &self.vms[vm_idx].control,
                     self.vms[vm_idx].vm.tsc_offsets(),
                     self.host_tsc_khz.get(),
-                    is_warming_up,
                     startup_pending,
                 );
                 let external_wake_pending = self.pending_network_wake_for_vm(vm_id);

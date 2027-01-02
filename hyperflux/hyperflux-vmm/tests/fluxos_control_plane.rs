@@ -72,7 +72,6 @@ fn wait_for_transfer_decision(
             &[],
             3_200_000,
             false,
-            false,
         );
         let recipient_metrics = orchestrator.read_vm_metrics(
             1,
@@ -81,7 +80,6 @@ fn wait_for_transfer_decision(
             &recipient.control,
             &[],
             3_200_000,
-            false,
             false,
         );
         let decisions =

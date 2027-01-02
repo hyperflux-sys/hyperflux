@@ -95,10 +95,10 @@ collection. Host startup markers and warm provenance own startup timing;
   class after a turn, not after the pair cooldown, which only holds back extra cores. The
   VM that got a core the longest ago is next, not the one with the most urgent work:
   packets always look urgent. Prefer a donor that keeps another core.
-  An LC VM under ordinary pressure gets one
-  grant per pass and none while a granted vCPU is still `Activating`: the delay
-  it was granted for stays visible until that vCPU runs. Delay at the
-  fast-reclaim level keeps the multi-core burst response.
+  Every VM gets one core at a time: one per pass, and none until the guest has noticed
+  the last one, for at most `min_hold_time`. The delay that the core was granted for
+  stays visible until then. Only an LC VM with a delay at the fast-reclaim level gets
+  several at once. How long a VM has been running makes no difference.
 - Planning and metrics collection run on Fluxion's dataplane thread, which
   forwards no packet meanwhile. Keep per-pass work proportional to what
   changed: no allocation on a pass that plans nothing, and no guest read

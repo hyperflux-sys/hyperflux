@@ -33,17 +33,21 @@ fn send_all(stream: &TcpStream, mut data: &[u8]) {
     }
 }
 
-fn recv_exact(stream: &TcpStream, expected: &[u8]) {
-    let mut buf = [0u8; 8];
-    let mut offset = 0;
-    while offset < expected.len() {
+/// The client tells which of its threads this connection belongs to. They can connect in any
+/// order.
+fn recv_round(stream: &TcpStream) -> usize {
+    let mut request = [0u8; 2];
+    let mut len = 0;
+    while len < request.len() {
         let n = stream
-            .recv(&mut buf[offset..expected.len()])
+            .recv(&mut request[len..])
             .expect("packet_stress_server recv");
         assert!(n > 0, "client closed before full request");
-        offset += n;
+        len += n;
     }
-    assert_eq!(&buf[..expected.len()], expected);
+    let [kind, round] = request;
+    assert_eq!(kind, b'S');
+    usize::from(round)
 }
 
 fn pattern_byte(offset: usize, seed: u8) -> u8 {
@@ -87,13 +91,12 @@ fn recv_pattern(stream: &TcpStream, total: usize, seed: u8) {
     }
 }
 
-fn serve_round(stream: &TcpStream, round: usize) {
-    let request = [b'S', round as u8];
-    let reply = [b'A', round as u8];
-    recv_exact(stream, &request);
-    send_all(stream, &reply);
+fn serve_round(stream: &TcpStream) -> usize {
+    let round = recv_round(stream);
+    send_all(stream, &[b'A', round as u8]);
     recv_pattern(stream, BULK_LEN, client_seed(round));
     send_pattern(stream, BULK_LEN, server_seed(round));
+    round
 }
 
 fn main() {
@@ -102,10 +105,10 @@ fn main() {
     serial_println!("packet_stress_server: listening");
 
     let mut handles = Vec::new();
-    for round in 0..CONNECTIONS {
+    for _ in 0..CONNECTIONS {
         let stream = listener.accept().expect("packet_stress_server accept");
         let handle = spawn_closure(Box::new(move || {
-            serve_round(&stream, round);
+            let round = serve_round(&stream);
             stream.close();
             serial_println!("packet_stress_server: round {} done", round);
         }))

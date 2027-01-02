@@ -881,7 +881,6 @@ fn wait_for_live_transfer_decision(
             dataplane.vms[0].vm.tsc_offsets(),
             dataplane.host_tsc_khz.get(),
             false,
-            false,
         );
         let recipient_metrics = dataplane.orchestrator.read_vm_metrics(
             1,
@@ -890,7 +889,6 @@ fn wait_for_live_transfer_decision(
             &dataplane.vms[1].control,
             dataplane.vms[1].vm.tsc_offsets(),
             dataplane.host_tsc_khz.get(),
-            false,
             false,
         );
         let decisions = dataplane
@@ -3065,7 +3063,6 @@ fn test_wake_stranded_vms_live_releases_zero_core_forced_park_vm() {
         dataplane.vms[0].vm.tsc_offsets(),
         dataplane.host_tsc_khz.get(),
         false,
-        false,
     );
     assert!(
         metrics.has_stranded_work(),
@@ -3290,7 +3287,6 @@ fn check_core_leaves_during_a_host_wait(cores: Vec<usize>, kflux: Option<Arc<Kfl
         &dataplane.vms[0].control,
         dataplane.vms[0].vm.tsc_offsets(),
         dataplane.host_tsc_khz.get(),
-        false,
         false,
     );
     assert!(metrics.has_stranded_work(), "{metrics:?}");
@@ -3875,7 +3871,6 @@ fn test_wake_stranded_vms_live_kflux_releases_zero_core_forced_park_vm() {
         &dataplane.vms[0].control,
         dataplane.vms[0].vm.tsc_offsets(),
         dataplane.host_tsc_khz.get(),
-        false,
         false,
     );
     assert!(
