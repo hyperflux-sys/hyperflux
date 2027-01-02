@@ -3,6 +3,7 @@
 
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use hyperflux_fluxos as _;
@@ -41,13 +42,18 @@ fn main() {
         Some("many-open-files") => {
             let files = open_many();
             // What came with them is too old by now, or there was no memory for it.
-            std::thread::sleep(Duration::from_millis(5));
+            thread::sleep(Duration::from_millis(5));
             for (number, mut file) in files.into_iter().enumerate() {
                 let mut content = String::new();
                 file.read_to_string(&mut content).unwrap();
                 assert_eq!(content, name(number));
             }
         }
+        Some("many-threads") => thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(read_big_file);
+            }
+        }),
         Some("follow") => follow(),
         other => panic!("unknown argument {other:?}"),
     }
@@ -58,6 +64,24 @@ fn open_many() -> Vec<File> {
     (0..1000).map(open).collect()
 }
 
+/// Reads it in large pieces, and checks what is in them.
+fn read_big_file() {
+    let mut file = File::open("/files/big").unwrap();
+    let mut piece = vec![0; 64 << 10];
+    let mut position = 0;
+    loop {
+        let len = file.read(&mut piece).unwrap();
+        if len == 0 {
+            break;
+        }
+        for byte in &piece[..len] {
+            assert_eq!(usize::from(*byte), position % 251, "at {position}");
+            position += 1;
+        }
+    }
+    assert_eq!(position as u64, file.metadata().unwrap().len());
+}
+
 /// Prints what the host adds to the file, until that ends with `end`.
 fn follow() {
     let mut file = File::open("/files/growing").unwrap();
@@ -66,7 +90,7 @@ fn follow() {
     while !content.ends_with("end") {
         assert!(started.elapsed() < Duration::from_secs(30), "{content}");
         if file.read_to_string(&mut content).unwrap() == 0 {
-            std::thread::yield_now();
+            thread::yield_now();
         } else {
             println!("content: {content}");
         }

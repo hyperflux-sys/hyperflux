@@ -257,6 +257,10 @@ pub(crate) struct VcpuFiles {
     buffer: Option<Buffer>,
     /// Files that the next call closes, or `NO_HANDLE`.
     closing: [u32; MAX_CLOSES_PER_CALL],
+    /// How many of the next reads will probably have to wait.
+    expected_waits: u8,
+    /// What `expected_waits` was at the start.
+    last_guess: u8,
 }
 
 const NOTHING_TO_CLOSE: [u32; MAX_CLOSES_PER_CALL] = [NO_HANDLE; MAX_CLOSES_PER_CALL];
@@ -266,6 +270,8 @@ impl VcpuFiles {
         Self {
             buffer: None,
             closing: NOTHING_TO_CLOSE,
+            expected_waits: 0,
+            last_guess: 0,
         }
     }
 }
@@ -290,6 +296,34 @@ pub(crate) fn add_files_to_close(of_call: &mut [u32; MAX_CLOSES_PER_CALL]) {
         for (slot, file) in free.zip(files) {
             *slot = core::mem::replace(file, NO_HANDLE);
         }
+    });
+}
+
+// If what a program reads is not in the memory of the host, this is probably also true for what
+// it reads next. Then it is a waste of time that the vCPU asks and waits for the answer. So
+// after a read that had to wait, FluxOS expects the same of one more, then of 3, 7 and 15, and
+// asks again after them.
+
+/// Whether the next read will probably have to wait.
+pub(crate) fn next_read_will_wait() -> bool {
+    with_vcpu(|files| {
+        let expected = files.expected_waits > 0;
+        files.expected_waits -= u8::from(expected);
+        expected
+    })
+    .unwrap_or(false)
+}
+
+/// Takes note of whether a read had to wait of which nobody knew it.
+pub(crate) fn read_has_waited(waited: bool) {
+    const LARGEST_GUESS: u8 = 15;
+
+    with_vcpu(|files| {
+        files.last_guess = match waited {
+            true => (2 * files.last_guess + 1).min(LARGEST_GUESS),
+            false => 0,
+        };
+        files.expected_waits = files.last_guess;
     });
 }
 

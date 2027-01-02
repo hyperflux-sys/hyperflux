@@ -29,8 +29,8 @@ harvest-mechanism-donation = []
 guest-pte-diag = []
 # Build the guests in `fluxos-std/guests` and the Rust standard library that they
 # need, for `tests/fluxos_std.rs`. Needs `rustup component add rust-src`.
-std-guests = []
-# Let tests hold up file reads, as if a disk did not answer.
+std-guests = ["testing"]
+# Let tests have a slow disk.
 testing = []
 
 [dependencies]
@@ -48,6 +48,7 @@ serde = { version = "1", features = ["derive"] }
 fixedbitset.workspace = true
 slab = "0.4"
 io-uring = "0.7"
+vmm-sys-util = "0.12"
 
 [dev-dependencies]
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

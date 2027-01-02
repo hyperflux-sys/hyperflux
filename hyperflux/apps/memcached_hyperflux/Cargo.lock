@@ -76,6 +76,7 @@ dependencies = [
  "thiserror",
  "toml",
  "tracing",
+ "vmm-sys-util",
 ]
 
 [[package]]

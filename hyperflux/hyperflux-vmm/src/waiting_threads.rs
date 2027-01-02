@@ -60,21 +60,28 @@ fn work(first: Job) {
     }
 }
 
-/// Lets tests hold up the threads here, as if a disk did not answer.
+/// Lets tests have a slow disk.
 #[cfg(any(test, feature = "testing"))]
 mod test_gate {
     use std::sync::{Condvar, Mutex};
     use std::time::Duration;
 
     static GATE: Mutex<Gate> = Mutex::new(Gate {
-        closed: false,
+        disk: Disk::Normal,
         waiting: 0,
     });
     static CHANGED: Condvar = Condvar::new();
 
     struct Gate {
-        closed: bool,
+        disk: Disk,
         waiting: usize,
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Disk {
+        Normal,
+        Slow,
+        HeldUp,
     }
 
     /// As long as this exists, nothing is in the memory of the host, and every call for a file
@@ -82,10 +89,21 @@ mod test_gate {
     pub struct SlowDisk(());
 
     impl SlowDisk {
+        /// A disk that does not answer until this is dropped.
         #[allow(clippy::new_without_default)]
         pub fn new() -> Self {
+            Self::set(Disk::HeldUp)
+        }
+
+        /// A disk that answers as fast as it can.
+        pub fn that_answers() -> Self {
+            Self::set(Disk::Slow)
+        }
+
+        fn set(disk: Disk) -> Self {
             let gate = GATE.lock().unwrap();
-            CHANGED.wait_while(gate, |gate| gate.closed).unwrap().closed = true;
+            let others = |gate: &mut Gate| gate.disk != Disk::Normal;
+            CHANGED.wait_while(gate, others).unwrap().disk = disk;
             Self(())
         }
 
@@ -101,7 +119,7 @@ mod test_gate {
 
     impl Drop for SlowDisk {
         fn drop(&mut self) {
-            GATE.lock().unwrap().closed = false;
+            GATE.lock().unwrap().disk = Disk::Normal;
             CHANGED.notify_all();
         }
     }
@@ -110,24 +128,33 @@ mod test_gate {
         let mut gate = GATE.lock().unwrap();
         gate.waiting += 1;
         CHANGED.notify_all();
-        let mut gate = CHANGED.wait_while(gate, |gate| gate.closed).unwrap();
+        let held_up = |gate: &mut Gate| gate.disk == Disk::HeldUp;
+        let mut gate = CHANGED.wait_while(gate, held_up).unwrap();
         gate.waiting -= 1;
     }
 
-    pub(crate) fn test_gate_is_on() -> bool {
-        GATE.lock().unwrap().closed
+    pub(crate) fn test_disk_is_slow() -> bool {
+        GATE.lock().unwrap().disk != Disk::Normal
+    }
+
+    pub(crate) fn test_disk_is_held_up() -> bool {
+        GATE.lock().unwrap().disk == Disk::HeldUp
     }
 }
 
 #[cfg(any(test, feature = "testing"))]
 pub use test_gate::SlowDisk;
 #[cfg(any(test, feature = "testing"))]
-pub(crate) use test_gate::{pass_test_gate, test_gate_is_on};
+pub(crate) use test_gate::{pass_test_gate, test_disk_is_held_up, test_disk_is_slow};
 
 #[cfg(not(any(test, feature = "testing")))]
 pub(crate) fn pass_test_gate() {}
 #[cfg(not(any(test, feature = "testing")))]
-pub(crate) fn test_gate_is_on() -> bool {
+pub(crate) fn test_disk_is_slow() -> bool {
+    false
+}
+#[cfg(not(any(test, feature = "testing")))]
+pub(crate) fn test_disk_is_held_up() -> bool {
     false
 }
 

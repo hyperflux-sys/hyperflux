@@ -48,7 +48,36 @@ which core the VM gets, as for any other work.
   driver sleeps.
 - **Fairness.** The kernel works on at most 32 calls of a VM at a time, and on 128 KiB of each.
   The rest waits in a queue per VM. So a VM that reads large files does not fill the queue of
-  the disk for the others.
+  the disk for the others. The driver goes from VM to VM, and starts at most 32 calls of one
+  before it gets to the next.
+
+## Reads that go straight to the driver
+
+For a read that has to wait, the thread of the vCPU leaves the guest, tries, and gives the call
+to the driver. Meanwhile the vCPU runs nothing else. A guest can avoid that: it puts the call on
+a list in its memory and writes to a port that belongs to an eventfd of the driver (an
+ioeventfd of KVM). The kernel handles that alone, and the vCPU goes on at once.
+
+This is not always better. The driver then has to start the disk as well, later than the vCPU
+would have done it, and there is only one driver. So FluxOS does it only if all of this is true:
+
+- The call is a read. To open a file is work that the vCPU can do even if it is not in memory.
+- The last read had to wait. After that FluxOS expects the same of 1, 3, 7 and then 15 reads,
+  and asks normally in between.
+- The vCPU has other threads to run.
+- The list is empty, so the driver is not behind.
+
+| 100,000 reads of 4 KiB from the disk, in seconds | Always asks | This rule | Always the list |
+| --- | --- | --- | --- |
+| 1 vCPU, 1 thread | 9.6 | 9.6 | 10.3 |
+| 1 vCPU, 32 threads | 1.30 | 0.88 | 0.91 |
+| 2 vCPUs, 64 threads | 0.65 | 0.58 | 0.83 |
+| 8 vCPUs, 64 threads | 0.41 | 0.43 | 0.85 |
+
+"Always the list" is without the last two conditions. The driver was on the control core.
+
+A VM gets its eventfd only after 16 calls that had to wait, because most VMs never need one
+and it would make their start slower.
 
 ## Which core
 
@@ -77,7 +106,8 @@ large reads, copying costs the most: a core can take about 20,000 reads of 128 K
   `RESOLVE_BENEATH`, and with `O_PATH`, unless it has to be a directory. Only if that is a
   regular file it is opened for reading, because to open something else can have effects.
 - The host writes data only to the heap of the guest, and checks the address before the first
-  step. It reads the request once, because the guest can change it at any time.
+  step. It reads the request once, because the guest can change it at any time. The list of
+  calls is no different: it can lead to any address, and in circles.
 - A call keeps the memory of the guest and its files as long as the kernel may use them. So
   a VM can end while the disk still reads for it. Nothing new starts for it, and its memory is
   not used for another VM.

@@ -36,6 +36,9 @@ early boot derives vCPU identity from the initial stack.
 - A file call (`attached_dir::Call`) is on the stack of its thread and belongs to the host
   until `wake_finished_calls` has marked it as finished. The thread may not leave before,
   whatever it sees in the response.
+- A call leaves the VM with `ring` or with `leave_to_host`. The second is only better for a
+  read that has to wait while others could run; see
+  [how VMs read files](../hyperflux-vmm/docs/file-io.md) before you use it for more.
 - `file.rs` keeps what a call has brought beyond what the program wanted, until a millisecond
   after the call, because others can change the file. One thread at a time has access to it.
   The others do not wait, they ask the host.

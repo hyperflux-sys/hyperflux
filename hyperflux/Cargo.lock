@@ -369,6 +369,7 @@ dependencies = [
  "toml",
  "tracing",
  "tracing-subscriber",
+ "vmm-sys-util",
 ]
 
 [[package]]
